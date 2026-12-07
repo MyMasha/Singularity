@@ -147,23 +147,31 @@ impl SingularityVault {
     /// Immediately locks the vault and zeroizes all decrypted credentials, V2 items,
     /// active DEK, and step-up reauth tokens in memory.
     pub fn lock(&mut self) {
-        let _ = self.v1_projection_cache.take();
-        let _ = self.domain_index_cache.take();
+        self.invalidate_v1_projection();
         self.unlocked_v2 = None;
         self.active_dek = None;
+        self.revoke_reauth_guard();
+    }
+
+    pub fn reset_unlocked_empty(&mut self) {
+        self.invalidate_v1_projection();
+        self.unlocked_v2 = Some(VaultPlaintextPayloadV2::default());
+        self.active_dek = Some(DataEncryptionKey::generate());
+        self.dek_slots.clear();
+        self.revoke_reauth_guard();
+    }
+
+    fn revoke_reauth_guard(&mut self) {
         if let Some(ref mut g) = self.reauth_guard {
             g.revoke();
         }
         self.reauth_guard = None;
     }
 
-    pub fn reset_unlocked_empty(&mut self) {
-        let _ = self.v1_projection_cache.take();
-        let _ = self.domain_index_cache.take();
-        self.unlocked_v2 = Some(VaultPlaintextPayloadV2::default());
-        self.active_dek = Some(DataEncryptionKey::generate());
-        self.dek_slots.clear();
-        self.reauth_guard = None;
+    fn active_dek_ref(&self) -> Result<&DataEncryptionKey, VaultCryptoError> {
+        self.active_dek
+            .as_ref()
+            .ok_or(VaultCryptoError::EncryptionFailed)
     }
 
     /// Invalidates all derived read caches (V1 projection + non-secret domain routing index).
@@ -215,27 +223,32 @@ impl SingularityVault {
 
     pub fn add_credential(&mut self, entry: VaultCredentialEntry) -> Result<(), String> {
         let v2 = self.unlocked_v2_mut()?;
-
-        let v2_item = VaultItem::from_v1_credential(&entry, v2.updated_at_unix);
+        let ts = v2.updated_at_unix;
+        let v2_item = VaultItem::from_v1_credential(&entry, ts);
+        let mut need_gc = false;
         if let Some(existing) = v2.items.iter_mut().find(|it| it.id == entry.id) {
-            // Preserve password history on overwrite without cloning secret payloads
+            // Preserve password history & passkey links on overwrite without cloning secret payloads
             let mut incoming = v2_item;
             if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
                 (&mut existing.kind, &mut incoming.kind)
             {
-                let new_pw = std::mem::take(&mut new_l.password);
-                new_l.password_history = std::mem::take(&mut ex_l.password_history);
-                new_l.password = std::mem::take(&mut ex_l.password);
-                new_l.update_password(new_pw, v2.updated_at_unix);
+                let password_changed = new_l.merge_from_existing_on_overwrite(ex_l, true, ts);
                 existing.kind = incoming.kind;
                 existing.name = incoming.name;
                 existing.trashed_at = None;
+                if password_changed {
+                    existing.password_updated_at_unix = Some(ts);
+                }
                 existing.revision = existing.revision.saturating_add(1);
             } else {
+                need_gc = !existing.attachment_ids.is_empty();
                 *existing = incoming;
             }
         } else {
             v2.items.push(v2_item);
+        }
+        if need_gc {
+            v2.gc_orphaned_attachments();
         }
         v2.revision = v2.revision.saturating_add(1);
         self.invalidate_v1_projection();
@@ -243,16 +256,7 @@ impl SingularityVault {
     }
 
     pub fn remove_credential(&mut self, id: &str) -> Result<bool, String> {
-        let v2 = self.unlocked_v2_mut()?;
-        let before = v2.items.len();
-        v2.items.retain(|it| it.id != id);
-        let removed = v2.items.len() < before;
-        if removed {
-            v2.gc_orphaned_attachments();
-            v2.revision = v2.revision.saturating_add(1);
-            self.invalidate_v1_projection();
-        }
-        Ok(removed)
+        self.delete_item_permanently(id, 0)
     }
 
     pub fn enroll_passkey(
@@ -260,8 +264,9 @@ impl SingularityVault {
         rp_id: &str,
         user_display_name: &str,
     ) -> Result<StoredPasskeyCredential, String> {
+        let normalized_rp = passkey::validate_rp_id(rp_id)?;
         let v2 = self.unlocked_v2_mut()?;
-        let pk = StoredPasskeyCredential::enroll_new(rp_id, user_display_name);
+        let pk = StoredPasskeyCredential::enroll_new(&normalized_rp, user_display_name);
         v2.passkeys.push(pk.clone());
         v2.revision = v2.revision.saturating_add(1);
         self.invalidate_v1_projection();
@@ -310,10 +315,7 @@ impl SingularityVault {
                 self.unlocked_v2 = Some(v2);
                 self.active_dek = Some(DataEncryptionKey::generate());
                 self.dek_slots.clear();
-                if let Some(ref mut g) = self.reauth_guard {
-                    g.revoke();
-                }
-                self.reauth_guard = None;
+                self.revoke_reauth_guard();
                 Ok(count)
             }
         }
@@ -333,10 +335,7 @@ impl SingularityVault {
         master_password: &[u8],
         now_unix: u64,
     ) -> Result<(), VaultCryptoError> {
-        let dek = self
-            .active_dek
-            .as_ref()
-            .ok_or(VaultCryptoError::EncryptionFailed)?;
+        let dek = self.active_dek_ref()?;
         let slot = WrappedDekSlot::wrap_master_password(
             "master-primary",
             dek,
@@ -368,10 +367,7 @@ impl SingularityVault {
         max_attempts: u8,
         now_unix: u64,
     ) -> Result<(), VaultCryptoError> {
-        let dek = self
-            .active_dek
-            .as_ref()
-            .ok_or(VaultCryptoError::EncryptionFailed)?;
+        let dek = self.active_dek_ref()?;
         let hardened_kdf = Argon2idConfig {
             memory_kib: self.kdf_config.memory_kib.max(MIN_PIN_ARGON2_MEMORY_KIB),
             iterations: self.kdf_config.iterations.max(MIN_PIN_ARGON2_ITERATIONS),
@@ -416,10 +412,7 @@ impl SingularityVault {
         biometric_secret: &[u8],
         now_unix: u64,
     ) -> Result<(), VaultCryptoError> {
-        let dek = self
-            .active_dek
-            .as_ref()
-            .ok_or(VaultCryptoError::EncryptionFailed)?;
+        let dek = self.active_dek_ref()?;
         let slot = WrappedDekSlot::wrap_biometric_os(
             "bio-primary",
             dek,
@@ -439,10 +432,7 @@ impl SingularityVault {
         &mut self,
         now_unix: u64,
     ) -> Result<String, VaultCryptoError> {
-        let dek = self
-            .active_dek
-            .as_ref()
-            .ok_or(VaultCryptoError::EncryptionFailed)?;
+        let dek = self.active_dek_ref()?;
         let rk = RecoveryKey256::generate();
         let slot = WrappedDekSlot::wrap_recovery_key("recovery-primary", dek, &rk, now_unix)?;
         self.dek_slots
@@ -460,10 +450,7 @@ impl SingularityVault {
             .unlocked_v2
             .as_ref()
             .ok_or(VaultCryptoError::EncryptionFailed)?;
-        let dek = self
-            .active_dek
-            .as_ref()
-            .ok_or(VaultCryptoError::EncryptionFailed)?;
+        let dek = self.active_dek_ref()?;
         if self.dek_slots.is_empty() {
             return Err(VaultCryptoError::SlotNotFound(
                 "At least one DEK slot (e.g. master password) must be configured before sealing".into(),
@@ -485,18 +472,28 @@ impl SingularityVault {
         master_password: &[u8],
         now_unix: u64,
     ) -> Result<String, VaultCryptoError> {
-        let active_dek = self
-            .active_dek
-            .as_ref()
-            .ok_or(VaultCryptoError::EncryptionFailed)?;
-        if let Some(existing_slot) = self
+        let active_dek = self.active_dek_ref()?;
+        let mut had_master_slot = false;
+        let mut verified = false;
+        let mut last_err: Option<VaultCryptoError> = None;
+        for slot in self
             .dek_slots
             .iter()
-            .find(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
+            .filter(|s| matches!(s.kind, DekSlotKind::MasterPassword { .. }) && !s.is_destroyed())
         {
-            let unwrapped = existing_slot.unwrap_master_password(master_password)?;
-            if !constant_time_eq(unwrapped.as_bytes(), active_dek.as_bytes()) {
-                return Err(VaultCryptoError::DecryptionFailed);
+            had_master_slot = true;
+            match slot.unwrap_master_password(master_password) {
+                Ok(unwrapped) if constant_time_eq(unwrapped.as_bytes(), active_dek.as_bytes()) => {
+                    verified = true;
+                    break;
+                }
+                Ok(_) => last_err = Some(VaultCryptoError::DecryptionFailed),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if had_master_slot {
+            if !verified {
+                return Err(last_err.unwrap_or(VaultCryptoError::DecryptionFailed));
             }
         } else {
             self.setup_master_password_slot(master_password, now_unix)?;
@@ -515,10 +512,7 @@ impl SingularityVault {
         self.vault_id = env.vault_id.clone();
         self.dek_slots = env.slots.clone();
         self.active_dek = Some(dek);
-        if let Some(ref mut g) = self.reauth_guard {
-            g.revoke();
-        }
-        self.reauth_guard = None;
+        self.revoke_reauth_guard();
         self.invalidate_v1_projection();
         self.unlocked_v2 = Some(payload);
         active_count
@@ -621,23 +615,12 @@ impl SingularityVault {
             if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
                 (&mut existing.kind, &mut item.kind)
             {
-                if ex_l.password != new_l.password {
-                    if !ex_l.password.is_empty() {
-                        let new_pw = std::mem::take(&mut new_l.password);
-                        new_l.password_history = std::mem::take(&mut ex_l.password_history);
-                        new_l.password = std::mem::take(&mut ex_l.password);
-                        new_l.update_password(new_pw, now_unix);
-                    } else if new_l.password_history.is_empty() && !ex_l.password_history.is_empty()
-                    {
-                        new_l.password_history = std::mem::take(&mut ex_l.password_history);
-                    }
-                    item.password_updated_at_unix = Some(now_unix);
+                let password_changed = new_l.merge_from_existing_on_overwrite(ex_l, false, now_unix);
+                item.password_updated_at_unix = if password_changed {
+                    Some(now_unix)
                 } else {
-                    if new_l.password_history.is_empty() && !ex_l.password_history.is_empty() {
-                        new_l.password_history = std::mem::take(&mut ex_l.password_history);
-                    }
-                    item.password_updated_at_unix = existing.password_updated_at_unix;
-                }
+                    existing.password_updated_at_unix
+                };
             }
             *existing = item;
         } else {
@@ -701,6 +684,31 @@ impl SingularityVault {
 
     pub fn upsert_folder(&mut self, mut folder: VaultFolder, now_unix: u64) -> Result<(), String> {
         let v2 = self.unlocked_v2_mut()?;
+        if folder.parent_id.as_deref() == Some(folder.id.as_str()) {
+            folder.parent_id = None;
+        }
+        // Prevent 2-node and multi-node cycles in the folder hierarchy.
+        if let Some(ref proposed_parent) = folder.parent_id {
+            let mut cursor: Option<&str> = Some(proposed_parent.as_str());
+            let mut steps = 0usize;
+            while let Some(curr) = cursor {
+                if curr == folder.id.as_str() {
+                    return Err(format!(
+                        "Folder '{}' cannot set parent '{}' because it creates a cycle",
+                        folder.id, proposed_parent
+                    ));
+                }
+                steps += 1;
+                if steps > v2.folders.len() + 1 {
+                    return Err("Existing folder hierarchy cycle detected".into());
+                }
+                cursor = v2
+                    .folders
+                    .iter()
+                    .find(|f| f.id == curr)
+                    .and_then(|f| f.parent_id.as_deref());
+            }
+        }
         if let Some(existing) = v2.folders.iter_mut().find(|f| f.id == folder.id) {
             folder.revision = existing.revision.saturating_add(1);
             folder.updated_at_unix = now_unix;
@@ -819,6 +827,11 @@ impl SingularityVault {
         plaintext: &[u8],
         now_unix: u64,
     ) -> Result<SealedAttachment, VaultCryptoError> {
+        if attachment_id.trim().is_empty() {
+            return Err(VaultCryptoError::StreamAttachmentError(
+                "Attachment ID must not be empty".into(),
+            ));
+        }
         let dek = self
             .active_dek
             .as_ref()
@@ -837,15 +850,33 @@ impl SingularityVault {
                     item_id
                 ))
             })?;
+        // Reject cross-item attachment_id collisions so another item's sealed data cannot be overwritten.
+        let owned_by_other_item = v2.items.iter().enumerate().any(|(idx, other)| {
+            idx != item_idx && other.attachment_ids.iter().any(|id| id == attachment_id)
+        });
+        let orphan_collision = !v2.items[item_idx]
+            .attachment_ids
+            .iter()
+            .any(|id| id == attachment_id)
+            && v2
+                .attachments
+                .iter()
+                .any(|a| a.attachment_id == attachment_id);
+        if owned_by_other_item || orphan_collision {
+            return Err(VaultCryptoError::StreamAttachmentError(format!(
+                "Attachment ID '{}' is already owned by another item",
+                attachment_id
+            )));
+        }
         let sealed = seal_attachment_chunks(dek, attachment_id, filename, mime_type, plaintext)?;
         v2.attachments.retain(|a| a.attachment_id != attachment_id);
         v2.attachments.push(sealed.clone());
         let item = &mut v2.items[item_idx];
         if !item.attachment_ids.iter().any(|id| id == attachment_id) {
             item.attachment_ids.push(attachment_id.to_string());
-            item.updated_at_unix = now_unix;
-            item.revision = item.revision.saturating_add(1);
         }
+        item.updated_at_unix = now_unix;
+        item.revision = item.revision.saturating_add(1);
         v2.bump_revision(now_unix);
         Ok(sealed)
     }
@@ -1073,13 +1104,7 @@ impl SingularityVault {
         resolution: ConflictResolution,
         now_unix: u64,
     ) -> Result<ImportApplyResult, String> {
-        if doc.version.major != 1 {
-            return Err(CxfError::UnsupportedVersion {
-                major: doc.version.major,
-                minor: doc.version.minor,
-            }
-            .to_string());
-        }
+        doc.validate_version().map_err(|e| e.to_string())?;
         let v2 = self.unlocked_v2_mut()?;
         let (items, folders, passkeys) = import_cxf_to_vault_parts(doc, now_unix);
         let preview = importers::preview_import_from_bundle(
@@ -2285,5 +2310,50 @@ mod tests {
             !vault.verify_reauth_token(&tok_before_v1, now + 35),
             "Reauth token must be revoked upon unlocking a V1 vault"
         );
+    }
+
+    #[test]
+    fn test_reset_revokes_reauth_self_parent_folder_cleared_and_empty_attachment_id_rejected() {
+        let now = 1_760_000_000u64;
+        let mut vault = SingularityVault::new(fast_kdf());
+
+        let tok = vault.issue_reauth_token(now);
+        assert!(vault.verify_reauth_token(&tok, now + 1));
+        vault.reset_unlocked_empty();
+        assert!(!vault.verify_reauth_token(&tok, now + 1));
+
+        // Self-parent folder loop must be sanitized to None
+        vault
+            .upsert_folder(
+                VaultFolder {
+                    id: "f-loop".into(),
+                    name: "Loop".into(),
+                    parent_id: Some("f-loop".into()),
+                    icon: None,
+                    color: None,
+                    revision: 1,
+                    updated_at_unix: now,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(vault.folders().unwrap()[0].parent_id, None);
+
+        // Empty attachment_id must be rejected cleanly
+        vault
+            .upsert_item(
+                VaultItem::new(
+                    "it-1",
+                    "Note",
+                    VaultItemKind::SecureNote(SecureNotePayload::default()),
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            vault.seal_and_attach_file("it-1", "   ", "a.txt", "text/plain", b"hi", now),
+            Err(VaultCryptoError::StreamAttachmentError(_))
+        ));
     }
 }

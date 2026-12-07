@@ -257,9 +257,11 @@ impl DirectStreamRecorder {
     pub fn set_tab_context(&mut self, tab_id: Option<u64>, is_drm_protected: bool) {
         self.tab_id = tab_id;
         self.drm_protected_tab = is_drm_protected;
-        if is_drm_protected && self.is_recording {
-            // Immediately halt capture if DRM becomes active mid-session and delete any partial file
+        if is_drm_protected {
+            // Immediately halt capture and purge any buffered RAM or disk media whenever DRM
+            // becomes active (even if recording already paused/stopped on a capacity cap).
             self.is_recording = false;
+            self.captured_packets.clear();
             if let Some(sink) = self.disk_sink.take() {
                 let path = sink.path;
                 if let Ok(file) = sink.writer.into_inner() {
@@ -596,7 +598,20 @@ impl DirectStreamRecorder {
         } else {
             self.max_capacity_bytes
         };
-        if self.total_bytes_captured.saturating_add(packet_bytes.len()) > limit {
+        let exceeds_cap = if packet_bytes.is_empty() {
+            let packet_meta_bytes = std::mem::size_of::<RamPacket>().max(8);
+            self.total_bytes_captured
+                .saturating_add(
+                    self.captured_packets
+                        .len()
+                        .saturating_add(1)
+                        .saturating_mul(packet_meta_bytes),
+                )
+                > limit
+        } else {
+            self.total_bytes_captured.saturating_add(packet_bytes.len()) > limit
+        };
+        if exceeds_cap {
             self.is_recording = false;
             return false;
         }
@@ -616,6 +631,19 @@ impl DirectStreamRecorder {
     /// (`Segment` VINT size, MP4 `mdat` + `moov`, or WAV `RIFF`/`data` sizes) and flushing to disk.
     pub fn stop_and_finalize_file(&mut self) -> Result<RecordingSummary, RecorderError> {
         self.is_recording = false;
+        if self.drm_protected_tab {
+            self.captured_packets.clear();
+            if let Some(sink) = self.disk_sink.take() {
+                let path = sink.path;
+                if let Ok(file) = sink.writer.into_inner() {
+                    let _ = file.set_len(0);
+                    drop(file);
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+            self.reset_session_counters();
+            self.drm_protected_tab_guard()?;
+        }
         let Some(mut sink) = self.disk_sink.take() else {
             return Err(RecorderError::NotRecording);
         };
@@ -738,6 +766,20 @@ impl DirectStreamRecorder {
     ///
     /// If a disk-streaming recording is active, finalizes and flushes the file cleanly and returns an empty `Vec`.
     pub fn stop_and_finalize(&mut self) -> Vec<u8> {
+        if self.drm_protected_tab {
+            self.is_recording = false;
+            self.captured_packets.clear();
+            if let Some(sink) = self.disk_sink.take() {
+                let path = sink.path;
+                if let Ok(file) = sink.writer.into_inner() {
+                    let _ = file.set_len(0);
+                    drop(file);
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+            self.reset_session_counters();
+            return Vec::new();
+        }
         if self.disk_sink.is_some() {
             let _ = self.stop_and_finalize_file();
             return Vec::new();
@@ -1067,7 +1109,11 @@ fn mux_ebml_matroska_container(
         let body_start = out.len();
         push_ebml_uint(&mut out, &[0xE7], cluster.base_ts_ms);
         for pkt in &packets[cluster.start_idx..cluster.end_idx] {
-            let rel_i16 = (pkt.meta.pts_ms - cluster.base_ts_ms) as i16;
+            let rel_i16 = pkt
+                .meta
+                .pts_ms
+                .saturating_sub(cluster.base_ts_ms)
+                .min(i16::MAX as u64) as i16;
             push_ebml_simple_block(&mut out, rel_i16, pkt.meta.is_keyframe, &pkt.data);
         }
         debug_assert_eq!(out.len() - body_start, cluster.body_len);
@@ -1119,11 +1165,13 @@ fn mux_wav_pcm_container(
     channels: u16,
     bits_per_sample: u16,
 ) -> Vec<u8> {
-    let total_data: usize = packets.iter().map(|p| p.data.len()).sum();
+    let total_data: usize = packets
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.data.len()));
     let data_u32 = total_data.min((u32::MAX - 36) as usize) as u32;
     let header = build_wav_header(data_u32, sample_rate_hz, channels, bits_per_sample);
 
-    let mut out = Vec::with_capacity(44 + total_data);
+    let mut out = Vec::with_capacity(44usize.saturating_add(total_data));
     out.extend_from_slice(&header);
     for pkt in packets {
         out.extend_from_slice(&pkt.data);
@@ -1204,7 +1252,7 @@ fn build_mp4_moov_box(
     mdat_data_offset: u64,
     params: TrackStreamParams,
 ) -> Vec<u8> {
-    let sample_count = samples.len() as u32;
+    let sample_count = samples.len().min(u32::MAX as usize) as u32;
 
     // Build run-length encoded stts entries from dynamic DTS deltas
     let mut stts_runs: Vec<(u32, u32)> = Vec::new();

@@ -180,6 +180,96 @@ pub mod theme {
                 _ => self.ui_density.top_bar_height_px(),
             }
         }
+
+        /// Clamps numeric visual parameters and resets malformed CSS hex colors/tokens
+        /// to safe defaults so untrusted persisted manifests cannot inject CSS or NaN uniforms.
+        pub fn sanitize(&mut self) {
+            let defaults = Self::default();
+            for (field, fallback) in [
+                (&mut self.background_oled_hex, defaults.background_oled_hex.as_str()),
+                (&mut self.surface_elevated_hex, defaults.surface_elevated_hex.as_str()),
+                (&mut self.border_obsidian_hex, defaults.border_obsidian_hex.as_str()),
+                (&mut self.accent_violet_hex, defaults.accent_violet_hex.as_str()),
+                (&mut self.accent_cyan_hex, defaults.accent_cyan_hex.as_str()),
+                (&mut self.text_primary_hex, defaults.text_primary_hex.as_str()),
+                (&mut self.text_muted_hex, defaults.text_muted_hex.as_str()),
+            ] {
+                if !is_valid_hex_color(field) {
+                    *field = fallback.to_string();
+                }
+            }
+            self.target_refresh_rate_hz = self.target_refresh_rate_hz.clamp(30, 500);
+            self.corner_radius_px = self.corner_radius_px.min(32);
+            self.acrylic_opacity_percent = self.acrylic_opacity_percent.min(100);
+            self.black_hole_schwarzschild_radius = if self.black_hole_schwarzschild_radius.is_finite() {
+                self.black_hole_schwarzschild_radius.clamp(0.25, 4.0)
+            } else {
+                defaults.black_hole_schwarzschild_radius
+            };
+            self.black_hole_kerr_spin = if self.black_hole_kerr_spin.is_finite() {
+                self.black_hole_kerr_spin.clamp(0.0, 0.999)
+            } else {
+                defaults.black_hole_kerr_spin
+            };
+            let has_unsafe_css_token = |s: &str| -> bool {
+                let lower = s.to_ascii_lowercase();
+                lower.contains("url(")
+                    || lower.contains("expression(")
+                    || lower.contains("@import")
+                    || lower.contains("/*")
+                    || lower.contains("*/")
+            };
+
+            self.theme_name = self
+                .theme_name
+                .chars()
+                .filter(|c| !c.is_control() && !matches!(c, '<' | '>'))
+                .take(128)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if self.theme_name.is_empty() {
+                self.theme_name = defaults.theme_name;
+            }
+
+            for (font_field, fallback) in [
+                (&mut self.ui_font_family, defaults.ui_font_family.as_str()),
+                (&mut self.mono_font_family, defaults.mono_font_family.as_str()),
+            ] {
+                let trimmed = font_field.trim();
+                let invalid = trimmed.is_empty()
+                    || trimmed.len() > 256
+                    || trimmed.chars().any(|c| {
+                        c.is_control() || matches!(c, '{' | '}' | ';' | '<' | '>' | '\\' | '(' | ')')
+                    })
+                    || has_unsafe_css_token(trimmed);
+                if invalid {
+                    *font_field = fallback.to_string();
+                } else if trimmed.len() != font_field.len() {
+                    *font_field = trimmed.to_string();
+                }
+            }
+
+            self.custom_tokens.retain(|k, v| {
+                !k.is_empty()
+                    && k.len() <= 64
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && v.len() <= 256
+                    && !v.chars().any(|c| {
+                        c.is_control() || matches!(c, '{' | '}' | ';' | '<' | '>' | '\\')
+                    })
+                    && !has_unsafe_css_token(v)
+            });
+        }
+    }
+
+    /// Returns `true` when `raw` is a strict CSS hex color (`#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`).
+    pub fn is_valid_hex_color(raw: &str) -> bool {
+        let Some(hex) = raw.strip_prefix('#') else {
+            return false;
+        };
+        matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
 
@@ -325,3 +415,49 @@ pub mod shaders {
 
 pub use shaders::*;
 pub use theme::*;
+
+#[cfg(test)]
+mod tests {
+    use super::theme::{is_valid_hex_color, SingularityThemeManifest};
+
+    #[test]
+    fn test_theme_manifest_sanitize_clamps_values_and_strips_css_injection() {
+        assert!(is_valid_hex_color("#000"));
+        assert!(is_valid_hex_color("#000000"));
+        assert!(is_valid_hex_color("#F0B254FF"));
+        assert!(!is_valid_hex_color("000000"));
+        assert!(!is_valid_hex_color("#000000; background:url(x)"));
+        assert!(!is_valid_hex_color("#GGGGGG"));
+
+        let mut manifest = SingularityThemeManifest::default();
+        manifest.background_oled_hex = "red; } body { display:none".into();
+        manifest.target_refresh_rate_hz = 0;
+        manifest.corner_radius_px = 250;
+        manifest.acrylic_opacity_percent = 250;
+        manifest.black_hole_schwarzschild_radius = f32::NAN;
+        manifest.black_hole_kerr_spin = 5.0;
+        manifest
+            .custom_tokens
+            .insert("valid-token".into(), "#123456".into());
+        manifest
+            .custom_tokens
+            .insert("bad;token".into(), "#123456".into());
+        manifest
+            .custom_tokens
+            .insert("evil_val".into(), "1px; color:red".into());
+
+        manifest.sanitize();
+
+        assert_eq!(manifest.background_oled_hex, "#000000");
+        assert_eq!(manifest.target_refresh_rate_hz, 30);
+        assert_eq!(manifest.corner_radius_px, 32);
+        assert_eq!(manifest.acrylic_opacity_percent, 100);
+        assert!((manifest.black_hole_schwarzschild_radius - 1.0).abs() < f32::EPSILON);
+        assert!((manifest.black_hole_kerr_spin - 0.999).abs() < 1e-6);
+        assert_eq!(manifest.custom_tokens.len(), 1);
+        assert_eq!(
+            manifest.custom_tokens.get("valid-token").map(String::as_str),
+            Some("#123456")
+        );
+    }
+}

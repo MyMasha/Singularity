@@ -241,6 +241,11 @@ impl MediaPipelineSnapshot {
 
     /// Formats a concise diagnostic readout for `browser://media-internals`.
     pub fn format_internals_summary(&self) -> String {
+        let safe_fps = if self.fps.is_finite() && self.fps >= 0.0 {
+            self.fps
+        } else {
+            0.0
+        };
         format!(
             "tab={} codec={}/{} decoder={} hw={} res={}x{}@{:.2}fps dropped={}/{} ({:.2}%) hdr={:?} drm={}",
             self.tab_id,
@@ -250,7 +255,7 @@ impl MediaPipelineSnapshot {
             self.is_hardware_accelerated,
             self.resolution.0,
             self.resolution.1,
-            self.fps,
+            safe_fps,
             self.dropped_frames,
             self.decoded_frames,
             self.drop_rate_percent(),
@@ -440,5 +445,19 @@ mod tests {
         let host = probe_platform_capabilities();
         assert!(!host.codec_priority.is_empty());
         assert!(host.max_resolution.0 >= 1920);
+    }
+
+    #[test]
+    fn test_pipeline_snapshot_sanitizes_non_finite_fps_and_zero_frames() {
+        let snap = MediaPipelineSnapshot {
+            fps: f64::NAN,
+            decoded_frames: 0,
+            dropped_frames: 10,
+            ..Default::default()
+        };
+        assert_eq!(snap.drop_rate_percent(), 0.0);
+        let summary = snap.format_internals_summary();
+        assert!(summary.contains("@0.00fps"));
+        assert!(!summary.contains("NaN"));
     }
 }

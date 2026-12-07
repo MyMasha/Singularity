@@ -17,6 +17,7 @@ const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LZ4_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TABS_PER_BROWSER: usize = 250;
 const MAX_BOOKMARKS_PER_BROWSER: usize = 2000;
+const MAX_BOOKMARK_IMPORT_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedTab {
@@ -520,7 +521,7 @@ pub fn parse_chromium_snss_session(bytes: &[u8]) -> Vec<ImportedTab> {
                     continue;
                 }
                 let url_bytes = &payload[url_start..url_end];
-                let url_padded = (url_len + 3) & !3;
+                let url_padded = url_len.saturating_add(3) & !3;
                 let title_len_off = url_start.saturating_add(url_padded);
 
                 let mut title_bytes: &[u8] = &[];
@@ -754,8 +755,8 @@ pub fn parse_chromium_bookmarks(bytes: &[u8]) -> Vec<ImportedBookmark> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    fn walk(node: &ChromiumBookmarkNode<'_>, out: &mut Vec<ImportedBookmark>) {
-        if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+    fn walk(node: &ChromiumBookmarkNode<'_>, depth: usize, out: &mut Vec<ImportedBookmark>) {
+        if depth > MAX_BOOKMARK_IMPORT_DEPTH || out.len() >= MAX_BOOKMARKS_PER_BROWSER {
             return;
         }
         if node.node_type.as_deref() == Some("url") {
@@ -772,7 +773,7 @@ pub fn parse_chromium_bookmarks(bytes: &[u8]) -> Vec<ImportedBookmark> {
         }
         if let Some(children) = node.children.as_deref() {
             for child in children {
-                walk(child, out);
+                walk(child, depth + 1, out);
                 if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                     break;
                 }
@@ -788,7 +789,7 @@ pub fn parse_chromium_bookmarks(bytes: &[u8]) -> Vec<ImportedBookmark> {
         .into_iter()
         .flatten()
         {
-            walk(branch, &mut out);
+            walk(branch, 0, &mut out);
         }
     }
     out
@@ -1002,8 +1003,8 @@ pub fn parse_firefox_bookmarks_lz4(bytes: &[u8]) -> Vec<ImportedBookmark> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    fn walk(node: &FirefoxBookmarkNode<'_>, out: &mut Vec<ImportedBookmark>) {
-        if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+    fn walk(node: &FirefoxBookmarkNode<'_>, depth: usize, out: &mut Vec<ImportedBookmark>) {
+        if depth > MAX_BOOKMARK_IMPORT_DEPTH || out.len() >= MAX_BOOKMARKS_PER_BROWSER {
             return;
         }
         if let Some(uri) = node.uri.as_deref() {
@@ -1017,14 +1018,14 @@ pub fn parse_firefox_bookmarks_lz4(bytes: &[u8]) -> Vec<ImportedBookmark> {
         }
         if let Some(children) = node.children.as_deref() {
             for child in children {
-                walk(child, out);
+                walk(child, depth + 1, out);
                 if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                     break;
                 }
             }
         }
     }
-    walk(&root, &mut out);
+    walk(&root, 0, &mut out);
     out
 }
 
@@ -1309,7 +1310,7 @@ fn extract_href_from_anchor_attrs(attrs: &str) -> Option<String> {
         while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>' {
             i += 1;
         }
-        let attr_name = &attrs[name_start..i];
+        let name_end = i;
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -1350,10 +1351,17 @@ fn extract_href_from_anchor_attrs(attrs: &str) -> Option<String> {
             let adv = if j < len && bytes[j] == b'>' { j + 1 } else { j };
             (vs, j, adv)
         };
-        if attr_name.eq_ignore_ascii_case("href") {
+        if bytes[name_start..name_end].eq_ignore_ascii_case(b"href")
+            && val_start <= val_end
+            && attrs.is_char_boundary(val_start)
+            && attrs.is_char_boundary(val_end)
+        {
             return Some(decode_html_entities(attrs[val_start..val_end].trim()));
         }
         i = next_i.max(iter_start + 1);
+        while i < len && !attrs.is_char_boundary(i) {
+            i += 1;
+        }
     }
     None
 }
@@ -1512,10 +1520,11 @@ struct ExportedBookmarkNode<'a> {
 
 fn collect_chromium_exported_node(
     node: &ExportedBookmarkNode<'_>,
+    depth: usize,
     out: &mut Vec<ImportedBookmark>,
     seen: &mut HashSet<String>,
 ) {
-    if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+    if depth > MAX_BOOKMARK_IMPORT_DEPTH || out.len() >= MAX_BOOKMARKS_PER_BROWSER {
         return;
     }
     if node.node_type.as_deref() == Some("url") {
@@ -1535,7 +1544,7 @@ fn collect_chromium_exported_node(
     }
     if let Some(children) = node.children.as_deref() {
         for child in children {
-            collect_chromium_exported_node(child, out, seen);
+            collect_chromium_exported_node(child, depth + 1, out, seen);
             if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                 break;
             }
@@ -1545,10 +1554,11 @@ fn collect_chromium_exported_node(
 
 fn collect_generic_exported_node(
     node: &ExportedBookmarkNode<'_>,
+    depth: usize,
     out: &mut Vec<ImportedBookmark>,
     seen: &mut HashSet<String>,
 ) {
-    if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
+    if depth > MAX_BOOKMARK_IMPORT_DEPTH || out.len() >= MAX_BOOKMARKS_PER_BROWSER {
         return;
     }
     let url_opt = node
@@ -1581,7 +1591,7 @@ fn collect_generic_exported_node(
     .flatten()
     {
         for child in list {
-            collect_generic_exported_node(child, out, seen);
+            collect_generic_exported_node(child, depth + 1, out, seen);
             if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                 return;
             }
@@ -1596,7 +1606,7 @@ fn collect_generic_exported_node(
         .into_iter()
         .flatten()
         {
-            collect_generic_exported_node(branch, out, seen);
+            collect_generic_exported_node(branch, depth + 1, out, seen);
             if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                 return;
             }
@@ -1627,7 +1637,7 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
                 let mut out = Vec::new();
                 let mut seen = HashSet::new();
                 for node in &nodes {
-                    collect_generic_exported_node(node, &mut out, &mut seen);
+                    collect_generic_exported_node(node, 0, &mut out, &mut seen);
                     if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                         break;
                     }
@@ -1648,7 +1658,7 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
                 .into_iter()
                 .flatten()
                 {
-                    collect_chromium_exported_node(branch, &mut out, &mut seen);
+                    collect_chromium_exported_node(branch, 0, &mut out, &mut seen);
                     if out.len() >= MAX_BOOKMARKS_PER_BROWSER {
                         break;
                     }
@@ -1657,7 +1667,7 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
                     return out;
                 }
             }
-            collect_generic_exported_node(&root, &mut out, &mut seen);
+            collect_generic_exported_node(&root, 0, &mut out, &mut seen);
             if !out.is_empty() {
                 return out;
             }

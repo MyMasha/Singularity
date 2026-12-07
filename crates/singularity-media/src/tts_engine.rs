@@ -129,6 +129,7 @@ fn is_sentence_terminator(c: char) -> bool {
 
 fn is_abbreviation_before_dot(chars: &[char], dot_idx: usize) -> bool {
     // Walk backward across preceding alphabetic characters and interior dots (e.g. "e.g" or "Dr")
+    let dot_idx = dot_idx.min(chars.len());
     let mut start = dot_idx;
     while start > 0 {
         let prev = chars[start - 1];
@@ -169,6 +170,30 @@ fn is_abbreviation_before_dot(chars: &[char], dot_idx: usize) -> bool {
     false
 }
 
+#[inline]
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
 fn extract_word_ranges(chars: &[char], start_char: usize, end_char: usize) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = start_char;
@@ -182,7 +207,7 @@ fn extract_word_ranges(chars: &[char], start_char: usize, end_char: usize) -> Ve
         i += 1;
         while i < end_char {
             let c = chars[i];
-            if c.is_alphanumeric() {
+            if c.is_alphanumeric() || is_combining_mark(c) {
                 i += 1;
             } else if matches!(c, '\'' | '’' | '-')
                 && i + 1 < end_char
@@ -532,25 +557,37 @@ impl ReadAloudSession {
         if self.segments.is_empty() || self.state == ReadAloudState::Finished {
             return None;
         }
-        let words_len = self.segments[self.current_sentence_index].word_ranges.len();
+        let cur_idx = self.current_sentence_index.min(self.segments.len() - 1);
+        self.current_sentence_index = cur_idx;
+        let words_len = self
+            .segments
+            .get(cur_idx)
+            .map(|s| s.word_ranges.len())
+            .unwrap_or(0);
         if self.current_word_index + 1 < words_len {
             self.current_word_index += 1;
-            return self.segments[self.current_sentence_index]
-                .word_ranges
-                .get(self.current_word_index)
+            return self
+                .segments
+                .get(cur_idx)
+                .and_then(|s| s.word_ranges.get(self.current_word_index))
                 .copied();
         }
         while self.current_sentence_index + 1 < self.segments.len() {
             self.current_sentence_index += 1;
             self.current_word_index = 0;
-            if let Some(&range) = self.segments[self.current_sentence_index]
-                .word_ranges
-                .first()
+            if let Some(&range) = self
+                .segments
+                .get(self.current_sentence_index)
+                .and_then(|s| s.word_ranges.first())
             {
                 return Some(range);
             }
         }
-        self.current_word_index = self.segments[self.current_sentence_index].word_ranges.len();
+        self.current_word_index = self
+            .segments
+            .get(self.current_sentence_index)
+            .map(|s| s.word_ranges.len())
+            .unwrap_or(0);
         self.state = ReadAloudState::Finished;
         None
     }
@@ -595,15 +632,20 @@ impl ReadAloudSession {
             };
         }
 
-        let seg = &self.segments[self.current_sentence_index.min(total_sentences - 1)];
+        let seg_idx = self.current_sentence_index.min(total_sentences - 1);
+        let seg = &self.segments[seg_idx];
         let total_words_in_sentence = seg.word_ranges.len();
 
         let total_words = *self.weighted_word_prefix.last().unwrap_or(&0);
         let spoken_words: usize = if self.state == ReadAloudState::Finished {
             total_words
         } else {
-            let prior = self.weighted_word_prefix[self.current_sentence_index.min(total_sentences)];
-            prior + self.current_word_index.min(total_words_in_sentence)
+            let prior = self
+                .weighted_word_prefix
+                .get(self.current_sentence_index.min(total_sentences))
+                .copied()
+                .unwrap_or(0);
+            prior.saturating_add(self.current_word_index.min(total_words_in_sentence))
         };
         let progress_ratio = if total_words == 0 {
             0.0
@@ -641,13 +683,19 @@ impl ReadAloudSession {
             return 0.0;
         }
         let cur_idx = self.current_sentence_index.min(self.segments.len() - 1);
-        let current_rem = self.segments[cur_idx]
-            .word_ranges
-            .len()
-            .saturating_sub(self.current_word_index);
+        let current_rem = self
+            .segments
+            .get(cur_idx)
+            .map(|s| s.word_ranges.len().saturating_sub(self.current_word_index))
+            .unwrap_or(0);
         let total_raw_words = *self.raw_word_prefix.last().unwrap_or(&0);
-        let future_words = total_raw_words.saturating_sub(self.raw_word_prefix[cur_idx + 1]);
-        let total_rem_words = (current_rem + future_words) as f64;
+        let consumed_after_cur = self
+            .raw_word_prefix
+            .get(cur_idx + 1)
+            .copied()
+            .unwrap_or(total_raw_words);
+        let future_words = total_raw_words.saturating_sub(consumed_after_cur);
+        let total_rem_words = (current_rem.saturating_add(future_words)) as f64;
         let rate = if self.config.rate.is_finite() {
             self.config.rate.clamp(TTS_MIN_RATE, TTS_MAX_RATE)
         } else {
@@ -902,5 +950,22 @@ mod tests {
         session.config_mut().rate = f32::NAN;
         let rem = session.estimated_remaining_seconds();
         assert!(rem.is_finite() && rem > 0.0);
+    }
+
+    #[test]
+    fn test_utf8_cjk_emoji_combining_and_abbreviation_boundaries_no_panic() {
+        let doc = "🚀こんにちは。日本語テスト！Café e\u{0301}lite… Next? 👨‍👩‍👧‍👦🎉";
+        let chars: Vec<char> = doc.chars().collect();
+        let segs = segment_text_for_read_aloud(doc);
+        assert!(segs.len() >= 3);
+        for seg in &segs {
+            let slice: String = chars[seg.start_char..seg.end_char].iter().collect();
+            assert_eq!(slice, seg.text);
+            for (idx, &(ws, we)) in seg.word_ranges.iter().enumerate() {
+                assert!(seg.start_char <= ws && ws < we && we <= seg.end_char);
+                let expected: String = chars[ws..we].iter().collect();
+                assert_eq!(seg.word_text(idx).as_deref(), Some(expected.as_str()));
+            }
+        }
     }
 }

@@ -4,6 +4,9 @@
 //! subsystem flags, compiling modified flags into `--enable-features`, `--disable-features`,
 //! and extra Chromium command-line switches.
 
+use crate::ascii_util::{
+    ascii_lower_cow, contains_ascii_lower, starts_with_ignore_ascii_case,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -62,56 +65,10 @@ impl ExperimentFlag {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct FlagsTomlSnapshot {
-    version: String,
-    overrides: BTreeMap<String, usize>,
-}
-
 #[derive(Serialize)]
 struct FlagsTomlSnapshotRef<'a> {
     version: &'static str,
     overrides: BTreeMap<&'a str, usize>,
-}
-
-#[inline]
-fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    let sb = s.as_bytes();
-    let pb = prefix.as_bytes();
-    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
-}
-
-#[inline]
-fn contains_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    let hb = haystack.as_bytes();
-    let nlen = nb.len();
-    if nlen > hb.len() {
-        return false;
-    }
-    let first = nb[0];
-    if first.is_ascii_uppercase() {
-        return false;
-    }
-    let first_upper = first.to_ascii_uppercase();
-    let limit = hb.len() - nlen;
-    let mut i = 0;
-    while i <= limit {
-        let b = hb[i];
-        if (b == first || b == first_upper)
-            && hb[i + 1..i + nlen]
-                .iter()
-                .zip(&nb[1..])
-                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn is_safe_flag_token(token: &str) -> bool {
@@ -230,7 +187,7 @@ impl FlagsStore {
                 }
             }
         } else {
-            let q = trimmed.to_ascii_lowercase();
+            let q = ascii_lower_cow(trimmed);
             let tokens: Vec<&str> = q.split_whitespace().collect();
             for flag in &self.flags {
                 if modified_only && !flag.is_modified() {
@@ -303,7 +260,9 @@ impl FlagsStore {
             .get(id)
             .ok_or_else(|| format!("Unknown experiment flag: '{}'", id))?;
         let flag = &mut self.flags[idx];
-        flag.current_index = flag.default_index;
+        flag.current_index = flag
+            .default_index
+            .min(flag.options.len().saturating_sub(1));
         Ok(())
     }
 
@@ -350,8 +309,9 @@ impl FlagsStore {
             .map_err(|e| format!("Failed to serialize flags TOML: {}", e))
     }
 
-    /// Imports flag overrides from a TOML snapshot, skipping unknown IDs or out-of-range indices
-    /// and returning the number of valid flags applied.
+    /// Imports flag overrides from a TOML snapshot, skipping unknown IDs, out-of-range indices,
+    /// or individually corrupted override entries without discarding valid overrides, and returning
+    /// the number of valid flags applied.
     pub fn import_toml(&mut self, toml_str: &str) -> Result<usize, String> {
         const MAX_FLAGS_TOML_BYTES: usize = 2 * 1024 * 1024;
         if toml_str.len() > MAX_FLAGS_TOML_BYTES {
@@ -360,11 +320,30 @@ impl FlagsStore {
                 MAX_FLAGS_TOML_BYTES
             ));
         }
-        let snapshot: FlagsTomlSnapshot = toml::from_str(toml_str)
+        let root: toml::Value = toml::from_str(toml_str)
             .map_err(|e| format!("Failed to parse flags TOML: {}", e))?;
+        let Some(table) = root.as_table() else {
+            return Err("Flags TOML root must be a table".to_string());
+        };
+        if !table.contains_key("version") && !table.contains_key("overrides") {
+            return Err("Flags TOML snapshot missing 'version' and 'overrides' fields".to_string());
+        }
+        let Some(overrides_val) = table.get("overrides") else {
+            return Ok(0);
+        };
+        let Some(overrides_table) = overrides_val.as_table() else {
+            return Err("Flags TOML 'overrides' field must be a table".to_string());
+        };
+
         let mut applied = 0usize;
-        for (id, option_index) in snapshot.overrides {
-            if self.set_flag(&id, option_index).is_ok() {
+        for (id, raw_val) in overrides_table {
+            let Some(raw_int) = raw_val.as_integer() else {
+                continue;
+            };
+            let Ok(option_index) = usize::try_from(raw_int) else {
+                continue;
+            };
+            if self.set_flag(id, option_index).is_ok() {
                 applied += 1;
             }
         }
@@ -394,9 +373,19 @@ impl FlagsStore {
                 } else {
                     (&mut disable_features, &mut enable_features)
                 };
+                let mode_slug = if is_enabled {
+                    sanitize_mode_slug(opt_raw)
+                } else {
+                    None
+                };
                 if let Some(ref feat) = flag.chromium_enable_feature {
                     if is_safe_flag_token(feat) {
-                        push_unique_str(primary_target, feat);
+                        if let Some(ref slug) = mode_slug {
+                            let param_feat = format!("{}:mode/{}", feat, slug);
+                            push_unique_str(primary_target, &param_feat);
+                        } else {
+                            push_unique_str(primary_target, feat);
+                        }
                     }
                 }
                 if let Some(ref dis_feat) = flag.chromium_disable_feature {
@@ -409,10 +398,26 @@ impl FlagsStore {
                 if is_enabled {
                     if let Some(ref sw) = flag.chromium_switch {
                         if is_safe_flag_token(sw) {
-                            let arg = if let Some(slug) = sanitize_mode_slug(opt_raw) {
+                            let arg = if let Some(ref slug) = mode_slug {
                                 format!("--{}={}", sw, slug)
                             } else {
                                 format!("--{}", sw)
+                            };
+                            if !extra_switches.contains(&arg) {
+                                extra_switches.push(arg);
+                            }
+                        }
+                    }
+                } else if is_disabled
+                    && flag.chromium_enable_feature.is_none()
+                    && flag.chromium_disable_feature.is_none()
+                {
+                    if let Some(ref sw) = flag.chromium_switch {
+                        if is_safe_flag_token(sw) {
+                            let arg = if let Some(rest) = sw.strip_prefix("enable-") {
+                                format!("--disable-{}", rest)
+                            } else {
+                                format!("--{}=0", sw)
                             };
                             if !extra_switches.contains(&arg) {
                                 extra_switches.push(arg);
@@ -1055,5 +1060,30 @@ mod tests {
             .import_toml(&oversized)
             .expect_err("oversized flags TOML must be rejected");
         assert!(err.contains("maximum allowed size"));
+    }
+
+    #[test]
+    fn test_flags_import_toml_recovers_from_single_corrupted_entry() {
+        let mut store = FlagsStore::new();
+        let corrupted = r#"
+version = "1.0.0"
+
+[overrides]
+"enable-vulkan" = 1
+"smooth-scrolling" = -5
+"prerender2" = "corrupted_string"
+"enable-quic" = 2
+"#;
+        let applied = store
+            .import_toml(corrupted)
+            .expect("valid TOML with corrupted individual entries must recover");
+        assert_eq!(applied, 2);
+        assert_eq!(store.get("enable-vulkan").unwrap().current_index, 1);
+        assert_eq!(store.get("enable-quic").unwrap().current_index, 2);
+        assert_eq!(store.get("smooth-scrolling").unwrap().current_index, 0);
+        assert_eq!(store.get("prerender2").unwrap().current_index, 0);
+
+        // Unrelated non-snapshot TOML still returns Err
+        assert!(store.import_toml("foo = 123\n").is_err());
     }
 }

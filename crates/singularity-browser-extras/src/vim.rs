@@ -93,42 +93,58 @@ impl VimModalEngine {
                 return false;
             }
             host.eq_ignore_ascii_case(r)
-                || (host.len() > r.len()
-                    && host.as_bytes()[host.len() - r.len() - 1] == b'.'
-                    && host[host.len() - r.len()..].eq_ignore_ascii_case(r))
+                || host
+                    .len()
+                    .checked_sub(r.len().saturating_add(1))
+                    .is_some_and(|dot_idx| {
+                        host.as_bytes()[dot_idx] == b'.'
+                            && host.as_bytes()[dot_idx + 1..].eq_ignore_ascii_case(r.as_bytes())
+                    })
         })
     }
 
     pub fn set_excluded_domains_csv(&mut self, csv: &str) {
-        self.excluded_domains = csv
-            .split([',', ';', '\n'])
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut out: Vec<String> = Vec::new();
+        for part in csv.split([',', ';', '\n']) {
+            let norm = part.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+        self.excluded_domains = out;
     }
 
-    /// Generates unique prefix-free home-row link hint labels (`s`, `a`, ..., `sa`, `sd`, ..., `ssa`...)
+    /// Generates unique prefix-free home-row link hint labels (`s`, `a`, ..., `sa`, `sd`, ..., `ssa`..., `sssa`...)
+    /// scaling cleanly up to `14^4 = 38,416` links with zero overflow or truncation on dense pages.
     pub fn generate_home_row_hints(&mut self, links: &[(String, u32, u32)]) -> &[LinkHintBadge] {
         const ALPHABET: &[u8] = b"sadfjklewcmpgh";
-        let base = ALPHABET.len();
-        let max_hints = base * base * base;
-        self.active_hints.clear();
-        self.active_hints.reserve(links.len().min(max_hints));
+        const BASE: usize = ALPHABET.len();
+        const MAX_WIDTH: usize = 4;
+        const MAX_HINTS: usize = BASE * BASE * BASE * BASE;
 
-        let width = if links.len() <= base {
+        self.active_hints.clear();
+        if links.is_empty() {
+            return &self.active_hints;
+        }
+        let count = links.len().min(MAX_HINTS);
+        self.active_hints.reserve(count);
+
+        let width = if count <= BASE {
             1
-        } else if links.len() <= base * base {
+        } else if count <= BASE * BASE {
             2
-        } else {
+        } else if count <= BASE * BASE * BASE {
             3
+        } else {
+            MAX_WIDTH
         };
 
-        for (idx, (url, x, y)) in links.iter().take(max_hints).enumerate() {
+        for (idx, (url, x, y)) in links.iter().take(count).enumerate() {
             let mut rem = idx;
-            let mut buf = [b's'; 3];
+            let mut buf = [b's'; MAX_WIDTH];
             for pos in (0..width).rev() {
-                buf[pos] = ALPHABET[rem % base];
-                rem /= base;
+                buf[pos] = ALPHABET[rem % BASE];
+                rem /= BASE;
             }
             // ALPHABET is pure ASCII, so `buf[..width]` is always valid UTF-8.
             let label = std::str::from_utf8(&buf[..width])
@@ -253,10 +269,14 @@ impl VimModalEngine {
                     typed_prefix.pop();
                     return VimAction::NoOp;
                 }
-                if key.chars().count() != 1 {
+                let mut chars = key.chars();
+                let (Some(ch), None) = (chars.next(), chars.next()) else {
+                    return VimAction::NoOp;
+                };
+                if ch.is_control() {
                     return VimAction::NoOp;
                 }
-                typed_prefix.push_str(key);
+                typed_prefix.push(ch.to_ascii_lowercase());
                 let new_tab = *open_in_new_tab;
 
                 if let Some(target_url) = self
@@ -312,8 +332,11 @@ impl VimModalEngine {
                         VimAction::ExecuteCommand(cmd)
                     };
                 }
-                if key.chars().count() == 1 {
-                    buffer.push_str(key);
+                let mut chars = key.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if !ch.is_control() && buffer.len() < 512 {
+                        buffer.push(ch);
+                    }
                 }
                 VimAction::NoOp
             }
@@ -333,5 +356,56 @@ mod tests {
         assert!(engine.is_domain_excluded("sub.figma.com."));
         assert!(!engine.is_domain_excluded("notfigma.com."));
         assert!(!engine.is_domain_excluded("..."));
+    }
+
+    #[test]
+    fn test_vim_hints_scale_past_702_and_2744_links_without_overflow() {
+        let mut engine = VimModalEngine::default();
+        // >702 links (width=3)
+        let links_800: Vec<(String, u32, u32)> = (0..800u32)
+            .map(|i| (format!("https://example.org/{}", i), i, i))
+            .collect();
+        let hints_800 = engine.generate_home_row_hints(&links_800);
+        assert_eq!(hints_800.len(), 800);
+        let uniq_800: std::collections::HashSet<&str> =
+            hints_800.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(uniq_800.len(), 800);
+        assert!(hints_800.iter().all(|h| h.label.len() == 3));
+
+        // >2744 links (width=4, up to 38,416)
+        let links_3000: Vec<(String, u32, u32)> = (0..3000u32)
+            .map(|i| (format!("https://dense.example.org/{}", i), i, i))
+            .collect();
+        let hints_3000 = engine.generate_home_row_hints(&links_3000);
+        assert_eq!(hints_3000.len(), 3000);
+        let uniq_3000: std::collections::HashSet<&str> =
+            hints_3000.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(uniq_3000.len(), 3000);
+        assert!(hints_3000.iter().all(|h| h.label.len() == 4));
+
+        // Uppercase key right after Shift+F still activates lowercase hint
+        engine.generate_home_row_hints(&[("https://target.example".into(), 10, 20)]);
+        assert_eq!(
+            engine.handle_key_press("F"),
+            VimAction::EnterLinkHintMode { new_tab: true }
+        );
+        assert_eq!(
+            engine.handle_key_press("S"),
+            VimAction::ActivateLinkUrl {
+                url: "https://target.example".into(),
+                new_tab: true
+            }
+        );
+
+        // CommandPrompt ignores control chars and caps buffer at 512 chars
+        assert_eq!(engine.handle_key_press(":"), VimAction::EnterCommandPrompt);
+        for _ in 0..600 {
+            engine.handle_key_press("a");
+        }
+        engine.handle_key_press("\0");
+        match engine.handle_key_press("Enter") {
+            VimAction::ExecuteCommand(cmd) => assert_eq!(cmd.len(), 512),
+            other => panic!("expected ExecuteCommand, got {:?}", other),
+        }
     }
 }

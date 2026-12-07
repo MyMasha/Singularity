@@ -190,6 +190,9 @@ impl DynamicRuleMatrix {
     ) {
         let src = normalize_matrix_scope(source_site);
         let dst = normalize_matrix_scope(dest_domain);
+        if src.is_empty() || dst.is_empty() {
+            return;
+        }
         self.rules
             .entry(src)
             .or_default()
@@ -1168,7 +1171,8 @@ impl<'a> RegexParser<'a> {
             't' => RegexAtom::Literal('\t'),
             'n' => RegexAtom::Literal('\n'),
             'r' => RegexAtom::Literal('\r'),
-            other => RegexAtom::Literal(other),
+            other if !other.is_ascii_alphanumeric() => RegexAtom::Literal(other),
+            _ => return None,
         };
         Some(RegexAst::Atom(atom))
     }
@@ -1187,7 +1191,8 @@ impl<'a> RegexParser<'a> {
                 't' => CharClassItem::Single('\t'),
                 'n' => CharClassItem::Single('\n'),
                 'r' => CharClassItem::Single('\r'),
-                other => CharClassItem::Single(other),
+                other if !other.is_ascii_alphanumeric() => CharClassItem::Single(other),
+                _ => return None,
             });
         }
         Some(CharClassItem::Single(ch))
@@ -1449,10 +1454,15 @@ impl SimpleRegex {
     }
 
     fn is_match(&self, input: &str) -> bool {
+        if self.states.is_empty() || self.start >= self.states.len() {
+            return false;
+        }
+        let anchored_start = matches!(self.states[self.start], NfaState::StartAnchor(_));
         let mut chars = input.chars();
-        let mut current = Vec::new();
-        let mut expanded = Vec::new();
-        let mut next = Vec::new();
+        let mut current = [0u16; MAX_NFA_STATES];
+        let mut current_len = 0usize;
+        let mut expanded = [0u16; MAX_NFA_STATES];
+        let mut next = [0u16; MAX_NFA_STATES];
         let mut visited = [false; MAX_NFA_STATES];
         let mut is_start = true;
 
@@ -1460,38 +1470,45 @@ impl SimpleRegex {
         fn push_unvisited(
             st: usize,
             visited: &mut [bool; MAX_NFA_STATES],
-            expanded: &mut Vec<usize>,
+            expanded: &mut [u16; MAX_NFA_STATES],
+            expanded_len: &mut usize,
         ) {
-            if !visited[st] {
+            if st < MAX_NFA_STATES && !visited[st] && *expanded_len < MAX_NFA_STATES {
                 visited[st] = true;
-                expanded.push(st);
+                expanded[*expanded_len] = st as u16;
+                *expanded_len += 1;
             }
         }
 
         loop {
+            if !is_start && current_len == 0 && anchored_start {
+                return false;
+            }
             let ch_opt = chars.next();
             let is_end = ch_opt.is_none();
 
-            current.push(self.start);
-            expanded.clear();
-            for &st in &current {
-                push_unvisited(st, &mut visited, &mut expanded);
+            let mut expanded_len = 0usize;
+            push_unvisited(self.start, &mut visited, &mut expanded, &mut expanded_len);
+            for &st in &current[..current_len] {
+                push_unvisited(st as usize, &mut visited, &mut expanded, &mut expanded_len);
             }
             let mut idx = 0usize;
-            while idx < expanded.len() {
-                let st = expanded[idx];
+            while idx < expanded_len {
+                let st = expanded[idx] as usize;
                 idx += 1;
                 match &self.states[st] {
-                    NfaState::Nop(target) => push_unvisited(*target, &mut visited, &mut expanded),
+                    NfaState::Nop(target) => {
+                        push_unvisited(*target, &mut visited, &mut expanded, &mut expanded_len);
+                    }
                     NfaState::Split(a, b) => {
-                        push_unvisited(*a, &mut visited, &mut expanded);
-                        push_unvisited(*b, &mut visited, &mut expanded);
+                        push_unvisited(*a, &mut visited, &mut expanded, &mut expanded_len);
+                        push_unvisited(*b, &mut visited, &mut expanded, &mut expanded_len);
                     }
                     NfaState::StartAnchor(target) if is_start => {
-                        push_unvisited(*target, &mut visited, &mut expanded)
+                        push_unvisited(*target, &mut visited, &mut expanded, &mut expanded_len);
                     }
                     NfaState::EndAnchor(target) if is_end => {
-                        push_unvisited(*target, &mut visited, &mut expanded)
+                        push_unvisited(*target, &mut visited, &mut expanded, &mut expanded_len);
                     }
                     _ => {}
                 }
@@ -1499,22 +1516,23 @@ impl SimpleRegex {
             if visited[0] {
                 return true;
             }
-            for &st in &expanded {
-                visited[st] = false;
+            for &st in &expanded[..expanded_len] {
+                visited[st as usize] = false;
             }
             let Some(ch) = ch_opt else {
                 break;
             };
-            next.clear();
-            for &st in &expanded {
-                if let NfaState::Atom { atom, next: target } = &self.states[st] {
-                    if atom.matches(ch, self.case_insensitive) {
-                        next.push(*target);
+            let mut next_len = 0usize;
+            for &st in &expanded[..expanded_len] {
+                if let NfaState::Atom { atom, next: target } = &self.states[st as usize] {
+                    if atom.matches(ch, self.case_insensitive) && next_len < MAX_NFA_STATES {
+                        next[next_len] = *target as u16;
+                        next_len += 1;
                     }
                 }
             }
-            std::mem::swap(&mut current, &mut next);
-            next.clear();
+            current[..next_len].copy_from_slice(&next[..next_len]);
+            current_len = next_len;
             is_start = false;
         }
         false
@@ -1643,10 +1661,7 @@ impl SubstringRuleIndex {
         Self {
             short_indices: Vec::new(),
             by_gram: HashMap::with_hasher(GramHashBuilder),
-            gram_bitset: vec![0u64; 1024]
-                .into_boxed_slice()
-                .try_into()
-                .expect("1024-word 64-Kbit bitset"),
+            gram_bitset: Box::new([0u64; 1024]),
         }
     }
 
@@ -1765,45 +1780,51 @@ fn index_rule_target(
     }
 }
 
-fn append_domain_buckets(
-    out: &mut Vec<usize>,
-    buckets_hit: &mut usize,
-    by_domain: &HashMap<String, Vec<usize>>,
-    hierarchy: &[&str],
-) {
-    if by_domain.is_empty() {
-        return;
-    }
-    for &dom in hierarchy {
-        if let Some(indices) = by_domain.get(dom) {
-            if !indices.is_empty() {
-                out.extend_from_slice(indices);
-                *buckets_hit += 1;
+type DomainBucketLookup<'m, 'h> = (&'m HashMap<String, Vec<usize>>, &'h [&'h str]);
+
+fn collect_indexed_candidates<'m, 'h>(
+    generic: &'m [usize],
+    lookups: &[DomainBucketLookup<'m, 'h>],
+) -> Cow<'m, [usize]> {
+    let mut first_hit: Option<&'m [usize]> = if generic.is_empty() {
+        None
+    } else {
+        Some(generic)
+    };
+    let mut owned: Option<Vec<usize>> = None;
+
+    for &(by_domain, hierarchy) in lookups {
+        if by_domain.is_empty() {
+            continue;
+        }
+        for &dom in hierarchy {
+            if let Some(indices) = by_domain.get(dom) {
+                if indices.is_empty() {
+                    continue;
+                }
+                if let Some(ref mut vec) = owned {
+                    vec.extend_from_slice(indices);
+                } else if let Some(first) = first_hit {
+                    let mut vec = Vec::with_capacity(first.len() + indices.len());
+                    vec.extend_from_slice(first);
+                    vec.extend_from_slice(indices);
+                    owned = Some(vec);
+                } else {
+                    first_hit = Some(indices.as_slice());
+                }
             }
         }
     }
-}
 
-type DomainBucketLookup<'a> = (&'a HashMap<String, Vec<usize>>, &'a [&'a str]);
-
-fn collect_indexed_candidates(
-    generic: &[usize],
-    lookups: &[DomainBucketLookup<'_>],
-) -> Vec<usize> {
-    let mut candidates = Vec::new();
-    let mut buckets_hit = 0usize;
-    if !generic.is_empty() {
-        candidates.extend_from_slice(generic);
-        buckets_hit += 1;
+    if let Some(mut vec) = owned {
+        vec.sort_unstable();
+        vec.dedup();
+        Cow::Owned(vec)
+    } else if let Some(slice) = first_hit {
+        Cow::Borrowed(slice)
+    } else {
+        Cow::Borrowed(&[])
     }
-    for &(by_domain, hierarchy) in lookups {
-        append_domain_buckets(&mut candidates, &mut buckets_hit, by_domain, hierarchy);
-    }
-    if buckets_hit > 1 {
-        candidates.sort_unstable();
-        candidates.dedup();
-    }
-    candidates
 }
 
 /// Thread-safe Rust network + cosmetic filter engine evaluating uBlock Origin rules at wire speed.
@@ -2086,6 +2107,7 @@ impl UBlockNetworkEngine {
             self.subscriptions[idx].enabled = true;
             return &self.subscriptions[idx];
         }
+        let idx = self.subscriptions.len();
         self.subscriptions.push(FilterListSubscription {
             id: id.to_string(),
             name: name.to_string(),
@@ -2097,7 +2119,7 @@ impl UBlockNetworkEngine {
             rule_count: 0,
             last_updated_unix: 0,
         });
-        self.subscriptions.last().expect("just pushed")
+        &self.subscriptions[idx]
     }
 
     pub fn remove_subscription(&mut self, id: &str) -> bool {
@@ -2255,11 +2277,11 @@ impl UBlockNetworkEngine {
             // 4. Network filter rules
             let (rule_body, mut options) = match split_network_rule_and_options(rule) {
                 Some((body, opt_str)) => {
-                    let key = canonical_network_rule_key(body);
+                    let key = canonical_network_rule_key_with_options(body, Some(opt_str));
                     (body, RuleOptions::parse(opt_str, key))
                 }
                 None => {
-                    let key = canonical_network_rule_key(rule);
+                    let key = canonical_network_rule_key_with_options(rule, None);
                     (
                         rule,
                         RuleOptions {
@@ -2630,7 +2652,7 @@ impl UBlockNetworkEngine {
             for &candidate in hierarchy {
                 if let Some(opts_list) = self.exception_domains.get(candidate) {
                     if opts_list.iter().any(|opts| {
-                        (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                        (!has_badfilter || !self.is_badfiltered(&opts.canonical_key))
                             && opts.matches(is_third_party, resource_type, fp_slice)
                     }) {
                         return finish(
@@ -2643,8 +2665,7 @@ impl UBlockNetworkEngine {
                 }
                 if let Some(path_rules) = self.exception_domain_paths.get(candidate) {
                     for rule in path_rules {
-                        if (!has_badfilter
-                            || !self.badfilter_keys.contains(&rule.options.canonical_key))
+                        if (!has_badfilter || !self.is_badfiltered(&rule.options.canonical_key))
                             && rule
                                 .options
                                 .matches(is_third_party, resource_type, fp_slice)
@@ -2671,7 +2692,7 @@ impl UBlockNetworkEngine {
                     let (pat, opts) = &self.exception_substrings[idx];
                     opts.matches(is_third_party, resource_type, fp_slice)
                         && matches_substring_candidate(ctx.url_lower, pat, exact_start)
-                        && (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                        && (!has_badfilter || !self.is_badfiltered(&opts.canonical_key))
                 },
             ) {
                 return finish(
@@ -2697,6 +2718,19 @@ impl UBlockNetworkEngine {
         )
     }
 
+    #[inline]
+    fn is_badfiltered(&self, canonical_key: &str) -> bool {
+        if self.badfilter_keys.contains(canonical_key) {
+            return true;
+        }
+        if let Some((body, _opts)) = canonical_key.split_once('$') {
+            if !body.is_empty() && self.badfilter_keys.contains(body) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn match_static_block_rules<'a>(
         &'a self,
         ctx: &RequestContext<'_>,
@@ -2711,7 +2745,7 @@ impl UBlockNetworkEngine {
                         if only_important && !opts.important {
                             continue;
                         }
-                        if has_badfilter && self.badfilter_keys.contains(&opts.canonical_key) {
+                        if has_badfilter && self.is_badfiltered(&opts.canonical_key) {
                             continue;
                         }
                         if opts.matches(ctx.is_third_party, ctx.resource_type, ctx.fp_hierarchy) {
@@ -2732,9 +2766,7 @@ impl UBlockNetworkEngine {
                         if only_important && !rule.options.important {
                             continue;
                         }
-                        if has_badfilter
-                            && self.badfilter_keys.contains(&rule.options.canonical_key)
-                        {
+                        if has_badfilter && self.is_badfiltered(&rule.options.canonical_key) {
                             continue;
                         }
                         if rule.options.matches(
@@ -2759,7 +2791,7 @@ impl UBlockNetworkEngine {
         if only_important {
             for &idx in &self.important_url_substring_indices {
                 let (pat, opts) = &self.url_substrings[idx];
-                if has_badfilter && self.badfilter_keys.contains(&opts.canonical_key) {
+                if has_badfilter && self.is_badfiltered(&opts.canonical_key) {
                     continue;
                 }
                 if opts.matches(ctx.is_third_party, ctx.resource_type, ctx.fp_hierarchy)
@@ -2778,7 +2810,7 @@ impl UBlockNetworkEngine {
                         let (pat, opts) = &self.url_substrings[idx];
                         opts.matches(ctx.is_third_party, ctx.resource_type, ctx.fp_hierarchy)
                             && matches_substring_candidate(ctx.url_lower, pat, exact_start)
-                            && (!has_badfilter || !self.badfilter_keys.contains(&opts.canonical_key))
+                            && (!has_badfilter || !self.is_badfiltered(&opts.canonical_key))
                     })
             {
                 let (pat, opts) = &self.url_substrings[idx];
@@ -2810,10 +2842,10 @@ impl UBlockNetworkEngine {
 
         let mut excluded_directives: HashSet<&str> = HashSet::new();
         if self.has_csp_exceptions {
-            for &idx in &candidates {
+            for &idx in candidates.iter() {
                 let rule = &self.csp_rules[idx];
                 if !rule.is_exception
-                    || (has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key))
+                    || (has_badfilter && self.is_badfiltered(&rule.options.canonical_key))
                 {
                     continue;
                 }
@@ -2827,10 +2859,10 @@ impl UBlockNetworkEngine {
         }
 
         let mut directives = Vec::new();
-        for &idx in &candidates {
+        for &idx in candidates.iter() {
             let rule = &self.csp_rules[idx];
             if rule.is_exception
-                || (has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key))
+                || (has_badfilter && self.is_badfiltered(&rule.options.canonical_key))
                 || (!excluded_directives.is_empty()
                     && excluded_directives.contains(rule.directive.as_str()))
             {
@@ -2846,9 +2878,16 @@ impl UBlockNetworkEngine {
     }
 
     fn apply_removeparam_rules(&self, ctx: &RequestContext<'_>) -> Option<String> {
-        if self.removeparam_rules.is_empty() || !ctx.request_url.contains('?') {
+        if self.removeparam_rules.is_empty() {
             return None;
         }
+        // RFC 3986: split fragment (`#...`) BEFORE query (`?...`) so `?` inside a SPA hash
+        // route (`#/view?track=1`) is never mistaken for a URL query string.
+        let (before_frag, frag_opt) = match ctx.request_url.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (ctx.request_url, None),
+        };
+        let (base, query) = before_frag.split_once('?')?;
         let candidates = collect_indexed_candidates(
             &self.generic_removeparam_indices,
             &[
@@ -2862,9 +2901,9 @@ impl UBlockNetworkEngine {
         let has_badfilter = !self.badfilter_keys.is_empty();
         let mut excluded_matchers: Vec<&RemoveParamMatcher> = Vec::new();
         let mut matchers_to_remove: Vec<&RemoveParamMatcher> = Vec::new();
-        for &idx in &candidates {
+        for &idx in candidates.iter() {
             let rule = &self.removeparam_rules[idx];
-            if has_badfilter && self.badfilter_keys.contains(&rule.options.canonical_key) {
+            if has_badfilter && self.is_badfiltered(&rule.options.canonical_key) {
                 continue;
             }
             if rule.target.matches(&rule.options, ctx) {
@@ -2881,40 +2920,28 @@ impl UBlockNetworkEngine {
         if matchers_to_remove.is_empty() {
             return None;
         }
-        let (base, query_and_frag) = ctx.request_url.split_once('?')?;
-        let (query, frag_opt) = match query_and_frag.split_once('#') {
-            Some((q, f)) => (q, Some(f)),
-            None => (query_and_frag, None),
-        };
-        let mut changed = false;
-        let mut kept: Vec<&str> = Vec::new();
-        for pair in query.split('&') {
+        let should_drop_pair = |pair: &str| -> bool {
             if pair.is_empty() {
-                continue;
+                return false;
             }
             let key = pair.split_once('=').map_or(pair, |(k, _)| k);
             let is_exempted = excluded_matchers.iter().any(|m| m.matches(key, pair));
-            let should_drop = !is_exempted
-                && matchers_to_remove.iter().any(|m| m.matches(key, pair));
-            if should_drop {
-                changed = true;
-            } else {
-                kept.push(pair);
-            }
-        }
-        if !changed {
+            !is_exempted && matchers_to_remove.iter().any(|m| m.matches(key, pair))
+        };
+        // Fast path: zero-allocation scan when no parameter needs stripping.
+        if !query.split('&').any(should_drop_pair) {
             return None;
         }
         let mut out = String::with_capacity(ctx.request_url.len());
         out.push_str(base);
-        if !kept.is_empty() {
-            out.push('?');
-            for (idx, pair) in kept.iter().enumerate() {
-                if idx > 0 {
-                    out.push('&');
-                }
-                out.push_str(pair);
+        let mut wrote_any = false;
+        for pair in query.split('&') {
+            if pair.is_empty() || should_drop_pair(pair) {
+                continue;
             }
+            out.push(if wrote_any { '&' } else { '?' });
+            wrote_any = true;
+            out.push_str(pair);
         }
         if let Some(frag) = frag_opt {
             out.push('#');
@@ -2979,7 +3006,7 @@ impl UBlockNetworkEngine {
                 &self.generic_procedural_indices,
                 &[(&self.procedural_by_domain, hierarchy)],
             );
-            for idx in candidates {
+            for &idx in candidates.iter() {
                 let entry = &self.procedural_rules[idx];
                 if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
                     && (!has_excluded
@@ -2992,20 +3019,50 @@ impl UBlockNetworkEngine {
 
         let mut scriptlets = Vec::new();
         if !self.scriptlet_rules.is_empty() {
-            let candidates = collect_indexed_candidates(
-                &self.generic_scriptlet_indices,
-                &[(&self.scriptlet_by_domain, hierarchy)],
-            );
-            for idx in candidates {
-                let entry = &self.scriptlet_rules[idx];
-                if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
-                {
-                    let resolved_source = render_scriptlet(&entry.name, &entry.args);
-                    scriptlets.push(ScriptletInjection {
-                        name: entry.name.clone(),
-                        args: entry.args.clone(),
-                        resolved_source,
-                    });
+            let mut exclude_all_scriptlets = false;
+            let mut excluded_scriptlets: Vec<(String, Vec<String>)> = Vec::new();
+            if has_excluded {
+                for &exc_sel in &excluded_selectors {
+                    if let Some(js_inner) = exc_sel
+                        .strip_prefix("+js(")
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        let mut parts = split_scriptlet_args(js_inner);
+                        if parts.is_empty() {
+                            exclude_all_scriptlets = true;
+                            break;
+                        }
+                        let exc_name = parts.remove(0);
+                        excluded_scriptlets.push((exc_name, parts));
+                    }
+                }
+            }
+            if !exclude_all_scriptlets {
+                let candidates = collect_indexed_candidates(
+                    &self.generic_scriptlet_indices,
+                    &[(&self.scriptlet_by_domain, hierarchy)],
+                );
+                for &idx in candidates.iter() {
+                    let entry = &self.scriptlet_rules[idx];
+                    if cosmetic_domains_match(
+                        &entry.include_domains,
+                        &entry.exclude_domains,
+                        hierarchy,
+                    ) {
+                        let is_suppressed = excluded_scriptlets.iter().any(|(exc_name, exc_args)| {
+                            exc_name == &entry.name
+                                && (exc_args.is_empty() || exc_args == &entry.args)
+                        });
+                        if is_suppressed {
+                            continue;
+                        }
+                        let resolved_source = render_scriptlet(&entry.name, &entry.args);
+                        scriptlets.push(ScriptletInjection {
+                            name: entry.name.clone(),
+                            args: entry.args.clone(),
+                            resolved_source,
+                        });
+                    }
                 }
             }
         }
@@ -3259,13 +3316,12 @@ impl UBlockNetworkEngine {
 
     /// Strips 120+ global and domain-scoped ClearURLs tracking query parameters from a URL.
     pub fn scrub_tracking_query_params(raw_url: &str) -> String {
-        let Some((base, query_and_frag)) = raw_url.split_once('?') else {
-            return raw_url.to_string();
+        let (before_frag, fragment_opt) = match raw_url.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (raw_url, None),
         };
-
-        let (query, fragment_opt) = match query_and_frag.split_once('#') {
-            Some((q, f)) => (q, Some(f)),
-            None => (query_and_frag, None),
+        let Some((base, query)) = before_frag.split_once('?') else {
+            return raw_url.to_string();
         };
 
         let host_lower = normalize_host_cow(base);
@@ -3658,8 +3714,23 @@ fn js_escape_string(s: &str) -> String {
     out
 }
 
-fn canonical_network_rule_key(rule_body: &str) -> String {
-    rule_body.trim().to_ascii_lowercase()
+fn canonical_network_rule_key_with_options(rule_body: &str, raw_options: Option<&str>) -> String {
+    let body = rule_body.trim().to_ascii_lowercase();
+    let Some(opt_str) = raw_options else {
+        return body;
+    };
+    let mut norm_opts: Vec<String> = split_options_preserving_values(opt_str)
+        .into_iter()
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && !tok.eq_ignore_ascii_case("badfilter"))
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect();
+    if norm_opts.is_empty() {
+        return body;
+    }
+    norm_opts.sort_unstable();
+    norm_opts.dedup();
+    format!("{body}${}", norm_opts.join(","))
 }
 
 fn skip_regex_literal(bytes: &[u8], open_slash: usize) -> Option<usize> {
@@ -3876,6 +3947,7 @@ fn parse_procedural_selector(raw: &str) -> Option<ProceduralCosmeticRule> {
 }
 
 fn take_balanced_paren_arg(s: &str) -> Option<(String, &str)> {
+    const MAX_PAREN_NESTING: i32 = 64;
     let mut depth = 1i32;
     let mut escaped = false;
     for (idx, ch) in s.char_indices() {
@@ -3888,7 +3960,12 @@ fn take_balanced_paren_arg(s: &str) -> Option<(String, &str)> {
             continue;
         }
         match ch {
-            '(' => depth += 1,
+            '(' => {
+                depth += 1;
+                if depth > MAX_PAREN_NESTING {
+                    return None;
+                }
+            }
             ')' => {
                 depth -= 1;
                 if depth == 0 {
@@ -4085,6 +4162,9 @@ pub(crate) fn registrable_suffix(host: &str) -> &str {
 }
 
 const INLINE_HIERARCHY_CAP: usize = 8;
+/// Maximum DNS label hierarchy depth retained (RFC 1035 hostnames have at most 127 labels).
+/// Prevents O(N^2) CPU DoS on adversarial dot-flooded inputs while preserving parent-domain suffixes.
+const MAX_HIERARCHY_DEPTH: usize = 128;
 
 /// Stack-backed domain suffix hierarchy (zero heap allocation for hostnames with <= 8 labels).
 pub(crate) struct DomainHierarchy<'a> {
@@ -4105,12 +4185,44 @@ impl<'a> DomainHierarchy<'a> {
         }
         h.push(host);
         let bytes = host.as_bytes();
+        let mut exceeded = false;
         for (idx, &b) in bytes.iter().enumerate() {
-            if b == b'.' && idx + 1 < bytes.len() {
+            if b == b'.' && idx + 1 < bytes.len() && bytes[idx + 1] != b'.' {
+                if h.count() >= MAX_HIERARCHY_DEPTH {
+                    exceeded = true;
+                    break;
+                }
                 h.push(&host[idx + 1..]);
             }
         }
+        if exceeded {
+            // Subdomain-flood input (> 128 labels): keep the full host plus the rightmost
+            // parent-domain suffixes so eTLD+1 / domain-anchored rules can never be bypassed.
+            let mut vec = Vec::with_capacity(MAX_HIERARCHY_DEPTH);
+            vec.push(host);
+            let mut tail_suffixes = Vec::with_capacity(MAX_HIERARCHY_DEPTH - 1);
+            for (idx, _) in host.rmatch_indices('.') {
+                if idx + 1 < bytes.len() && bytes[idx + 1] != b'.' {
+                    tail_suffixes.push(&host[idx + 1..]);
+                    if tail_suffixes.len() >= MAX_HIERARCHY_DEPTH - 1 {
+                        break;
+                    }
+                }
+            }
+            for suffix in tail_suffixes.into_iter().rev() {
+                vec.push(suffix);
+            }
+            h.overflow = Some(vec);
+        }
         h
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        match self.overflow {
+            Some(ref vec) => vec.len(),
+            None => self.len,
+        }
     }
 
     #[inline]
@@ -4963,7 +5075,7 @@ mod tests {
             // 1. $important substrings
             for &idx in &engine.important_url_substring_indices {
                 let (pat, opts) = &engine.url_substrings[idx];
-                if has_bf && engine.badfilter_keys.contains(&opts.canonical_key) {
+                if has_bf && engine.is_badfiltered(&opts.canonical_key) {
                     continue;
                 }
                 if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
@@ -4975,7 +5087,7 @@ mod tests {
             }
             // 2. Exception substrings
             for (pat, opts) in &engine.exception_substrings {
-                if has_bf && engine.badfilter_keys.contains(&opts.canonical_key) {
+                if has_bf && engine.is_badfiltered(&opts.canonical_key) {
                     continue;
                 }
                 if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
@@ -4984,7 +5096,7 @@ mod tests {
             }
             // 3. Standard substring blocking rules
             for (pat, opts) in &engine.url_substrings {
-                if has_bf && engine.badfilter_keys.contains(&opts.canonical_key) {
+                if has_bf && engine.is_badfiltered(&opts.canonical_key) {
                     continue;
                 }
                 if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
@@ -5295,7 +5407,7 @@ mod tests {
                 if !rule.is_exception {
                     continue;
                 }
-                if has_bf && engine.badfilter_keys.contains(&rule.options.canonical_key) {
+                if has_bf && engine.is_badfiltered(&rule.options.canonical_key) {
                     continue;
                 }
                 if rule.target.matches(&rule.options, &ctx) {
@@ -5310,7 +5422,7 @@ mod tests {
                 if rule.is_exception || exc.contains(rule.directive.as_str()) {
                     continue;
                 }
-                if has_bf && engine.badfilter_keys.contains(&rule.options.canonical_key) {
+                if has_bf && engine.is_badfiltered(&rule.options.canonical_key) {
                     continue;
                 }
                 if rule.target.matches(&rule.options, &ctx)
@@ -6134,5 +6246,44 @@ mod tests {
         )
         .is_none());
         assert!(debounce_tracking_redirect("https://l.facebook.com/l.php?u=https%3A%2F%2F").is_none());
+    }
+
+    #[test]
+    fn test_subdomain_flood_hierarchy_bounded_without_bypass_and_zero_alloc_regex_nfa() {
+        // 1. Subdomain-flood input (500 labels) is capped at MAX_HIERARCHY_DEPTH while still
+        // retaining parent-domain suffixes so `||doubleclick.net^` cannot be bypassed.
+        let flooded_host = format!("{}doubleclick.net", "a.".repeat(500));
+        let hierarchy = DomainHierarchy::from_host(&flooded_host);
+        assert_eq!(hierarchy.as_slice().len(), MAX_HIERARCHY_DEPTH);
+        assert_eq!(hierarchy.as_slice()[0], flooded_host.as_str());
+        assert!(hierarchy.as_slice().contains(&"doubleclick.net"));
+        assert!(hierarchy.as_slice().contains(&"net"));
+
+        let engine = UBlockNetworkEngine::default();
+        let flooded_url = format!("https://{flooded_host}/ad.js");
+        assert!(matches!(
+            engine.evaluate_request(
+                &flooded_url,
+                &flooded_host,
+                "news.test",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByDomainRule(ref d) if d == "doubleclick.net"
+        ));
+
+        // 2. Zero-alloc stack NFA `SimpleRegex` parity for anchored, unanchored, and long non-matching inputs
+        let anchored = SimpleRegex::compile("^utm_[a-z0-9]+$", true).unwrap();
+        assert!(anchored.is_match("utm_source"));
+        assert!(anchored.is_match("UTM_CAMPAIGN1"));
+        assert!(!anchored.is_match("xutm_source"));
+        assert!(!anchored.is_match(&format!("client_id={}", "z".repeat(4096))));
+
+        let unanchored = SimpleRegex::compile("(?:fb|g)clid=[0-9]{2,4}", false).unwrap();
+        assert!(unanchored.is_match("prefix_gclid=1234_suffix"));
+        assert!(!unanchored.is_match("prefix_gclid=1"));
+
+        // 3. Pathological nested parentheses in procedural selector rejected cleanly
+        let deeply_nested = format!("div:has-text({}x{})", "(".repeat(100), ")".repeat(100));
+        assert!(parse_procedural_selector(&deeply_nested).is_none());
     }
 }

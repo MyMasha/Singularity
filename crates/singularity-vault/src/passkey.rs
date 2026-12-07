@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// WebAuthn authenticatorData flag bits (W3C WebAuthn Level 2/3 §6.1).
@@ -183,11 +184,13 @@ pub fn validate_rp_id(rp_id: &str) -> Result<String, String> {
             rp_id
         ));
     }
-    // Single-pass label validation & IPv4 rejection (avoids allocating Vec<&str>)
+    // Single-pass label validation & IPv4/numeric-TLD rejection (avoids allocating Vec<&str>)
     let mut label_count = 0usize;
     let mut all_ipv4_octets = true;
+    let mut last_label = "";
     for label in normalized.split('.') {
         label_count += 1;
+        last_label = label;
         if label_count > 4 || label.parse::<u8>().is_err() {
             all_ipv4_octets = false;
         }
@@ -207,9 +210,16 @@ pub fn validate_rp_id(rp_id: &str) -> Result<String, String> {
             ));
         }
     }
-    if label_count == 4 && all_ipv4_octets {
+    let last_is_numeric_or_hex = !last_label.is_empty()
+        && (last_label.bytes().all(|b| b.is_ascii_digit())
+            || (last_label.len() > 2
+                && last_label.starts_with("0x")
+                && last_label[2..].bytes().all(|b| b.is_ascii_hexdigit())));
+    if (label_count == 4 && all_ipv4_octets)
+        || (normalized != "localhost" && last_is_numeric_or_hex)
+    {
         return Err(format!(
-            "Raw IPv4 address '{}' is not a valid WebAuthn rp_id",
+            "Raw IPv4 or numeric-TLD address '{}' is not a valid WebAuthn rp_id",
             rp_id
         ));
     }
@@ -343,9 +353,14 @@ pub fn build_authenticator_data(
     }
 
     let extra_len = attested_cred_data
-        .map(|(_, cid, pk)| 16 + 2 + cid.len() + pk.len())
+        .map(|(_, cid, pk)| {
+            16usize
+                .saturating_add(2)
+                .saturating_add(cid.len())
+                .saturating_add(pk.len())
+        })
         .unwrap_or(0);
-    let mut auth_data = Vec::with_capacity(37 + extra_len);
+    let mut auth_data = Vec::with_capacity(37usize.saturating_add(extra_len));
     auth_data.extend_from_slice(&rp_id_hash);
     auth_data.push(effective_flags);
     auth_data.extend_from_slice(&sign_count.to_be_bytes());
@@ -381,22 +396,68 @@ pub fn encode_cbor_attestation_object(auth_data: &[u8]) -> Vec<u8> {
 }
 
 impl StoredPasskeyCredential {
+    fn enroll_ed25519_infallible(
+        normalized_rp: String,
+        rp_name: &str,
+        user_name: &str,
+        user_display_name: &str,
+        linked_item_id: Option<String>,
+        now_unix: u64,
+    ) -> Self {
+        let mut cred_id = [0u8; 16];
+        let mut user_handle = [0u8; 16];
+        let mut secret_seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut cred_id);
+        OsRng.fill_bytes(&mut user_handle);
+        OsRng.fill_bytes(secret_seed.as_mut());
+
+        let signing_key = SigningKey::from_bytes(&secret_seed);
+        let pub_hex = hex::encode(signing_key.verifying_key().as_bytes());
+        let seed_hex = hex::encode(&*secret_seed);
+        drop(secret_seed);
+
+        Self {
+            credential_id_hex: hex::encode(cred_id),
+            rp_id: normalized_rp.clone(),
+            user_handle_hex: hex::encode(user_handle),
+            user_display_name: user_display_name.to_string(),
+            public_key_hex: pub_hex,
+            secret_seed_hex: seed_hex,
+            sign_count: 0,
+            algorithm: PasskeyAlgorithm::Ed25519,
+            rp_name: rp_name.to_string(),
+            user_name: user_name.to_string(),
+            created_at_unix: now_unix,
+            last_used_at_unix: None,
+            linked_item_id,
+            trashed_at: None,
+            audit_log: vec![PasskeyAuditEvent {
+                timestamp_unix: now_unix,
+                action: "enrolled".to_string(),
+                rp_id: normalized_rp,
+                origin: None,
+                user_verified: true,
+            }],
+        }
+    }
+
     /// Enrolls a new resident FIDO2/WebAuthn Ed25519 passkey for `rp_id`.
     pub fn enroll_new(rp_id: &str, user_display_name: &str) -> Self {
-        Self::enroll_new_with_metadata(
-            rp_id,
+        let normalized_rp =
+            validate_rp_id(rp_id).unwrap_or_else(|_| rp_id.trim().to_ascii_lowercase());
+        Self::enroll_ed25519_infallible(
+            normalized_rp,
             rp_id,
             user_display_name,
             user_display_name,
-            PasskeyAlgorithm::Ed25519,
             None,
             0,
         )
-        .expect("Ed25519 passkey enrollment is always supported")
     }
 
     /// Enrolls a new resident passkey with full V2 metadata and initial audit event.
-    /// Currently supports only [`PasskeyAlgorithm::Ed25519`] and fails closed for unsupported algorithms.
+    /// Currently supports only [`PasskeyAlgorithm::Ed25519`] and fails closed for unsupported algorithms
+    /// or invalid WebAuthn `rp_id` values.
     pub fn enroll_new_with_metadata(
         rp_id: &str,
         rp_name: &str,
@@ -412,44 +473,15 @@ impl StoredPasskeyCredential {
                 algorithm
             ));
         }
-
-        let mut cred_id = [0u8; 16];
-        let mut user_handle = [0u8; 16];
-        let mut secret_seed = [0u8; 32];
-        OsRng.fill_bytes(&mut cred_id);
-        OsRng.fill_bytes(&mut user_handle);
-        OsRng.fill_bytes(&mut secret_seed);
-
-        let signing_key = SigningKey::from_bytes(&secret_seed);
-        let pub_hex = hex::encode(signing_key.verifying_key().as_bytes());
-        let seed_hex = hex::encode(secret_seed);
-        secret_seed.zeroize();
-
-        let normalized_rp = validate_rp_id(rp_id).unwrap_or_else(|_| rp_id.trim().to_ascii_lowercase());
-
-        Ok(Self {
-            credential_id_hex: hex::encode(cred_id),
-            rp_id: normalized_rp.clone(),
-            user_handle_hex: hex::encode(user_handle),
-            user_display_name: user_display_name.to_string(),
-            public_key_hex: pub_hex,
-            secret_seed_hex: seed_hex,
-            sign_count: 0,
-            algorithm,
-            rp_name: rp_name.to_string(),
-            user_name: user_name.to_string(),
-            created_at_unix: now_unix,
-            last_used_at_unix: None,
+        let normalized_rp = validate_rp_id(rp_id)?;
+        Ok(Self::enroll_ed25519_infallible(
+            normalized_rp,
+            rp_name,
+            user_name,
+            user_display_name,
             linked_item_id,
-            trashed_at: None,
-            audit_log: vec![PasskeyAuditEvent {
-                timestamp_unix: now_unix,
-                action: "enrolled".to_string(),
-                rp_id: normalized_rp,
-                origin: None,
-                user_verified: true,
-            }],
-        })
+            now_unix,
+        ))
     }
 
     /// Returns `true` if this passkey has been moved to trash or revoked via Signal API.
@@ -463,6 +495,9 @@ impl StoredPasskeyCredential {
         &self,
         user_verified: bool,
     ) -> Result<PasskeyAttestationObject, String> {
+        if self.is_trashed() {
+            return Err("Cannot build attestation object for trashed or revoked passkey".into());
+        }
         if self.algorithm != PasskeyAlgorithm::Ed25519 {
             return Err(format!(
                 "Unsupported passkey algorithm {:?}: attestation currently supports Ed25519 (COSE -8) only",
@@ -715,13 +750,13 @@ impl StoredPasskeyCredential {
 
         let expected_rp_hash: [u8; 32] = Sha256::digest(normalized_rp.as_bytes()).into();
         let auth_data = hex::decode(&assertion.authenticator_data_hex).map_err(|e| e.to_string())?;
-        if auth_data.len() < 37 || auth_data[..32] != expected_rp_hash {
+        if auth_data.len() < 37 || !bool::from(auth_data[..32].ct_eq(&expected_rp_hash)) {
             return Err("RP ID hash mismatch in authenticatorData".into());
         }
         if !assertion.rp_id_hash_hex.is_empty() {
             let mut claimed_hash = [0u8; 32];
             if hex::decode_to_slice(&assertion.rp_id_hash_hex, &mut claimed_hash).is_err()
-                || claimed_hash != expected_rp_hash
+                || !bool::from(claimed_hash.ct_eq(&expected_rp_hash))
             {
                 return Err("RP ID hash field mismatch with authenticatorData".into());
             }
@@ -772,7 +807,7 @@ impl StoredPasskeyCredential {
                 .verify(&signed_payload, &signature)
                 .map_err(|_| "Ed25519 WebAuthn signature verification failed".to_string())
         } else {
-            let mut signed_payload = Vec::with_capacity(auth_data.len() + 32);
+            let mut signed_payload = Vec::with_capacity(auth_data.len().saturating_add(32));
             signed_payload.extend_from_slice(&auth_data);
             signed_payload.extend_from_slice(&client_data_hash);
             verifying_key
@@ -1412,5 +1447,26 @@ mod tests {
         }
         assert!(validate_origin_matches_rp_id("https://auth.github.com:8443", "github.com").is_ok());
         assert!(validate_origin_matches_rp_id("http://localhost:3000", "localhost").is_ok());
+
+        // Shortened/non-canonical IPv4 and numeric-TLD forms must be rejected as rp_id
+        for bad_rp in ["127.1", "192.168.1", "0x7f.0.0.1", "1.2.3.999", "0x7f.0x00.0x00.0x01"] {
+            assert!(
+                validate_rp_id(bad_rp).is_err(),
+                "Numeric/IPv4-like rp_id '{}' must be rejected",
+                bad_rp
+            );
+        }
+
+        // Direct enroll_new_with_metadata must fail closed on invalid rp_id
+        assert!(StoredPasskeyCredential::enroll_new_with_metadata(
+            "com",
+            "Bad",
+            "alice",
+            "Alice",
+            PasskeyAlgorithm::Ed25519,
+            None,
+            1_000,
+        )
+        .is_err());
     }
 }

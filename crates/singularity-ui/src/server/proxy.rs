@@ -281,6 +281,18 @@ pub(super) fn fetch_and_rewrite_external_page(
             }
         };
 
+        if resolved_ips.is_empty()
+            || resolved_ips
+                .iter()
+                .any(|&ip| singularity_net_mullvad::killswitch::is_non_global_ip(ip))
+        {
+            return html_err(
+                &current_url,
+                "SSRF / NETWORK KILL-SWITCH ACTIVE",
+                "Destination resolved to a non-global or empty IP address.",
+            );
+        }
+
         #[cfg(target_os = "windows")]
         let (status_code, location, raw_content_type, mut body_vec): (
             u16,
@@ -337,15 +349,19 @@ pub(super) fn fetch_and_rewrite_external_page(
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .trim_end_matches('.');
-            if !bare_host.is_empty() && bare_host.parse::<IpAddr>().is_err() {
-                if let Some(ip) = resolved_ips.first() {
-                    let ip_str = match ip {
-                        IpAddr::V4(v4) => v4.to_string(),
-                        IpAddr::V6(v6) => format!("[{}]", v6),
-                    };
-                    cmd.arg("--resolve")
-                        .arg(format!("{}:{}:{}", bare_host, port, ip_str));
-                }
+            if bare_host.is_empty() {
+                break;
+            }
+            if bare_host.parse::<IpAddr>().is_err() {
+                let Some(ip) = resolved_ips.first() else {
+                    break;
+                };
+                let ip_str = match ip {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => format!("[{}]", v6),
+                };
+                cmd.arg("--resolve")
+                    .arg(format!("{}:{}:{}", bare_host, port, ip_str));
             }
             cmd.arg("--").arg(&current_url);
 
@@ -359,7 +375,9 @@ pub(super) fn fetch_and_rewrite_external_page(
                         c,
                         l,
                         ct,
-                        body_slice.as_ptr() as usize - raw_stdout.as_ptr() as usize,
+                        (body_slice.as_ptr() as usize)
+                            .saturating_sub(raw_stdout.as_ptr() as usize)
+                            .min(raw_stdout.len()),
                     )
                 })
             else {
@@ -409,8 +427,8 @@ pub(super) fn fetch_and_rewrite_external_page(
             origin_base
         );
 
-        // UTF-8-safe ASCII case-insensitive search (never slices using lowercased byte indices!)
-        let insert_pos = find_ascii_case_insensitive(&raw_html, "<head>").map_or(0, |idx| idx + 6);
+        // UTF-8-safe ASCII case-insensitive `<head>` / `<head ...>` search (never slices using lowercased byte indices!)
+        let insert_pos = find_head_tag_insert_pos(&raw_html);
         let mut rewritten = String::with_capacity(raw_html.len() + base_injection.len());
         rewritten.push_str(&raw_html[..insert_pos]);
         rewritten.push_str(&base_injection);
@@ -459,6 +477,8 @@ pub(super) fn classify_safe_proxy_content_type(raw_ct: Option<&str>, body: &[u8]
             ("image/jpg", "image/jpeg"),
             ("image/gif", "image/gif"),
             ("image/webp", "image/webp"),
+            ("image/bmp", "image/bmp"),
+            ("image/avif", "image/avif"),
             ("image/x-icon", "image/x-icon"),
             ("image/vnd.microsoft.icon", "image/x-icon"),
         ];
@@ -572,8 +592,77 @@ pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlHttpRespo
     None
 }
 
+/// Finds the UTF-8-safe byte offset right after `<head>` or `<head ...>` (respecting quoted
+/// attributes), returning `0` when no `<head` opening tag is present.
+fn find_head_tag_insert_pos(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = find_ascii_case_insensitive(&html[offset..], "<head") {
+        let start = offset + rel;
+        let after = start + 5;
+        if let Some(&next) = bytes.get(after) {
+            if next == b'>' {
+                return after + 1;
+            }
+            if next.is_ascii_whitespace() {
+                let mut i = after + 1;
+                let mut quote: Option<u8> = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'>' {
+                        return i + 1;
+                    }
+                    i += 1;
+                }
+                return 0;
+            }
+        }
+        offset = after;
+    }
+    0
+}
+
+/// RFC 3986 §5.2.4 dot-segment removal for resolved HTTP redirect paths.
+fn remove_dot_segments(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = String::with_capacity(path.len().max(1));
+    out.push('/');
+    for (idx, seg) in stack.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
 pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
-    let loc = location.trim();
+    if location
+        .bytes()
+        .any(|b| (b <= 0x1f && b != b'\t') || b == 0x7f)
+    {
+        return None;
+    }
+    let loc = location.trim_matches(|c| c == ' ' || c == '\t');
     if loc.is_empty() || loc.bytes().any(|b| b <= 0x1f || b == 0x7f) {
         return None;
     }
@@ -595,6 +684,13 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
     };
 
     if let Some(rest) = loc.strip_prefix("//") {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return None;
+        }
+        let rest_auth_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+        if rest[..rest_auth_end].contains('\\') {
+            return None;
+        }
         return Some(format!("{scheme}://{rest}"));
     }
 
@@ -640,7 +736,17 @@ pub(super) fn resolve_redirect_url(base_url: &str, location: &str) -> Option<Str
         Some(idx) => &base_path[..=idx],
         None => "/",
     };
-    Some(format!("{scheme}://{authority}{dir}{loc}"))
+    let (loc_path, loc_suffix) = match loc.find(&['?', '#'][..]) {
+        Some(idx) => (&loc[..idx], &loc[idx..]),
+        None => (loc, ""),
+    };
+    let combined = format!("{dir}{loc_path}");
+    let normalized = if combined.contains("/.") {
+        remove_dot_segments(&combined)
+    } else {
+        combined
+    };
+    Some(format!("{scheme}://{authority}{normalized}{loc_suffix}"))
 }
 
 /// ASCII case-insensitive byte search that always returns a valid UTF-8 char boundary in `haystack`
@@ -802,6 +908,35 @@ mod tests {
             resolve_redirect_url("https://example.com/a", "HTTPS://Other.Test/path"),
             Some("https://Other.Test/path".to_string())
         );
+        // Trailing CRLF / malformed protocol-relative redirects must be rejected
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a", "https://other.test/ok\r\n"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a", "///etc/passwd"),
+            None
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a", "//evil.com\\@127.0.0.1/"),
+            None
+        );
+        // Dot-segment normalization on relative paths
+        assert_eq!(
+            resolve_redirect_url("https://example.com/a/b/page.html", "../c/./next.html?k=1"),
+            Some("https://example.com/a/c/next.html?k=1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_head_tag_insert_pos_with_attributes_and_utf8() {
+        let html = "<!doctype html><html><!-- İİ --><HeAd lang=\"en\" data-x=\"a>b\"><title>Ok</title></head></html>";
+        let pos = find_head_tag_insert_pos(html);
+        assert_eq!(&html[pos..], "<title>Ok</title></head></html>");
+
+        let plain = "<html><head><title>Plain</title></head></html>";
+        let pos2 = find_head_tag_insert_pos(plain);
+        assert_eq!(&plain[pos2..], "<title>Plain</title></head></html>");
     }
 }
 

@@ -221,7 +221,10 @@ pub fn apply_audiocontext_frequency_noise(
             if sample.is_finite() {
                 let word = u16::from_le_bytes([block[pair_idx * 2], block[pair_idx * 2 + 1]]);
                 let unit = (word as f32 / 65535.0) - 0.5;
-                *sample += unit * scale;
+                let perturbed = *sample + unit * scale;
+                if perturbed.is_finite() {
+                    *sample = perturbed;
+                }
             }
         }
     }
@@ -253,6 +256,273 @@ impl Default for MullvadAntiFingerprintProfile {
             webgl_vendor: "Google Inc. (Generic)".into(),
             webgl_renderer: "ANGLE (Generic, Vulkan 1.3.0)".into(),
             webrtc_policy: "disable_non_proxied_udp".into(),
+        }
+    }
+}
+
+// ============================================================================
+// Extensible Hardening Policy Flags & Composable HardeningRule Pipeline
+// ============================================================================
+
+/// Extensible 64-bit policy flag set controlling Chromium & anti-fingerprinting hardening rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct HardeningFlags(u64);
+
+impl HardeningFlags {
+    pub const LETTERBOXING: Self = Self(1 << 0);
+    pub const CANVAS_NOISE: Self = Self(1 << 1);
+    pub const AUDIO_CONTEXT_NOISE: Self = Self(1 << 2);
+    pub const WEBGL_SPOOFING: Self = Self(1 << 3);
+    pub const WEBRTC_DISABLE_NON_PROXIED_UDP: Self = Self(1 << 4);
+    pub const TIMEZONE_UTC_NORMALIZATION: Self = Self(1 << 5);
+    pub const LOCALE_EN_US_NORMALIZATION: Self = Self(1 << 6);
+    pub const STRICT_SITE_ISOLATION: Self = Self(1 << 7);
+    pub const V8_JITLESS_MODE: Self = Self(1 << 8);
+
+    /// Empty flag set with no hardening flags enabled.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Creates a flag set directly from raw bit representation (supports future/custom bits).
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw 64-bit bitmask.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Singularity's default Mullvad-aligned anti-fingerprinting policy flags.
+    pub const fn mullvad_default() -> Self {
+        Self(
+            Self::LETTERBOXING.0
+                | Self::CANVAS_NOISE.0
+                | Self::AUDIO_CONTEXT_NOISE.0
+                | Self::WEBGL_SPOOFING.0
+                | Self::WEBRTC_DISABLE_NON_PROXIED_UDP.0
+                | Self::TIMEZONE_UTC_NORMALIZATION.0
+                | Self::LOCALE_EN_US_NORMALIZATION.0
+                | Self::STRICT_SITE_ISOLATION.0,
+        )
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+/// Mutable evaluation context passed through a [`HardeningPipeline`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardeningContext {
+    pub profile: MullvadAntiFingerprintProfile,
+    pub flags: HardeningFlags,
+    pub letterbox_step: (u32, u32),
+    pub cli_switches: Vec<String>,
+}
+
+impl Default for HardeningContext {
+    fn default() -> Self {
+        Self {
+            profile: MullvadAntiFingerprintProfile::default(),
+            flags: HardeningFlags::mullvad_default(),
+            letterbox_step: (200, 100),
+            cli_switches: Vec::new(),
+        }
+    }
+}
+
+impl HardeningContext {
+    /// Appends a Chromium CLI switch if not already present.
+    pub fn push_unique_switch(&mut self, switch: impl Into<String>) {
+        let s = switch.into();
+        if !self.cli_switches.iter().any(|existing| existing == &s) {
+            self.cli_switches.push(s);
+        }
+    }
+}
+
+/// Composable anti-fingerprinting and Chromium hardening policy rule.
+/// New browser mitigations can implement this trait and plug directly into [`HardeningPipeline`].
+pub trait HardeningRule: Send + Sync {
+    /// Stable machine-readable rule identifier (e.g. `"mullvad.webrtc.no_non_proxied_udp"`).
+    fn id(&self) -> &'static str;
+
+    /// Returns `true` when this rule should execute for the active [`HardeningFlags`].
+    fn is_enabled(&self, flags: HardeningFlags) -> bool {
+        let _ = flags;
+        true
+    }
+
+    /// Applies this rule's profile mutations and/or Chromium CLI switches to `ctx`.
+    fn apply(&self, ctx: &mut HardeningContext);
+}
+
+/// Enforces Mullvad-style WebRTC non-proxied UDP blocking to prevent local IP leaks.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WebRtcIpLeakRule;
+
+impl HardeningRule for WebRtcIpLeakRule {
+    fn id(&self) -> &'static str {
+        "mullvad.webrtc.disable_non_proxied_udp"
+    }
+
+    fn is_enabled(&self, flags: HardeningFlags) -> bool {
+        flags.contains(HardeningFlags::WEBRTC_DISABLE_NON_PROXIED_UDP)
+    }
+
+    fn apply(&self, ctx: &mut HardeningContext) {
+        ctx.profile.webrtc_policy = "disable_non_proxied_udp".into();
+        ctx.push_unique_switch("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+    }
+}
+
+/// Normalizes timezone (`Etc/UTC`) and locale (`en-US`) to reduce fingerprinting entropy.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TimezoneLocaleUniformityRule;
+
+impl HardeningRule for TimezoneLocaleUniformityRule {
+    fn id(&self) -> &'static str {
+        "mullvad.timezone_locale_uniformity"
+    }
+
+    fn is_enabled(&self, flags: HardeningFlags) -> bool {
+        flags.contains(HardeningFlags::TIMEZONE_UTC_NORMALIZATION)
+            || flags.contains(HardeningFlags::LOCALE_EN_US_NORMALIZATION)
+    }
+
+    fn apply(&self, ctx: &mut HardeningContext) {
+        if ctx.flags.contains(HardeningFlags::TIMEZONE_UTC_NORMALIZATION) {
+            ctx.profile.timezone_iana = "Etc/UTC".into();
+        }
+        if ctx.flags.contains(HardeningFlags::LOCALE_EN_US_NORMALIZATION) {
+            ctx.profile.accept_language = "en-US,en;q=0.9".into();
+            ctx.push_unique_switch("--lang=en-US");
+        }
+    }
+}
+
+/// Normalizes WebGL vendor/renderer strings to a uniform generic ANGLE identity.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WebGlFingerprintUniformityRule;
+
+impl HardeningRule for WebGlFingerprintUniformityRule {
+    fn id(&self) -> &'static str {
+        "mullvad.webgl.generic_renderer"
+    }
+
+    fn is_enabled(&self, flags: HardeningFlags) -> bool {
+        flags.contains(HardeningFlags::WEBGL_SPOOFING)
+    }
+
+    fn apply(&self, ctx: &mut HardeningContext) {
+        ctx.profile.webgl_vendor = "Google Inc. (Generic)".into();
+        ctx.profile.webgl_renderer = "ANGLE (Generic, Vulkan 1.3.0)".into();
+    }
+}
+
+/// Enforces V8 JIT-less execution when [`HardeningFlags::V8_JITLESS_MODE`] is requested.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct V8JitlessHardeningRule;
+
+impl HardeningRule for V8JitlessHardeningRule {
+    fn id(&self) -> &'static str {
+        "security.v8.jitless_mode"
+    }
+
+    fn is_enabled(&self, flags: HardeningFlags) -> bool {
+        flags.contains(HardeningFlags::V8_JITLESS_MODE)
+    }
+
+    fn apply(&self, ctx: &mut HardeningContext) {
+        ctx.push_unique_switch("--js-flags=--jitless");
+    }
+}
+
+/// Enforces Chromium strict site isolation (`--site-per-process`) when
+/// [`HardeningFlags::STRICT_SITE_ISOLATION`] is requested.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StrictSiteIsolationRule;
+
+impl HardeningRule for StrictSiteIsolationRule {
+    fn id(&self) -> &'static str {
+        "security.site_isolation.strict"
+    }
+
+    fn is_enabled(&self, flags: HardeningFlags) -> bool {
+        flags.contains(HardeningFlags::STRICT_SITE_ISOLATION)
+    }
+
+    fn apply(&self, ctx: &mut HardeningContext) {
+        ctx.push_unique_switch("--site-per-process");
+    }
+}
+
+/// Ordered pipeline of composable [`HardeningRule`] policies.
+#[derive(Default)]
+pub struct HardeningPipeline {
+    rules: Vec<Box<dyn HardeningRule>>,
+}
+
+impl HardeningPipeline {
+    pub fn new() -> Self {
+        Self { rules: Vec::new() }
+    }
+
+    /// Creates a pipeline preloaded with Singularity's default Mullvad hardening rules.
+    pub fn mullvad_default() -> Self {
+        let mut p = Self::new();
+        p.add_rule(WebRtcIpLeakRule)
+            .add_rule(TimezoneLocaleUniformityRule)
+            .add_rule(WebGlFingerprintUniformityRule)
+            .add_rule(StrictSiteIsolationRule)
+            .add_rule(V8JitlessHardeningRule);
+        p
+    }
+
+    pub fn add_rule<R: HardeningRule + 'static>(&mut self, rule: R) -> &mut Self {
+        self.rules.push(Box::new(rule));
+        self
+    }
+
+    pub fn add_boxed_rule(&mut self, rule: Box<dyn HardeningRule>) -> &mut Self {
+        self.rules.push(rule);
+        self
+    }
+
+    pub fn rule_ids(&self) -> Vec<&'static str> {
+        self.rules.iter().map(|r| r.id()).collect()
+    }
+
+    /// Evaluates all enabled rules in order against a fresh [`HardeningContext`] for `flags`.
+    pub fn evaluate(&self, flags: HardeningFlags) -> HardeningContext {
+        let mut ctx = HardeningContext {
+            flags,
+            ..HardeningContext::default()
+        };
+        self.apply_to(&mut ctx);
+        ctx
+    }
+
+    /// Evaluates all enabled rules in order directly into an existing [`HardeningContext`].
+    pub fn apply_to(&self, ctx: &mut HardeningContext) {
+        for rule in &self.rules {
+            if rule.is_enabled(ctx.flags) {
+                rule.apply(ctx);
+            }
         }
     }
 }
@@ -398,5 +668,43 @@ mod tests {
             }
             assert!((val - (-50.0)).abs() <= max_delta, "bin {} delta too large", i);
         }
+    }
+
+    #[test]
+    fn test_hardening_flags_and_composable_hardening_rule_pipeline() {
+        let mut flags = HardeningFlags::mullvad_default();
+        assert!(flags.contains(HardeningFlags::WEBRTC_DISABLE_NON_PROXIED_UDP));
+        assert!(!flags.contains(HardeningFlags::V8_JITLESS_MODE));
+        flags.insert(HardeningFlags::V8_JITLESS_MODE);
+        assert!(flags.contains(HardeningFlags::V8_JITLESS_MODE));
+
+        // Custom rule plugging cleanly into HardeningPipeline
+        struct StrictHardwareConcurrencyRule;
+        impl HardeningRule for StrictHardwareConcurrencyRule {
+            fn id(&self) -> &'static str {
+                "custom.hardware_concurrency_cap"
+            }
+            fn apply(&self, ctx: &mut HardeningContext) {
+                ctx.profile.hardware_concurrency = 2;
+                ctx.push_unique_switch("--singularity-hw-cap=2");
+            }
+        }
+
+        let mut pipeline = HardeningPipeline::mullvad_default();
+        pipeline.add_rule(StrictHardwareConcurrencyRule);
+        let ctx = pipeline.evaluate(flags);
+        assert_eq!(ctx.profile.hardware_concurrency, 2);
+        assert!(ctx
+            .cli_switches
+            .contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
+        assert!(ctx.cli_switches.contains(&"--js-flags=--jitless".to_string()));
+        assert!(ctx
+            .cli_switches
+            .contains(&"--singularity-hw-cap=2".to_string()));
+
+        // Extreme f32::MAX bin must remain finite after audio noise perturbation
+        let mut extreme = vec![f32::MAX, -f32::MAX];
+        apply_audiocontext_frequency_noise(&mut extreme, "https://a.example", "seed", -40.0);
+        assert!(extreme[0].is_finite() && extreme[1].is_finite());
     }
 }

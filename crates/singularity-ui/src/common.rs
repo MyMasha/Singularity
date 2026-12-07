@@ -3,8 +3,11 @@
 //! Windows rename retry, verified OS openers, and Windows UTF-16 / clipboard FFI.
 
 use rand_core::{OsRng, RngCore};
+#[cfg(any(target_os = "windows", test))]
 use singularity_core::same_site_hosts;
+#[cfg(any(target_os = "windows", test))]
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -20,16 +23,18 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
         fn GetExitCodeProcess(handle: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
     }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(h, &mut code);
@@ -78,21 +83,58 @@ pub(crate) fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str
     }
 }
 
-/// Strips ASCII/Unicode whitespace and control characters and lowercases ASCII characters
-/// for hardened SVG/CSS/URI token scanning.
+/// Strips ASCII/Unicode whitespace, control, and invisible format/zero-width characters
+/// and lowercases ASCII characters for hardened SVG/CSS/URI token scanning.
 pub(crate) fn compact_ascii_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    if s.is_ascii() {
+        for &b in s.as_bytes() {
+            if b > 0x20 && b != 0x7f {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
     for ch in s.chars() {
         if ch.is_ascii() {
             let b = ch as u8;
             if b > 0x20 && b != 0x7f {
-                out.push((b as char).to_ascii_lowercase());
+                out.push(b.to_ascii_lowercase() as char);
             }
-        } else if !ch.is_control() && !ch.is_whitespace() {
+        } else if !ch.is_control()
+            && !ch.is_whitespace()
+            && !matches!(
+                ch,
+                '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        {
             out.push(ch);
         }
     }
     out
+}
+
+#[inline]
+fn has_invalid_domain_bytes(bytes: &[u8]) -> bool {
+    let mut prev_dot = false;
+    for &b in bytes {
+        if b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#') {
+            return true;
+        }
+        if b == b'.' {
+            if prev_dot {
+                return true;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
+    false
 }
 
 /// Returns `true` when `host` equals `domain` or is a dot-delimited subdomain of `domain`,
@@ -105,6 +147,9 @@ pub(crate) fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     }
     let hb = h.as_bytes();
     let db = d.as_bytes();
+    if has_invalid_domain_bytes(hb) || has_invalid_domain_bytes(db) {
+        return false;
+    }
     if hb.len() == db.len() {
         hb.eq_ignore_ascii_case(db)
     } else if hb.len() > db.len() {
@@ -115,9 +160,9 @@ pub(crate) fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim().trim_start_matches('.').trim_end_matches('.');
+    let trimmed = raw.trim().trim_matches('.');
     if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(trimmed.to_ascii_lowercase())
     } else {
@@ -125,14 +170,17 @@ pub(crate) fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn host_in_list(host: &str, domains: &[&str]) -> bool {
-    let h = host.trim().trim_start_matches('.').trim_end_matches('.');
+    let h = host.trim().trim_matches('.');
+    if h.is_empty() {
+        return false;
+    }
     domains.iter().any(|d| host_matches_domain_ci(h, d))
 }
 
 /// Platform ecosystem check on pre-normalized lowercase hostnames.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> bool {
     if doc.is_empty() || req.is_empty() {
         return false;
@@ -231,7 +279,7 @@ pub(crate) fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> boo
 /// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
 /// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
 /// TikTok, Twitch, X, Discord, Proton) so SPA assets and logins remain functional.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
     let doc = normalize_domain_label(doc_host);
     let req = normalize_domain_label(req_host);
@@ -254,17 +302,18 @@ pub(crate) fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Resu
     #[cfg(target_os = "windows")]
     {
         const MAX_ATTEMPTS: u64 = 12;
-        for attempt in 0..MAX_ATTEMPTS {
+        let mut attempt = 0u64;
+        loop {
             match std::fs::rename(src, dst) {
                 Ok(()) => return Ok(()),
                 Err(e) if is_transient_windows_rename_error(&e) && attempt + 1 < MAX_ATTEMPTS => {
-                    let delay_ms = (5 * (attempt + 1)).min(50);
+                    attempt += 1;
+                    let delay_ms = (5 * attempt).min(50);
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
                 Err(e) => return Err(e),
             }
         }
-        unreachable!()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -285,11 +334,10 @@ pub(crate) fn open_create_new_private(path: &Path) -> std::io::Result<std::fs::F
 }
 
 /// Builds a collision-resistant hidden temporary path in `target`'s parent directory
-/// using the current PID and 64 bits of OS CSPRNG entropy.
+/// using the current PID and 64 bits of OS CSPRNG entropy (preserving non-UTF-8 OS filenames).
 pub(crate) fn unique_tmp_path_for(target: &Path, suffix: &str) -> Result<PathBuf, String> {
     let file_name = target
         .file_name()
-        .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| format!("Invalid atomic target path: {}", target.display()))?;
     let parent = match target.parent() {
@@ -298,24 +346,44 @@ pub(crate) fn unique_tmp_path_for(target: &Path, suffix: &str) -> Result<PathBuf
     };
     let mut rnd = [0u8; 8];
     OsRng.fill_bytes(&mut rnd);
-    Ok(parent.join(format!(
-        ".{}.{}.{}{}",
-        file_name,
+    let mut tmp_name = OsString::with_capacity(file_name.len() + suffix.len() + 32);
+    tmp_name.push(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(
+        ".{}.{}{}",
         std::process::id(),
         hex::encode(rnd),
         suffix
-    )))
+    ));
+    Ok(parent.join(tmp_name))
 }
 
 fn write_unique_temp(target: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let tmp = unique_tmp_path_for(target, suffix)?;
-    let write_res = open_create_new_private(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed writing {}: {}", tmp.display(), e));
+    const MAX_COLLISION_RETRIES: usize = 4;
+    for attempt in 0..MAX_COLLISION_RETRIES {
+        let tmp = unique_tmp_path_for(target, suffix)?;
+        let mut f = match open_create_new_private(&tmp) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_COLLISION_RETRIES =>
+            {
+                // Never unlink a pre-existing temp path owned by another writer; retry with new entropy.
+                continue;
+            }
+            Err(e) => return Err(format!("Failed creating temp {}: {}", tmp.display(), e)),
+        };
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed writing {}: {}", tmp.display(), e));
+        }
+        return Ok(tmp);
     }
-    Ok(tmp)
+    Err(format!(
+        "Failed allocating unique temp file for {}",
+        target.display()
+    ))
 }
 
 /// Atomically writes `bytes` to `target` using an exclusive random temporary file (`0o600` on Unix),
@@ -400,6 +468,23 @@ pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(target_os = "windows")]
+fn open_windows_clipboard_with_retry() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
+    }
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(core::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
+
 /// Copies UTF-8 text cleanly into the native Windows clipboard (`CF_UNICODETEXT`).
 #[cfg(target_os = "windows")]
 pub fn copy_text_to_windows_clipboard(text: &str) -> bool {
@@ -407,7 +492,6 @@ pub fn copy_text_to_windows_clipboard(text: &str) -> bool {
     const GMEM_MOVEABLE: u32 = 0x0002;
     #[link(name = "user32")]
     extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(
             u_format: u32,
@@ -423,12 +507,17 @@ pub fn copy_text_to_windows_clipboard(text: &str) -> bool {
         fn GlobalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
     let wide = to_wide_null(text);
-    let byte_len = wide.len() * core::mem::size_of::<u16>();
+    let Some(byte_len) = wide.len().checked_mul(core::mem::size_of::<u16>()) else {
+        return false;
+    };
     unsafe {
-        if OpenClipboard(core::ptr::null_mut()) == 0 {
+        if !open_windows_clipboard_with_retry() {
             return false;
         }
-        let _ = EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            let _ = CloseClipboard();
+            return false;
+        }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
         if hmem.is_null() {
             let _ = CloseClipboard();
@@ -463,23 +552,17 @@ pub fn copy_text_to_windows_clipboard(_text: &str) -> bool {
 pub(crate) fn clear_windows_clipboard() -> bool {
     #[link(name = "user32")]
     extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
         fn EmptyClipboard() -> i32;
         fn CloseClipboard() -> i32;
     }
-    for attempt in 0..5 {
-        unsafe {
-            if OpenClipboard(core::ptr::null_mut()) != 0 {
-                let emptied = EmptyClipboard() != 0;
-                let _ = CloseClipboard();
-                return emptied;
-            }
+    unsafe {
+        if !open_windows_clipboard_with_retry() {
+            return false;
         }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
+        let emptied = EmptyClipboard() != 0;
+        let _ = CloseClipboard();
+        emptied
     }
-    false
 }
 
 #[cfg(test)]
@@ -499,13 +582,57 @@ mod tests {
         assert!(host_matches_domain_ci(".google.com.", "google.com"));
         assert!(!host_matches_domain_ci("evilgoogle.com", "google.com"));
         assert!(!host_matches_domain_ci("", "google.com"));
+        assert!(!host_matches_domain_ci("sub..google.com", "google.com"));
+        assert!(!host_matches_domain_ci("evil.com/.google.com", "google.com"));
+        assert!(!host_matches_domain_ci("evil\n.google.com", "google.com"));
+        assert!(!host_matches_domain_ci("user@evil.google.com", "google.com"));
 
         assert!(is_same_platform_ecosystem("www.youtube.com", "rr1.googlevideo.com"));
         assert!(is_same_platform_ecosystem("proton.me", "account.protonmail.com"));
         assert!(!is_same_platform_ecosystem("example.com", "google.com"));
 
         assert_eq!(compact_ascii_lower("  JaVa\tScRiPt:\n1 "), "javascript:1");
+        assert_eq!(
+            compact_ascii_lower("\u{FEFF}JaVa\u{200B}ScRiPt:\u{2060}alert(1)"),
+            "javascript:alert(1)"
+        );
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(0));
+    }
+
+    #[test]
+    fn test_atomic_write_and_unique_tmp_path_edge_cases() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-common-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        let target = dir.join("state.json");
+        assert!(atomic_write_create_new(&target, b"first").expect("create new"));
+        assert!(!atomic_write_create_new(&target, b"second").expect("race loser"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+
+        atomic_write_file_safe(&target, b"updated").expect("atomic replace");
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated");
+
+        assert!(unique_tmp_path_for(Path::new(""), ".tmp").is_err());
+        assert!(unique_tmp_path_for(Path::new("/"), ".tmp").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw_name = OsStr::from_bytes(b"non_utf8_\xff_file.bin");
+            let non_utf8_target = dir.join(raw_name);
+            let tmp = unique_tmp_path_for(&non_utf8_target, ".tmp")
+                .expect("non-UTF-8 path must produce valid temp path");
+            assert_eq!(tmp.parent(), Some(dir.as_path()));
+            atomic_write_file_safe(&non_utf8_target, b"ok").expect("atomic write non-UTF-8");
+            assert_eq!(std::fs::read(&non_utf8_target).unwrap(), b"ok");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,11 @@
 use super::{
-    err_json, get_cef_cookie_control_hook, host_matches_domain, jbool, jstr, jstr_opt, jstr_or,
-    lock_shell, normalize_history_domain, ok_json, ok_true, param_flag, param_str, parse_body,
-    post_body, require_post, CookieDomainSummary, CookieMetadataItem,
+    deserialize_field, err_json, get_cef_cookie_control_hook, has_control_chars,
+    host_matches_domain, jbool, jstr, jstr_opt, jstr_or, normalize_history_domain, ok_json,
+    ok_true, parse_canonical_http_origin, try_resp, validate_bounded_str, validate_http_url,
+    validate_nonempty_str, ApiRouteModule, CookieDomainSummary, CookieMetadataItem, RouteContext,
 };
+#[cfg(not(target_os = "windows"))]
+use super::{build_pinned_https_curl_command, parse_curl_http_response, run_curl_bounded};
 use crate::page_tools::{
     build_text_fragment_url, compute_line_diff, evaluate_jsonpath, evaluate_xpath_simple,
     extract_rss_feeds_from_html, format_smart_copy, parse_xml_tree, render_safe_markdown_html,
@@ -10,14 +13,21 @@ use crate::page_tools::{
 };
 use crate::profiles::{PermissionDecision, PermissionKind, PermissionScope, SitePermissionsStore};
 use crate::roaming_store::unix_now;
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::server::HttpResponse;
+#[cfg(test)]
+use crate::server::{ParsedHttpRequest, ServerConfig};
 use crate::shell::SingularityBrowserShell;
 use singularity_core::{
     AdblockLevel, CookieBlockingLevel, DnsProviderPreset, DownloadState,
     FingerprintProtectionLevel, SiteShieldsPolicy, UBlockNetworkEngine,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+
+const MAX_NOTE_MARKDOWN_BYTES: usize = 256 * 1024;
+const MAX_PAGE_HTML_BYTES: usize = 512 * 1024;
 
 #[cfg(test)]
 use super::{clear_cef_cookie_control_hook, register_cef_cookie_control_hook, CefCookieControlHook};
@@ -71,54 +81,168 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
         .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
+pub(super) struct ToolsPrivacyRoutes;
+
+impl ApiRouteModule for ToolsPrivacyRoutes {
+    fn name(&self) -> &'static str {
+        "tools_privacy"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[
+            "/api/collections/",
+            "/api/notes/",
+            "/api/reading_list/",
+            "/api/reader/",
+            "/api/page_tools/",
+            "/api/shields/",
+            "/api/permissions/",
+            "/api/dns/",
+            "/api/privacy/",
+        ]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle_ctx(ctx)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn handle(
     path: &str,
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    _cfg: Option<&ServerConfig>,
+    cfg: Option<&ServerConfig>,
 ) -> Option<HttpResponse> {
-    let resp = match path {
+    let ctx = RouteContext {
+        path,
+        req,
+        params,
+        shell_mutex,
+        cfg,
+    };
+    handle_ctx(&ctx)
+}
+
+fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let resp = match ctx.path {
         "/api/collections/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({ "collections": shell.collections.collections }))
         }
         "/api/collections/create" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            let id = shell.collections.create_collection(
-                jstr_or(&body, "title", "Collection"),
+            let body = try_resp!(ctx.post_json());
+            let title = try_resp!(validate_bounded_str(
+                jstr_or(&body, "title", "Collection").trim(),
+                "title",
+                256,
+                false,
+            ));
+            let title = if title.is_empty() { "Collection" } else { title };
+            let description = try_resp!(validate_bounded_str(
                 jstr(&body, "description"),
-                jstr_opt(&body, "color"),
-                unix_now(),
-            );
+                "description",
+                2048,
+                true,
+            ));
+            let color = jstr_opt(&body, "color")
+                .map(|c| validate_bounded_str(c.trim(), "color", 32, false))
+                .transpose();
+            let color = try_resp!(color);
+            if let Some(c) = color {
+                if c.contains(['<', '>', '"', '\'', ';']) {
+                    return Some(err_json("400 Bad Request", "Invalid collection color"));
+                }
+            }
+            let mut shell = ctx.lock_shell();
+            let id = shell
+                .collections
+                .create_collection(title, description, color, unix_now());
             let _ = shell.save_collections();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/collections/add_item" => {
-            let body = post_body!(req);
-            let kind = match jstr_or(&body, "kind", "page_link") {
-                "note" => CollectionItemKind::Note {
-                    markdown: jstr(&body, "content").to_string(),
-                },
-                "text_excerpt" => CollectionItemKind::TextExcerpt {
-                    text: jstr(&body, "content").to_string(),
-                    source_url: jstr_opt(&body, "url").map(String::from),
-                    source_title: jstr_opt(&body, "title").map(String::from),
-                },
-                _ => CollectionItemKind::PageLink {
-                    url: jstr(&body, "url").to_string(),
-                    title: jstr(&body, "title").to_string(),
-                    favicon_url: None,
-                },
-            };
-            let mut shell = lock_shell(shell_mutex);
-            match shell.collections.add_item(
+            let body = try_resp!(ctx.post_json());
+            let col_id = try_resp!(validate_nonempty_str(
                 jstr(&body, "collection_id"),
-                kind,
-                jstr_opt(&body, "color_tag").map(String::from),
-                unix_now(),
-            ) {
+                "collection_id",
+                128
+            ));
+            let kind = match jstr_or(&body, "kind", "page_link") {
+                "note" => {
+                    let content = try_resp!(validate_bounded_str(
+                        jstr(&body, "content"),
+                        "content",
+                        MAX_NOTE_MARKDOWN_BYTES,
+                        true,
+                    ));
+                    CollectionItemKind::Note {
+                        markdown: content.to_string(),
+                    }
+                }
+                "text_excerpt" => {
+                    let content = try_resp!(validate_bounded_str(
+                        jstr(&body, "content"),
+                        "content",
+                        MAX_NOTE_MARKDOWN_BYTES,
+                        true,
+                    ));
+                    let source_url = match jstr_opt(&body, "url").map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => Some(
+                            try_resp!(validate_http_url(
+                                raw,
+                                4096,
+                                "Invalid source URL: only http:// and https:// URLs are allowed",
+                            ))
+                            .to_string(),
+                        ),
+                        None => None,
+                    };
+                    let source_title = jstr_opt(&body, "title")
+                        .map(|t| validate_bounded_str(t, "title", 512, false))
+                        .transpose();
+                    let source_title = try_resp!(source_title).map(String::from);
+                    CollectionItemKind::TextExcerpt {
+                        text: content.to_string(),
+                        source_url,
+                        source_title,
+                    }
+                }
+                "page_link" => {
+                    let url = try_resp!(validate_http_url(
+                        jstr(&body, "url"),
+                        4096,
+                        "Invalid page link URL: only http:// and https:// URLs are allowed",
+                    ));
+                    let title = try_resp!(validate_bounded_str(
+                        jstr(&body, "title"),
+                        "title",
+                        512,
+                        false,
+                    ));
+                    CollectionItemKind::PageLink {
+                        url: url.to_string(),
+                        title: title.to_string(),
+                        favicon_url: None,
+                    }
+                }
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid collection item kind (expected 'page_link', 'note', or 'text_excerpt')",
+                    ));
+                }
+            };
+            let color_tag = jstr_opt(&body, "color_tag")
+                .map(|c| validate_bounded_str(c, "color_tag", 32, false))
+                .transpose();
+            let color_tag = try_resp!(color_tag).map(String::from);
+            let mut shell = ctx.lock_shell();
+            match shell
+                .collections
+                .add_item(col_id, kind, color_tag, unix_now())
+            {
                 Ok(item_id) => {
                     let _ = shell.save_collections();
                     ok_json(&serde_json::json!({ "ok": true, "id": item_id }))
@@ -127,12 +251,9 @@ pub(super) fn handle(
             }
         }
         "/api/collections/delete" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id").trim();
-            if id.is_empty() {
-                return Some(err_json("400 Bad Request", "Missing collection id"));
-            }
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
             if shell.collections.delete_collection(id) {
                 let _ = shell.save_collections();
                 ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
@@ -141,16 +262,18 @@ pub(super) fn handle(
             }
         }
         "/api/collections/remove_item" => {
-            let body = post_body!(req);
-            let col_id = jstr(&body, "collection_id").trim();
-            let item_id = jstr(&body, "item_id").trim();
-            if col_id.is_empty() || item_id.is_empty() {
-                return Some(err_json(
-                    "400 Bad Request",
-                    "Missing collection_id or item_id",
-                ));
-            }
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let col_id = try_resp!(validate_nonempty_str(
+                jstr(&body, "collection_id"),
+                "collection_id",
+                128
+            ));
+            let item_id = try_resp!(validate_nonempty_str(
+                jstr(&body, "item_id"),
+                "item_id",
+                128
+            ));
+            let mut shell = ctx.lock_shell();
             match shell.collections.remove_item(col_id, item_id, unix_now()) {
                 Ok(true) => {
                     let _ = shell.save_collections();
@@ -166,7 +289,7 @@ pub(super) fn handle(
             }
         }
         "/api/notes/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             let notes: Vec<_> = shell
                 .notes
                 .notes
@@ -176,13 +299,39 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "notes": notes }))
         }
         "/api/notes/create" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            let id = shell.notes.create_note(
+            let body = try_resp!(ctx.post_json());
+            let title = try_resp!(validate_bounded_str(
                 jstr_or(&body, "title", "Untitled Note"),
+                "title",
+                256,
+                false,
+            ));
+            let markdown = try_resp!(validate_bounded_str(
                 jstr(&body, "markdown"),
+                "markdown",
+                MAX_NOTE_MARKDOWN_BYTES,
+                true,
+            ));
+            let source_url = match jstr_opt(&body, "source_url")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(
+                    try_resp!(validate_http_url(
+                        raw,
+                        4096,
+                        "Invalid note source_url: only http:// and https:// URLs are allowed",
+                    ))
+                    .to_string(),
+                ),
+                None => None,
+            };
+            let mut shell = ctx.lock_shell();
+            let id = shell.notes.create_note(
+                title,
+                markdown,
                 None,
-                jstr_opt(&body, "source_url").map(String::from),
+                source_url,
                 Vec::new(),
                 unix_now(),
             );
@@ -190,19 +339,18 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/notes/update" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id").trim();
-            if id.is_empty() {
-                return Some(err_json("400 Bad Request", "Missing note id"));
-            }
-            let mut shell = lock_shell(shell_mutex);
-            match shell.notes.update_note(
-                id,
-                jstr_opt(&body, "title"),
-                jstr_opt(&body, "markdown"),
-                None,
-                unix_now(),
-            ) {
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let title = jstr_opt(&body, "title")
+                .map(|t| validate_bounded_str(t, "title", 256, false))
+                .transpose();
+            let title = try_resp!(title);
+            let markdown = jstr_opt(&body, "markdown")
+                .map(|m| validate_bounded_str(m, "markdown", MAX_NOTE_MARKDOWN_BYTES, true))
+                .transpose();
+            let markdown = try_resp!(markdown);
+            let mut shell = ctx.lock_shell();
+            match shell.notes.update_note(id, title, markdown, None, unix_now()) {
                 Ok(()) => {
                     let _ = shell.save_notes();
                     ok_json(&serde_json::json!({ "ok": true, "id": id }))
@@ -211,12 +359,9 @@ pub(super) fn handle(
             }
         }
         "/api/notes/delete" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id").trim();
-            if id.is_empty() {
-                return Some(err_json("400 Bad Request", "Missing note id"));
-            }
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
             match shell.notes.trash_note(id, unix_now()) {
                 Ok(()) => {
                     let _ = shell.save_notes();
@@ -226,35 +371,47 @@ pub(super) fn handle(
             }
         }
         "/api/notes/render_markdown" => {
-            let body = post_body!(req);
-            ok_json(&serde_json::json!({ "html": render_safe_markdown_html(jstr(&body, "markdown")) }))
+            let body = try_resp!(ctx.post_json());
+            let markdown = try_resp!(validate_bounded_str(
+                jstr(&body, "markdown"),
+                "markdown",
+                MAX_NOTE_MARKDOWN_BYTES,
+                true,
+            ));
+            ok_json(&serde_json::json!({ "html": render_safe_markdown_html(markdown) }))
         }
         "/api/reading_list/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
-                "items": shell.reading_list.list(param_flag(params, "unread"))
+                "items": shell.reading_list.list(ctx.param_flag("unread"))
             }))
         }
         "/api/reading_list/add" => {
-            let body = post_body!(req);
-            let url = jstr(&body, "url");
-            let mut shell = lock_shell(shell_mutex);
-            let id = shell.reading_list.add_or_update(
-                url,
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_http_url(
+                jstr(&body, "url"),
+                4096,
+                "Invalid reading list URL: only http:// and https:// URLs are allowed",
+            ));
+            let title = try_resp!(validate_bounded_str(
                 jstr_or(&body, "title", url),
-                jstr_opt(&body, "html"),
-                unix_now(),
-            );
+                "title",
+                512,
+                false,
+            ));
+            let html = jstr_opt(&body, "html")
+                .map(|h| validate_bounded_str(h, "html", MAX_PAGE_HTML_BYTES, true))
+                .transpose();
+            let html = try_resp!(html);
+            let mut shell = ctx.lock_shell();
+            let id = shell.reading_list.add_or_update(url, title, html, unix_now());
             let _ = shell.save_reading_list();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/reading_list/delete" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id").trim();
-            if id.is_empty() {
-                return Some(err_json("400 Bad Request", "Missing reading list item id"));
-            }
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
             if shell.reading_list.remove(id) {
                 let _ = shell.save_reading_list();
                 ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
@@ -263,7 +420,17 @@ pub(super) fn handle(
             }
         }
         "/api/reader/extract" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
+            let html = jstr(&body, "html");
+            if html.len() > MAX_PAGE_HTML_BYTES {
+                return Some(err_json("400 Bad Request", "HTML payload exceeds maximum size"));
+            }
+            let raw_url = jstr_or(&body, "url", "https://example.com");
+            let url = try_resp!(validate_http_url(
+                raw_url,
+                4096,
+                "Invalid reader URL: only http:// and https:// URLs are allowed",
+            ));
             let theme = match jstr_or(&body, "theme", "oled") {
                 "sepia" => ReaderTheme::Sepia,
                 "slate" => ReaderTheme::Slate,
@@ -277,60 +444,92 @@ pub(super) fn handle(
                 font_size_px: u8::try_from(
                     body.get("font_size_px").and_then(|v| v.as_u64()).unwrap_or(18),
                 )
-                .unwrap_or(u8::MAX),
+                .unwrap_or(48)
+                .clamp(10, 48),
                 line_focus_lines: body
                     .get("line_focus")
                     .and_then(|v| v.as_u64())
-                    .map(|n| u8::try_from(n).unwrap_or(u8::MAX)),
+                    .map(|n| u8::try_from(n).unwrap_or(20).clamp(1, 20)),
                 ..Default::default()
             };
-            let article = ReaderModeExtractor::extract_article(
-                jstr_or(&body, "url", "https://example.com"),
-                jstr(&body, "html"),
-            );
+            let article = ReaderModeExtractor::extract_article(url, html);
             let rendered = ReaderModeExtractor::render_reader_page_html(&article, &opts);
             ok_json(&serde_json::json!({ "article": article, "html": rendered }))
         }
         "/api/page_tools/text_fragment" => {
-            let body = post_body!(req);
-            match build_text_fragment_url(
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_http_url(
                 jstr(&body, "url"),
-                jstr(&body, "page_text"),
+                4096,
+                "Invalid URL: only http:// and https:// URLs are allowed",
+            ));
+            let selected = try_resp!(validate_nonempty_str(
                 jstr(&body, "selected"),
-            ) {
+                "selected",
+                2048
+            ));
+            match build_text_fragment_url(url, jstr(&body, "page_text"), selected) {
                 Some(frag_url) => ok_json(&serde_json::json!({ "ok": true, "url": frag_url })),
                 None => err_json("400 Bad Request", "Unable to build text fragment"),
             }
         }
         "/api/page_tools/smart_copy" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
+            let title = try_resp!(validate_bounded_str(
+                jstr(&body, "title"),
+                "title",
+                1024,
+                false,
+            ));
+            let raw_url = jstr(&body, "url").trim();
+            let url = if raw_url.is_empty() {
+                ""
+            } else {
+                try_resp!(validate_http_url(
+                    raw_url,
+                    4096,
+                    "Invalid URL: only http:// and https:// URLs are allowed",
+                ))
+            };
             let fmt = match jstr_or(&body, "format", "markdown") {
                 "plain" => SmartCopyFormat::Plain,
                 "clean" => SmartCopyFormat::Clean,
                 "html" => SmartCopyFormat::HtmlRich,
-                _ => SmartCopyFormat::Markdown,
+                "markdown" => SmartCopyFormat::Markdown,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Unsupported smart_copy format (expected 'markdown', 'plain', 'clean', or 'html')",
+                    ));
+                }
             };
             ok_json(&serde_json::json!({
-                "output": format_smart_copy(jstr(&body, "title"), jstr(&body, "url"), fmt)
+                "output": format_smart_copy(title, url, fmt)
             }))
         }
         "/api/page_tools/diff" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             ok_json(&serde_json::json!({
                 "lines": compute_line_diff(jstr(&body, "left"), jstr(&body, "right"))
             }))
         }
         "/api/page_tools/jsonpath" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let null = serde_json::Value::Null;
             let data = body.get("data").unwrap_or(&null);
+            let expr = try_resp!(validate_bounded_str(
+                jstr_or(&body, "expr", "$"),
+                "expr",
+                512,
+                false,
+            ));
             ok_json(&serde_json::json!({
-                "matches": evaluate_jsonpath(data, jstr_or(&body, "expr", "$"))
+                "matches": evaluate_jsonpath(data, expr)
             }))
         }
         "/api/page_tools/xml" => {
-            let body = post_body!(req);
-            let xpath = jstr(&body, "xpath");
+            let body = try_resp!(ctx.post_json());
+            let xpath = try_resp!(validate_bounded_str(jstr(&body, "xpath"), "xpath", 512, false));
             match parse_xml_tree(jstr(&body, "xml")) {
                 Ok(root) => {
                     let nodes = if xpath.is_empty() {
@@ -344,9 +543,13 @@ pub(super) fn handle(
             }
         }
         "/api/page_tools/rss" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
+            let html = jstr(&body, "html");
+            if html.len() > MAX_PAGE_HTML_BYTES {
+                return Some(err_json("400 Bad Request", "HTML payload exceeds maximum size"));
+            }
             ok_json(&serde_json::json!({
-                "feeds": extract_rss_feeds_from_html(jstr(&body, "html"))
+                "feeds": extract_rss_feeds_from_html(html)
             }))
         }
 
@@ -354,13 +557,10 @@ pub(super) fn handle(
         // DOMAIN 4: PRIVACY SHIELDS, THREAT GUARD, PERMISSIONS, DNS & HSTS
         // ====================================================================
         "/api/shields/site_policy" => {
-            if req.method == "POST" {
-                let body = parse_body(req);
-                let site = jstr(&body, "site");
-                if site.is_empty() {
-                    return Some(err_json("400 Bad Request", "Missing site"));
-                }
-                let mut shell = lock_shell(shell_mutex);
+            if ctx.is_post() {
+                let body = try_resp!(ctx.parse_json_strict());
+                let site = try_resp!(validate_nonempty_str(jstr(&body, "site"), "site", 255));
+                let mut shell = ctx.lock_shell();
                 let mut pol = shell.core.adblocker.get_site_policy(site);
                 if let Some(v) = body.get("enabled").and_then(|x| x.as_bool()) {
                     pol.enabled = v;
@@ -368,22 +568,31 @@ pub(super) fn handle(
                 if let Some(lvl) = jstr_opt(&body, "adblock_level") {
                     pol.adblock_level = match lvl {
                         "disabled" | "off" => AdblockLevel::Off,
+                        "standard" => AdblockLevel::Standard,
                         "aggressive" => AdblockLevel::Aggressive,
-                        _ => AdblockLevel::Standard,
+                        _ => {
+                            return Some(err_json("400 Bad Request", "Invalid adblock_level"));
+                        }
                     };
                 }
                 if let Some(lvl) = jstr_opt(&body, "fingerprint_level") {
                     pol.fingerprint_level = match lvl {
                         "disabled" | "off" => FingerprintProtectionLevel::Off,
+                        "standard" => FingerprintProtectionLevel::Standard,
                         "strict" => FingerprintProtectionLevel::Strict,
-                        _ => FingerprintProtectionLevel::Standard,
+                        _ => {
+                            return Some(err_json("400 Bad Request", "Invalid fingerprint_level"));
+                        }
                     };
                 }
                 if let Some(lvl) = jstr_opt(&body, "cookie_level") {
                     pol.cookie_level = match lvl {
                         "allow_all" => CookieBlockingLevel::AllowAll,
+                        "block_third_party" => CookieBlockingLevel::BlockThirdParty,
                         "block_all" => CookieBlockingLevel::BlockAll,
-                        _ => CookieBlockingLevel::BlockThirdParty,
+                        _ => {
+                            return Some(err_json("400 Bad Request", "Invalid cookie_level"));
+                        }
                     };
                 }
                 if let Some(v) = body.get("block_all_scripts").and_then(|x| x.as_bool()) {
@@ -396,8 +605,11 @@ pub(super) fn handle(
                 crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                 ok_json(&serde_json::json!({ "ok": true, "policy": pol }))
             } else {
-                let site = param_str(params, "site");
-                let shell = lock_shell(shell_mutex);
+                let site = ctx.param("site");
+                if site.len() > 255 || has_control_chars(site) {
+                    return Some(err_json("400 Bad Request", "Invalid site parameter"));
+                }
+                let shell = ctx.lock_shell();
                 let pol: SiteShieldsPolicy = shell.core.adblocker.get_site_policy(site);
                 ok_json(&serde_json::json!({
                     "site": site,
@@ -407,7 +619,7 @@ pub(super) fn handle(
             }
         }
         "/api/shields/filter_lists" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             let lists = shell.core.adblocker.subscriptions();
             let enabled_count = lists.iter().filter(|l| l.enabled).count();
             let total_rules: usize = lists.iter().map(|l| l.rule_count).sum();
@@ -419,7 +631,7 @@ pub(super) fn handle(
             }))
         }
         "/api/shields/filter_lists/toggle" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let id = jstr(&body, "id").trim();
             if !is_safe_filter_list_id(id) {
                 return Some(err_json("400 Bad Request", "Invalid or missing filter list id"));
@@ -427,7 +639,7 @@ pub(super) fn handle(
             let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
                 return Some(err_json("400 Bad Request", "Missing boolean enabled field"));
             };
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             if !shell.core.adblocker.set_subscription_enabled(id, enabled) {
                 return Some(err_json("404 Not Found", "Filter list subscription not found"));
             }
@@ -447,7 +659,7 @@ pub(super) fn handle(
                     );
                 }
             }
-            crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
+            shell.rebuild_adblocker_from_disk();
             ok_json(&serde_json::json!({
                 "ok": true,
                 "id": id,
@@ -456,7 +668,7 @@ pub(super) fn handle(
             }))
         }
         "/api/shields/filter_lists/update" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let target_id = jstr_opt(&body, "id").map(str::trim).filter(|s| !s.is_empty());
             if let Some(tid) = target_id {
                 if !is_safe_filter_list_id(tid) {
@@ -465,7 +677,7 @@ pub(super) fn handle(
             }
 
             let (targets, roaming_root, kill_switch) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 let subs: Vec<(String, String)> = shell
                     .core
                     .adblocker
@@ -511,7 +723,7 @@ pub(super) fn handle(
                             continue;
                         }
                         let stats = {
-                            let mut shell = lock_shell(shell_mutex);
+                            let mut shell = ctx.lock_shell();
                             let st = shell.core.adblocker.update_subscription_content(
                                 &id,
                                 &text,
@@ -534,7 +746,7 @@ pub(super) fn handle(
                 }
             }
 
-            let lists = lock_shell(shell_mutex).core.adblocker.subscriptions().to_vec();
+            let lists = ctx.lock_shell().core.adblocker.subscriptions().to_vec();
             ok_json(&serde_json::json!({
                 "ok": true,
                 "updated": updated,
@@ -545,9 +757,9 @@ pub(super) fn handle(
         "/api/shields/custom_rules" => {
             const MAX_CUSTOM_RULES_BYTES: usize = 512 * 1024;
             const MAX_CUSTOM_RULES_LINES: usize = 10_000;
-            if req.method == "POST" {
-                let body = parse_body(req);
-                let mut shell = lock_shell(shell_mutex);
+            if ctx.is_post() {
+                let body = try_resp!(ctx.parse_json_strict());
+                let mut shell = ctx.lock_shell();
                 let rules_path = shell.roaming.root_dir().join("custom_adblock_rules.txt");
 
                 let (final_text, added_count) =
@@ -616,8 +828,9 @@ pub(super) fn handle(
                                 format!("Failed to save custom rules: {}", e),
                             ));
                         }
-                        let stats = shell.core.adblocker.ingest_filter_list(&raw_text);
-                        (raw_text, stats.total_added)
+                        let parsed_count = parse_custom_rules_list(&raw_text).len();
+                        shell.rebuild_adblocker_from_disk();
+                        (raw_text, parsed_count)
                     };
 
                 crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
@@ -630,7 +843,8 @@ pub(super) fn handle(
                     "added": added_count,
                 }))
             } else {
-                let rules_path = lock_shell(shell_mutex)
+                let rules_path = ctx
+                    .lock_shell()
                     .roaming
                     .root_dir()
                     .join("custom_adblock_rules.txt");
@@ -645,25 +859,24 @@ pub(super) fn handle(
             }
         }
         "/api/shields/cosmetic" => {
-            let shell = lock_shell(shell_mutex);
-            ok_json(
-                &shell
-                    .core
-                    .adblocker
-                    .cosmetic_resources_for_host(param_str(params, "host")),
-            )
+            let host = ctx.param("host");
+            if host.len() > 255 || has_control_chars(host) {
+                return Some(err_json("400 Bad Request", "Invalid host parameter"));
+            }
+            let shell = ctx.lock_shell();
+            ok_json(&shell.core.adblocker.cosmetic_resources_for_host(host))
         }
         "/api/shields/logger" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "enabled": shell.core.adblocker.is_logger_enabled(),
                 "events": shell.core.adblocker.recent_log_events(),
             }))
         }
         "/api/shields/logger_toggle" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let enabled = jbool(&body, "enabled", false);
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             shell.core.adblocker.set_logger_enabled(enabled);
             if jbool(&body, "clear", false) {
                 shell.core.adblocker.clear_log();
@@ -672,9 +885,9 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "enabled": enabled }))
         }
         "/api/shields/threat_check" => {
-            let body = post_body!(req);
-            let url = jstr(&body, "url");
-            let verdict = lock_shell(shell_mutex).core.threat_guard.evaluate_url(url);
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_nonempty_str(jstr(&body, "url"), "url", 4096));
+            let verdict = ctx.lock_shell().core.threat_guard.evaluate_url(url);
             ok_json(&serde_json::json!({
                 "verdict": verdict,
                 "is_safe": verdict.is_safe(),
@@ -682,32 +895,30 @@ pub(super) fn handle(
             }))
         }
         "/api/permissions/list" => {
-            let origin = param_str(params, "origin");
-            let shell = lock_shell(shell_mutex);
+            let origin = normalize_permission_origin(ctx.param("origin"));
+            if origin.is_empty() {
+                return Some(err_json("400 Bad Request", "Invalid or missing origin"));
+            }
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "origin": origin,
-                "grants": shell.permissions.list_for_origin(origin),
+                "grants": shell.permissions.list_for_origin(&origin),
             }))
         }
         "/api/permissions/set" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let origin = normalize_permission_origin(jstr(&body, "origin"));
             if origin.is_empty() {
                 return Some(err_json("400 Bad Request", "Invalid or missing origin"));
             }
-            let Ok(kind) = serde_json::from_value::<PermissionKind>(
-                body.get("kind").cloned().unwrap_or(serde_json::Value::Null),
-            ) else {
-                return Some(err_json("400 Bad Request", "Invalid PermissionKind"));
-            };
-            let Ok(decision) = serde_json::from_value::<PermissionDecision>(
-                body.get("decision")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-            ) else {
-                return Some(err_json("400 Bad Request", "Invalid PermissionDecision"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let kind: PermissionKind =
+                try_resp!(deserialize_field(&body, "kind", "Invalid PermissionKind"));
+            let decision: PermissionDecision = try_resp!(deserialize_field(
+                &body,
+                "decision",
+                "Invalid PermissionDecision"
+            ));
+            let mut shell = ctx.lock_shell();
             shell.permissions.set_permission(
                 &origin,
                 kind,
@@ -719,15 +930,19 @@ pub(super) fn handle(
             ok_true()
         }
         "/api/permissions/reset_site" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            let removed = shell.permissions.reset_origin(jstr(&body, "origin"));
+            let body = try_resp!(ctx.post_json());
+            let origin = normalize_permission_origin(jstr(&body, "origin"));
+            if origin.is_empty() {
+                return Some(err_json("400 Bad Request", "Invalid or missing origin"));
+            }
+            let mut shell = ctx.lock_shell();
+            let removed = shell.permissions.reset_origin(&origin);
             let _ = shell.save_permissions();
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/permissions/all" => {
             let now = unix_now();
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             let mut sites = Vec::with_capacity(shell.permissions.grants.len());
             for (origin, grants_map) in &shell.permissions.grants {
                 let active_grants: BTreeMap<PermissionKind, _> = grants_map
@@ -754,8 +969,8 @@ pub(super) fn handle(
             }))
         }
         "/api/permissions/reset_all" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let mut shell = ctx.lock_shell();
             let removed_sites = shell.permissions.grants.len();
             let removed_grants: usize = shell.permissions.grants.values().map(|m| m.len()).sum();
             shell.permissions.grants.clear();
@@ -775,25 +990,28 @@ pub(super) fn handle(
             "presets": DnsProviderPreset::all_presets()
         })),
         "/api/dns/cache" => {
-            let entries = lock_shell(shell_mutex)
+            let entries = ctx
+                .lock_shell()
                 .core
                 .dns_resolver
                 .snapshot_cache_entries();
             ok_json(&serde_json::json!({ "entries": entries }))
         }
         "/api/dns/clear_cache" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let cleared = lock_shell(shell_mutex).core.dns_resolver.clear_cache();
+            try_resp!(ctx.require_post());
+            let cleared = ctx.lock_shell().core.dns_resolver.clear_cache();
             ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
         }
         "/api/privacy/cookies" => {
-            let filter_q = params
+            let filter_q = ctx
+                .params
                 .get("q")
-                .or_else(|| params.get("domain"))
+                .or_else(|| ctx.params.get("domain"))
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
+            if filter_q.len() > 255 || has_control_chars(&filter_q) {
+                return Some(err_json("400 Bad Request", "Invalid cookie filter query"));
+            }
 
             // Fetch live CEF cookie metadata OUTSIDE `shell_mutex` to avoid holding the lock during IPC.
             let cef_groups = get_cef_cookie_control_hook()
@@ -801,7 +1019,7 @@ pub(super) fn handle(
                 .unwrap_or_default();
 
             let roaming_meta: Vec<CookieMetadataItem> = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 shell
                     .roaming
                     .tokens
@@ -896,12 +1114,9 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/cookies/delete_domain" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw_domain = jstr(&body, "domain").trim();
-            if raw_domain.is_empty()
-                || raw_domain.len() > 255
-                || raw_domain.bytes().any(|b| b <= 0x1f || b == 0x7f)
-            {
+            if raw_domain.is_empty() || raw_domain.len() > 255 || has_control_chars(raw_domain) {
                 return Some(err_json("400 Bad Request", "Invalid or missing domain"));
             }
             let norm = normalize_history_domain(raw_domain);
@@ -913,7 +1128,7 @@ pub(super) fn handle(
                 .map(|hook| hook.delete_domain(&norm))
                 .unwrap_or(0);
 
-            let roaming_deleted = remove_roaming_tokens_where(&mut lock_shell(shell_mutex), |t| {
+            let roaming_deleted = remove_roaming_tokens_where(&mut ctx.lock_shell(), |t| {
                 let host = normalize_history_domain(&t.domain);
                 !host.is_empty() && host_matches_domain(&host, &norm)
             });
@@ -927,7 +1142,7 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/cookies/delete_one" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw_domain = jstr(&body, "domain").trim();
             let name = jstr(&body, "name").trim();
             let raw_path = jstr_or(&body, "path", "/").trim();
@@ -943,9 +1158,9 @@ pub(super) fn handle(
                 || name.is_empty()
                 || name.len() > 255
                 || cookie_path.len() > 1024
-                || raw_domain.bytes().any(|b| b <= 0x1f || b == 0x7f)
-                || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
-                || cookie_path.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                || has_control_chars(raw_domain)
+                || has_control_chars(name)
+                || has_control_chars(cookie_path)
             {
                 return Some(err_json(
                     "400 Bad Request",
@@ -957,7 +1172,7 @@ pub(super) fn handle(
                 .map(|hook| hook.delete_one(raw_domain, name, cookie_path))
                 .unwrap_or(false);
 
-            let roaming_deleted = remove_roaming_tokens_where(&mut lock_shell(shell_mutex), |t| {
+            let roaming_deleted = remove_roaming_tokens_where(&mut ctx.lock_shell(), |t| {
                 let tok_dom = t
                     .domain
                     .trim()
@@ -979,7 +1194,7 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/clear_browsing_data" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let range_str = jstr_or(&body, "range", "all").trim();
             let now = unix_now();
             let cutoff: Option<u64> = match range_str {
@@ -1010,7 +1225,7 @@ pub(super) fn handle(
                 auth_tokens_removed,
                 cache_entries_removed,
             ) = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
 
                 let hist_removed = if clear_history {
                     let removed = if let Some(since_ts) = cutoff {
@@ -1137,13 +1352,14 @@ pub(super) fn handle(
             }))
         }
         "/api/privacy/shred_site" => {
-            let body = post_body!(req);
-            let norm = normalize_history_domain(jstr(&body, "domain").trim());
+            let body = try_resp!(ctx.post_json());
+            let raw_dom = try_resp!(validate_nonempty_str(jstr(&body, "domain"), "domain", 512));
+            let norm = normalize_history_domain(raw_dom);
             if norm.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing domain"));
             }
             let (hist_removed, perm_removed, tokens_removed) = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 let hist_removed = shell.history_store.delete_domain(&norm);
                 let prof_before = shell.roaming.profile.history.len();
                 shell.roaming.profile.history.retain(|h| {
@@ -1247,98 +1463,6 @@ pub(crate) fn validate_filter_list_https_url(
     Ok(parsed)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn parse_curl_filter_list_response(raw: &[u8]) -> Option<(u16, Option<String>, &[u8])> {
-    let mut slice = raw;
-    loop {
-        let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let header_block = std::str::from_utf8(&slice[..sep]).ok()?;
-        let body = &slice[sep + 4..];
-        let mut lines = header_block.split("\r\n");
-        let status_line = lines.next()?;
-        let mut parts = status_line.split_whitespace();
-        let _http_ver = parts.next()?;
-        let code: u16 = parts.next()?.parse().ok()?;
-        if (100..200).contains(&code)
-            || (code == 200
-                && status_line
-                    .to_ascii_lowercase()
-                    .contains("connection established"))
-        {
-            slice = body;
-            continue;
-        }
-        let location = lines.find_map(|line| {
-            let (name, val) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("location")
-                .then(|| val.trim().to_string())
-        });
-        return Some((code, location, body));
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn run_curl_filter_list_bounded(
-    mut cmd: std::process::Command,
-    max_total_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn HTTPS downloader: {}", e))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Downloader stdout unavailable".to_string())?;
-
-    let cap = max_total_bytes.saturating_add(1);
-    let mut out = Vec::with_capacity(64 * 1024);
-    let mut chunk = [0u8; 16 * 1024];
-    let mut exceeded = false;
-
-    loop {
-        match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = cap.saturating_sub(out.len());
-                let take = n.min(remaining);
-                out.extend_from_slice(&chunk[..take]);
-                if out.len() > max_total_bytes {
-                    exceeded = true;
-                    break;
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                drop(stdout);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Read error while downloading filter list: {}", e));
-            }
-        }
-    }
-
-    drop(stdout);
-    if exceeded {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Filter list exceeds maximum allowed size (12 MiB)".into());
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("Downloader wait failed: {}", e))?;
-    if !status.success() {
-        return Err("HTTPS download failed or timed out".into());
-    }
-    Ok(out)
-}
-
 fn fetch_filter_list_https_safe(
     initial_url: &str,
     kill_switch: &Arc<singularity_net_mullvad::killswitch::AtomicSocketKillSwitch>,
@@ -1376,61 +1500,19 @@ fn fetch_filter_list_https_safe(
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let mut cmd = std::process::Command::new("curl");
-                for var in [
-                    "http_proxy",
-                    "https_proxy",
-                    "HTTP_PROXY",
-                    "HTTPS_PROXY",
-                    "all_proxy",
-                    "ALL_PROXY",
-                    "no_proxy",
-                    "NO_PROXY",
-                ] {
-                    cmd.env_remove(var);
-                }
                 let timeout_secs = (FILTER_LIST_TIMEOUT_MS / 1000).max(1).to_string();
-                cmd.args([
-                    "--noproxy",
-                    "*",
-                    "--max-redirs",
-                    "0",
-                    "-sS",
-                    "-i",
-                    "-g",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--max-filesize",
-                    &FILTER_LIST_MAX_BYTES.to_string(),
-                    "--connect-timeout",
+                let cmd = build_pinned_https_curl_command(
+                    &current_url,
+                    &parsed,
+                    &resolved_ips,
+                    FILTER_LIST_MAX_BYTES,
                     "10",
-                    "--max-time",
                     &timeout_secs,
-                    "-A",
                     FILTER_LIST_UA,
-                    "-H",
                     "Accept: text/plain, */*;q=0.1",
-                ]);
-                let bare_host = parsed
-                    .host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .trim_end_matches('.');
-                if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
-                    if let Some(ip) = resolved_ips.first() {
-                        let ip_str = match ip {
-                            std::net::IpAddr::V4(v4) => v4.to_string(),
-                            std::net::IpAddr::V6(v6) => format!("[{}]", v6),
-                        };
-                        cmd.arg("--resolve")
-                            .arg(format!("{}:{}:{}", bare_host, parsed.port, ip_str));
-                    }
-                }
-                cmd.arg("--").arg(&current_url);
-                let raw = run_curl_filter_list_bounded(cmd, FILTER_LIST_MAX_BYTES + 16 * 1024)?;
-                let (code, loc, body_slice) = parse_curl_filter_list_response(&raw)
+                );
+                let raw = run_curl_bounded(cmd, FILTER_LIST_MAX_BYTES + 16 * 1024)?;
+                let (code, loc, body_slice) = parse_curl_http_response(&raw)
                     .ok_or_else(|| "Invalid HTTP response from filter list host".to_string())?;
                 (code, loc, body_slice.to_vec())
             }
@@ -1487,16 +1569,17 @@ pub enum PermissionEvalOutcome {
     Ask(Vec<PermissionKind>),
 }
 
-/// Normalizes a requesting origin (lowercase, stripped trailing `/`, rejects control chars).
+/// Strictly normalizes a requesting web origin (`http://` or `https://`) to its canonical
+/// lowercase `scheme://host[:port]` form (default ports and paths stripped).
+///
+/// Rejects non-HTTP(S) schemes (`javascript:`, `file:`, `data:`, `blob:`, `about:`), userinfo,
+/// backslashes, whitespace, control characters, and inputs > 512 bytes by returning an empty string.
 pub fn normalize_permission_origin(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
-    {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
         return String::new();
     }
-    trimmed.to_ascii_lowercase()
+    parse_canonical_http_origin(trimmed, false).unwrap_or_default()
 }
 
 const PERMISSION_KIND_NAMES: [(PermissionKind, &str); 19] = [
@@ -1664,7 +1747,7 @@ pub fn apply_permission_prompt_decision(
 
     let clean_origin = normalize_permission_origin(origin);
     if clean_origin.is_empty() || kinds.is_empty() {
-        return (accepted, false);
+        return (false, false);
     }
 
     let parsed_kinds: Vec<PermissionKind> = kinds
@@ -1672,7 +1755,7 @@ pub fn apply_permission_prompt_decision(
         .filter_map(|k| parse_permission_kind(k))
         .collect();
     if parsed_kinds.is_empty() {
-        return (accepted, false);
+        return (false, false);
     }
 
     if remember && !is_session_only && !shell.private_browsing_active {

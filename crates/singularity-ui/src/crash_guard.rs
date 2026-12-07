@@ -107,7 +107,8 @@ pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
     if file_len == 0 {
         return String::new();
     }
-    if file_len > max_bytes as u64 && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+    let truncated = file_len > max_bytes as u64;
+    if truncated && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
         return String::new();
     }
     let mut bytes = Vec::with_capacity((file_len.min(max_bytes as u64)) as usize);
@@ -115,8 +116,14 @@ pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
         return String::new();
     }
     let text = String::from_utf8_lossy(&bytes);
+    let scan_text = if truncated {
+        text.split_once('\n')
+            .map_or(text.as_ref(), |(_, rest)| rest)
+    } else {
+        text.as_ref()
+    };
     let mut tail: Vec<&str> = Vec::with_capacity(max_lines);
-    for line in text.lines().rev() {
+    for line in scan_text.lines().rev() {
         // Filter harmless Chromium Windows Hyper-V PDH counter spam that fires every 15s and
         // otherwise drowns out real crash diagnostics in the 35-line tail.
         if line.contains("cpu_probe_win.cc") && line.contains("PdhAddEnglishCounter") {
@@ -131,26 +138,54 @@ pub fn read_cef_log_tail(roaming_root: &Path, max_lines: usize) -> String {
     tail.join("\n")
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn save_crash_report_to_disk(roaming_root: &Path, report: &CrashReport) {
     let dir = crashes_dir(roaming_root);
     let _ = std::fs::create_dir_all(&dir);
+    let safe_id = is_safe_crash_id(&report.id);
     let txt = report.format_copyable_text();
     let _ = std::fs::write(dir.join("last_crash.txt"), &txt);
-    let _ = std::fs::write(dir.join(format!("{}.txt", report.id)), &txt);
+    if safe_id {
+        let _ = std::fs::write(dir.join(format!("{}.txt", report.id)), &txt);
+    }
     if let Ok(json) = serde_json::to_vec_pretty(report) {
         let _ = std::fs::write(dir.join("last_crash.json"), &json);
-        let _ = std::fs::write(dir.join(format!("{}.json", report.id)), &json);
+        if safe_id {
+            let _ = std::fs::write(dir.join(format!("{}.json", report.id)), &json);
+        }
     }
 }
 
 fn is_safe_crash_id(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= 128
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    const MAX_CRASH_JSON_BYTES: u64 = 4 * 1024 * 1024;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_CRASH_JSON_BYTES
+    {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -220,7 +255,10 @@ pub fn purge_all_crash_reports(roaming_root: &Path) -> usize {
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+        let is_regular = std::fs::symlink_metadata(&path)
+            .map(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -410,24 +448,28 @@ pub fn detect_previous_crash_and_mark_running_with_cef_log(
 
     let lock_path = running_lock_path(roaming_root);
     let my_pid = std::process::id();
-    if let Some(prev) = read_json_file::<RunningLockFile>(&lock_path) {
-        if prev.pid != my_pid && !is_pid_alive(prev.pid) && detected.is_none() {
-            let summary = format!(
-                "Previous session (v{}, PID {}) terminated unexpectedly without clean shutdown.",
-                prev.version, prev.pid
-            );
-            let details = format!(
-                "Previous PID: {}\nPrevious Version: v{}\nStarted At (unix): {}\nDetected At (unix): {}\n\nSingularity automatically restored your open windows, tabs, and video timestamps from the last live checkpoint.",
-                prev.pid,
-                prev.version,
-                prev.started_unix,
-                unix_now_secs()
-            );
-            let log_tail = resolve_cef_log_tail(roaming_root, prev_cef_log_tail);
-            let mut rep = build_report_with_log("unclean_shutdown", &summary, &details, log_tail);
-            rep.acknowledged = true;
-            save_crash_report_to_disk(roaming_root, &rep);
-            detected = Some(rep);
+    let planned_restart = has_planned_restart_flag(roaming_root);
+    if !planned_restart {
+        if let Some(prev) = read_json_file::<RunningLockFile>(&lock_path) {
+            if prev.pid != my_pid && !is_pid_alive(prev.pid) && detected.is_none() {
+                let summary = format!(
+                    "Previous session (v{}, PID {}) terminated unexpectedly without clean shutdown.",
+                    prev.version, prev.pid
+                );
+                let details = format!(
+                    "Previous PID: {}\nPrevious Version: v{}\nStarted At (unix): {}\nDetected At (unix): {}\n\nSingularity automatically restored your open windows, tabs, and video timestamps from the last live checkpoint.",
+                    prev.pid,
+                    prev.version,
+                    prev.started_unix,
+                    unix_now_secs()
+                );
+                let log_tail = resolve_cef_log_tail(roaming_root, prev_cef_log_tail);
+                let mut rep =
+                    build_report_with_log("unclean_shutdown", &summary, &details, log_tail);
+                rep.acknowledged = true;
+                save_crash_report_to_disk(roaming_root, &rep);
+                detected = Some(rep);
+            }
         }
     }
 
@@ -444,31 +486,37 @@ pub fn detect_previous_crash_and_mark_running_with_cef_log(
     detected
 }
 
+fn has_planned_restart_flag(roaming_root: &Path) -> bool {
+    let p = planned_restart_flag_path(roaming_root);
+    std::fs::symlink_metadata(&p)
+        .map(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 /// Removes `running.lock` on normal graceful browser exit so the next launch knows no crash occurred.
 pub fn mark_clean_shutdown(roaming_root: &Path) {
     let _ = std::fs::remove_file(running_lock_path(roaming_root));
 }
 
 /// Marks an intentional shutdown triggered by Windows OS Shutdown/Restart (`WM_ENDSESSION`) or an
-/// in-place Singularity self-update/installer upgrade: clears `running.lock` (preventing false
-/// crash popups) while writing a single-use `planned_restart.flag` so all live windows & timestamps
-/// are restored cleanly from `crash_checkpoint.json` on next launch.
+/// in-place Singularity self-update/installer upgrade: writes a single-use `planned_restart.flag`
+/// BEFORE clearing `running.lock` (eliminating false crash popups even if OS shutdown terminates
+/// the process between the two file operations) so all live windows & timestamps are restored
+/// cleanly from `crash_checkpoint.json` on next launch.
 pub fn mark_planned_restart(roaming_root: &Path) {
-    mark_clean_shutdown(roaming_root);
     let _ = std::fs::create_dir_all(roaming_root);
     let _ = std::fs::write(planned_restart_flag_path(roaming_root), b"1");
+    mark_clean_shutdown(roaming_root);
 }
 
 /// Consumes `planned_restart.flag` once on startup so OS-shutdown / updater restarts restore every
 /// open window from the live checkpoint without surfacing a false Crash Report dialog.
 pub fn consume_planned_restart_flag(roaming_root: &Path) -> bool {
     let p = planned_restart_flag_path(roaming_root);
-    if p.is_file() {
-        let _ = std::fs::remove_file(&p);
-        true
-    } else {
-        false
-    }
+    let is_regular = std::fs::symlink_metadata(&p)
+        .map(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+        .unwrap_or(false);
+    is_regular && std::fs::remove_file(&p).is_ok()
 }
 
 /// Checks whether an unclean previous crash lock exists (read-only, used before session restoration).
@@ -476,6 +524,9 @@ pub fn has_unclean_crash_sentinel(roaming_root: &Path) -> bool {
     let last_json = crashes_dir(roaming_root).join("last_crash.json");
     if read_json_file::<CrashReport>(&last_json).is_some_and(|rep| !rep.acknowledged) {
         return true;
+    }
+    if has_planned_restart_flag(roaming_root) {
+        return false;
     }
     let lock_path = running_lock_path(roaming_root);
     let my_pid = std::process::id();
@@ -641,14 +692,22 @@ fn install_windows_seh_filter(roaming_root: &Path) {
         if handle.is_null() || handle == invalid_handle {
             return;
         }
-        let mut written: u32 = 0;
-        let _ = WriteFile(
-            handle,
-            data.as_ptr(),
-            data.len() as u32,
-            &mut written,
-            core::ptr::null_mut(),
-        );
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let mut written: u32 = 0;
+            let remaining = (data.len() - offset).min(u32::MAX as usize) as u32;
+            let ok = WriteFile(
+                handle,
+                data.as_ptr().add(offset),
+                remaining,
+                &mut written,
+                core::ptr::null_mut(),
+            );
+            if ok == 0 || written == 0 {
+                break;
+            }
+            offset = offset.saturating_add(written as usize);
+        }
         let _ = CloseHandle(handle);
     }
 
@@ -757,11 +816,11 @@ fn install_windows_seh_filter(roaming_root: &Path) {
 #[cfg(target_os = "windows")]
 pub fn show_native_crash_dialog(title: &str, report_text: &str) {
     use crate::common::to_wide_null as wide;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static DIALOG_REPORT_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
-        static DIALOG_COPY_BTN: RefCell<*mut core::ffi::c_void> = const { RefCell::new(core::ptr::null_mut()) };
+        static DIALOG_COPY_BTN: Cell<*mut core::ffi::c_void> = const { Cell::new(core::ptr::null_mut()) };
     }
 
     #[repr(C)]
@@ -840,10 +899,35 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostQuitMessage(exit_code: i32);
         fn DestroyWindow(hwnd: *mut core::ffi::c_void) -> i32;
+        fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
         fn SendMessageW(hwnd: *mut core::ffi::c_void, msg: u32, wp: usize, lp: isize) -> isize;
         fn SetWindowTextW(hwnd: *mut core::ffi::c_void, lp_string: *const u16) -> i32;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn LoadCursorW(h_inst: *mut core::ffi::c_void, lp_cursor_name: *const u16) -> *mut core::ffi::c_void;
+    }
+
+    struct GdiObjectGuard(*mut core::ffi::c_void);
+    impl Drop for GdiObjectGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DeleteObject(self.0);
+                }
+                self.0 = core::ptr::null_mut();
+            }
+        }
+    }
+
+    struct DialogTlsGuard;
+    impl Drop for DialogTlsGuard {
+        fn drop(&mut self) {
+            DIALOG_COPY_BTN.with(|b| b.set(core::ptr::null_mut()));
+            DIALOG_REPORT_TEXT.with(|t| {
+                if let Ok(mut s) = t.try_borrow_mut() {
+                    s.clear();
+                }
+            });
+        }
     }
 
     const ID_BTN_COPY: usize = 1001;
@@ -879,15 +963,17 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
             WM_COMMAND => {
                 let id = wp & 0xFFFF;
                 if id == ID_BTN_COPY {
-                    let ok = DIALOG_REPORT_TEXT.with(|t| copy_text_to_windows_clipboard(&t.borrow()));
+                    let text_opt =
+                        DIALOG_REPORT_TEXT.with(|t| t.try_borrow().ok().map(|s| s.clone()));
+                    let ok = text_opt
+                        .as_deref()
+                        .is_some_and(copy_text_to_windows_clipboard);
                     if ok {
-                        DIALOG_COPY_BTN.with(|b| {
-                            let btn = *b.borrow();
-                            if !btn.is_null() {
-                                let label = wide("Copied! / Copié !");
-                                let _ = SetWindowTextW(btn, label.as_ptr());
-                            }
-                        });
+                        let btn = DIALOG_COPY_BTN.with(|b| b.get());
+                        if !btn.is_null() {
+                            let label = wide("Copied! / Copié !");
+                            let _ = SetWindowTextW(btn, label.as_ptr());
+                        }
                     }
                     return 0;
                 } else if id == ID_BTN_CLOSE {
@@ -901,6 +987,7 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
                 0
             }
             WM_DESTROY => {
+                DIALOG_COPY_BTN.with(|b| b.set(core::ptr::null_mut()));
                 PostQuitMessage(0);
                 0
             }
@@ -909,7 +996,12 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
     }
 
     let crlf_text = report_text.replace("\r\n", "\n").replace('\n', "\r\n");
-    DIALOG_REPORT_TEXT.with(|t| *t.borrow_mut() = crlf_text.clone());
+    let _tls_guard = DialogTlsGuard;
+    DIALOG_REPORT_TEXT.with(|t| {
+        if let Ok(mut slot) = t.try_borrow_mut() {
+            *slot = crlf_text.clone();
+        }
+    });
 
     unsafe {
         let hinst = GetModuleHandleW(core::ptr::null());
@@ -934,8 +1026,8 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
         let h = 500;
         let sx = GetSystemMetrics(0);
         let sy = GetSystemMetrics(1);
-        let x = ((sx - w) / 2).max(40);
-        let y = ((sy - h) / 2).max(40);
+        let x = (sx.saturating_sub(w) / 2).max(40);
+        let y = (sy.saturating_sub(h) / 2).max(40);
         let title_w = wide(title);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
@@ -973,6 +1065,7 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
             49,
             mono_name.as_ptr(),
         );
+        let _mono_font_guard = GdiObjectGuard(mono_font);
 
         let static_cls = wide("STATIC");
         let hdr_txt = wide(
@@ -1038,7 +1131,7 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
         if !btn_copy.is_null() && !ui_font.is_null() {
             let _ = SendMessageW(btn_copy, WM_SETFONT, ui_font as usize, 1);
         }
-        DIALOG_COPY_BTN.with(|b| *b.borrow_mut() = btn_copy);
+        DIALOG_COPY_BTN.with(|b| b.set(btn_copy));
 
         let close_txt = wide("Close / Fermer");
         let btn_close = CreateWindowExW(
@@ -1075,10 +1168,12 @@ pub fn show_native_crash_dialog(title: &str, report_text: &str) {
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
         }
-        DIALOG_COPY_BTN.with(|b| *b.borrow_mut() = core::ptr::null_mut());
-        if !mono_font.is_null() {
-            let _ = DeleteObject(mono_font);
+        // Destroy the dialog window BEFORE `_mono_font_guard` deletes `mono_font` in case
+        // `GetMessageW` exited early on `-1` or an external `WM_QUIT`.
+        if IsWindow(hwnd) != 0 {
+            let _ = DestroyWindow(hwnd);
         }
+        DIALOG_COPY_BTN.with(|b| b.set(core::ptr::null_mut()));
     }
 }
 

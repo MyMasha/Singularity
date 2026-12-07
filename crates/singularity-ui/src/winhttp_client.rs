@@ -7,9 +7,7 @@
 //! enforcing post-connect remote IP verification (`WINHTTP_OPTION_CONNECTION_INFO`) against
 //! DNS rebinding TOCTOU attacks.
 
-use std::net::{IpAddr, Ipv4Addr};
-#[cfg(any(target_os = "windows", test))]
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHttpUrl {
@@ -69,6 +67,9 @@ pub fn parse_http_url_parts(raw_url: &str) -> Result<ParsedHttpUrl, String> {
             .find(']')
             .ok_or_else(|| "Unclosed IPv6 bracket in URL".to_string())?;
         let host_part = authority[1..close].to_string();
+        if host_part.parse::<Ipv6Addr>().is_err() {
+            return Err("Invalid IPv6 literal in URL".into());
+        }
         let after = &authority[close + 1..];
         let port_val = if let Some(p_str) = after.strip_prefix(':') {
             p_str
@@ -116,7 +117,7 @@ pub fn is_same_origin(a: &ParsedHttpUrl, b: &ParsedHttpUrl) -> bool {
 
 /// Returns `true` for sensitive credential/session headers that MUST be stripped when redirecting
 /// to a different `(scheme, host, port)` origin.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_sensitive_cross_origin_header(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.eq_ignore_ascii_case("authorization")
@@ -1195,8 +1196,8 @@ mod win32_impl {
             let reason = guard_ctx
                 .blocked_reason
                 .lock()
-                .ok()
-                .and_then(|mut g| g.take())
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
                 .unwrap_or_else(|| {
                     "DNS rebinding / SSRF blocked before send: disallowed remote IP".to_string()
                 });
@@ -1211,8 +1212,8 @@ mod win32_impl {
             let reason = guard_ctx
                 .blocked_reason
                 .lock()
-                .ok()
-                .and_then(|mut g| g.take())
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
                 .unwrap_or_else(|| {
                     "DNS rebinding / SSRF blocked before receive: disallowed remote IP".to_string()
                 });
@@ -1267,6 +1268,9 @@ mod win32_impl {
 
         let content_type = query_content_type_header(h_request);
         let content_length = query_content_length_header(h_request).unwrap_or(0);
+        if content_length > max_bytes as u64 {
+            return Err("HTTP response exceeded maximum allowed size".into());
+        }
         let mut total_read: usize = 0;
         let mut buf = vec![0u8; 32 * 1024];
         loop {
@@ -1567,7 +1571,7 @@ mod win32_impl {
             }
 
             // Atomic commit after file handle is closed (required on Windows NTFS).
-            std::fs::rename(&tmp_path, dest_path)
+            crate::common::rename_with_windows_retry(&tmp_path, dest_path)
                 .map_err(|e| format!("Failed committing download {}: {}", dest_path.display(), e))?;
             tmp_guard.disarm();
             return Ok(());

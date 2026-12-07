@@ -100,7 +100,7 @@ mod tests {
             }
         );
 
-        let ani_bytes = b"RIFF\x24\x00\x00\x00ACONanih";
+        let ani_bytes = b"RIFF\x08\x00\x00\x00ACONanih";
         assert!(CustomCursorEngine::parse_ani_header(ani_bytes).is_ok());
     }
 
@@ -166,10 +166,10 @@ mod tests {
             .expect("safe cursor sheet");
         assert!(css.contains("singularity://cursors/custom.cur"));
 
-        // Full 48-byte RIFF ACON with 36-byte anih chunk (cFrames=12, iDispRate=6 jiffies)
+        // Full 56-byte RIFF ACON with 36-byte anih chunk (cFrames=12, iDispRate=6 jiffies)
         let mut ani = Vec::new();
         ani.extend_from_slice(b"RIFF");
-        ani.extend_from_slice(&40u32.to_le_bytes());
+        ani.extend_from_slice(&48u32.to_le_bytes());
         ani.extend_from_slice(b"ACON");
         ani.extend_from_slice(b"anih");
         ani.extend_from_slice(&36u32.to_le_bytes());
@@ -736,6 +736,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
-
-
-

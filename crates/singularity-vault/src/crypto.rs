@@ -7,10 +7,9 @@ use chacha20poly1305::{
     aead::{Aead, AeadInPlace, KeyInit, Payload},
     Key, XChaCha20Poly1305, XNonce,
 };
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -19,8 +18,6 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Error)]
 pub enum VaultCryptoError {
@@ -71,23 +68,32 @@ pub const ATTACHMENT_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Constant-time byte slice comparison backed by `subtle::ConstantTimeEq`.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
     bool::from(a.ct_eq(b))
 }
 
 /// RFC 5869 HKDF-Extract using HMAC-SHA256.
 pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
     let effective_salt: &[u8] = if salt.is_empty() { &[0u8; 32] } else { salt };
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(effective_salt)
-        .expect("HMAC-SHA256 accepts any key size");
+    let mut mac = crate::util::hmac_sha256_infallible(effective_salt);
     mac.update(ikm);
-    let mut prk = [0u8; 32];
     let mut raw = mac.finalize().into_bytes();
+    let mut prk = [0u8; 32];
     prk.copy_from_slice(&raw);
-    raw.zeroize();
+    raw.as_mut_slice().zeroize();
     prk
+}
+
+/// Infallible single-block RFC 5869 HKDF-SHA256 deriving a 32-byte key wrapped in `Zeroizing`.
+fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let prk = Zeroizing::new(hkdf_sha256_extract(salt, ikm));
+    let mut mac = crate::util::hmac_sha256_infallible(prk.as_ref());
+    mac.update(info);
+    mac.update(&[1u8]);
+    let mut raw = mac.finalize().into_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&raw);
+    raw.as_mut_slice().zeroize();
+    out
 }
 
 /// RFC 5869 HKDF-Expand using HMAC-SHA256 (supports up to 255 * 32 = 8160 bytes).
@@ -104,14 +110,14 @@ pub fn hkdf_sha256_expand(
     if okm.is_empty() {
         return Ok(());
     }
+    let base_mac = crate::util::hmac_sha256_infallible(prk);
     let mut prev = Zeroizing::new([0u8; 32]);
     let mut has_prev = false;
     let mut offset = 0usize;
     let mut counter: u8 = 1;
 
     while offset < okm.len() {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(prk).expect("HMAC-SHA256 accepts any key size");
+        let mut mac = base_mac.clone();
         if has_prev {
             mac.update(prev.as_ref());
         }
@@ -139,10 +145,8 @@ pub fn hkdf_sha256(
     info: &[u8],
     okm: &mut [u8],
 ) -> Result<(), VaultCryptoError> {
-    let mut prk = hkdf_sha256_extract(salt, ikm);
-    let res = hkdf_sha256_expand(&prk, info, okm);
-    prk.zeroize();
-    res
+    let prk = Zeroizing::new(hkdf_sha256_extract(salt, ikm));
+    hkdf_sha256_expand(&prk, info, okm)
 }
 
 /// Argon2id tuning parameters persisted in the `.singularity-vault` header.
@@ -372,15 +376,11 @@ pub fn generate_hybrid_entropy_seed() -> Zeroizing<[u8; 32]> {
     dynamic_salt[52..60].copy_from_slice(&seq.to_le_bytes());
     dynamic_salt[60..68].copy_from_slice(&stack_addr.to_le_bytes());
 
-    let mut out = Zeroizing::new([0u8; 32]);
-    hkdf_sha256(
+    hkdf_sha256_32(
         dynamic_salt.as_ref(),
         os_ikm.as_ref(),
         b"singularity-vault-hybrid-entropy-v1",
-        out.as_mut(),
     )
-    .expect("32-byte HKDF-SHA256 output is always within RFC 5869 bounds");
-    out
 }
 
 /// Generates a cryptographically random 256-bit salt (hybrid HKDF-SHA256 over `OsRng` + dynamic
@@ -557,15 +557,25 @@ pub fn parse_recovery_key_base32(formatted: &str) -> Result<[u8; 32], VaultCrypt
         bit_count += 5;
         if bit_count >= 8 {
             bit_count -= 8;
-            if out_len < 32 {
-                out[out_len] = ((bit_buffer >> bit_count) & 0xFF) as u8;
+            if out_len >= 32 {
+                bit_buffer.zeroize();
+                return Err(VaultCryptoError::InvalidRecoveryKey(
+                    "Recovery key exceeds 32 bytes (256 bits)".into(),
+                ));
             }
+            out[out_len] = ((bit_buffer >> bit_count) & 0xFF) as u8;
             out_len += 1;
         }
     }
 
     // Verify canonical zero padding bits
-    if bit_count > 0 && (bit_buffer & ((1u32 << bit_count) - 1)) != 0 {
+    let trailing_bits = if bit_count > 0 {
+        bit_buffer & ((1u32 << bit_count) - 1)
+    } else {
+        0
+    };
+    bit_buffer.zeroize();
+    if trailing_bits != 0 {
         return Err(VaultCryptoError::InvalidRecoveryKey(
             "Non-zero trailing padding bits in Base32 recovery key".into(),
         ));
@@ -1151,14 +1161,14 @@ fn build_stream_chunk_aad_prefix(
     mime_type: &str,
 ) -> Vec<u8> {
     let mut aad =
-        Vec::with_capacity(48 + attachment_id.len() + filename.len() + mime_type.len());
+        Vec::with_capacity(68 + attachment_id.len() + filename.len() + mime_type.len());
     aad.extend_from_slice(b"SINGULARITY-STREAM-ATTACHMENT-V2:");
+    aad.extend_from_slice(&(attachment_id.len() as u64).to_le_bytes());
     aad.extend_from_slice(attachment_id.as_bytes());
-    aad.push(0);
+    aad.extend_from_slice(&(filename.len() as u64).to_le_bytes());
     aad.extend_from_slice(filename.as_bytes());
-    aad.push(0);
+    aad.extend_from_slice(&(mime_type.len() as u64).to_le_bytes());
     aad.extend_from_slice(mime_type.as_bytes());
-    aad.push(0);
     // Reserve 9-byte trailer updated in-place per chunk (chunk_index: u64 LE + is_final: u8)
     aad.extend_from_slice(&[0u8; 9]);
     aad
@@ -1231,7 +1241,9 @@ pub fn seal_attachment_chunks_with_chunk_size(
     } else {
         let total_chunks = plaintext.len().div_ceil(chunk_size);
         chunks_base64.reserve(total_chunks);
-        let mut ct_buf = Zeroizing::new(Vec::with_capacity(chunk_size.min(plaintext.len()) + 16));
+        let mut ct_buf = Zeroizing::new(Vec::with_capacity(
+            chunk_size.min(plaintext.len()).saturating_add(16),
+        ));
         for (idx, chunk) in plaintext.chunks(chunk_size).enumerate() {
             let is_final = idx + 1 == total_chunks;
             let nonce = build_stream_chunk_nonce(&nonce_prefix, idx as u64, is_final);
@@ -2081,5 +2093,17 @@ mod tests {
             parse_recovery_key_base32(&mid_pad),
             Err(VaultCryptoError::InvalidRecoveryKey(_))
         ));
+
+        // Oversized recovery key (> 32 decoded bytes) must fail cleanly
+        let oversized = format!("{}AAAA", formatted);
+        assert!(matches!(
+            parse_recovery_key_base32(&oversized),
+            Err(VaultCryptoError::InvalidRecoveryKey(_))
+        ));
+
+        // hkdf_sha256_32 must match hkdf_sha256 byte-for-byte
+        let mut expected = [0u8; 32];
+        hkdf_sha256(b"salt-123", b"ikm-456", b"info-789", &mut expected).unwrap();
+        assert_eq!(*hkdf_sha256_32(b"salt-123", b"ikm-456", b"info-789"), expected);
     }
 }

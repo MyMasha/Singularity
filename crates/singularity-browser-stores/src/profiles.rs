@@ -150,7 +150,9 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
     let mut star_ti = 0usize;
 
     while ti < text.len() {
-        let tc = text[ti..].chars().next().unwrap();
+        let Some(tc) = text[ti..].chars().next() else {
+            break;
+        };
         if let Some(pc) = pattern[pi..].chars().next() {
             if pc == '?' || pc.eq_ignore_ascii_case(&tc) {
                 pi += pc.len_utf8();
@@ -165,7 +167,9 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
             }
         }
         if let Some(sp) = star_pi {
-            let skipped = text[star_ti..].chars().next().unwrap();
+            let Some(skipped) = text[star_ti..].chars().next() else {
+                return false;
+            };
             star_ti += skipped.len_utf8();
             ti = star_ti;
             pi = sp + 1;
@@ -652,6 +656,17 @@ impl ContainerRegistry {
         Ok(())
     }
 
+    /// Inserts a new container profile or updates an existing container with the same `id` in place.
+    pub fn upsert_custom(&mut self, container: ContainerTabProfile) -> Result<(), ProfileError> {
+        validate_safe_id(&container.id)?;
+        if let Some(existing) = self.containers.iter_mut().find(|c| c.id == container.id) {
+            *existing = container;
+        } else {
+            self.containers.push(container);
+        }
+        Ok(())
+    }
+
     pub fn remove_custom(&mut self, id: &str) -> Result<ContainerTabProfile, ProfileError> {
         if Self::BUILTIN_IDS.contains(&id) {
             return Err(ProfileError::CannotDeleteBuiltinContainer(id.to_string()));
@@ -677,18 +692,28 @@ impl ContainerRegistry {
     }
 
     /// Resolves the assigned container and `ask_before_switch` preference for `host`,
-    /// preferring the longest/most specific matching pattern.
+    /// preferring exact domain matches over wildcards, then the longest matching pattern,
+    /// while ignoring rules pointing to missing/deleted containers.
     pub fn resolve_container_for_host(&self, host: &str) -> Option<(&ContainerTabProfile, bool)> {
         let clean_host = normalize_host_slice(host);
         if clean_host.is_empty() {
             return None;
         }
-        let rule = self
+        let (rule, container) = self
             .domain_rules
             .iter()
-            .filter(|r| domain_pattern_matches_clean_host(&r.domain_pattern, clean_host))
-            .max_by_key(|r| r.domain_pattern.len())?;
-        let container = self.get(&rule.container_id)?;
+            .filter_map(|r| {
+                if !domain_pattern_matches_clean_host(&r.domain_pattern, clean_host) {
+                    return None;
+                }
+                let container = self.get(&r.container_id)?;
+                Some((r, container))
+            })
+            .max_by_key(|(r, _)| {
+                let pat = r.domain_pattern.trim();
+                let is_exact = !pat.starts_with("*.");
+                (is_exact, pat.len())
+            })?;
         Some((container, rule.ask_before_switch))
     }
 
@@ -1090,15 +1115,19 @@ fn extract_title_urls_from_windows_json(windows_json: &str) -> Vec<(String, Stri
     let Ok(val) = serde_json::from_str::<serde_json::Value>(windows_json) else {
         return out;
     };
-    collect_url_objects(&val, &mut out);
+    collect_url_objects(&val, 0, &mut out);
     out
 }
 
-fn collect_url_objects(val: &serde_json::Value, out: &mut Vec<(String, String)>) {
+fn collect_url_objects(val: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>) {
+    const MAX_SESSION_JSON_DEPTH: usize = 64;
+    if depth > MAX_SESSION_JSON_DEPTH {
+        return;
+    }
     match val {
         serde_json::Value::Array(arr) => {
             for item in arr {
-                collect_url_objects(item, out);
+                collect_url_objects(item, depth + 1, out);
             }
         }
         serde_json::Value::Object(map) => {
@@ -1112,7 +1141,7 @@ fn collect_url_objects(val: &serde_json::Value, out: &mut Vec<(String, String)>)
             }
             for (k, v) in map {
                 if k != "url" && k != "title" {
-                    collect_url_objects(v, out);
+                    collect_url_objects(v, depth + 1, out);
                 }
             }
         }
@@ -1446,9 +1475,15 @@ fn contrast_ratio_tokens(fg_c: RgbaToken, bg_c: RgbaToken) -> f64 {
         let alpha = (fg_c.a as f64) / 255.0;
         let inv = 1.0 - alpha;
         RgbaToken {
-            r: ((fg_c.r as f64) * alpha + (bg_c.r as f64) * inv).round() as u8,
-            g: ((fg_c.g as f64) * alpha + (bg_c.g as f64) * inv).round() as u8,
-            b: ((fg_c.b as f64) * alpha + (bg_c.b as f64) * inv).round() as u8,
+            r: ((fg_c.r as f64) * alpha + (bg_c.r as f64) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            g: ((fg_c.g as f64) * alpha + (bg_c.g as f64) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            b: ((fg_c.b as f64) * alpha + (bg_c.b as f64) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
             a: 255,
         }
     };
@@ -1598,14 +1633,14 @@ pub fn compute_noaa_sunrise_sunset(
     let zenith_rad = 90.833_f64.to_radians();
     let cos_ha = (zenith_rad.cos() / (lat_rad.cos() * decl.cos())) - lat_rad.tan() * decl.tan();
 
-    if cos_ha > 1.0 {
+    if !cos_ha.is_finite() || cos_ha > 1.0 {
         return SolarDayPhase::PolarNight;
     }
     if cos_ha < -1.0 {
         return SolarDayPhase::PolarDay;
     }
 
-    let ha_deg = cos_ha.acos().to_degrees();
+    let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
     let solar_noon_utc = 720.0 - 4.0 * lon_deg - eqtime;
     let sunrise_local = (solar_noon_utc - 4.0 * ha_deg + (utc_offset_minutes as f64))
         .rem_euclid(1440.0)

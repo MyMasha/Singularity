@@ -323,29 +323,7 @@ fn effective_download_dir_str(shell: &SingularityBrowserShell) -> String {
 
 fn sync_download_manager_dir(shell: &mut SingularityBrowserShell) {
     let eff_dir = effective_download_dir_str(shell);
-    let active_ids: Vec<u64> = shell
-        .core
-        .download_manager
-        .records()
-        .iter()
-        .filter(|r| r.state == singularity_core::DownloadState::InProgress)
-        .map(|r| r.id)
-        .collect();
-    let records = shell.core.download_manager.export_records();
-    let rules = shell.core.download_manager.routing_rules().to_vec();
-    let max_conc = shell.core.download_manager.max_concurrent();
-    let policy = shell.core.download_manager.collision_policy();
-    let mut mgr = singularity_core::DownloadManager::new(eff_dir, max_conc);
-    mgr.set_collision_policy(policy);
-    for rule in rules {
-        mgr.add_routing_rule(rule);
-    }
-    mgr.import_records(records);
-    let now = unix_now();
-    for id in active_ids {
-        let _ = mgr.resume(id, now);
-    }
-    shell.core.download_manager = mgr;
+    shell.rebuild_download_manager_with_dir(&eff_dir);
 }
 
 fn detect_local_mullvad_vpn_cross_platform() -> (bool, Option<String>) {
@@ -745,11 +723,99 @@ fn sync_omnibox_default_engine(shell: &mut SingularityBrowserShell, eng: &str, i
     }
 }
 
+struct ValidatedExtendedProfilePrefs {
+    download_dir: Option<Option<String>>,
+    ignored_update_version: Option<String>,
+    private_search_engine: Option<String>,
+    startup_mode: Option<String>,
+    startup_urls: Option<Vec<String>>,
+}
+
+/// Validates all fallible profile preference fields BEFORE acquiring `shell_mutex` or mutating
+/// any in-memory state, guaranteeing atomic 400 Bad Request rejection with zero partial updates.
+fn validate_extended_profile_prefs(
+    body: &serde_json::Value,
+) -> Result<ValidatedExtendedProfilePrefs, &'static str> {
+    let download_dir = if let Some(dl_val) = body.get("download_dir") {
+        if dl_val.is_null() {
+            Some(None)
+        } else if let Some(raw_dir) = dl_val.as_str() {
+            if raw_dir.trim().is_empty() {
+                Some(None)
+            } else {
+                Some(Some(validate_safe_download_dir(raw_dir)?))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let ignored_update_version = if let Some(iv) = body.get("ignored_update_version") {
+        if iv.is_null() {
+            Some(String::new())
+        } else if let Some(raw) = iv.as_str() {
+            Some(validate_ignored_update_version(raw)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let private_search_engine = if let Some(pse) = body.get("private_search_engine") {
+        if pse.is_null() {
+            Some(String::new())
+        } else if let Some(raw) = pse.as_str() {
+            let clean = raw.trim();
+            if clean.len() > 64 || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err("Invalid private_search_engine identifier.");
+            }
+            Some(clean.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let startup_mode = if let Some(mode_val) = body.get("startup_mode") {
+        let Some(mode) = mode_val.as_str() else {
+            return Err("Invalid startup_mode; expected ntp, restore, or specific_urls.");
+        };
+        if !matches!(mode, "ntp" | "restore" | "specific_urls") {
+            return Err("Invalid startup_mode; expected ntp, restore, or specific_urls.");
+        }
+        Some(mode.to_string())
+    } else {
+        None
+    };
+
+    let startup_urls = if let Some(urls_val) = body.get("startup_urls") {
+        let Some(arr) = urls_val.as_array() else {
+            return Err("Invalid startup_urls; expected JSON array.");
+        };
+        Some(sanitize_startup_urls(arr)?)
+    } else {
+        None
+    };
+
+    Ok(ValidatedExtendedProfilePrefs {
+        download_dir,
+        ignored_update_version,
+        private_search_engine,
+        startup_mode,
+        startup_urls,
+    })
+}
+
 fn apply_common_profile_prefs(
     body: &serde_json::Value,
+    validated: ValidatedExtendedProfilePrefs,
     shell: &mut SingularityBrowserShell,
     sync_omnibox_engine: bool,
-) -> Result<(), &'static str> {
+) {
     if let Some(lang) = body.get("language").and_then(|v| v.as_str()) {
         if is_valid_language(lang) {
             shell.roaming.profile.language = lang.to_string();
@@ -757,7 +823,7 @@ fn apply_common_profile_prefs(
     }
     if let Some(eng) = body.get("engine").and_then(|v| v.as_str()) {
         let clean = eng.trim();
-        if !clean.is_empty() {
+        if !clean.is_empty() && clean.len() <= 64 && !clean.chars().any(|c| c.is_control()) {
             shell.roaming.profile.default_search_engine = clean.to_string();
             if sync_omnibox_engine {
                 sync_omnibox_default_engine(shell, clean, false);
@@ -777,27 +843,17 @@ fn apply_common_profile_prefs(
     if let Some(mins) = body.get("tab_unload_custom_minutes").and_then(|v| v.as_u64()) {
         shell.roaming.profile.tab_unload_custom_minutes = mins.clamp(1, 43_200);
     }
-    apply_extended_profile_prefs(body, shell)
+    apply_extended_profile_prefs(body, validated, shell);
 }
 
 fn apply_extended_profile_prefs(
     body: &serde_json::Value,
+    validated: ValidatedExtendedProfilePrefs,
     shell: &mut SingularityBrowserShell,
-) -> Result<(), &'static str> {
-    if let Some(dl_val) = body.get("download_dir") {
-        if dl_val.is_null() {
-            shell.roaming.profile.download_dir = None;
-            sync_download_manager_dir(shell);
-        } else if let Some(raw_dir) = dl_val.as_str() {
-            if raw_dir.trim().is_empty() {
-                shell.roaming.profile.download_dir = None;
-                sync_download_manager_dir(shell);
-            } else {
-                let valid_dir = validate_safe_download_dir(raw_dir)?;
-                shell.roaming.profile.download_dir = Some(valid_dir);
-                sync_download_manager_dir(shell);
-            }
-        }
+) {
+    if let Some(next_dl) = validated.download_dir {
+        shell.roaming.profile.download_dir = next_dl;
+        sync_download_manager_dir(shell);
     }
     if let Some(ask) = body.get("ask_where_to_save").and_then(|v| v.as_bool()) {
         shell.roaming.profile.ask_where_to_save = ask;
@@ -819,40 +875,21 @@ fn apply_extended_profile_prefs(
     if let Some(ml) = body.get("mullvad_linked").and_then(|v| v.as_bool()) {
         shell.roaming.profile.mullvad_linked = ml;
     }
-    if let Some(iv) = body.get("ignored_update_version") {
-        if iv.is_null() {
-            shell.roaming.profile.ignored_update_version.clear();
-        } else if let Some(raw) = iv.as_str() {
-            shell.roaming.profile.ignored_update_version = validate_ignored_update_version(raw)?;
+    if let Some(iv) = validated.ignored_update_version {
+        shell.roaming.profile.ignored_update_version = iv;
+    }
+    if let Some(pse) = validated.private_search_engine {
+        shell.roaming.profile.private_search_engine = pse.clone();
+        if !pse.is_empty() {
+            sync_omnibox_default_engine(shell, &pse, true);
         }
     }
-    if let Some(pse) = body.get("private_search_engine") {
-        if pse.is_null() {
-            shell.roaming.profile.private_search_engine.clear();
-        } else if let Some(raw) = pse.as_str() {
-            let clean = raw.trim();
-            if clean.len() > 64 || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                return Err("Invalid private_search_engine identifier.");
-            }
-            shell.roaming.profile.private_search_engine = clean.to_string();
-            sync_omnibox_default_engine(shell, clean, true);
-        }
-    }
-    if let Some(mode_val) = body.get("startup_mode") {
-        let Some(mode) = mode_val.as_str() else {
-            return Err("Invalid startup_mode; expected ntp, restore, or specific_urls.");
-        };
-        if !matches!(mode, "ntp" | "restore" | "specific_urls") {
-            return Err("Invalid startup_mode; expected ntp, restore, or specific_urls.");
-        }
-        shell.roaming.profile.startup_mode = mode.to_string();
+    if let Some(mode) = validated.startup_mode {
         shell.roaming.profile.restore_session = mode == "restore";
+        shell.roaming.profile.startup_mode = mode;
     }
-    if let Some(urls_val) = body.get("startup_urls") {
-        let Some(arr) = urls_val.as_array() else {
-            return Err("Invalid startup_urls; expected JSON array.");
-        };
-        shell.roaming.profile.startup_urls = sanitize_startup_urls(arr)?;
+    if let Some(urls) = validated.startup_urls {
+        shell.roaming.profile.startup_urls = urls;
     }
     if let Some(arr) = body
         .get("adblock_disabled_domains")
@@ -875,7 +912,6 @@ fn apply_extended_profile_prefs(
             let _ = shell.roaming.save_settings_toml(&toml_str);
         }
     }
-    Ok(())
 }
 
 fn ensure_download_fs_hooks_registered() {
@@ -1084,45 +1120,55 @@ pub(crate) fn handle_bookmarks_delete(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
     let bookmarks = {
-        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let mut deleted_ids = HashSet::new();
-        let mut deleted_urls = HashSet::new();
-        collect_subtree_ids_and_urls(&shell.bookmarks_store, id, 0, &mut deleted_ids, &mut deleted_urls);
-        let prof_url = shell
-            .roaming
-            .profile
-            .bookmarks
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| b.url.clone());
-        let now = unix_now();
-        if shell.bookmarks_store.soft_delete(id, now).is_ok() {
-            let _ = shell.save_bookmarks_store();
-        } else if let Some(ref u) = prof_url {
-            let matching_ids: Vec<String> = shell
-                .bookmarks_store
-                .search(u)
-                .into_iter()
-                .filter(|n| n.url.as_deref() == Some(u.as_str()))
-                .map(|n| n.id.clone())
-                .collect();
-            if !matching_ids.is_empty() {
-                for nid in matching_ids {
-                    let _ = shell.bookmarks_store.soft_delete(&nid, now);
-                }
+        let mut shell = lock_recover(shell_mutex);
+        if id.is_empty() {
+            shell.roaming.profile.bookmarks.clone()
+        } else {
+            let mut deleted_ids = HashSet::new();
+            let mut deleted_urls = HashSet::new();
+            collect_subtree_ids_and_urls(
+                &shell.bookmarks_store,
+                id,
+                0,
+                &mut deleted_ids,
+                &mut deleted_urls,
+            );
+            let prof_url = shell
+                .roaming
+                .profile
+                .bookmarks
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.url.clone());
+            let now = unix_now();
+            if shell.bookmarks_store.soft_delete(id, now).is_ok() {
                 let _ = shell.save_bookmarks_store();
+            } else if let Some(ref u) = prof_url {
+                let matching_ids: Vec<String> = shell
+                    .bookmarks_store
+                    .search(u)
+                    .into_iter()
+                    .filter(|n| n.url.as_deref() == Some(u.as_str()))
+                    .map(|n| n.id.clone())
+                    .collect();
+                if !matching_ids.is_empty() {
+                    for nid in matching_ids {
+                        let _ = shell.bookmarks_store.soft_delete(&nid, now);
+                    }
+                    let _ = shell.save_bookmarks_store();
+                }
             }
+            let shell_inner = &mut *shell;
+            let store_ref = &shell_inner.bookmarks_store;
+            shell_inner.roaming.profile.bookmarks.retain(|b| {
+                !deleted_ids.contains(&b.id)
+                    && !(deleted_urls.contains(&b.url) && !store_ref.has_canonical_url(&b.url))
+            });
+            let _ = shell.roaming.save_profile();
+            shell.roaming.profile.bookmarks.clone()
         }
-        let shell_inner = &mut *shell;
-        let store_ref = &shell_inner.bookmarks_store;
-        shell_inner.roaming.profile.bookmarks.retain(|b| {
-            !deleted_ids.contains(&b.id)
-                && !(deleted_urls.contains(&b.url) && !store_ref.has_canonical_url(&b.url))
-        });
-        let _ = shell.roaming.save_profile();
-        shell.roaming.profile.bookmarks.clone()
     };
     #[derive(Serialize)]
     struct DeleteBookmarkResp {
@@ -1200,28 +1246,16 @@ pub(super) fn dispatch_http_request(
 
     let params = parse_query_params(&req.query);
 
-    let resp = match req.path.as_str() {
-        "/api/state" | "/api/profile/complete_onboarding" | "/api/profile/update_prefs" | "/api/import/browsers" | "/api/import/execute" => {
-            dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex)
-        }
-        "/api/extensions/list" | "/api/extensions/install_store" | "/api/extensions/install_local" | "/api/extensions/reload" | "/api/extensions/toggle" | "/api/extensions/pin" | "/api/extensions/remove" | "/api/profile/save_tabs" | "/api/bookmarks/toggle" | "/api/bookmarks/add" | "/api/bookmarks/delete" | "/api/bookmarks/import-file" | "/api/bookmarks/export-html" | "/api/history/list" | "/api/history/clear" => {
-            dispatch_extensions_and_browsing_routes(req, cfg, shell_mutex)
-        }
-        "/api/tokens/list" | "/api/tokens/add_manual" | "/api/tokens/delete" | "/api/tokens/clear_all" | "/api/settings/categories" | "/api/settings/query" | "/api/settings/set" | "/api/settings/reset_all" | "/api/settings/export_toml" => {
-            dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex)
-        }
-        "/api/mullvad/detect_local" | "/api/mullvad/link_local" | "/api/mullvad/bypass" | "/api/adblock/site_toggle" | "/api/mullvad/status" | "/api/mullvad/auth" | "/api/mullvad/disconnect" | "/api/mullvad/logout" | "/api/mullvad/switch" | "/api/mullvad/set_strict_ks" | "/api/mullvad/toggle_killswitch" | "/api/mullvad/test_packet" => {
-            dispatch_mullvad_and_adblock_routes(req, shell_mutex)
-        }
-        "/api/vault/status" | "/api/vault/unlock" | "/api/vault/lock" | "/api/vault/list" | "/api/vault/secret" | "/api/vault/add" | "/api/vault/delete" | "/api/vault/audit" | "/api/vault/export" | "/api/clipboard/clear" | "/api/preconnect" | "/api/open_isolated_window" | "/api/navigate_check" | "/api/updater/check" | "/api/updater/progress" | "/api/updater/run" | "/api/default_browser/status" | "/api/default_browser/set" => {
-            dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex)
-        }
-        _ => {
+    let resp = dispatch_state_and_profile_routes(req, &params, cfg, shell_mutex)
+        .or_else(|| dispatch_extensions_and_browsing_routes(req, cfg, shell_mutex))
+        .or_else(|| dispatch_tokens_and_settings_routes(req, &params, cfg, shell_mutex))
+        .or_else(|| dispatch_mullvad_and_adblock_routes(req, shell_mutex))
+        .or_else(|| dispatch_vault_and_misc_routes(req, &params, cfg, shell_mutex))
+        .or_else(|| {
             ensure_download_fs_hooks_registered();
             crate::api_v3::try_handle_v3_route_with_config(req, &params, shell_mutex, Some(cfg))
-                .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"))
-        }
-    };
+        })
+        .unwrap_or_else(|| HttpResponse::text("404 Not Found", "Not Found"));
 
     // Invalidate cached extension list & bump state rev ONLY AFTER a mutating POST succeeds,
     // preventing concurrent `GET /api/state?rev=N` pollers from observing `N+1` with stale state.
@@ -1240,10 +1274,16 @@ pub(super) fn dispatch_http_request(
     resp
 }
 
-fn require_get_authed(req: &ParsedHttpRequest, cfg: &ServerConfig) -> Result<(), HttpResponse> {
+#[inline]
+fn require_get(req: &ParsedHttpRequest) -> Result<(), HttpResponse> {
     if req.method != "GET" {
         return Err(HttpResponse::text("405 Method Not Allowed", "Method Not Allowed"));
     }
+    Ok(())
+}
+
+fn require_get_authed(req: &ParsedHttpRequest, cfg: &ServerConfig) -> Result<(), HttpResponse> {
+    require_get(req)?;
     if !cfg.verify_token_or_session_cookie(req) {
         return Err(HttpResponse::text("401 Unauthorized", "Authentication required"));
     }
@@ -1382,12 +1422,8 @@ fn dispatch_static_routes(
                 return HttpResponse::json_error("400 Bad Request", "Invalid tab handoff payload.");
             };
             let trimmed_url = payload.url.trim().to_string();
-            let is_valid_settings = trimmed_url == "singularity://settings"
-                || (trimmed_url.starts_with("singularity://settings/")
-                    && trimmed_url.len() <= 64
-                    && trimmed_url["singularity://settings/".len()..]
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            let is_valid_settings =
+                crate::default_browser::is_safe_singularity_settings_url(&trimmed_url);
             if !trimmed_url.is_empty()
                 && parse_http_url_authority(&trimmed_url).is_err()
                 && !is_valid_settings
@@ -1436,12 +1472,15 @@ fn dispatch_state_and_profile_routes(
     params: &HashMap<String, String>,
     cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-) -> HttpResponse {
-    match req.path.as_str() {
+) -> Option<HttpResponse> {
+    let resp = match req.path.as_str() {
         "/api/state" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let validated_wid = match extract_validated_window_id(req) {
                 Ok(w) => w,
-                Err(resp) => return resp,
+                Err(resp) => return Some(resp),
             };
             let client_rev = params.get("rev").and_then(|s| s.parse::<u64>().ok());
             let fast_rev = STATE_REVISION.load(Ordering::Acquire);
@@ -1452,7 +1491,7 @@ fn dispatch_state_and_profile_routes(
             // Lock-free fast-path: when `rev` is unchanged and vault auto-lock cannot fire yet,
             // respond without acquiring `shell_mutex` or `window_sessions`.
             if client_rev == Some(fast_rev) && vault_safe_lockfree {
-                return unchanged_state_resp(fast_rev);
+                return Some(unchanged_state_resp(fast_rev));
             }
 
             // Pre-compute off-lock Mullvad PC detection & check cached serialized `/api/state`
@@ -1471,11 +1510,11 @@ fn dispatch_state_and_profile_routes(
                         mullvad_pc_detected,
                         mullvad_pc_path.as_deref(),
                     ) {
-                        return HttpResponse::shared(
+                        return Some(HttpResponse::shared(
                             "200 OK",
                             "application/json; charset=utf-8",
                             shared_bytes,
-                        );
+                        ));
                     }
                 }
             }
@@ -1486,11 +1525,8 @@ fn dispatch_state_and_profile_routes(
             let mut prepared_ext: Option<(
                 ExtensionsQueryHint,
                 Arc<[extensions::ChromeExtensionInfo]>,
-            )> = cfg
-                .ext_query_hint
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
+            )> = lock_recover(&cfg.ext_query_hint)
+                .clone()
                 .map(|hint| {
                     let exts = extensions::list_extensions_cached_shared_for_lang(
                         &hint.root,
@@ -1632,11 +1668,9 @@ fn dispatch_state_and_profile_routes(
                                 .unwrap_or_else(|| vault_path_cached.is_file());
 
                             let cur_sessions_rev = cfg.window_sessions_rev();
-                            let win_sessions_guard = if validated_wid.is_some() {
-                                cfg.window_sessions.lock().ok()
-                            } else {
-                                None
-                            };
+                            let win_sessions_guard = validated_wid
+                                .as_ref()
+                                .map(|_| lock_recover(&cfg.window_sessions));
                             let win_sess_opt = validated_wid.as_deref().and_then(|wid| {
                                 win_sessions_guard.as_ref().and_then(|m| m.get(wid))
                             });
@@ -1801,16 +1835,14 @@ fn dispatch_state_and_profile_routes(
                 };
 
                 match step {
-                    StateBuildStep::Unchanged(cur_rev) => return unchanged_state_resp(cur_rev),
+                    StateBuildStep::Unchanged(cur_rev) => return Some(unchanged_state_resp(cur_rev)),
                     StateBuildStep::NeedPrepare { hint, vault_path } => {
                         let exts = extensions::list_extensions_cached_shared_for_lang(
                             &hint.root,
                             &hint.pinned,
                             Some(hint.lang.as_str()),
                         );
-                        if let Ok(mut g) = cfg.ext_query_hint.lock() {
-                            *g = Some(hint.clone());
-                        }
+                        *lock_recover(&cfg.ext_query_hint) = Some(hint.clone());
                         prepared_ext = Some((hint, exts));
                         prepared_vault_has_file = Some(vault_path.is_file());
                     }
@@ -1831,11 +1863,11 @@ fn dispatch_state_and_profile_routes(
                             mullvad_pc_path,
                             bytes: Arc::clone(&bytes),
                         });
-                        return HttpResponse::shared(
+                        return Some(HttpResponse::shared(
                             "200 OK",
                             "application/json; charset=utf-8",
                             bytes,
-                        );
+                        ));
                     }
                 }
             }
@@ -1844,55 +1876,57 @@ fn dispatch_state_and_profile_routes(
         "/api/profile/complete_onboarding" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let res = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err_msg) = apply_common_profile_prefs(&body, &mut shell, false) {
-                    Err(err_msg)
-                } else {
-                    let eff_sec = shell.roaming.effective_tab_unload_seconds();
-                    shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
-                    shell.roaming.profile.onboarding_completed = true;
-                    shell.roaming.profile.tutorial_v1_completed = true;
-                    let _ = shell.roaming.save_profile();
-                    Ok((
-                        shell.roaming.profile.language.clone(),
-                        shell.roaming.profile.theme_id.clone(),
-                        shell.roaming.profile.surface_mode.clone(),
-                    ))
-                }
+            let validated = match validate_extended_profile_prefs(&body) {
+                Ok(v) => v,
+                Err(msg) => return Some(json_ok_err("400 Bad Request", msg)),
             };
-            match res {
-                Ok((language, theme_id, surface_mode)) => {
-                    #[derive(Serialize)]
-                    struct CompleteOnboardingResp {
-                        ok: bool,
-                        language: String,
-                        theme_id: String,
-                        surface_mode: String,
-                    }
-                    HttpResponse::json_serialize(
-                        "200 OK",
-                        &CompleteOnboardingResp {
-                            ok: true,
-                            language,
-                            theme_id,
-                            surface_mode,
-                        },
-                    )
-                }
-                Err(msg) => json_ok_err("400 Bad Request", msg),
+            let (language, theme_id, surface_mode) = {
+                let mut shell = lock_recover(shell_mutex);
+                apply_common_profile_prefs(&body, validated, &mut shell, false);
+                let eff_sec = shell.roaming.effective_tab_unload_seconds();
+                shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+                shell.roaming.profile.onboarding_completed = true;
+                shell.roaming.profile.tutorial_v1_completed = true;
+                let _ = shell.roaming.save_profile();
+                (
+                    shell.roaming.profile.language.clone(),
+                    shell.roaming.profile.theme_id.clone(),
+                    shell.roaming.profile.surface_mode.clone(),
+                )
+            };
+            #[derive(Serialize)]
+            struct CompleteOnboardingResp {
+                ok: bool,
+                language: String,
+                theme_id: String,
+                surface_mode: String,
             }
+            HttpResponse::json_serialize(
+                "200 OK",
+                &CompleteOnboardingResp {
+                    ok: true,
+                    language,
+                    theme_id,
+                    surface_mode,
+                },
+            )
         }
         "/api/profile/update_prefs" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
+            };
+            // Pre-validate all fallible fields off-lock so invalid payloads return 400 Bad Request
+            // with zero partial mutation to `private_browsing`, downloads, or profile preferences.
+            let validated = match validate_extended_profile_prefs(&body) {
+                Ok(v) => v,
+                Err(msg) => return Some(json_ok_err("400 Bad Request", msg)),
             };
             let private_mode_update = body.get("private_browsing").and_then(|v| v.as_bool());
-            let out = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let val = {
+                let mut shell = lock_recover(shell_mutex);
                 if let Some(tut) = body.get("tutorial_v1_completed").and_then(|v| v.as_bool()) {
                     shell.roaming.profile.tutorial_v1_completed = tut;
                 }
@@ -1913,56 +1947,51 @@ fn dispatch_state_and_profile_routes(
                         shell.core.download_manager.purge_ephemeral_private();
                     }
                 }
-                if let Err(err_msg) = apply_common_profile_prefs(&body, &mut shell, true) {
-                    Err(err_msg)
-                } else {
-                    let eff_sec = shell.roaming.effective_tab_unload_seconds();
-                    shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
-                    let eff_dl = effective_download_dir_cow(&shell);
-                    let _ = shell.roaming.save_profile();
-                    Ok(serde_json::json!({
-                        "ok": true,
-                        "language": shell.roaming.profile.language,
-                        "theme_id": shell.roaming.profile.theme_id,
-                        "surface_mode": shell.roaming.profile.surface_mode,
-                        "power_saver_mode": shell.roaming.profile.power_saver_mode,
-                        "default_search_engine": shell.roaming.profile.default_search_engine,
-                        "private_search_engine": shell.roaming.profile.private_search_engine,
-                        "startup_mode": shell.roaming.profile.startup_mode,
-                        "startup_urls": shell.roaming.profile.startup_urls,
-                        "restore_session": shell.roaming.profile.restore_session,
-                        "download_dir": shell.roaming.profile.download_dir,
-                        "effective_download_dir": eff_dl,
-                        "ask_where_to_save": shell.roaming.profile.ask_where_to_save,
-                        "auto_open_safe_extensions": shell.roaming.profile.auto_open_safe_extensions,
-                        "mullvad_linked": shell.roaming.profile.mullvad_linked,
-                        "mullvad_bypass_domains": shell.roaming.profile.mullvad_bypass_domains,
-                        "adblock_disabled_domains": shell.roaming.profile.adblock_disabled_domains,
-                        "ignored_update_version": shell.roaming.profile.ignored_update_version,
-                        "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
-                        "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
-                        "tab_unload_effective_seconds": eff_sec
-                    }))
-                }
+                apply_common_profile_prefs(&body, validated, &mut shell, true);
+                let eff_sec = shell.roaming.effective_tab_unload_seconds();
+                shell.core.tab_manager.set_freeze_timeout_seconds(eff_sec);
+                let eff_dl = effective_download_dir_cow(&shell);
+                let _ = shell.roaming.save_profile();
+                serde_json::json!({
+                    "ok": true,
+                    "language": shell.roaming.profile.language,
+                    "theme_id": shell.roaming.profile.theme_id,
+                    "surface_mode": shell.roaming.profile.surface_mode,
+                    "power_saver_mode": shell.roaming.profile.power_saver_mode,
+                    "default_search_engine": shell.roaming.profile.default_search_engine,
+                    "private_search_engine": shell.roaming.profile.private_search_engine,
+                    "startup_mode": shell.roaming.profile.startup_mode,
+                    "startup_urls": shell.roaming.profile.startup_urls,
+                    "restore_session": shell.roaming.profile.restore_session,
+                    "download_dir": shell.roaming.profile.download_dir,
+                    "effective_download_dir": eff_dl,
+                    "ask_where_to_save": shell.roaming.profile.ask_where_to_save,
+                    "auto_open_safe_extensions": shell.roaming.profile.auto_open_safe_extensions,
+                    "mullvad_linked": shell.roaming.profile.mullvad_linked,
+                    "mullvad_bypass_domains": shell.roaming.profile.mullvad_bypass_domains,
+                    "adblock_disabled_domains": shell.roaming.profile.adblock_disabled_domains,
+                    "ignored_update_version": shell.roaming.profile.ignored_update_version,
+                    "tab_unload_mode": shell.roaming.profile.tab_unload_mode,
+                    "tab_unload_custom_minutes": shell.roaming.profile.tab_unload_custom_minutes,
+                    "tab_unload_effective_seconds": eff_sec
+                })
             };
-            match out {
-                Ok(val) => {
-                    if let Some(pb) = private_mode_update {
-                        cfg.dispatch_private_mode(pb);
-                    }
-                    HttpResponse::json("200 OK", &val)
-                }
-                Err(msg) => json_ok_err("400 Bad Request", msg),
+            if let Some(pb) = private_mode_update {
+                cfg.dispatch_private_mode(pb);
             }
+            HttpResponse::json("200 OK", &val)
         }
         "/api/import/browsers" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let browsers = browser_import::scan_installed_browsers();
             HttpResponse::json("200 OK", &serde_json::json!({ "browsers": browsers }))
         }
         "/api/import/execute" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let browser_ids: Vec<String> = body
                 .get("browser_ids")
@@ -1986,7 +2015,7 @@ fn dispatch_state_and_profile_routes(
 
             let extracted = browser_import::extract_from_browser_ids(&browser_ids);
 
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             let imported_tabs_out: Vec<SavedTabEntry> = if import_tabs {
                 import_tabs_into_saved_tabs(&mut shell.roaming.profile.saved_tabs, extracted.tabs)
             } else {
@@ -2024,8 +2053,9 @@ fn dispatch_state_and_profile_routes(
             )
         }
 
-        _ => HttpResponse::text("404 Not Found", "Not Found"),
-    }
+        _ => return None,
+    };
+    Some(resp)
 }
 
 fn snapshot_extensions_ctx(
@@ -2068,13 +2098,120 @@ fn finalize_installed_extension(
     )
 }
 
+fn try_dynamic_load_extension(
+    root: &Path,
+    info: &mut extensions::ChromeExtensionInfo,
+) -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        if cef_runtime::is_dynamic_extensions_active() {
+            match cef_runtime::dynamic_load_extension_cef(
+                root,
+                &info.id,
+                std::path::Path::new(&info.install_path),
+                false,
+            ) {
+                Ok(rt_id) => {
+                    info.runtime_id = Some(rt_id);
+                    (true, None)
+                }
+                Err(e) => (false, Some(e)),
+            }
+        } else {
+            (false, None)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (root, info);
+        (false, None)
+    }
+}
+
+fn try_dynamic_reload_extension(
+    root: &Path,
+    info: &mut extensions::ChromeExtensionInfo,
+) -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        if cef_runtime::is_dynamic_extensions_active() {
+            match cef_runtime::dynamic_reload_extension_cef(
+                root,
+                &info.id,
+                std::path::Path::new(&info.install_path),
+                false,
+            ) {
+                Ok(rt_id) => {
+                    info.runtime_id = Some(rt_id);
+                    (true, None)
+                }
+                Err(e) => (false, Some(e)),
+            }
+        } else {
+            (false, None)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (root, info);
+        (false, None)
+    }
+}
+
+fn try_dynamic_unload_enabled_dir(root: &Path, id: &str) -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        if cef_runtime::is_dynamic_extensions_active() {
+            let enabled_path = extensions::enabled_extensions_dir(root).join(id);
+            if enabled_path.is_dir() {
+                match cef_runtime::dynamic_unload_extension_cef(root, id, &enabled_path, false) {
+                    Ok(()) => (true, None),
+                    Err(e) => (false, Some(e)),
+                }
+            } else {
+                (true, None)
+            }
+        } else {
+            (false, None)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (root, id);
+        (false, None)
+    }
+}
+
+fn try_dynamic_load_enabled_dir(root: &Path, id: &str) -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        if cef_runtime::is_dynamic_extensions_active() {
+            let enabled_path = extensions::enabled_extensions_dir(root).join(id);
+            match cef_runtime::dynamic_load_extension_cef(root, id, &enabled_path, false) {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e)),
+            }
+        } else {
+            (false, None)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (root, id);
+        (false, None)
+    }
+}
+
 fn dispatch_extensions_and_browsing_routes(
     req: &ParsedHttpRequest,
     cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-) -> HttpResponse {
-    match req.path.as_str() {
+) -> Option<HttpResponse> {
+    let resp = match req.path.as_str() {
         "/api/extensions/list" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
             let installed = extensions::list_extensions(&root, &pinned);
             let detected = extensions::scan_installed_browsers_extensions();
@@ -2094,40 +2231,16 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/extensions/install_store" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let input = body.get("input").and_then(|v| v.as_str()).unwrap_or("");
             let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
-            #[cfg(target_os = "windows")]
             if let Some(store_id) = extensions::parse_chrome_web_store_id(input) {
-                let existing = extensions::enabled_extensions_dir(&root).join(&store_id);
-                if existing.is_dir() && cef_runtime::is_dynamic_extensions_active() {
-                    let _ = cef_runtime::dynamic_unload_extension_cef(&root, &store_id, &existing, false);
-                }
+                let _ = try_dynamic_unload_enabled_dir(&root, &store_id);
             }
             match extensions::install_from_chrome_web_store(&root, input, &pinned) {
-                #[allow(unused_mut)]
                 Ok(mut info) => {
-                    #[cfg(target_os = "windows")]
-                    let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
-                        match cef_runtime::dynamic_load_extension_cef(
-                            &root,
-                            &info.id,
-                            std::path::Path::new(&info.install_path),
-                            false,
-                        ) {
-                            Ok(rt_id) => {
-                                info.runtime_id = Some(rt_id);
-                                (true, None)
-                            }
-                            Err(e) => (false, Some(e)),
-                        }
-                    } else {
-                        (false, None)
-                    };
-                    #[cfg(not(target_os = "windows"))]
-                    let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
-
+                    let (dynamic, dyn_err) = try_dynamic_load_extension(&root, &mut info);
                     finalize_installed_extension(&root, info, dynamic, dyn_err, shell_mutex)
                 }
                 Err(e) => json_ok_err("400 Bad Request", &e),
@@ -2136,52 +2249,27 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/extensions/install_local" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let explicit_id = body.get("id").and_then(|v| v.as_str());
             if let Some(eid) = explicit_id {
                 if !extensions::is_valid_extension_dir_id(eid) {
-                    return json_ok_err("400 Bad Request", "Invalid extension ID.");
+                    return Some(json_ok_err("400 Bad Request", "Invalid extension ID."));
                 }
             }
             let safe_path = match validate_safe_local_extension_path(path_str) {
                 Ok(p) => p,
-                Err(msg) => return json_ok_err("400 Bad Request", msg),
+                Err(msg) => return Some(json_ok_err("400 Bad Request", msg)),
             };
             let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
-            #[cfg(target_os = "windows")]
             if let Some(eid) = explicit_id {
-                if let Some((existing, true)) = extensions::locate_extension_dir(&root, eid) {
-                    if cef_runtime::is_dynamic_extensions_active() {
-                        let _ = cef_runtime::dynamic_unload_extension_cef(&root, eid, &existing, false);
-                    }
-                }
+                let _ = try_dynamic_unload_enabled_dir(&root, eid);
             }
             let safe_path_str = safe_path.to_string_lossy();
             match extensions::install_from_local_path(&root, &safe_path_str, explicit_id, &pinned) {
-                #[allow(unused_mut)]
                 Ok(mut info) => {
-                    #[cfg(target_os = "windows")]
-                    let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
-                        match cef_runtime::dynamic_reload_extension_cef(
-                            &root,
-                            &info.id,
-                            std::path::Path::new(&info.install_path),
-                            false,
-                        ) {
-                            Ok(rt_id) => {
-                                info.runtime_id = Some(rt_id);
-                                (true, None)
-                            }
-                            Err(e) => (false, Some(e)),
-                        }
-                    } else {
-                        (false, None)
-                    };
-                    #[cfg(not(target_os = "windows"))]
-                    let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
-
+                    let (dynamic, dyn_err) = try_dynamic_reload_extension(&root, &mut info);
                     finalize_installed_extension(&root, info, dynamic, dyn_err, shell_mutex)
                 }
                 Err(e) => json_ok_err("400 Bad Request", &e),
@@ -2190,46 +2278,26 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/extensions/reload" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if !extensions::is_valid_extension_dir_id(id) {
-                return json_ok_err("400 Bad Request", "Invalid extension ID.");
+                return Some(json_ok_err("400 Bad Request", "Invalid extension ID."));
             }
             let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
             // Unload from Chromium BEFORE refreshing files on disk to avoid Windows file locks.
-            #[cfg(target_os = "windows")]
-            if let Some((existing_dir, true)) = extensions::locate_extension_dir(&root, id) {
-                if cef_runtime::is_dynamic_extensions_active() {
-                    let _ = cef_runtime::dynamic_unload_extension_cef(&root, id, &existing_dir, false);
-                }
-            }
+            let _ = try_dynamic_unload_enabled_dir(&root, id);
             match extensions::refresh_installed_extension(&root, id, &pinned) {
-                #[allow(unused_mut)]
                 Ok(mut info) => {
-                    #[cfg(target_os = "windows")]
-                    let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
-                        if info.enabled {
-                            match cef_runtime::dynamic_load_extension_cef(
-                                &root,
-                                &info.id,
-                                std::path::Path::new(&info.install_path),
-                                false,
-                            ) {
-                                Ok(rt_id) => {
-                                    info.runtime_id = Some(rt_id);
-                                    (true, None)
-                                }
-                                Err(e) => (false, Some(e)),
-                            }
-                        } else {
-                            (true, None)
-                        }
+                    let (dynamic, dyn_err) = if info.enabled {
+                        try_dynamic_load_extension(&root, &mut info)
                     } else {
-                        (false, None)
+                        #[cfg(target_os = "windows")]
+                        let res = (cef_runtime::is_dynamic_extensions_active(), None);
+                        #[cfg(not(target_os = "windows"))]
+                        let res = (false, None);
+                        res
                     };
-                    #[cfg(not(target_os = "windows"))]
-                    let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
 
                     extensions::invalidate_extensions_cache();
                     let all = extensions::list_extensions(&root, &pinned);
@@ -2250,49 +2318,30 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/extensions/toggle" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             if !extensions::is_valid_extension_dir_id(id) {
-                return json_ok_err("400 Bad Request", "Invalid extension ID.");
+                return Some(json_ok_err("400 Bad Request", "Invalid extension ID."));
             }
             let (root, pinned) = snapshot_extensions_ctx(shell_mutex);
 
-            #[cfg(target_os = "windows")]
-            let mut dynamic = false;
-            #[cfg(target_os = "windows")]
-            let mut dyn_err: Option<String> = None;
-            #[cfg(not(target_os = "windows"))]
-            let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
-
             // When disabling: unload from Chromium FIRST so directory rename has zero open locks.
-            #[cfg(target_os = "windows")]
-            if !enabled && cef_runtime::is_dynamic_extensions_active() {
-                let enabled_path = extensions::enabled_extensions_dir(&root).join(id);
-                if enabled_path.is_dir() {
-                    match cef_runtime::dynamic_unload_extension_cef(&root, id, &enabled_path, false)
-                    {
-                        Ok(()) => dynamic = true,
-                        Err(e) => dyn_err = Some(e),
-                    }
-                } else {
-                    dynamic = true;
-                }
-            }
+            let (unload_dynamic, unload_dyn_err) = if !enabled {
+                try_dynamic_unload_enabled_dir(&root, id)
+            } else {
+                (false, None)
+            };
 
             match extensions::set_extension_enabled(&root, id, enabled) {
                 Ok(()) => {
                     // When enabling: load into Chromium live right after moving to `extensions/`.
-                    #[cfg(target_os = "windows")]
-                    if enabled && cef_runtime::is_dynamic_extensions_active() {
-                        let enabled_path = extensions::enabled_extensions_dir(&root).join(id);
-                        match cef_runtime::dynamic_load_extension_cef(&root, id, &enabled_path, false)
-                        {
-                            Ok(_) => dynamic = true,
-                            Err(e) => dyn_err = Some(e),
-                        }
-                    }
+                    let (dynamic, dyn_err) = if enabled {
+                        try_dynamic_load_enabled_dir(&root, id)
+                    } else {
+                        (unload_dynamic, unload_dyn_err)
+                    };
                     extensions::invalidate_extensions_cache();
                     let all = extensions::list_extensions(&root, &pinned);
                     HttpResponse::json(
@@ -2311,15 +2360,15 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/extensions/pin" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let pinned = body.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
             if !extensions::is_valid_extension_dir_id(id) {
-                return json_ok_err("400 Bad Request", "Invalid extension ID.");
+                return Some(json_ok_err("400 Bad Request", "Invalid extension ID."));
             }
             let (root, updated_pinned) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 if pinned {
                     if !shell.roaming.profile.pinned_extensions.iter().any(|p| p == id) {
                         shell.roaming.profile.pinned_extensions.push(id.to_string());
@@ -2342,41 +2391,25 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/extensions/remove" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if !extensions::is_valid_extension_dir_id(id) {
-                return json_ok_err("400 Bad Request", "Invalid extension ID.");
+                return Some(json_ok_err("400 Bad Request", "Invalid extension ID."));
             }
             let root = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 shell.roaming.root_dir().to_path_buf()
             };
 
             // Unload from Chromium BEFORE deleting files on disk.
-            #[cfg(target_os = "windows")]
-            let (dynamic, dyn_err) = if cef_runtime::is_dynamic_extensions_active() {
-                let enabled_path = extensions::enabled_extensions_dir(&root).join(id);
-                if enabled_path.is_dir() {
-                    match cef_runtime::dynamic_unload_extension_cef(&root, id, &enabled_path, false)
-                    {
-                        Ok(()) => (true, None),
-                        Err(e) => (false, Some(e)),
-                    }
-                } else {
-                    (true, None)
-                }
-            } else {
-                (false, None)
-            };
-            #[cfg(not(target_os = "windows"))]
-            let (dynamic, dyn_err): (bool, Option<String>) = (false, None);
+            let (dynamic, dyn_err) = try_dynamic_unload_enabled_dir(&root, id);
 
             match extensions::remove_extension(&root, id) {
                 Ok(()) => {
                     extensions::invalidate_extensions_cache();
                     let updated_pinned = {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut shell = lock_recover(shell_mutex);
                         shell.roaming.profile.pinned_extensions.retain(|p| p != id);
                         let _ = shell.roaming.save_profile();
                         shell.roaming.profile.pinned_extensions.clone()
@@ -2398,14 +2431,16 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/profile/save_tabs" => {
             let mut body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let req_win_id = match extract_validated_window_id(req) {
                 Ok(w) => w,
-                Err(resp) => return resp,
+                Err(resp) => return Some(resp),
             };
             if let Some(tabs_val) = body.get_mut("tabs").map(serde_json::Value::take) {
-                if let Ok(tabs) = serde_json::from_value::<Vec<SavedTabEntry>>(tabs_val) {
+                let Ok(tabs) = serde_json::from_value::<Vec<SavedTabEntry>>(tabs_val) else {
+                    return Some(json_ok_err("400 Bad Request", "Invalid tabs payload."));
+                };
                     let clean_groups: Vec<SavedTabGroup> = body
                         .get_mut("tab_groups")
                         .map(serde_json::Value::take)
@@ -2479,17 +2514,18 @@ fn dispatch_extensions_and_browsing_routes(
                         .unwrap_or(0)
                         .min(clean_tabs.len().saturating_sub(1));
                     let off_lock_persist: Option<(PathBuf, String)> = {
-                        let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut shell = lock_recover(shell_mutex);
                         cfg.set_private_browsing_hint(shell.private_browsing_active);
                         if shell.private_browsing_active || !shell.roaming.profile.restore_session {
                             None
                         } else if let Some(wid) = req_win_id {
-                            if let Ok(mut map) = cfg.window_sessions.lock() {
+                            {
+                                let mut map = lock_recover(&cfg.window_sessions);
                                 if !map.contains_key(&wid) && map.len() >= MAX_WINDOW_SESSIONS {
-                                    return HttpResponse::json_error(
+                                    return Some(HttpResponse::json_error(
                                         "400 Bad Request",
                                         "Maximum tracked window sessions exceeded.",
-                                    );
+                                    ));
                                 }
                                 let entry = map.entry(wid.clone()).or_default();
                                 entry.saved_tabs = clean_tabs.clone();
@@ -2516,19 +2552,18 @@ fn dispatch_extensions_and_browsing_routes(
                     if let Some((sessions_dir, wid)) = off_lock_persist {
                         persist_window_session_and_checkpoint_off_lock(cfg, &sessions_dir, &wid);
                     }
-                }
             }
             HttpResponse::json_ok_true()
         }
         "/api/bookmarks/toggle" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
             let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let target_canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+            let mut shell = lock_recover(shell_mutex);
             let removed_existing = if !target_canon.is_empty() {
                 let before = shell.roaming.profile.bookmarks.len();
                 shell.roaming.profile.bookmarks.retain(|b| {
@@ -2538,6 +2573,9 @@ fn dispatch_extensions_and_browsing_routes(
             } else {
                 false
             };
+            if !removed_existing && parse_http_url_authority(url).is_err() {
+                return Some(json_ok_err("400 Bad Request", "Invalid bookmark URL"));
+            }
             let added = if removed_existing {
                 let _ = shell.roaming.save_profile();
                 false
@@ -2602,7 +2640,7 @@ fn dispatch_extensions_and_browsing_routes(
         "/api/bookmarks/import-file" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let filename = body
                 .get("filename")
@@ -2613,13 +2651,13 @@ fn dispatch_extensions_and_browsing_routes(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if content.trim().is_empty() {
-                return HttpResponse::json_error(
+                return Some(HttpResponse::json_error(
                     "400 Bad Request",
                     "Bookmark file content is empty.",
-                );
+                ));
             }
             let parsed = browser_import::parse_exported_bookmarks_file(filename, content);
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             let (imported_count, skipped_duplicates) =
                 import_bookmarks_into_shell(&mut shell, parsed, "bm-file");
             let _ = shell.roaming.save_profile();
@@ -2646,11 +2684,11 @@ fn dispatch_extensions_and_browsing_routes(
             )
         }
         "/api/bookmarks/export-html" => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            if let Err(r) = require_get(req) {
+                return Some(r);
             }
             let pairs: Vec<(String, String)> = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 shell
                     .roaming
                     .profile
@@ -2667,15 +2705,18 @@ fn dispatch_extensions_and_browsing_routes(
                 )
         }
         "/api/history/list" => {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
+            let shell = lock_recover(shell_mutex);
             let body = serde_json::to_vec(&shell.roaming.profile.history).unwrap_or_default();
             HttpResponse::new("200 OK", "application/json; charset=utf-8", body)
         }
         "/api/history/clear" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             shell.roaming.profile.history.clear();
             shell.history_store.clear_all();
             let _ = shell.save_history_store();
@@ -2683,8 +2724,9 @@ fn dispatch_extensions_and_browsing_routes(
             HttpResponse::json_ok_true()
         }
 
-        _ => HttpResponse::text("404 Not Found", "Not Found"),
-    }
+        _ => return None,
+    };
+    Some(resp)
 }
 
 fn dispatch_tokens_and_settings_routes(
@@ -2692,9 +2734,12 @@ fn dispatch_tokens_and_settings_routes(
     params: &HashMap<String, String>,
     cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-) -> HttpResponse {
-    match req.path.as_str() {
+) -> Option<HttpResponse> {
+    let resp = match req.path.as_str() {
         "/api/tokens/list" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             #[derive(Serialize)]
             struct TokenSummaryDto<'a> {
                 id: &'a str,
@@ -2714,7 +2759,7 @@ fn dispatch_tokens_and_settings_routes(
                 items: Vec<TokenSummaryDto<'a>>,
             }
             let json_res = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 let sessions = &shell.roaming.tokens.sessions;
                 let mut items = Vec::with_capacity(sessions.len());
                 for t in sessions {
@@ -2746,33 +2791,53 @@ fn dispatch_tokens_and_settings_routes(
         "/api/tokens/add_manual" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let provider = body
                 .get("provider")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("OAuth")
-                .trim()
                 .to_string();
             let domain = body
                 .get("domain")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("local.token")
-                .trim()
                 .to_string();
             let name = body
                 .get("name")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("access_token")
-                .trim()
                 .to_string();
-            let secret = body
-                .get("secret")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let mut secret = Zeroizing::new(
+                body.get("secret")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
             if secret.trim().is_empty() {
-                return HttpResponse::json_error("400 Bad Request", "Token value cannot be empty.");
+                return Some(HttpResponse::json_error(
+                    "400 Bad Request",
+                    "Token value cannot be empty.",
+                ));
+            }
+            if provider.len() > 64
+                || domain.len() > 253
+                || name.len() > 128
+                || secret.len() > 16_384
+                || provider.chars().any(|c| c.is_control())
+                || domain.chars().any(|c| c.is_control())
+                || name.chars().any(|c| c.is_control())
+            {
+                return Some(HttpResponse::json_error(
+                    "400 Bad Request",
+                    "Invalid or oversized token field.",
+                ));
             }
             let same_site = body
                 .get("same_site")
@@ -2790,7 +2855,7 @@ fn dispatch_tokens_and_settings_routes(
                 domain,
                 path: "/".to_string(),
                 token_name: name,
-                secret_value: secret,
+                secret_value: std::mem::take(&mut *secret),
                 http_only: true,
                 secure: true,
                 same_site,
@@ -2800,7 +2865,7 @@ fn dispatch_tokens_and_settings_routes(
                 kind: "oauth_token".to_string(),
             };
             let res = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 shell.roaming.upsert_token(rec)
             };
             match res {
@@ -2811,9 +2876,9 @@ fn dispatch_tokens_and_settings_routes(
         "/api/tokens/delete" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             let target = body.get("target").and_then(|v| v.as_str()).unwrap_or("");
             match shell.roaming.remove_tokens_by_provider_or_id(target) {
                 Ok(removed) => {
@@ -2824,15 +2889,18 @@ fn dispatch_tokens_and_settings_routes(
         }
         "/api/tokens/clear_all" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             match shell.roaming.clear_all_tokens() {
                 Ok(()) => HttpResponse::json_ok_true(),
                 Err(e) => json_ok_err("500 Internal Server Error", &e),
             }
         }
         "/api/settings/categories" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             #[derive(Serialize)]
             struct CatDto {
                 slug: &'static str,
@@ -2840,7 +2908,7 @@ fn dispatch_tokens_and_settings_routes(
                 count: usize,
             }
             let cats: Vec<CatDto> = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 shell
                     .core
                     .settings
@@ -2856,20 +2924,35 @@ fn dispatch_tokens_and_settings_routes(
             HttpResponse::json_serialize("200 OK", &cats)
         }
         "/api/settings/query" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let cat_slug = params.get("cat").map(|s| s.as_str()).unwrap_or("");
-            let q = params.get("q").map(|s| s.as_str()).unwrap_or("");
+            let raw_q = params.get("q").map(|s| s.as_str()).unwrap_or("");
+            let q = if raw_q.len() > 256 {
+                let mut end = 256;
+                while end > 0 && !raw_q.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &raw_q[..end]
+            } else {
+                raw_q
+            };
             let scroll: usize = params
                 .get("scroll")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .min(100_000_000);
             let height: usize = params
                 .get("height")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(800);
+                .unwrap_or(800)
+                .clamp(64, 16_384);
             let row_h: usize = params
                 .get("row_h")
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(56);
+                .unwrap_or(56)
+                .clamp(16, 256);
 
             let cat_filter = SettingCategory::ALL
                 .into_iter()
@@ -2894,7 +2977,7 @@ fn dispatch_tokens_and_settings_routes(
             }
 
             let json_res = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 let vp = shell
                     .core
                     .settings
@@ -2939,7 +3022,7 @@ fn dispatch_tokens_and_settings_routes(
         "/api/settings/set" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
             let vtype = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -2961,10 +3044,10 @@ fn dispatch_tokens_and_settings_routes(
                 _ => Some(SettingValue::Text(val.to_string())),
             };
             let Some(sv) = parsed_val else {
-                return json_ok_err("400 Bad Request", "Invalid setting value.");
+                return Some(json_ok_err("400 Bad Request", "Invalid setting value."));
             };
             let set_res = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 match shell.core.settings.set(key, sv) {
                     Ok(_) => {
                         shell.sync_runtime_from_settings();
@@ -2984,10 +3067,10 @@ fn dispatch_tokens_and_settings_routes(
         }
         "/api/settings/reset_all" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
             let count = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 let count = shell.core.settings.reset_all_to_defaults();
                 shell.sync_runtime_from_settings();
                 cfg.sync_vault_hints_from_shell(&shell);
@@ -3002,8 +3085,11 @@ fn dispatch_tokens_and_settings_routes(
             )
         }
         "/api/settings/export_toml" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let toml_str = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 shell
                     .core
                     .settings
@@ -3013,22 +3099,68 @@ fn dispatch_tokens_and_settings_routes(
             HttpResponse::new("200 OK", "text/plain; charset=utf-8", toml_str.into_bytes())
         }
 
-        _ => HttpResponse::text("404 Not Found", "Not Found"),
+        _ => return None,
+    };
+    Some(resp)
+}
+
+/// Applies a Mullvad strict kill-switch toggle coherently across `kill_switch()`,
+/// `roaming.profile`, `core.settings`, and `settings.toml`, enforcing Mandatory enterprise
+/// policy locks so UI endpoints cannot bypass policy or diverge from `settings.toml` on restart.
+fn apply_strict_killswitch_pref(
+    shell: &mut SingularityBrowserShell,
+    strict: bool,
+    allow_skip_if_locked: bool,
+) -> Result<bool, &'static str> {
+    let strict_locked = shell
+        .core
+        .settings
+        .is_policy_locked("mullvad.killswitch.strict_socket_drop");
+    if strict_locked {
+        if allow_skip_if_locked {
+            return Ok(shell.core.mullvad_vpn.kill_switch().is_strict_enabled());
+        }
+        return Err("Kill-switch setting is locked by enterprise policy.");
     }
+    shell.core.mullvad_vpn.kill_switch().set_strict_enabled(strict);
+    let _ = shell.core.settings.set(
+        "mullvad.killswitch.strict_socket_drop",
+        SettingValue::Bool(strict),
+    );
+    if !shell
+        .core
+        .settings
+        .is_policy_locked("mullvad.killswitch.block_lan_traffic")
+    {
+        shell
+            .core
+            .mullvad_vpn
+            .kill_switch()
+            .set_block_lan_rfc1918(strict);
+        let _ = shell.core.settings.set(
+            "mullvad.killswitch.block_lan_traffic",
+            SettingValue::Bool(strict),
+        );
+    }
+    shell.roaming.profile.strict_mullvad_killswitch = strict;
+    if let Ok(toml_str) = shell.core.settings.export_toml(true) {
+        let _ = shell.roaming.save_settings_toml(&toml_str);
+    }
+    Ok(strict)
 }
 
 fn dispatch_mullvad_and_adblock_routes(
     req: &ParsedHttpRequest,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-) -> HttpResponse {
-    match req.path.as_str() {
+) -> Option<HttpResponse> {
+    let resp = match req.path.as_str() {
         "/api/mullvad/detect_local" => {
-            if req.method != "GET" {
-                return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
+            if let Err(r) = require_get(req) {
+                return Some(r);
             }
             let (detected, path) = detect_local_mullvad_vpn_cross_platform();
             let (mullvad_linked, strict_killswitch) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 (
                     shell.roaming.profile.mullvad_linked,
                     shell.core.mullvad_vpn.kill_switch().is_strict_enabled(),
@@ -3049,7 +3181,7 @@ fn dispatch_mullvad_and_adblock_routes(
         "/api/mullvad/link_local" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let linked = body
                 .get("linked")
@@ -3059,7 +3191,7 @@ fn dispatch_mullvad_and_adblock_routes(
             let strict_ks_opt = body.get("strict_killswitch").and_then(|v| v.as_bool());
             let (detected, path) = detect_local_mullvad_vpn_cross_platform();
             let effective_strict = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 shell.roaming.profile.mullvad_linked = linked;
                 if linked {
                     let proxy_cfg = singularity_net_mullvad::ProxyProfileConfig::manual(
@@ -3085,13 +3217,7 @@ fn dispatch_mullvad_and_adblock_routes(
                     );
                 }
                 if let Some(strict) = strict_ks_opt {
-                    shell.core.mullvad_vpn.kill_switch().set_strict_enabled(strict);
-                    shell
-                        .core
-                        .mullvad_vpn
-                        .kill_switch()
-                        .set_block_lan_rfc1918(strict);
-                    shell.roaming.profile.strict_mullvad_killswitch = strict;
+                    let _ = apply_strict_killswitch_pref(&mut shell, strict, true);
                 }
                 let _ = shell.roaming.save_profile();
                 shell.core.mullvad_vpn.kill_switch().is_strict_enabled()
@@ -3111,7 +3237,7 @@ fn dispatch_mullvad_and_adblock_routes(
         "/api/mullvad/bypass" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let action = body
                 .get("action")
@@ -3121,7 +3247,7 @@ fn dispatch_mullvad_and_adblock_routes(
             let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
             if action.eq_ignore_ascii_case("list") {
                 let (domains, rules_count) = {
-                    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let shell = lock_recover(shell_mutex);
                     (
                         shell.roaming.profile.mullvad_bypass_domains.clone(),
                         shell.core.mullvad_vpn.split_tunnel_domain_rules().len(),
@@ -3139,13 +3265,13 @@ fn dispatch_mullvad_and_adblock_routes(
                 )
             } else if action.eq_ignore_ascii_case("add") {
                 let Some(norm_domain) = normalize_safe_domain(raw_domain, true) else {
-                    return json_ok_err(
+                    return Some(json_ok_err(
                         "400 Bad Request",
                         "Invalid or disallowed domain for Mullvad split-tunnel bypass.",
-                    );
+                    ));
                 };
                 let res: Result<(bool, Vec<String>), &'static str> = {
-                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut shell = lock_recover(shell_mutex);
                     let already = shell
                         .roaming
                         .profile
@@ -3189,13 +3315,13 @@ fn dispatch_mullvad_and_adblock_routes(
                         .to_ascii_lowercase()
                 });
                 if norm_domain.is_empty() {
-                    return json_ok_err(
+                    return Some(json_ok_err(
                         "400 Bad Request",
                         "Missing domain to remove from Mullvad bypass list.",
-                    );
+                    ));
                 }
                 let (removed, domains) = {
-                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut shell = lock_recover(shell_mutex);
                     let before = shell.roaming.profile.mullvad_bypass_domains.len();
                     shell
                         .roaming
@@ -3228,15 +3354,15 @@ fn dispatch_mullvad_and_adblock_routes(
         "/api/adblock/site_toggle" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let raw_domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("");
             let Some(norm_domain) = normalize_safe_domain(raw_domain, false) else {
-                return json_ok_err("400 Bad Request", "Invalid or missing domain.");
+                return Some(json_ok_err("400 Bad Request", "Invalid or missing domain."));
             };
             let enabled_opt = body.get("enabled").and_then(|v| v.as_bool());
             let (enabled, disabled_domains) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 let currently_disabled = shell
                     .roaming
                     .profile
@@ -3252,10 +3378,10 @@ fn dispatch_mullvad_and_adblock_routes(
                         .retain(|d| !d.eq_ignore_ascii_case(&norm_domain));
                 } else if !currently_disabled {
                     if shell.roaming.profile.adblock_disabled_domains.len() >= 256 {
-                        return json_ok_err(
+                        return Some(json_ok_err(
                             "400 Bad Request",
                             "Maximum of 256 adblock-disabled domains reached.",
-                        );
+                        ));
                     }
                     shell
                         .roaming
@@ -3290,8 +3416,11 @@ fn dispatch_mullvad_and_adblock_routes(
             )
         }
         "/api/mullvad/status" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let body = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 let route = shell.core.mullvad_vpn.active_route();
                 let entry_label = format!(
                     "{} ({})",
@@ -3329,14 +3458,15 @@ fn dispatch_mullvad_and_adblock_routes(
         "/api/mullvad/auth" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let acc = body
-                .get("account")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let mut shell = lock_recover(shell_mutex);
+            let mut acc = Zeroizing::new(
+                body.get("account")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            );
             let remember = body
                 .get("remember")
                 .and_then(|v| v.as_bool())
@@ -3345,7 +3475,7 @@ fn dispatch_mullvad_and_adblock_routes(
                 Ok(_) => {
                     let _ = shell.core.mullvad_vpn.connect_tunnel(true, true);
                     if remember {
-                        shell.roaming.tokens.saved_mullvad_account = Some(acc);
+                        shell.roaming.tokens.saved_mullvad_account = Some(std::mem::take(&mut *acc));
                         shell.roaming.profile.mullvad_auto_connect = true;
                     } else {
                         shell.roaming.tokens.saved_mullvad_account = None;
@@ -3366,9 +3496,9 @@ fn dispatch_mullvad_and_adblock_routes(
         }
         "/api/mullvad/disconnect" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             shell.core.mullvad_vpn.disconnect_and_engage_killswitch();
             shell.roaming.profile.mullvad_auto_connect = false;
             let _ = shell.roaming.save_profile();
@@ -3376,15 +3506,13 @@ fn dispatch_mullvad_and_adblock_routes(
         }
         "/api/mullvad/logout" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             shell.core.mullvad_vpn.logout();
-            shell.core.mullvad_vpn.kill_switch().set_strict_enabled(false);
-            shell.core.mullvad_vpn.kill_switch().set_block_lan_rfc1918(false);
+            let _ = apply_strict_killswitch_pref(&mut shell, false, true);
             shell.roaming.tokens.saved_mullvad_account = None;
             shell.roaming.profile.mullvad_auto_connect = false;
-            shell.roaming.profile.strict_mullvad_killswitch = false;
             let _ = shell.roaming.save_tokens();
             let _ = shell.roaming.save_profile();
             HttpResponse::json_ok_true()
@@ -3392,9 +3520,9 @@ fn dispatch_mullvad_and_adblock_routes(
         "/api/mullvad/switch" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             let entry = body
                 .get("entry")
                 .and_then(|v| v.as_str())
@@ -3427,25 +3555,27 @@ fn dispatch_mullvad_and_adblock_routes(
         "/api/mullvad/set_strict_ks" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let strict = body
                 .get("strict")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            shell.core.mullvad_vpn.kill_switch().set_strict_enabled(strict);
-            shell.core.mullvad_vpn.kill_switch().set_block_lan_rfc1918(strict);
-            shell.roaming.profile.strict_mullvad_killswitch = strict;
-            let _ = shell.roaming.save_profile();
-            HttpResponse::json_ok_true()
+            let mut shell = lock_recover(shell_mutex);
+            match apply_strict_killswitch_pref(&mut shell, strict, false) {
+                Ok(_) => {
+                    let _ = shell.roaming.save_profile();
+                    HttpResponse::json_ok_true()
+                }
+                Err(msg) => json_ok_err("403 Forbidden", msg),
+            }
         }
         "/api/mullvad/toggle_killswitch" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
             let next = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 let ks = shell.core.mullvad_vpn.kill_switch();
                 let next = !ks.is_emergency_lockdown();
                 ks.set_emergency_lockdown(next);
@@ -3454,10 +3584,13 @@ fn dispatch_mullvad_and_adblock_routes(
             HttpResponse::json("200 OK", &serde_json::json!({ "lockdown": next }))
         }
         "/api/mullvad/test_packet" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let sample_http3 =
                 b"GET / HTTP/3\r\nHost: am.i.mullvad.net\r\nUser-Agent: Singularity/1.0\r\n\r\n";
             let tx_res = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 shell
                     .core
                     .mullvad_vpn
@@ -3490,8 +3623,9 @@ fn dispatch_mullvad_and_adblock_routes(
             }
         }
 
-        _ => HttpResponse::text("404 Not Found", "Not Found"),
-    }
+        _ => return None,
+    };
+    Some(resp)
 }
 
 fn default_browser_status_response(
@@ -3540,11 +3674,14 @@ fn dispatch_vault_and_misc_routes(
     params: &HashMap<String, String>,
     cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-) -> HttpResponse {
-    match req.path.as_str() {
+) -> Option<HttpResponse> {
+    let resp = match req.path.as_str() {
         "/api/vault/status" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let (vault_path, locked, count) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 let count = shell.vault.credentials().map(|c| c.len()).unwrap_or(0);
                 (
@@ -3573,27 +3710,24 @@ fn dispatch_vault_and_misc_routes(
         "/api/vault/unlock" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _vault_op = lock_recover(&cfg.vault_op_lock);
 
-            if let Some(retry_secs) = cfg
-                .vault_rate_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check_locked()
-            {
-                return HttpResponse::json(
-                    "429 Too Many Requests",
-                    &serde_json::json!({
-                        "error": format!(
-                            "Too many failed unlock attempts. Please wait {} seconds.",
-                            retry_secs
-                        ),
-                        "retry_after_secs": retry_secs
-                    }),
-                )
-                .with_header("Retry-After", retry_secs.to_string());
+            if let Some(retry_secs) = lock_recover(&cfg.vault_rate_limiter).check_locked() {
+                return Some(
+                    HttpResponse::json(
+                        "429 Too Many Requests",
+                        &serde_json::json!({
+                            "error": format!(
+                                "Too many failed unlock attempts. Please wait {} seconds.",
+                                retry_secs
+                            ),
+                            "retry_after_secs": retry_secs
+                        }),
+                    )
+                    .with_header("Retry-After", retry_secs.to_string()),
+                );
             }
 
             let master = Zeroizing::new(
@@ -3602,11 +3736,17 @@ fn dispatch_vault_and_misc_routes(
                     .unwrap_or("")
                     .to_string(),
             );
+            if master.len() > 1024 {
+                return Some(HttpResponse::json_error(
+                    "400 Bad Request",
+                    "Master password exceeds maximum allowed length (1024 bytes).",
+                ));
+            }
 
             // Snapshot vault path & KDF config under a short lock, then drop `shell_mutex`
             // before disk I/O and Argon2id key derivation so the UI loop never freezes.
             let (has_file, vault_path, kdf_cfg) = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 (
                     shell.roaming.has_encrypted_vault_on_disk(),
@@ -3616,33 +3756,28 @@ fn dispatch_vault_and_misc_routes(
             };
 
             let cache_master_and_finish = |master_bytes: &[u8]| {
-                cfg.vault_rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_success();
-                if let Ok(mut cache) = cfg.vault_session_cache.lock() {
-                    *cache = Some(VaultSessionCache {
-                        master: Zeroizing::new(master_bytes.to_vec()),
-                    });
-                }
+                lock_recover(&cfg.vault_rate_limiter).record_success();
+                *lock_recover(&cfg.vault_session_cache) = Some(VaultSessionCache {
+                    master: Zeroizing::new(master_bytes.to_vec()),
+                });
                 bump_state_revision();
             };
 
             if has_file {
                 if master.chars().count() < 4 {
-                    return HttpResponse::json_error(
+                    return Some(HttpResponse::json_error(
                         "400 Bad Request",
                         "Master password must be at least 4 characters long.",
-                    );
+                    ));
                 }
 
                 let env_str = match std::fs::read_to_string(&vault_path) {
                     Ok(s) => s,
                     Err(e) => {
-                        return HttpResponse::json_error(
+                        return Some(HttpResponse::json_error(
                             "500 Internal Server Error",
                             &format!("Impossible de lire le coffre-fort: {}", e),
-                        );
+                        ));
                     }
                 };
 
@@ -3650,7 +3785,7 @@ fn dispatch_vault_and_misc_routes(
                 match candidate.import_and_unlock_vault(&env_str, master.as_bytes()) {
                     Ok(count) => {
                         {
-                            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut shell = lock_recover(shell_mutex);
                             shell.vault = candidate;
                             shell.sync_runtime_from_settings();
                             shell.set_verified_vault_master(master.as_bytes().to_vec());
@@ -3663,11 +3798,7 @@ fn dispatch_vault_and_misc_routes(
                         )
                     }
                     Err(_) => {
-                        let wait_secs = cfg
-                            .vault_rate_limiter
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record_failure();
+                        let wait_secs = lock_recover(&cfg.vault_rate_limiter).record_failure();
                         let mut resp = HttpResponse::json(
                             "401 Unauthorized",
                             &serde_json::json!({
@@ -3684,10 +3815,10 @@ fn dispatch_vault_and_misc_routes(
             } else {
                 // Require at least 8 Unicode characters when creating a brand-new vault.
                 if master.chars().count() < 8 {
-                    return HttpResponse::json_error(
+                    return Some(HttpResponse::json_error(
                         "400 Bad Request",
                         "Master password must be at least 8 characters long.",
-                    );
+                    ));
                 }
 
                 let now_unix = unix_now();
@@ -3699,15 +3830,15 @@ fn dispatch_vault_and_misc_routes(
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        return HttpResponse::json_error(
+                        return Some(HttpResponse::json_error(
                             "500 Internal Server Error",
                             &e.to_string(),
-                        );
+                        ));
                     }
                 };
 
                 let write_res = {
-                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut shell = lock_recover(shell_mutex);
                     if shell.roaming.has_encrypted_vault_on_disk() {
                         Err("Vault already exists on disk; please unlock it.".to_string())
                     } else {
@@ -3743,11 +3874,11 @@ fn dispatch_vault_and_misc_routes(
         }
         "/api/vault/lock" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
-            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _vault_op = lock_recover(&cfg.vault_op_lock);
             {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 shell.lock_vault();
             }
             cfg.clear_vault_session_cache();
@@ -3756,6 +3887,9 @@ fn dispatch_vault_and_misc_routes(
             HttpResponse::json_ok_true()
         }
         "/api/vault/list" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             #[derive(Serialize)]
             struct VaultListItemDto<'a> {
                 id: &'a str,
@@ -3766,7 +3900,7 @@ fn dispatch_vault_and_misc_routes(
             }
             let now_sec = unix_now();
             let serialized_opt: Option<Result<Vec<u8>, serde_json::Error>> = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 shell.vault.credentials().ok().map(|creds| {
                     let mut out = Vec::with_capacity(creds.len());
@@ -3801,19 +3935,20 @@ fn dispatch_vault_and_misc_routes(
                 })
             };
             let Some(json_res) = serialized_opt else {
-                return HttpResponse::json_bytes("200 OK", b"[]")
-                    .with_header("X-Vault-Locked", "1");
+                return Some(
+                    HttpResponse::json_bytes("200 OK", b"[]").with_header("X-Vault-Locked", "1"),
+                );
             };
             HttpResponse::from_json_result("200 OK", json_res).with_header("X-Vault-Locked", "0")
         }
         "/api/vault/secret" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let found_secret = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 let found = shell.vault.credentials().ok().and_then(|creds| {
                     creds
@@ -3838,16 +3973,20 @@ fn dispatch_vault_and_misc_routes(
                     secret: secret.as_str(),
                 })
                 .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-                return HttpResponse::new("200 OK", "application/json; charset=utf-8", json_bytes);
+                return Some(HttpResponse::new(
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    json_bytes,
+                ));
             }
             HttpResponse::json_bytes("200 OK", b"{\"ok\":false}")
         }
         "/api/vault/add" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _vault_op = lock_recover(&cfg.vault_op_lock);
 
             let origin = body
                 .get("origin")
@@ -3861,7 +4000,7 @@ fn dispatch_vault_and_misc_routes(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let pass = Zeroizing::new(
+            let mut pass = Zeroizing::new(
                 body.get("pass")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
@@ -3875,31 +4014,41 @@ fn dispatch_vault_and_misc_routes(
                 .map(String::from);
 
             if origin.is_empty() || pass.is_empty() {
-                return HttpResponse::json_error(
+                return Some(HttpResponse::json_error(
                     "400 Bad Request",
                     "Site and password are required.",
-                );
+                ));
+            }
+            if origin.len() > 2048
+                || user.len() > 512
+                || pass.len() > 4096
+                || totp.as_ref().is_some_and(|t| t.len() > 256)
+            {
+                return Some(HttpResponse::json_error(
+                    "400 Bad Request",
+                    "Vault credential field exceeds maximum length.",
+                ));
             }
 
             let id = generate_unique_cred_id();
             {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
-                    return HttpResponse::json_error("401 Unauthorized", "Vault is locked.");
+                    return Some(HttpResponse::json_error("401 Unauthorized", "Vault is locked."));
                 }
                 if let Err(e) = shell.vault.add_credential(VaultCredentialEntry {
                     id: id.clone(),
                     origin_url: origin,
                     username: user,
-                    password_secret: (*pass).clone(),
+                    password_secret: std::mem::take(&mut *pass),
                     totp_secret_base32: totp,
                     totp_algorithm: TotpAlgorithm::Sha1,
                     totp_digits: 6,
                     totp_period_sec: 30,
                     notes: String::new(),
                 }) {
-                    return HttpResponse::json_error("400 Bad Request", &e);
+                    return Some(HttpResponse::json_error("400 Bad Request", &e));
                 }
                 shell.touch_vault_activity();
                 cfg.note_vault_activity(shell.vault_auto_lock_secs);
@@ -3912,39 +4061,45 @@ fn dispatch_vault_and_misc_routes(
             );
 
             if let Err(e) = persist_res {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 let _ = shell.vault.remove_credential(&id);
-                return HttpResponse::json_error(
+                return Some(HttpResponse::json_error(
                     "500 Internal Server Error",
                     &format!("Failed to save vault to disk: {}", e),
-                );
+                ));
             }
             HttpResponse::json_ok_true()
         }
         "/api/vault/delete" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
-            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _vault_op = lock_recover(&cfg.vault_op_lock);
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
             let removed_entry = {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
-                    return HttpResponse::json_error("401 Unauthorized", "Vault is locked.");
+                    return Some(HttpResponse::json_error("401 Unauthorized", "Vault is locked."));
                 }
                 let removed = shell
                     .vault
                     .credentials()
                     .ok()
                     .and_then(|creds| creds.iter().find(|c| c.id == id).cloned());
-                let _ = shell.vault.remove_credential(id);
-                shell.touch_vault_activity();
-                cfg.note_vault_activity(shell.vault_auto_lock_secs);
+                if removed.is_some() {
+                    let _ = shell.vault.remove_credential(id);
+                    shell.touch_vault_activity();
+                    cfg.note_vault_activity(shell.vault_auto_lock_secs);
+                }
                 removed
             };
+
+            if removed_entry.is_none() {
+                return Some(HttpResponse::json_ok_true());
+            }
 
             let persist_res = crate::api_v3::persist_unlocked_vault_off_lock(
                 shell_mutex,
@@ -3954,20 +4109,20 @@ fn dispatch_vault_and_misc_routes(
 
             if let Err(e) = persist_res {
                 if let Some(entry) = removed_entry {
-                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut shell = lock_recover(shell_mutex);
                     let _ = shell.vault.add_credential(entry);
                 }
-                return HttpResponse::json_error(
+                return Some(HttpResponse::json_error(
                     "500 Internal Server Error",
                     &format!("Failed to save vault to disk: {}", e),
-                );
+                ));
             }
             HttpResponse::json_ok_true()
         }
         "/api/vault/audit" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let pw = Zeroizing::new(
                 body.get("pw")
@@ -3976,7 +4131,7 @@ fn dispatch_vault_and_misc_routes(
                     .to_string(),
             );
             let (breached, entropy) = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let shell = lock_recover(shell_mutex);
                 shell.vault.audit_password_security(&pw)
             };
             HttpResponse::json(
@@ -3986,16 +4141,16 @@ fn dispatch_vault_and_misc_routes(
         }
         "/api/vault/export" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
-            let _vault_op = cfg.vault_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _vault_op = lock_recover(&cfg.vault_op_lock);
             let cached_master = cfg.cached_vault_master();
             let export_res = if let Some(master) = cached_master {
                 let (creds_snapshot, passkeys_snapshot, kdf_cfg) = {
-                    let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut shell = lock_recover(shell_mutex);
                     enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                     if shell.vault.is_locked() {
-                        return HttpResponse::text("400 Bad Request", "Vault is locked");
+                        return Some(HttpResponse::text("400 Bad Request", "Vault is locked"));
                     }
                     shell.touch_vault_activity();
                     cfg.note_vault_activity(shell.vault_auto_lock_secs);
@@ -4020,10 +4175,10 @@ fn dispatch_vault_and_misc_routes(
                     .map(Zeroizing::new)
                     .map_err(|e| e.to_string())
             } else {
-                let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shell = lock_recover(shell_mutex);
                 enforce_vault_auto_lock_and_sync(&mut shell, cfg);
                 if shell.vault.is_locked() {
-                    return HttpResponse::text("400 Bad Request", "Vault is locked");
+                    return Some(HttpResponse::text("400 Bad Request", "Vault is locked"));
                 }
                 let res = shell.export_verified_vault().map(Zeroizing::new);
                 if res.is_ok() {
@@ -4043,23 +4198,23 @@ fn dispatch_vault_and_misc_routes(
         }
         "/api/clipboard/clear" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
             HttpResponse::json_ok_flag(clear_system_clipboard())
         }
         "/api/preconnect" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let Ok(scrubbed_url) = check_navigation_policy(url, shell_mutex) else {
-                return json_ok_err(
+                return Some(json_ok_err(
                     "403 Forbidden",
                     "Preconnect blocked by navigation security policy.",
-                );
+                ));
             };
-            let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shell = lock_recover(shell_mutex);
             let _ = shell.core.preconnect_pool.evaluate_link_intent(
                 &scrubbed_url,
                 HoverIntentSignal::MouseOver {
@@ -4072,16 +4227,16 @@ fn dispatch_vault_and_misc_routes(
         "/api/open_isolated_window" => {
             let body = match require_post_json(req) {
                 Ok(b) => b,
-                Err(r) => return r,
+                Err(r) => return Some(r),
             };
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
             match check_navigation_policy(url, shell_mutex) {
                 Ok(scrubbed_url) => {
                     if !is_safe_launch_url(&scrubbed_url) {
-                        return json_ok_err(
+                        return Some(json_ok_err(
                             "400 Bad Request",
                             "Refused unsafe isolated window URL.",
-                        );
+                        ));
                     }
                     launch_native_chromium_window(&scrubbed_url);
                     HttpResponse::json_ok_true()
@@ -4090,6 +4245,9 @@ fn dispatch_vault_and_misc_routes(
             }
         }
         "/api/navigate_check" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let raw_url = params.get("url").map(String::as_str).unwrap_or("");
             match check_navigation_policy(raw_url, shell_mutex) {
                 Ok(allowed_url) => HttpResponse::json(
@@ -4112,20 +4270,28 @@ fn dispatch_vault_and_misc_routes(
                 }
             }
         }
-        "/api/updater/check" => match crate::updater::check_for_updates() {
-            Ok(info) => HttpResponse::json_serialize("200 OK", &info),
-            Err(err) => HttpResponse::json(
-                "200 OK",
-                &serde_json::json!({ "error": err, "current_version": env!("CARGO_PKG_VERSION") }),
-            ),
-        },
+        "/api/updater/check" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
+            match crate::updater::check_for_updates() {
+                Ok(info) => HttpResponse::json_serialize("200 OK", &info),
+                Err(err) => HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({ "error": err, "current_version": env!("CARGO_PKG_VERSION") }),
+                ),
+            }
+        }
         "/api/updater/progress" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let snap = crate::updater::get_update_progress();
             HttpResponse::json_serialize("200 OK", &snap)
         }
         "/api/updater/run" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
             let snap = crate::updater::start_self_update_async();
             HttpResponse::json(
@@ -4138,12 +4304,15 @@ fn dispatch_vault_and_misc_routes(
         }
 
         "/api/default_browser/status" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
             let st = crate::default_browser::check_default_browser_status();
             default_browser_status_response(&st, None)
         }
         "/api/default_browser/set" => {
             if let Err(r) = require_post_json(req) {
-                return r;
+                return Some(r);
             }
             match crate::default_browser::request_set_default_browser() {
                 Ok(st) => default_browser_status_response(&st, Some(st.platform == "windows")),
@@ -4151,8 +4320,9 @@ fn dispatch_vault_and_misc_routes(
             }
         }
 
-        _ => HttpResponse::text("404 Not Found", "Not Found"),
-    }
+        _ => return None,
+    };
+    Some(resp)
 }
 
 #[cfg(test)]
@@ -5129,6 +5299,110 @@ mod opt09_routes_tests {
         assert_eq!(cap_resp.status, "200 OK");
         let cap_json: serde_json::Value = serde_json::from_slice(&cap_resp.body).unwrap();
         assert_eq!(cap_json["startup_urls"].as_array().unwrap().len(), 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_routes_hardening_method_enforcement_atomic_prefs_bookmark_toggle_and_settings_query() {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-routes-hardening-{}-{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("shell"),
+        ));
+        let port = 54415u16;
+        let cfg = ServerConfig::new(port);
+
+        // 1. Read-only GET route rejects POST with 405 Method Not Allowed
+        let post_state = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/state".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(b"{}".to_vec()),
+        };
+        assert_eq!(
+            dispatch_http_request(&post_state, &cfg, &shell).status,
+            "405 Method Not Allowed"
+        );
+
+        // 2. /api/profile/update_prefs is atomic: invalid startup_mode must NOT flip private_browsing
+        {
+            let mut sh = shell.lock().unwrap();
+            sh.private_browsing_active = true;
+        }
+        let bad_atomic_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/update_prefs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "private_browsing": false,
+                    "startup_mode": "invalid_mode"
+                }))
+                .unwrap(),
+            ),
+        };
+        assert_eq!(
+            dispatch_http_request(&bad_atomic_req, &cfg, &shell).status,
+            "400 Bad Request"
+        );
+        assert!(
+            shell.lock().unwrap().private_browsing_active,
+            "failed update_prefs must not partially mutate private_browsing_active"
+        );
+
+        // 3. /api/bookmarks/toggle rejects javascript: URLs
+        let xss_bm_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/bookmarks/toggle".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "url": "javascript:alert(1)",
+                    "title": "bad"
+                }))
+                .unwrap(),
+            ),
+        };
+        assert_eq!(
+            dispatch_http_request(&xss_bm_req, &cfg, &shell).status,
+            "400 Bad Request"
+        );
+
+        // 4. /api/settings/query clamps row_h=0 without panicking
+        let query_zero_req = ParsedHttpRequest {
+            method: "GET".to_string(),
+            path: "/api/settings/query".to_string(),
+            query: "row_h=0&height=0&scroll=999999999999".to_string(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(Vec::new()),
+        };
+        assert_eq!(
+            dispatch_http_request(&query_zero_req, &cfg, &shell).status,
+            "200 OK"
+        );
+
+        // 5. /api/profile/save_tabs rejects malformed tabs payload
+        let bad_tabs_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/save_tabs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, None),
+            body: Zeroizing::new(br#"{"tabs":"not-an-array"}"#.to_vec()),
+        };
+        assert_eq!(
+            dispatch_http_request(&bad_tabs_req, &cfg, &shell).status,
+            "400 Bad Request"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

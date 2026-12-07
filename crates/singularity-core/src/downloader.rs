@@ -6,7 +6,7 @@
 use crate::net_util::{
     contains_ascii_ci, ends_with_ascii_ci, host_ends_in_ipv4_number, host_is_or_subdomain,
     is_non_global_ip as is_disallowed_download_ip, normalize_host_cow, parse_non_canonical_ipv4,
-    starts_with_ascii_ci, to_ascii_lowercase_cow,
+    starts_with_ascii_ci, to_ascii_lowercase_cow, validate_url_authority,
 };
 use crate::tabs::wildcard_match;
 use crate::threat_guard::{ThreatGuard, ThreatVerdict};
@@ -164,6 +164,9 @@ pub struct DownloadSegmentPlan {
 
 impl DownloadSegmentPlan {
     pub fn byte_len(&self) -> u64 {
+        if self.end_byte < self.start_byte {
+            return 0;
+        }
         self.end_byte.saturating_sub(self.start_byte).saturating_add(1)
     }
 }
@@ -464,14 +467,16 @@ pub fn is_safe_download_destination_path(raw_path: &str) -> bool {
     if trimmed.is_empty()
         || trimmed.len() > 1024
         || trimmed
-            .bytes()
-            .any(|b| b <= 0x1f || b == 0x7f || b == b'"')
+            .chars()
+            .any(|c| c.is_control() || c == '"' || is_bidi_spoofing_char(c))
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
+        || trimmed.starts_with("\\/")
+        || trimmed.starts_with("/\\")
     {
         return false;
     }
-    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+    if trimmed.split(['/', '\\']).any(|seg| seg.trim() == "..") {
         return false;
     }
     let path = Path::new(trimmed);
@@ -531,9 +536,13 @@ fn resolve_safe_routing_target_dir(base_dir: &str, dir: &str) -> Option<PathBuf>
     let base_trimmed = base_dir.trim();
     if trimmed.is_empty()
         || base_trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_control())
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_spoofing_char(c))
         || trimmed.starts_with('\\')
         || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.split(['/', '\\']).any(|seg| seg.trim() == "..")
     {
         return None;
     }
@@ -672,28 +681,49 @@ pub fn render_filename_template(
     let clean_date = sanitize_filename_component(date_ymd);
     let cat = category.as_folder_name();
 
-    let mut rendered = String::with_capacity(template.len() + clean_name.len());
+    const MAX_RENDERED_FILENAME_BYTES: usize = 512;
+
+    let mut rendered =
+        String::with_capacity(template.len().saturating_add(clean_name.len()).min(MAX_RENDERED_FILENAME_BYTES));
+    let push_bounded = |dst: &mut String, s: &str| {
+        if dst.len() >= MAX_RENDERED_FILENAME_BYTES {
+            return;
+        }
+        let avail = MAX_RENDERED_FILENAME_BYTES - dst.len();
+        if s.len() <= avail {
+            dst.push_str(s);
+        } else {
+            let mut end = avail;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            dst.push_str(&s[..end]);
+        }
+    };
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        rendered.push_str(&rest[..open]);
+        push_bounded(&mut rendered, &rest[..open]);
+        if rendered.len() >= MAX_RENDERED_FILENAME_BYTES {
+            break;
+        }
         rest = &rest[open..];
         let matched = if let Some(after) = rest.strip_prefix("{name}") {
-            rendered.push_str(&clean_name);
+            push_bounded(&mut rendered, &clean_name);
             Some(after)
         } else if let Some(after) = rest.strip_prefix("{stem}") {
-            rendered.push_str(stem);
+            push_bounded(&mut rendered, stem);
             Some(after)
         } else if let Some(after) = rest.strip_prefix("{ext}") {
-            rendered.push_str(ext);
+            push_bounded(&mut rendered, ext);
             Some(after)
         } else if let Some(after) = rest.strip_prefix("{domain}") {
-            rendered.push_str(&clean_domain);
+            push_bounded(&mut rendered, &clean_domain);
             Some(after)
         } else if let Some(after) = rest.strip_prefix("{date}") {
-            rendered.push_str(&clean_date);
+            push_bounded(&mut rendered, &clean_date);
             Some(after)
         } else if let Some(after) = rest.strip_prefix("{category}") {
-            rendered.push_str(cat);
+            push_bounded(&mut rendered, cat);
             Some(after)
         } else {
             None
@@ -701,11 +731,13 @@ pub fn render_filename_template(
         if let Some(after) = matched {
             rest = after;
         } else {
-            rendered.push('{');
+            push_bounded(&mut rendered, "{");
             rest = &rest[1..];
         }
     }
-    rendered.push_str(rest);
+    if rendered.len() < MAX_RENDERED_FILENAME_BYTES {
+        push_bounded(&mut rendered, rest);
+    }
 
     sanitize_filename_component(&rendered)
 }
@@ -735,13 +767,15 @@ where
             let (stem, ext) = split_compound_filename(desired_name);
             let stem_lower = stem.to_ascii_lowercase();
             let ext_lower = ext.to_ascii_lowercase();
-            let min_len = stem.len() + ext.len() + 4; // " (1)"
+            let min_len = stem.len().saturating_add(ext.len()).saturating_add(4); // " (1)"
             let existing_lower: HashSet<String> = existing_iter
                 .filter(|e| e.len() >= min_len)
                 .map(str::to_ascii_lowercase)
                 .collect();
 
-            let mut probe = String::with_capacity(stem_lower.len() + ext_lower.len() + 8);
+            let mut probe = String::with_capacity(
+                stem_lower.len().saturating_add(ext_lower.len()).saturating_add(8),
+            );
             for n in 1u32..=10_000 {
                 probe.clear();
                 let _ = write!(&mut probe, "{} ({}){}", stem_lower, n, ext_lower);
@@ -846,11 +880,7 @@ pub fn validate_download_url(raw_url: &str) -> Result<(), String> {
         return Err("Disallowed download URL scheme (only http/https permitted)".to_string());
     };
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains('%')
-        || (!authority.starts_with('[') && authority.find(':') != authority.rfind(':'))
-    {
+    if validate_url_authority(authority).is_err() {
         return Err("Invalid download URL authority or embedded credentials".into());
     }
     let host = normalize_host_cow(trimmed);
@@ -919,22 +949,44 @@ fn classify_filename_extensions(filename: &str) -> DownloadDangerLevel {
                 extension: final_ext.to_ascii_lowercase(),
             };
         }
+    } else if let Some(only_part) = last_ext {
+        // Dot-prefixed executables with empty stem (e.g. `.exe`, `.bat`, `.ps1`, `.lnk`, `..exe`)
+        if trimmed_name.starts_with('.') && is_dangerous_ext_clean(only_part) {
+            return DownloadDangerLevel::PotentiallyDangerousExecutable {
+                extension: only_part.to_ascii_lowercase(),
+            };
+        }
     }
 
     DownloadDangerLevel::Safe
 }
 
-/// Classifies filename-only security hazards (Unicode bidi spoofing, double-extension
-/// masquerading, and dangerous executable/script/NTLM-leak extensions) independent of URL.
+/// Classifies filename-only security hazards (NUL truncation smuggling, NTFS ADS colons,
+/// Unicode bidi spoofing, double-extension masquerading, and dangerous executable/script/
+/// NTLM-leak extensions) independent of URL.
 pub fn classify_filename_danger(filename: &str) -> DownloadDangerLevel {
-    // 1. Unicode RLO (U+202E) / bidi override spoofing check
+    // 0. NUL-byte truncation smuggling (`evil.exe\0.pdf`) & control characters
+    if filename.contains('\0') {
+        return DownloadDangerLevel::Malicious {
+            reason: "Filename contains NUL byte truncation smuggling".into(),
+        };
+    }
+
+    // 1. NTFS Alternate Data Stream smuggling (`evil.exe:hidden.pdf`, `evil.exe:$DATA`)
+    if filename.contains(':') {
+        return DownloadDangerLevel::Malicious {
+            reason: "Filename contains NTFS Alternate Data Stream colon ':'".into(),
+        };
+    }
+
+    // 2. Unicode RLO (U+202E) / bidi override spoofing check
     if let Some(ch) = filename.chars().find(|&ch| is_bidi_spoofing_char(ch)) {
         return DownloadDangerLevel::DangerousUnicodeSpoofing {
             codepoint: format!("U+{:04X}", ch as u32),
         };
     }
 
-    // 2 & 3. Double-extension masquerading + dangerous executable / NTLM-leak extension check
+    // 3 & 4. Double-extension masquerading + dangerous executable / NTLM-leak extension check
     classify_filename_extensions(filename)
 }
 
@@ -1039,6 +1091,9 @@ pub fn classify_download_danger(
     classify_filename_extensions(filename)
 }
 
+/// Hard upper bound on planned parallel HTTP Range segments to prevent OOM DoS on adversarial inputs.
+const MAX_PARALLEL_SEGMENTS: usize = 64;
+
 /// Plans contiguous, non-overlapping HTTP `Range` segments covering `0..total_bytes`
 /// for parallel multi-connection download acceleration.
 pub fn plan_parallel_segments(
@@ -1061,7 +1116,10 @@ pub fn plan_parallel_segments(
     }
 
     let max_by_size = usize::try_from(total_bytes / min_seg).unwrap_or(usize::MAX);
-    let segment_count = max_segments.min(max_by_size).max(1);
+    let segment_count = max_segments
+        .min(MAX_PARALLEL_SEGMENTS)
+        .min(max_by_size)
+        .max(1);
     let base_chunk = total_bytes / (segment_count as u64);
     let remainder = total_bytes % (segment_count as u64);
 
@@ -1069,8 +1127,8 @@ pub fn plan_parallel_segments(
     let mut cursor = 0u64;
     for idx in 0..segment_count {
         let extra = u64::from((idx as u64) < remainder);
-        let len = base_chunk + extra;
-        let end = cursor + len - 1;
+        let len = base_chunk.saturating_add(extra);
+        let end = cursor.saturating_add(len.saturating_sub(1));
         plans.push(DownloadSegmentPlan {
             index: idx,
             start_byte: cursor,
@@ -1089,9 +1147,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff: u8 = 0;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Computes the lowercase SHA-256 hex digest of a file on disk using streaming 64 KiB reads.
@@ -1366,6 +1424,10 @@ impl DownloadManager {
             records: Vec::new(),
             next_id: 1,
         }
+    }
+
+    pub fn default_download_dir(&self) -> &str {
+        &self.default_download_dir
     }
 
     pub fn set_max_concurrent(&mut self, max_concurrent: usize) {
@@ -1883,7 +1945,7 @@ impl DownloadManager {
                 DownloadState::Completed | DownloadState::Canceled | DownloadState::Failed { .. }
             )
         });
-        before - self.records.len()
+        before.saturating_sub(self.records.len())
     }
 
     fn recompute_record_danger(rec: &mut DownloadRecord) {
@@ -2036,7 +2098,7 @@ impl DownloadManager {
             .iter()
             .any(|r| r.ephemeral_private && r.state == DownloadState::InProgress);
         self.records.retain(|r| !r.ephemeral_private);
-        let removed = before - self.records.len();
+        let removed = before.saturating_sub(self.records.len());
         if had_active_ephemeral {
             self.promote_queued_downloads(0);
         }
@@ -3424,5 +3486,94 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn test_downloader_hardening_segment_cap_backslash_traversal_template_cap_and_ssrf_edges() {
+        // 1. plan_parallel_segments caps huge max_segments safely and handles u64::MAX without overflow
+        let segs = plan_parallel_segments(u64::MAX, usize::MAX, 1, true);
+        assert_eq!(segs.len(), MAX_PARALLEL_SEGMENTS);
+        assert_eq!(segs[0].start_byte, 0);
+        assert_eq!(segs.last().unwrap().end_byte, u64::MAX - 1);
+        for pair in segs.windows(2) {
+            assert_eq!(pair[0].end_byte + 1, pair[1].start_byte);
+        }
+
+        // Inverted segment range reports byte_len() == 0
+        let inverted = DownloadSegmentPlan {
+            index: 0,
+            start_byte: 500,
+            end_byte: 100,
+            range_header: String::new(),
+        };
+        assert_eq!(inverted.byte_len(), 0);
+
+        // 2. Mixed-slash UNC prefixes and bidi chars rejected in destination path
+        for bad_dest in [
+            "/\\attacker/share/drop.pdf",
+            "\\/attacker\\share\\drop.pdf",
+            "/tmp/downloads/.. /evil.pdf",
+            "/tmp/downloads/report_\u{202E}gpj.pdf",
+        ] {
+            assert!(
+                !is_safe_download_destination_path(bad_dest),
+                "expected unsafe destination path for {bad_dest}"
+            );
+        }
+
+        // 3. Cross-platform backslash traversal rejected in routing rules (even on Linux)
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl", 2);
+        for bad_dir in [
+            "sub\\..\\..\\etc",
+            "/\\attacker/share",
+            "safe_\u{202E}dir",
+        ] {
+            mgr.add_routing_rule(DownloadRoutingRule {
+                id: format!("bad-{bad_dir}"),
+                category: None,
+                extension_glob: None,
+                source_domain_glob: None,
+                target_dir: bad_dir.to_string(),
+                filename_template: None,
+                enabled: true,
+            });
+        }
+        assert!(mgr.routing_rules().is_empty());
+
+        // 4. Template expansion is bounded against amplification DoS
+        let huge_tpl = "{name}_".repeat(500);
+        let rendered = render_filename_template(
+            &huge_tpl,
+            "report.pdf",
+            "example.com",
+            "2026-12-06",
+            DownloadCategory::Documents,
+        );
+        assert!(rendered.len() <= 512);
+
+        // 5. validate_download_url rejects IPv6 transition/tunneling, IDNA fullwidth dots,
+        // bracketed non-IPv6, and invalid/zero ports
+        for bad_url in [
+            "https://[::ffff:0:127.0.0.1]/file.zip",
+            "https://[64:ff9b::169.254.169.254]/file.zip",
+            "https://[2002:7f00:0001::1]/file.zip",
+            "https://[2001::1]/file.zip",
+            "https://[fec0::1]/file.zip",
+            "https://127\u{3002}0\u{3002}0\u{3002}1/file.zip",
+            "https://[dns.quad9.net]/file.zip",
+            "https://example.org:0/file.zip",
+            "https://example.org:99999/file.zip",
+            "https://example.org:abc/file.zip",
+        ] {
+            assert!(
+                validate_download_url(bad_url).is_err(),
+                "expected SSRF/authority rejection for {bad_url}"
+            );
+        }
+
+        // 6. constant_time_eq sanity
+        assert!(constant_time_eq(b"abcdef012345", b"abcdef012345"));
+        assert!(!constant_time_eq(b"abcdef012345", b"abcdef012346"));
+        assert!(!constant_time_eq(b"short", b"longer"));
     }
 }

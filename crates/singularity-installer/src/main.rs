@@ -129,9 +129,9 @@ mod crypto_verify {
                     self.buf_len = 0;
                 }
             }
-            while data.len() >= 64 {
-                self.compress(data[..64].try_into().unwrap());
-                data = &data[64..];
+            while let Some((block, rest)) = data.split_first_chunk::<64>() {
+                self.compress(block);
+                data = rest;
             }
             if !data.is_empty() {
                 self.buf[..data.len()].copy_from_slice(data);
@@ -257,9 +257,9 @@ mod crypto_verify {
                     self.buf_len = 0;
                 }
             }
-            while data.len() >= 128 {
-                self.compress(data[..128].try_into().unwrap());
-                data = &data[128..];
+            while let Some((block, rest)) = data.split_first_chunk::<128>() {
+                self.compress(block);
+                data = rest;
             }
             if !data.is_empty() {
                 self.buf[..data.len()].copy_from_slice(data);
@@ -586,10 +586,7 @@ mod crypto_verify {
             let sign = (b[31] >> 7) & 1;
             let mut clamped = *b;
             clamped[31] &= 0x7F;
-            let w0 = u64::from_le_bytes(clamped[0..8].try_into().unwrap());
-            let w1 = u64::from_le_bytes(clamped[8..16].try_into().unwrap());
-            let w2 = u64::from_le_bytes(clamped[16..24].try_into().unwrap());
-            let w3 = u64::from_le_bytes(clamped[24..32].try_into().unwrap());
+            let [w0, w1, w2, w3] = bytes32_to_u64x4_le(&clamped);
             // Reject non-canonical y >= 2^255 - 19
             let ge_p = w3 == 0x7fff_ffff_ffff_ffff
                 && w2 == u64::MAX
@@ -759,13 +756,17 @@ mod crypto_verify {
         }
     }
 
+    fn bytes32_to_u64x4_le(b: &[u8; 32]) -> [u64; 4] {
+        [
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        ]
+    }
+
     fn scalar_from_canonical_bytes(s_bytes: &[u8; 32]) -> Result<[u64; 4], String> {
-        let s = [
-            u64::from_le_bytes(s_bytes[0..8].try_into().unwrap()),
-            u64::from_le_bytes(s_bytes[8..16].try_into().unwrap()),
-            u64::from_le_bytes(s_bytes[16..24].try_into().unwrap()),
-            u64::from_le_bytes(s_bytes[24..32].try_into().unwrap()),
-        ];
+        let s = bytes32_to_u64x4_le(s_bytes);
         if u256_ge(&s, &L_LIMBS) {
             return Err("Non-canonical Ed25519 signature scalar S >= L.".to_string());
         }
@@ -827,6 +828,12 @@ struct BoundedSectionReader<R> {
 
 impl<R: Read + Seek> BoundedSectionReader<R> {
     fn new(mut inner: R, start: u64, len: u64) -> std::io::Result<Self> {
+        start.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Verified SFX ZIP section range overflowed u64",
+            )
+        })?;
         inner.seek(SeekFrom::Start(start))?;
         Ok(Self {
             inner,
@@ -844,7 +851,7 @@ impl<R: Read> Read for BoundedSectionReader<R> {
         }
         let max_read = (self.len - self.pos).min(buf.len() as u64) as usize;
         let n = self.inner.read(&mut buf[..max_read])?;
-        self.pos += n as u64;
+        self.pos = self.pos.saturating_add(n as u64).min(self.len);
         Ok(n)
     }
 }
@@ -885,9 +892,9 @@ impl<R: Seek> Seek for BoundedSectionReader<R> {
 #[derive(Debug, Clone)]
 struct InstallOptions {
     install_dir: String,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     desktop_shortcut: bool,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     start_menu_shortcut: bool,
     init_roaming_vault: bool,
     launch_after_install: bool,
@@ -898,7 +905,6 @@ enum InstallPhase {
     Idle,
     Running,
     Done,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Error,
 }
 
@@ -987,7 +993,21 @@ fn roaming_singularity_dir() -> Result<PathBuf, String> {
     if let Ok(override_dir) = std::env::var("SINGULARITY_ROAMING_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
+            if trimmed.bytes().any(|b| b < 0x20) {
+                return Err("Refusing SINGULARITY_ROAMING_DIR containing control characters.".into());
+            }
+            let p = PathBuf::from(trimmed);
+            let has_parent = p
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..");
+            if !p.is_absolute() || has_parent {
+                return Err(format!(
+                    "Refusing relative or traversal SINGULARITY_ROAMING_DIR '{}'.",
+                    trimmed
+                ));
+            }
+            return Ok(p);
         }
     }
     #[cfg(target_os = "windows")]
@@ -1062,22 +1082,29 @@ fn read_sgx1_trailer<R: Read + Seek>(reader: &mut R) -> Result<Option<Sgx1Traile
         return Ok(None);
     }
 
-    let zip_len = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+    let zip_len = u64::from_le_bytes([
+        raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+    ]);
     let flags = raw[44];
     if (flags & !SFX_FLAG_ED25519_SIGNED) != 0 || raw[45..48] != [0u8; 3] {
         return Err("Malformed SGX1 SFX integrity trailer (invalid flags or reserved bytes).".into());
     }
 
-    let trailer_offset = file_len - SFX_TRAILER_LEN as u64;
+    let trailer_offset = file_len
+        .checked_sub(SFX_TRAILER_LEN as u64)
+        .ok_or_else(|| "Installer executable smaller than SGX1 SFX trailer.".to_string())?;
     if zip_len < 22 || zip_len >= trailer_offset {
         return Err(format!(
             "Invalid SGX1 SFX payload length ({zip_len} bytes vs executable size {file_len})."
         ));
     }
+    let zip_start = trailer_offset
+        .checked_sub(zip_len)
+        .ok_or_else(|| "SGX1 SFX payload offset underflowed.".to_string())?;
     Ok(Some(Sgx1Trailer {
         raw,
         zip_len,
-        zip_start: trailer_offset - zip_len,
+        zip_start,
         flags,
     }))
 }
@@ -1107,8 +1134,10 @@ fn open_verified_sfx_zip<R: Read + Seek>(
         return Ok(None);
     };
 
-    let expected_sha256: [u8; 32] = trailer.raw[12..44].try_into().unwrap();
-    let sig_bytes: [u8; 64] = trailer.raw[48..112].try_into().unwrap();
+    let mut expected_sha256 = [0u8; 32];
+    expected_sha256.copy_from_slice(&trailer.raw[12..44]);
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes.copy_from_slice(&trailer.raw[48..112]);
 
     if let Some(pk_hex) = pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
         if (trailer.flags & SFX_FLAG_ED25519_SIGNED) == 0 {
@@ -1277,21 +1306,103 @@ fn resolve_canonical_with_existing_ancestor(target_dir: &Path) -> Result<PathBuf
     Ok(resolved)
 }
 
+/// Tracks filesystem mutations during installation/extraction so any mid-way failure
+/// can cleanly restore replaced files and remove partially extracted files/directories.
+#[derive(Default)]
+struct InstallRollback {
+    ops: Vec<RollbackOp>,
+}
+
+enum RollbackOp {
+    RemoveFile(PathBuf),
+    RestoreFile { dest: PathBuf, backup: PathBuf },
+    RemoveDir(PathBuf),
+}
+
+impl InstallRollback {
+    fn new() -> Self {
+        Self { ops: Vec::new() }
+    }
+
+    fn record_created_dir(&mut self, dir: PathBuf) {
+        self.ops.push(RollbackOp::RemoveDir(dir));
+    }
+
+    fn record_created_file(&mut self, path: PathBuf) {
+        self.ops.push(RollbackOp::RemoveFile(path));
+    }
+
+    fn record_replaced_file(&mut self, dest: PathBuf, backup: PathBuf) {
+        self.ops.push(RollbackOp::RestoreFile { dest, backup });
+    }
+
+    fn commit(self) {
+        for op in self.ops {
+            if let RollbackOp::RestoreFile { backup, .. } = op {
+                remove_file_best_effort(&backup);
+            }
+        }
+    }
+
+    fn rollback(self) {
+        for op in self.ops.into_iter().rev() {
+            match op {
+                RollbackOp::RemoveFile(path) => {
+                    if reject_symlink_or_reparse(&path).is_ok() {
+                        remove_file_best_effort(&path);
+                    }
+                }
+                RollbackOp::RestoreFile { dest, backup } => {
+                    if reject_symlink_or_reparse(&backup).is_ok()
+                        && reject_symlink_or_reparse(&dest).is_ok()
+                    {
+                        if std::fs::rename(&backup, &dest).is_err() {
+                            remove_file_best_effort(&dest);
+                            let _ = std::fs::rename(&backup, &dest);
+                        }
+                    }
+                }
+                RollbackOp::RemoveDir(dir) => {
+                    if reject_symlink_or_reparse(&dir).is_ok() {
+                        let _ = std::fs::remove_dir(&dir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remove_file_best_effort(path: &Path) {
+    if std::fs::remove_file(path).is_err() {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Ensures `dir` is an existing real directory (not a symlink/reparse point or non-directory),
 /// creating it if absent and re-checking immediately after creation.
-fn ensure_dir_segment_no_symlink(dir: &Path, not_dir_label: &str) -> Result<(), String> {
+/// Returns `Ok(true)` if the directory was newly created.
+fn ensure_dir_segment_no_symlink(dir: &Path, not_dir_label: &str) -> Result<bool, String> {
     reject_symlink_or_reparse(dir)?;
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if !meta.is_dir() {
                 return Err(format!("{not_dir_label} '{}'.", dir.display()));
             }
-            Ok(())
+            Ok(false)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir(dir)
                 .map_err(|e| format!("Failed to create directory '{}': {e}", dir.display()))?;
-            reject_symlink_or_reparse(dir)
+            reject_symlink_or_reparse(dir)?;
+            Ok(true)
         }
         Err(e) => Err(format!("Failed inspecting '{}': {e}", dir.display())),
     }
@@ -1300,6 +1411,13 @@ fn ensure_dir_segment_no_symlink(dir: &Path, not_dir_label: &str) -> Result<(), 
 /// Ensures `base_dir` exists and is a real directory by walking and creating missing segments
 /// one by one without ever traversing a symlink or NTFS junction ancestor.
 fn ensure_real_root_dir(base_dir: &Path) -> Result<(), String> {
+    ensure_real_root_dir_tracked(base_dir, None)
+}
+
+fn ensure_real_root_dir_tracked(
+    base_dir: &Path,
+    mut rollback: Option<&mut InstallRollback>,
+) -> Result<(), String> {
     let mut cur = PathBuf::new();
     for comp in base_dir.components() {
         match comp {
@@ -1314,10 +1432,15 @@ fn ensure_real_root_dir(base_dir: &Path) -> Result<(), String> {
             }
             Component::Normal(seg) => {
                 cur.push(seg);
-                ensure_dir_segment_no_symlink(
+                let created = ensure_dir_segment_no_symlink(
                     &cur,
                     "Target path exists and is not a directory:",
                 )?;
+                if created {
+                    if let Some(rb) = rollback.as_deref_mut() {
+                        rb.record_created_dir(cur.clone());
+                    }
+                }
             }
         }
     }
@@ -1356,16 +1479,29 @@ fn set_dir_mode_no_symlink(dir: &Path, mode: u32) -> Result<(), String> {
 /// Walks every component of `rel_dir` under `target_dir`, creating missing directories while
 /// rejecting any symbolic link or Windows reparse point at every single step.
 fn ensure_subpath_dirs_no_symlink(target_dir: &Path, rel_dir: &Path) -> Result<PathBuf, String> {
+    ensure_subpath_dirs_no_symlink_tracked(target_dir, rel_dir, None)
+}
+
+fn ensure_subpath_dirs_no_symlink_tracked(
+    target_dir: &Path,
+    rel_dir: &Path,
+    mut rollback: Option<&mut InstallRollback>,
+) -> Result<PathBuf, String> {
     reject_symlink_or_reparse(target_dir)?;
     let mut cur = target_dir.to_path_buf();
     for comp in rel_dir.components() {
         match comp {
             Component::Normal(seg) => {
                 cur.push(seg);
-                ensure_dir_segment_no_symlink(
+                let created = ensure_dir_segment_no_symlink(
                     &cur,
                     "Expected directory but found non-directory at",
                 )?;
+                if created {
+                    if let Some(rb) = rollback.as_deref_mut() {
+                        rb.record_created_dir(cur.clone());
+                    }
+                }
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -1379,12 +1515,51 @@ fn ensure_subpath_dirs_no_symlink(target_dir: &Path, rel_dir: &Path) -> Result<P
     Ok(cur)
 }
 
+fn next_stage_seq() -> u64 {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn allocate_unique_backup_path(parent_dir: &Path) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let seq = next_stage_seq();
+        let candidate = parent_dir.join(format!(".singularity-backup-{pid}-{seq}-{attempt}.tmp"));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting backup staging path in '{}': {e}",
+                    parent_dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Failed to allocate unique backup staging path in '{}'.",
+        parent_dir.display()
+    ))
+}
+
 /// Creates a fresh temporary staging file in `parent_dir` using `create_new(true)` (never follows
-/// symlinks), runs `writer`, flushes, verifies `dest_path` is not a symlink/reparse point, and
-/// replaces `dest_path`.
+/// symlinks), runs `write_fn`, flushes, verifies `dest_path` is not a symlink/reparse point, and
+/// atomically replaces `dest_path`.
 fn write_file_safely_no_symlink<W>(
     parent_dir: &Path,
     dest_path: &Path,
+    write_fn: W,
+) -> Result<(), String>
+where
+    W: FnMut(&mut std::fs::File) -> Result<(), String>,
+{
+    write_file_safely_no_symlink_tracked(parent_dir, dest_path, None, write_fn)
+}
+
+fn write_file_safely_no_symlink_tracked<W>(
+    parent_dir: &Path,
+    dest_path: &Path,
+    rollback: Option<&mut InstallRollback>,
     mut write_fn: W,
 ) -> Result<(), String>
 where
@@ -1393,12 +1568,10 @@ where
     reject_symlink_or_reparse(parent_dir)?;
     reject_symlink_or_reparse(dest_path)?;
 
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let pid = std::process::id();
-    let mut tmp_path = None;
-    let mut tmp_file = None;
+    let mut staged: Option<(PathBuf, std::fs::File)> = None;
     for attempt in 0..32u32 {
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seq = next_stage_seq();
         let candidate = parent_dir.join(format!(".singularity-stage-{pid}-{seq}-{attempt}.tmp"));
         match std::fs::OpenOptions::new()
             .write(true)
@@ -1406,8 +1579,7 @@ where
             .open(&candidate)
         {
             Ok(f) => {
-                tmp_path = Some(candidate);
-                tmp_file = Some(f);
+                staged = Some((candidate, f));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1419,13 +1591,12 @@ where
             }
         }
     }
-    let tmp_path = tmp_path.ok_or_else(|| {
+    let (tmp_path, mut tmp_file) = staged.ok_or_else(|| {
         format!(
             "Failed to allocate unique staging file in '{}'.",
             parent_dir.display()
         )
     })?;
-    let mut tmp_file = tmp_file.unwrap();
 
     if let Err(e) = write_fn(&mut tmp_file).and_then(|()| {
         tmp_file
@@ -1438,10 +1609,66 @@ where
     }
     drop(tmp_file);
 
-    // Re-verify destination is not a symlink / reparse point right before replacing
+    // Re-verify destination is not a symlink / reparse point or directory right before replacing
     if let Err(e) = reject_symlink_or_reparse(dest_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
+    }
+
+    let dest_exists = match std::fs::symlink_metadata(dest_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Refusing to overwrite directory '{}' with a file.",
+                    dest_path.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed inspecting '{}': {e}", dest_path.display()));
+        }
+    };
+
+    if let Some(rb) = rollback {
+        if dest_exists {
+            let backup_path = match allocate_unique_backup_path(parent_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = std::fs::rename(dest_path, &backup_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to stage existing '{}' for update (close Singularity if it is open): {e}",
+                    dest_path.display()
+                ));
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
+                let _ = std::fs::rename(&backup_path, dest_path);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to write '{}' (close Singularity if it is open): {e}",
+                    dest_path.display()
+                ));
+            }
+            rb.record_replaced_file(dest_path.to_path_buf(), backup_path);
+            return Ok(());
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to write '{}' (close Singularity if it is open): {e}",
+                dest_path.display()
+            ));
+        }
+        rb.record_created_file(dest_path.to_path_buf());
+        return Ok(());
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
@@ -1454,10 +1681,158 @@ where
     Ok(())
 }
 
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let base = seg
+        .split('.')
+        .next()
+        .unwrap_or(seg)
+        .trim_end_matches([' ', '.']);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates a ZIP archive entry path against ZIP Slip, backslash traversal, drive prefixes,
+/// NTFS Alternate Data Streams (`:`), NUL/control bytes, trailing dots/spaces, and Windows
+/// reserved DOS device names.
+fn validate_zip_entry_rel_path(
+    raw_name: &str,
+    enclosed: Option<&Path>,
+    is_dir: bool,
+) -> Result<PathBuf, String> {
+    if raw_name.is_empty()
+        || raw_name.starts_with('/')
+        || raw_name.starts_with('\\')
+        || raw_name.bytes().any(|b| b < 0x20 || b == b':')
+    {
+        return Err(format!(
+            "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
+            raw_name
+        ));
+    }
+
+    let trimmed = if is_dir {
+        raw_name.trim_end_matches(['/', '\\'])
+    } else {
+        raw_name
+    };
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Refusing empty path entry '{}' inside SFX bundle.",
+            raw_name
+        ));
+    }
+
+    let mut normal_seg_count = 0usize;
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_windows_reserved_device_name(seg)
+        {
+            return Err(format!(
+                "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
+                raw_name
+            ));
+        }
+        normal_seg_count += 1;
+    }
+    if normal_seg_count == 0 {
+        return Err(format!(
+            "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
+            raw_name
+        ));
+    }
+
+    let Some(rel_path) = enclosed else {
+        return Err(format!(
+            "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
+            raw_name
+        ));
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
+                    raw_name
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() || (!is_dir && clean.file_name().is_none()) {
+        return Err(format!(
+            "Refusing invalid file entry '{}' inside SFX bundle.",
+            raw_name
+        ));
+    }
+    Ok(clean)
+}
+
+fn validate_zip_entry_mode(
+    raw_name: &str,
+    is_symlink: bool,
+    unix_mode: Option<u32>,
+) -> Result<(), String> {
+    if is_symlink {
+        return Err(format!(
+            "Refusing symbolic link entry '{}' inside SFX bundle.",
+            raw_name
+        ));
+    }
+    if let Some(mode) = unix_mode {
+        let file_type = mode & 0o170_000;
+        if file_type == 0o120_000 {
+            return Err(format!(
+                "Refusing symbolic link entry '{}' inside SFX bundle.",
+                raw_name
+            ));
+        }
+        if file_type != 0 && file_type != 0o100_000 && file_type != 0o040_000 {
+            return Err(format!(
+                "Refusing unsupported special file entry '{}' (mode 0o{:o}) inside SFX bundle.",
+                raw_name, mode
+            ));
+        }
+    }
+    Ok(())
+}
+
 const MAX_ZIP_ENTRIES: usize = 2_048;
 const MAX_ZIP_SINGLE_ENTRY_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+#[cfg(test)]
 fn extract_zip_archive_to_dir<R: Read + Seek, F: Fn()>(
     archive: &mut zip::ZipArchive<R>,
     target_dir: &Path,
@@ -1475,6 +1850,7 @@ fn extract_zip_archive_to_dir<R: Read + Seek, F: Fn()>(
     )
 }
 
+#[cfg(test)]
 fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
     archive: &mut zip::ZipArchive<R>,
     target_dir: &Path,
@@ -1484,24 +1860,70 @@ fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
     max_entry_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<u64, String> {
+    let mut rollback = InstallRollback::new();
+    match extract_zip_archive_to_dir_tracked(
+        archive,
+        target_dir,
+        progress,
+        notify,
+        max_entries,
+        max_entry_bytes,
+        max_total_bytes,
+        &mut rollback,
+    ) {
+        Ok(written) => {
+            rollback.commit();
+            Ok(written)
+        }
+        Err(err) => {
+            rollback.rollback();
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_zip_archive_to_dir_tracked<R: Read + Seek, F: Fn()>(
+    archive: &mut zip::ZipArchive<R>,
+    target_dir: &Path,
+    progress: &Arc<Mutex<SharedProgress>>,
+    notify: &F,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    rollback: &mut InstallRollback,
+) -> Result<u64, String> {
     if archive.len() > max_entries {
         return Err(format!(
             "Refusing SFX ZIP archive with {} entries (exceeds limit of {max_entries}).",
             archive.len()
         ));
     }
-    ensure_real_root_dir(target_dir)?;
-    set_step(
-        progress,
-        24.0,
-        "Extracting Singularity + Pure Chromium runtime...",
-        notify,
-    );
+
+    // Pass 1: Pre-validate EVERY entry (quotas, symlinks/special files, ZIP-slip/ADS/reserved names,
+    // and duplicate/case-colliding paths) before touching the filesystem so rejected archives write
+    // zero bytes to disk.
     let mut declared_total: u64 = 0;
+    let mut validated_paths: Vec<PathBuf> = Vec::with_capacity(archive.len());
+    let mut seen_lower: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed inspecting bundle entry #{i}: {e}"))?;
+        validate_zip_entry_mode(entry.name(), entry.is_symlink(), entry.unix_mode())?;
+        let rel_path = validate_zip_entry_rel_path(
+            entry.name(),
+            entry.enclosed_name().as_deref(),
+            entry.is_dir(),
+        )?;
+        let norm_lower = rel_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !seen_lower.insert(norm_lower) {
+            return Err(format!(
+                "Refusing duplicate or case-colliding SFX bundle entry '{}'.",
+                entry.name()
+            ));
+        }
         let sz = entry.size();
         if sz > max_entry_bytes {
             return Err(format!(
@@ -1519,40 +1941,33 @@ fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
                 declared_total
             ));
         }
+        validated_paths.push(rel_path);
     }
+
+    ensure_real_root_dir_tracked(target_dir, Some(rollback))?;
+    set_step(
+        progress,
+        24.0,
+        "Extracting Singularity + Pure Chromium runtime...",
+        notify,
+    );
+
     let total_uncompressed = declared_total.max(1);
     let mut written_total: u64 = 0;
     let mut last_reported_pct: f32 = 24.0;
     const IO_BUF_CAP: usize = 256 * 1024;
     let mut buf = vec![0u8; IO_BUF_CAP];
 
-    for i in 0..archive.len() {
+    for (i, rel_path) in validated_paths.into_iter().enumerate() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed reading bundle entry #{i}: {e}"))?;
-        // Refuse symlink entries encoded inside the ZIP archive
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| (mode & 0o170_000) == 0o120_000)
-        {
-            return Err(format!(
-                "Refusing symbolic link entry '{}' inside SFX bundle.",
-                entry.name()
-            ));
-        }
-        // Fail closed on any path traversal or non-enclosed ZIP entry
-        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            return Err(format!(
-                "Refusing unsafe path traversal entry '{}' inside SFX bundle.",
-                entry.name()
-            ));
-        };
         if entry.is_dir() {
-            ensure_subpath_dirs_no_symlink(target_dir, &rel_path)?;
+            ensure_subpath_dirs_no_symlink_tracked(target_dir, &rel_path, Some(rollback))?;
             continue;
         }
         let parent_dir = if let Some(rel_parent) = rel_path.parent() {
-            ensure_subpath_dirs_no_symlink(target_dir, rel_parent)?
+            ensure_subpath_dirs_no_symlink_tracked(target_dir, rel_parent, Some(rollback))?
         } else {
             reject_symlink_or_reparse(target_dir)?;
             target_dir.to_path_buf()
@@ -1568,7 +1983,7 @@ fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
         #[cfg(unix)]
         let set_exec_mode =
             file_name == "singularity" || entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
-        write_file_safely_no_symlink(&parent_dir, &out_path, |out_file| {
+        write_file_safely_no_symlink_tracked(&parent_dir, &out_path, Some(rollback), |out_file| {
             let mut entry_written: u64 = 0;
             let mut buffered: usize = 0;
             loop {
@@ -1633,27 +2048,108 @@ fn extract_zip_archive_to_dir_with_limits<R: Read + Seek, F: Fn()>(
     Ok(written_total)
 }
 
+#[cfg(test)]
 fn parse_custom_dir_arg(args: &[String]) -> Option<String> {
+    parse_custom_dir_arg_checked(args).ok().flatten()
+}
+
+fn parse_custom_dir_arg_checked(args: &[String]) -> Result<Option<String>, String> {
     let mut custom_dir: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
-        if (args[i] == "--dir" || args[i] == "-d") && i + 1 < args.len() {
-            let val = args[i + 1].trim();
-            if !val.is_empty() {
-                custom_dir = Some(val.to_string());
+        if args[i] == "--dir" || args[i] == "-d" {
+            let Some(raw_val) = args.get(i + 1) else {
+                return Err(format!("Flag '{}' requires a directory path argument.", args[i]));
+            };
+            let val = raw_val.trim();
+            if val.is_empty() {
+                return Err(format!("Flag '{}' requires a non-empty directory path.", args[i]));
             }
+            custom_dir = Some(val.to_string());
             i += 2;
             continue;
         }
-        if let Some(val) = args[i].strip_prefix("--dir=") {
-            let val = val.trim();
-            if !val.is_empty() {
-                custom_dir = Some(val.to_string());
+        if let Some(raw_val) = args[i].strip_prefix("--dir=") {
+            let val = raw_val.trim();
+            if val.is_empty() {
+                return Err("Flag '--dir=' requires a non-empty directory path.".to_string());
             }
+            custom_dir = Some(val.to_string());
         }
         i += 1;
     }
-    custom_dir
+    Ok(custom_dir)
+}
+
+fn run_verify_only() -> Result<String, String> {
+    if EMBEDDED_SINGULARITY_ICO.len() <= 4096 {
+        return Err(format!(
+            "Embedded singularity.ico looks truncated ({} bytes).",
+            EMBEDDED_SINGULARITY_ICO.len()
+        ));
+    }
+    let sfx = open_self_sfx_zip().map_err(|e| format!("SFX integrity verification failed: {e}"))?;
+    if let Some((mut archive, payload_len)) = sfx {
+        if payload_len <= 10 * 1024 * 1024 {
+            return Err(format!(
+                "SFX Pure Chromium CEF bundle looks truncated ({payload_len} bytes)."
+            ));
+        }
+        for required in ["singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak"] {
+            if archive.by_name(required).is_err() {
+                return Err(format!("SFX bundle missing required file '{required}'."));
+            }
+        }
+        let auth_mode = if embedded_release_pubkey_hex().is_some() {
+            "SGX1 SHA-256 + Ed25519"
+        } else {
+            "SGX1 SHA-256"
+        };
+        Ok(format!(
+            "[OK] Singularity-Setup v{} (Pure Native Win32 + Pure Chromium CEF SFX, {}) verified — bundle = {:.2} MB ({} files), icon = {} KB",
+            APP_VERSION,
+            auth_mode,
+            payload_len as f64 / (1024.0 * 1024.0),
+            archive.len(),
+            EMBEDDED_SINGULARITY_ICO.len() / 1024
+        ))
+    } else if EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(EMBEDDED_SINGULARITY_EXE))
+            .map_err(|e| format!("Embedded ZIP bundle is corrupted: {e}"))?;
+        for required in ["singularity.exe", "libcef.dll"] {
+            if archive.by_name(required).is_err() {
+                return Err(format!(
+                    "Embedded ZIP bundle missing required file '{required}'."
+                ));
+            }
+        }
+        Ok(format!(
+            "[OK] Singularity-Setup v{} (Pure Native Win32 + Pure Chromium CEF) verified — bundle = {:.2} MB ({} files), icon = {} KB",
+            APP_VERSION,
+            EMBEDDED_SINGULARITY_EXE.len() as f64 / (1024.0 * 1024.0),
+            archive.len(),
+            EMBEDDED_SINGULARITY_ICO.len() / 1024
+        ))
+    } else {
+        if cfg!(target_os = "windows") {
+            return Err(
+                "Windows Singularity-Setup requires a sealed SGX1 Pure Chromium CEF SFX bundle (none attached)."
+                    .to_string(),
+            );
+        }
+        if EMBEDDED_SINGULARITY_EXE.len() <= 512 * 1024 {
+            return Err(format!(
+                "Embedded singularity payload looks truncated ({} bytes, no SFX ZIP overlay attached).",
+                EMBEDDED_SINGULARITY_EXE.len()
+            ));
+        }
+        Ok(format!(
+            "[OK] Singularity-Setup v{} (Pure Native) verified — payload = {:.2} MB, icon = {} KB",
+            APP_VERSION,
+            EMBEDDED_SINGULARITY_EXE.len() as f64 / (1024.0 * 1024.0),
+            EMBEDDED_SINGULARITY_ICO.len() / 1024
+        ))
+    }
 }
 
 fn main() {
@@ -1670,6 +2166,22 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
 
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "/?") {
+        println!(
+            "Singularity-Setup v{APP_VERSION}\n\
+             Usage: Singularity-Setup [OPTIONS]\n\
+             \n\
+             Options:\n\
+               -d, --dir <PATH>   Install into a custom absolute Singularity directory\n\
+                   --silent, /S   Run headless silent installation without GUI\n\
+                   --launch       Launch Singularity automatically after installation\n\
+                   --verify-only  Verify embedded/SFX payload cryptographic integrity and exit\n\
+               -V, --version      Print installer version and payload size\n\
+               -h, --help         Print this help message"
+        );
+        return;
+    }
+
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
             "Singularity-Setup v{} (native Win32 installer, payload: {} bytes)",
@@ -1680,86 +2192,12 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--verify-only") {
-        assert!(
-            EMBEDDED_SINGULARITY_ICO.len() > 4096,
-            "Embedded singularity.ico looks truncated"
-        );
-        let sfx = match open_self_sfx_zip() {
-            Ok(v) => v,
+        match run_verify_only() {
+            Ok(msg) => println!("{msg}"),
             Err(e) => {
-                eprintln!("[ERROR] SFX integrity verification failed: {e}");
+                eprintln!("[ERROR] {e}");
                 std::process::exit(1);
             }
-        };
-        if let Some((mut archive, payload_len)) = sfx {
-            assert!(
-                payload_len > 10 * 1024 * 1024,
-                "SFX Pure Chromium CEF bundle looks truncated ({payload_len} bytes)"
-            );
-            assert!(
-                archive.by_name("singularity.exe").is_ok(),
-                "SFX bundle missing singularity.exe"
-            );
-            assert!(
-                archive.by_name("libcef.dll").is_ok(),
-                "SFX bundle missing libcef.dll"
-            );
-            assert!(
-                archive.by_name("icudtl.dat").is_ok(),
-                "SFX bundle missing icudtl.dat"
-            );
-            assert!(
-                archive.by_name("resources.pak").is_ok(),
-                "SFX bundle missing resources.pak"
-            );
-            let auth_mode = if embedded_release_pubkey_hex().is_some() {
-                "SGX1 SHA-256 + Ed25519"
-            } else {
-                "SGX1 SHA-256"
-            };
-            println!(
-                "[OK] Singularity-Setup v{} (Pure Native Win32 + Pure Chromium CEF SFX, {}) verified — bundle = {:.2} MB ({} files), icon = {} KB",
-                APP_VERSION,
-                auth_mode,
-                payload_len as f64 / (1024.0 * 1024.0),
-                archive.len(),
-                EMBEDDED_SINGULARITY_ICO.len() / 1024
-            );
-        } else if EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
-            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(EMBEDDED_SINGULARITY_EXE))
-                .expect("Embedded ZIP bundle is corrupted");
-            assert!(
-                archive.by_name("singularity.exe").is_ok(),
-                "Embedded ZIP bundle missing singularity.exe"
-            );
-            assert!(
-                archive.by_name("libcef.dll").is_ok(),
-                "Embedded ZIP bundle missing libcef.dll"
-            );
-            println!(
-                "[OK] Singularity-Setup v{} (Pure Native Win32 + Pure Chromium CEF) verified — bundle = {:.2} MB ({} files), icon = {} KB",
-                APP_VERSION,
-                EMBEDDED_SINGULARITY_EXE.len() as f64 / (1024.0 * 1024.0),
-                archive.len(),
-                EMBEDDED_SINGULARITY_ICO.len() / 1024
-            );
-        } else {
-            if cfg!(target_os = "windows") {
-                eprintln!(
-                    "[ERROR] Windows Singularity-Setup requires a sealed SGX1 Pure Chromium CEF SFX bundle (none attached)."
-                );
-                std::process::exit(1);
-            }
-            assert!(
-                EMBEDDED_SINGULARITY_EXE.len() > 512 * 1024,
-                "Embedded singularity payload looks truncated (no SFX ZIP overlay attached)"
-            );
-            println!(
-                "[OK] Singularity-Setup v{} (Pure Native) verified — payload = {:.2} MB, icon = {} KB",
-                APP_VERSION,
-                EMBEDDED_SINGULARITY_EXE.len() as f64 / (1024.0 * 1024.0),
-                EMBEDDED_SINGULARITY_ICO.len() / 1024
-            );
         }
         return;
     }
@@ -1768,7 +2206,13 @@ fn main() {
         .iter()
         .any(|a| a == "--silent" || a.eq_ignore_ascii_case("/s") || a == "--quiet");
     let launch_flag = args.iter().any(|a| a == "--launch");
-    let custom_dir = parse_custom_dir_arg(&args);
+    let custom_dir = match parse_custom_dir_arg_checked(&args) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("[Singularity-Setup] Error: {e}");
+            std::process::exit(1);
+        }
+    };
 
     if silent || cfg!(not(target_os = "windows")) {
         let install_dir = match custom_dir {
@@ -1783,7 +2227,9 @@ fn main() {
         };
         let opts = InstallOptions {
             install_dir,
+            #[cfg(target_os = "windows")]
             desktop_shortcut: true,
+            #[cfg(target_os = "windows")]
             start_menu_shortcut: true,
             init_roaming_vault: true,
             launch_after_install: launch_flag,
@@ -1854,19 +2300,24 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
 #[cfg(any(target_os = "windows", test))]
 fn normalize_win_path_str(raw: &str) -> String {
     let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    let mut s = String::with_capacity(stripped.len() + 1);
-    for ch in stripped.chars() {
+    let mut s = String::with_capacity(trimmed.len() + 1);
+    for ch in trimmed.chars() {
         if ch == '/' {
             s.push('\\');
         } else {
             s.push(ch.to_ascii_lowercase());
         }
     }
+    if let Some(unc_rest) = s.strip_prefix(r"\\?\unc\") {
+        s = format!(r"\\{unc_rest}");
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
     }
-    if s.len() == 2 && s.as_bytes()[1] == b':' {
+    let bytes = s.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         s.push('\\');
     }
     s
@@ -1932,6 +2383,31 @@ fn lexically_normalize_win_str(raw: &str) -> String {
 
 #[cfg(any(target_os = "windows", test))]
 fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Result<(), String> {
+    if raw.bytes().any(|b| b < 0x20) {
+        return Err("Installation path contains invalid control characters.".into());
+    }
+    let trimmed_raw = raw.trim();
+    let slash_norm = trimmed_raw.replace('/', "\\");
+    let slash_lower = slash_norm.to_ascii_lowercase();
+    if slash_lower.starts_with(r"\\.\") || slash_lower == r"\\." {
+        return Err(format!(
+            "Refusing Win32 device namespace installation path '{}'.",
+            raw
+        ));
+    }
+    if let Some(after_ext) = slash_lower.strip_prefix(r"\\?\") {
+        let is_drive = after_ext.as_bytes().len() >= 3
+            && after_ext.as_bytes()[0].is_ascii_alphabetic()
+            && after_ext.as_bytes()[1] == b':'
+            && after_ext.as_bytes()[2] == b'\\';
+        let is_unc = after_ext.starts_with(r"unc\");
+        if !is_drive && !is_unc {
+            return Err(format!(
+                "Refusing Win32 extended device/namespace installation path '{}'.",
+                raw
+            ));
+        }
+    }
     let norm = lexically_normalize_win_str(raw);
     if norm.is_empty() {
         return Err("Installation path is empty.".into());
@@ -2048,6 +2524,9 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
     if target_dir.as_os_str().is_empty() {
         return Err("Installation path is empty.".into());
     }
+    if target_dir.to_string_lossy().contains('\0') {
+        return Err("Installation path contains an invalid NUL byte.".into());
+    }
     if !target_dir.is_absolute() {
         return Err(format!(
             "Installation path '{}' must be an absolute path.",
@@ -2102,9 +2581,9 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let home_opt = std::env::var("HOME")
+        let home_opt = resolve_unix_home_dir()
             .ok()
-            .map(|h| normalize_path_lexically(Path::new(h.trim())));
+            .map(|h| normalize_path_lexically(&h));
         for cand in &candidates {
             let norm = normalize_path_lexically(cand);
             let s = norm.to_string_lossy();
@@ -2192,11 +2671,30 @@ fn perform_installation<F: Fn()>(
     progress: &Arc<Mutex<SharedProgress>>,
     notify: F,
 ) -> Result<PathBuf, String> {
+    match perform_installation_inner(opts, progress, &notify) {
+        Ok(exe_path) => Ok(exe_path),
+        Err(err) => {
+            {
+                let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
+                g.phase = InstallPhase::Error;
+                g.error_msg = err.clone();
+            }
+            notify();
+            Err(err)
+        }
+    }
+}
+
+fn perform_installation_inner<F: Fn()>(
+    opts: &InstallOptions,
+    progress: &Arc<Mutex<SharedProgress>>,
+    notify: &F,
+) -> Result<PathBuf, String> {
     let sfx_opt = open_self_sfx_zip()?;
     if sfx_opt.is_none() {
         if cfg!(target_os = "windows") && !EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
             return Err(
-                "Windows installer is missing its sealed SGX1 Pure Chromium CEF bundle (single-binary fallback is unsupported on Windows). Please re-download the official Singularity-setup.exe."
+                "Windows installer is missing its sealed SGX1 Pure Chromium CEF bundle (single-binary fallback is unsupported on Windows). Please re-download the official Singularity-Setup.exe."
                     .into(),
             );
         }
@@ -2219,7 +2717,7 @@ fn perform_installation<F: Fn()>(
         progress,
         12.0,
         "Checking for running Singularity processes...",
-        &notify,
+        notify,
     );
 
     #[cfg(target_os = "windows")]
@@ -2246,72 +2744,114 @@ fn perform_installation<F: Fn()>(
         }
     }
 
-    ensure_real_root_dir(&target_dir)?;
+    let mut rollback = InstallRollback::new();
+    let extract_res: Result<u64, String> = (|| {
+        ensure_real_root_dir_tracked(&target_dir, Some(&mut rollback))?;
 
-    // Remove legacy v1.0.x WebView2Loader.dll if upgrading in-place (never follow symlinks)
-    let legacy_wv2 = target_dir.join("WebView2Loader.dll");
-    reject_symlink_or_reparse(&legacy_wv2)?;
-    let _ = std::fs::remove_file(&legacy_wv2);
+        // Extract verified Pure Chromium CEF ZIP bundle (SGX1 SFX overlay preferred) or Unix single binary
+        let installed_bytes: u64 = if let Some((mut archive, _)) = sfx_opt {
+            extract_zip_archive_to_dir_tracked(
+                &mut archive,
+                &target_dir,
+                progress,
+                notify,
+                MAX_ZIP_ENTRIES,
+                MAX_ZIP_SINGLE_ENTRY_BYTES,
+                MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+                &mut rollback,
+            )?
+        } else if EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(EMBEDDED_SINGULARITY_EXE))
+                .map_err(|e| format!("Corrupted embedded Chromium bundle: {e}"))?;
+            extract_zip_archive_to_dir_tracked(
+                &mut archive,
+                &target_dir,
+                progress,
+                notify,
+                MAX_ZIP_ENTRIES,
+                MAX_ZIP_SINGLE_ENTRY_BYTES,
+                MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+                &mut rollback,
+            )?
+        } else {
+            if cfg!(target_os = "windows") {
+                return Err(
+                    "Windows installer requires a Pure Chromium CEF bundle; single-binary fallback is unsupported."
+                        .into(),
+                );
+            }
+            let extract_label = format!("Extracting native browser {}...", exe_name);
+            set_step(progress, 24.0, &extract_label, notify);
+            reject_symlink_or_reparse(&exe_path)?;
+            let total = EMBEDDED_SINGULARITY_EXE.len().max(1);
+            let chunk_size = 256 * 1024; // 256 KB
+            let mut written = 0usize;
+            write_file_safely_no_symlink_tracked(
+                &target_dir,
+                &exe_path,
+                Some(&mut rollback),
+                |file| {
+                    {
+                        let mut writer = BufWriter::with_capacity(256 * 1024, &mut *file);
+                        for chunk in EMBEDDED_SINGULARITY_EXE.chunks(chunk_size) {
+                            writer
+                                .write_all(chunk)
+                                .map_err(|e| format!("Disk write error: {e}"))?;
+                            written += chunk.len();
+                            let pct = 24.0 + (written as f32 / total as f32) * 48.0;
+                            set_step(progress, pct, &extract_label, notify);
+                        }
+                        writer
+                            .flush()
+                            .map_err(|e| format!("Disk flush error: {e}"))?;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                            .map_err(|e| format!("Failed setting executable permissions: {e}"))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            EMBEDDED_SINGULARITY_EXE.len() as u64
+        };
 
-    // Extract verified Pure Chromium CEF ZIP bundle (SGX1 SFX overlay preferred) or Unix single binary
-    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-    let installed_bytes: u64 = if let Some((mut archive, _)) = sfx_opt {
-        extract_zip_archive_to_dir(&mut archive, &target_dir, progress, &notify)?
-    } else if EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(EMBEDDED_SINGULARITY_EXE))
-            .map_err(|e| format!("Corrupted embedded Chromium bundle: {e}"))?;
-        extract_zip_archive_to_dir(&mut archive, &target_dir, progress, &notify)?
-    } else {
-        if cfg!(target_os = "windows") {
-            return Err(
-                "Windows installer requires a Pure Chromium CEF bundle; single-binary fallback is unsupported."
-                    .into(),
-            );
+        if installed_bytes == 0 {
+            return Err("Installed payload was empty (0 bytes extracted).".into());
         }
-        let extract_label = format!("Extracting native browser {}...", exe_name);
-        set_step(progress, 24.0, &extract_label, &notify);
-        reject_symlink_or_reparse(&exe_path)?;
-        let total = EMBEDDED_SINGULARITY_EXE.len().max(1);
-        let chunk_size = 256 * 1024; // 256 KB
-        let mut written = 0usize;
-        write_file_safely_no_symlink(&target_dir, &exe_path, |file| {
-            {
-                let mut writer = BufWriter::with_capacity(256 * 1024, &mut *file);
-                for chunk in EMBEDDED_SINGULARITY_EXE.chunks(chunk_size) {
-                    writer
-                        .write_all(chunk)
-                        .map_err(|e| format!("Disk write error: {e}"))?;
-                    written += chunk.len();
-                    let pct = 24.0 + (written as f32 / total as f32) * 48.0;
-                    set_step(progress, pct, &extract_label, &notify);
-                }
-                writer
-                    .flush()
-                    .map_err(|e| format!("Disk flush error: {e}"))?;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o755))
-                    .map_err(|e| format!("Failed setting executable permissions: {e}"))?;
-            }
-            Ok(())
+
+        reject_symlink_or_reparse(&ico_path)?;
+        write_file_safely_no_symlink_tracked(&target_dir, &ico_path, Some(&mut rollback), |f| {
+            f.write_all(EMBEDDED_SINGULARITY_ICO)
+                .map_err(|e| format!("Failed writing singularity.ico: {e}"))
         })?;
-        EMBEDDED_SINGULARITY_EXE.len() as u64
+        Ok(installed_bytes)
+    })();
+
+    let installed_bytes = match extract_res {
+        Ok(bytes) => {
+            rollback.commit();
+            bytes
+        }
+        Err(err) => {
+            rollback.rollback();
+            return Err(err);
+        }
     };
 
-    reject_symlink_or_reparse(&ico_path)?;
-    write_file_safely_no_symlink(&target_dir, &ico_path, |f| {
-        f.write_all(EMBEDDED_SINGULARITY_ICO)
-            .map_err(|e| format!("Failed writing singularity.ico: {e}"))
-    })?;
+    // Remove legacy v1.0.x WebView2Loader.dll only after the new payload is committed (never follow symlinks)
+    let legacy_wv2 = target_dir.join("WebView2Loader.dll");
+    if reject_symlink_or_reparse(&legacy_wv2).is_ok() {
+        let _ = std::fs::remove_file(&legacy_wv2);
+    }
 
     if opts.init_roaming_vault {
         set_step(
             progress,
             76.0,
             "Preparing encrypted Roaming\\.singularity profile...",
-            &notify,
+            notify,
         );
         let roaming = roaming_singularity_dir()?;
         ensure_real_root_dir(&roaming)?;
@@ -2346,7 +2886,7 @@ fn perform_installation<F: Fn()>(
                 progress,
                 88.0,
                 "Registering in Windows Installed Apps...",
-                &notify,
+                notify,
             );
             let est_kb = ((installed_bytes / 1024).max(1024)).min(u32::MAX as u64) as u32;
             win32_ops::register_uninstall_registry(&target_dir, &exe_path, &ico_path, est_kb);
@@ -2357,7 +2897,7 @@ fn perform_installation<F: Fn()>(
                 progress,
                 95.0,
                 "Creating Desktop and Start Menu shortcuts...",
-                &notify,
+                notify,
             );
             win32_ops::create_shell_shortcuts(
                 &target_dir,
@@ -2382,8 +2922,22 @@ fn perform_installation<F: Fn()>(
     if opts.launch_after_install {
         #[cfg(target_os = "windows")]
         win32_ops::launch_exe_detached(&exe_path, &target_dir);
+
+        #[cfg(not(target_os = "windows"))]
+        if reject_symlink_or_reparse(&exe_path).is_ok()
+            && reject_symlink_or_reparse(&target_dir).is_ok()
+            && std::fs::symlink_metadata(&exe_path).is_ok_and(|m| m.is_file())
+        {
+            let _ = std::process::Command::new(&exe_path)
+                .current_dir(&target_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 
+    let _ = installed_bytes;
     Ok(exe_path)
 }
 
@@ -2436,14 +2990,12 @@ mod win32_ops {
             .unwrap_or_else(|_| p.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        s.strip_prefix(r"\\?\")
-            .unwrap_or(&s)
-            .replace('/', "\\")
-            .to_ascii_lowercase()
+        super::normalize_win_path_str(&s)
     }
 
     fn find_matching_install_pids(expected_dir_prefix: &str, expected_exe: &str) -> Vec<u32> {
         let mut pids = Vec::new();
+        let mut path_buf = vec![0u16; 4096];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return pids;
@@ -2462,7 +3014,6 @@ mod win32_ops {
                             false,
                             entry.th32ProcessID,
                         ) {
-                            let mut path_buf = vec![0u16; 1024];
                             let mut len = path_buf.len() as u32;
                             if QueryFullProcessImageNameW(
                                 proc_h,
@@ -2472,8 +3023,8 @@ mod win32_ops {
                             )
                             .is_ok()
                             {
-                                let actual =
-                                    String::from_utf16_lossy(&path_buf[..len as usize]);
+                                let safe_len = (len as usize).min(path_buf.len());
+                                let actual = String::from_utf16_lossy(&path_buf[..safe_len]);
                                 let norm = normalize_win_path(Path::new(&actual));
                                 if super::is_matching_singularity_process_path(
                                     &norm,
@@ -2498,7 +3049,10 @@ mod win32_ops {
 
     fn locked_binaries_released(target_dir: &Path, target_exe: &Path) -> bool {
         for candidate in [target_exe.to_path_buf(), target_dir.join("libcef.dll")] {
-            if candidate.is_file() {
+            if super::reject_symlink_or_reparse(&candidate).is_err() {
+                return true;
+            }
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
                 if std::fs::OpenOptions::new()
                     .write(true)
                     .open(&candidate)
@@ -2521,6 +3075,9 @@ mod win32_ops {
         }
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if lparam.0 == 0 {
+                return BOOL(0);
+            }
             let ctx = &mut *(lparam.0 as *mut CloseCtx<'_>);
             let mut win_pid: u32 = 0;
             let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
@@ -2655,8 +3212,10 @@ mod win32_ops {
             let set_sz = |name: &str, val: &str| {
                 let n = to_wide(name);
                 let v = to_wide(val);
-                let bytes =
-                    core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
+                let bytes = core::slice::from_raw_parts(
+                    v.as_ptr() as *const u8,
+                    v.len().saturating_mul(2),
+                );
                 let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes));
             };
             let set_dword = |name: &str, val: u32| {
@@ -2702,8 +3261,10 @@ mod win32_ops {
                 {
                     let n_w = name.map(to_wide);
                     let v_w = to_wide(val);
-                    let bytes =
-                        core::slice::from_raw_parts(v_w.as_ptr() as *const u8, v_w.len() * 2);
+                    let bytes = core::slice::from_raw_parts(
+                        v_w.as_ptr() as *const u8,
+                        v_w.len().saturating_mul(2),
+                    );
                     let _ = RegSetValueExW(
                         kh,
                         n_w.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
@@ -2796,8 +3357,11 @@ mod win32_ops {
     fn known_folder(rfid: *const windows::core::GUID) -> Option<PathBuf> {
         unsafe {
             let pwstr = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None).ok()?;
+            if pwstr.0.is_null() {
+                return None;
+            }
             let mut len = 0usize;
-            while *pwstr.0.add(len) != 0 {
+            while len < 32_768 && *pwstr.0.add(len) != 0 {
                 len += 1;
             }
             let slice = core::slice::from_raw_parts(pwstr.0, len);
@@ -2824,6 +3388,9 @@ mod win32_ops {
             let need_uninit = hr.is_ok();
 
             let write_lnk = |lnk_path: &Path| {
+                if super::reject_symlink_or_reparse(lnk_path).is_err() {
+                    return;
+                }
                 let Ok(link) =
                     CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
                 else {
@@ -2944,7 +3511,8 @@ mod win32_gui {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+        VK_RETURN,
     };
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
@@ -2956,9 +3524,9 @@ mod win32_gui {
         LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
         SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
         HTCAPTION, HTCLIENT, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE,
-        SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-        WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        SW_SHOW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+        WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -3223,6 +3791,26 @@ mod win32_gui {
         window_alive: Arc<AtomicBool>,
     }
 
+    struct ComGuard(bool);
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+        (
+            (lparam.0 & 0xFFFF) as i16 as i32,
+            ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+        )
+    }
+
     pub fn run_native_installer(initial_install_dir: Option<String>) -> Result<(), String> {
         let initial_dir = match initial_install_dir
             .map(|s| s.trim().to_string())
@@ -3236,7 +3824,7 @@ mod win32_gui {
             .unwrap_or_else(|_| "%APPDATA%\\.singularity".to_string());
 
         unsafe {
-            let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _com_guard = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
             let hinst = GetModuleHandleW(PCWSTR::null())
                 .map_err(|e| format!("GetModuleHandleW: {e}"))?;
 
@@ -3361,11 +3949,10 @@ mod win32_gui {
             }
 
             // Ensure GWLP_USERDATA is cleared before reclaiming heap state
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Box::from_raw(state_ptr);
-            if co_hr.is_ok() {
-                CoUninitialize();
+            if IsWindow(Some(hwnd)).as_bool() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
+            let _ = Box::from_raw(state_ptr);
             Ok(())
         }
     }
@@ -3410,8 +3997,11 @@ mod win32_gui {
             }
             let item = dlg.GetResult().ok()?;
             let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            if pwstr.0.is_null() {
+                return None;
+            }
             let mut len = 0usize;
-            while *pwstr.0.add(len) != 0 {
+            while len < 32_768 && *pwstr.0.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(core::slice::from_raw_parts(pwstr.0, len));
@@ -3424,9 +4014,32 @@ mod win32_gui {
         }
     }
 
+    fn finish_and_close(hwnd: HWND, cell: &std::cell::RefCell<AppState>) {
+        let Some((chk_launch, exe)) = cell.try_borrow().ok().map(|st| {
+            let exe = st
+                .progress
+                .lock()
+                .map(|g| g.installed_exe.clone())
+                .unwrap_or_default();
+            (st.chk_launch, exe)
+        }) else {
+            return;
+        };
+        if chk_launch && !exe.is_empty() {
+            let p = Path::new(&exe);
+            let wd = p.parent().unwrap_or_else(|| Path::new("."));
+            launch_exe_detached(p, wd);
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     fn start_async_install(hwnd: HWND, cell: &std::cell::RefCell<AppState>) {
         let (opts, prog_bg, alive_bg) = {
-            let mut st = cell.borrow_mut();
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return;
+            };
             {
                 let mut g = st.progress.lock().unwrap_or_else(|e| e.into_inner());
                 if g.phase == InstallPhase::Running {
@@ -3466,14 +4079,7 @@ mod win32_gui {
                     let _ = PostMessageW(Some(h), WM_APP_PROGRESS, WPARAM(0), LPARAM(0));
                 }
             };
-            if let Err(err) = perform_installation(&opts, &prog_bg, notify) {
-                {
-                    let mut g = prog_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    g.phase = InstallPhase::Error;
-                    g.error_msg = err;
-                }
-                notify();
-            }
+            let _ = perform_installation(&opts, &prog_bg, notify);
         });
     }
 
@@ -3493,8 +4099,7 @@ mod win32_gui {
             WM_ERASEBKGND => LRESULT(1),
 
             WM_NCHITTEST => {
-                let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (screen_x, screen_y) = lparam_xy(lparam);
                 let mut pt = POINT {
                     x: screen_x,
                     y: screen_y,
@@ -3505,10 +4110,9 @@ mod win32_gui {
                 let s = dpi_scale(hwnd);
                 let lay = Layout::compute(rc.right as f32, rc.bottom as f32, s);
                 let phase = cell
-                    .borrow()
-                    .progress
-                    .lock()
-                    .map(|g| g.phase)
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.progress.lock().ok().map(|g| g.phase))
                     .unwrap_or(InstallPhase::Idle);
 
                 if pt.y >= 0
@@ -3521,7 +4125,10 @@ mod win32_gui {
             }
 
             WM_SETCURSOR => {
-                let hover = cell.borrow().hover;
+                let hover = cell
+                    .try_borrow()
+                    .map(|st| st.hover)
+                    .unwrap_or(HitZone::None);
                 let cur_id = if hover != HitZone::None {
                     IDC_HAND
                 } else {
@@ -3535,7 +4142,10 @@ mod win32_gui {
             }
 
             WM_MOUSEMOVE => {
-                let need_track = !cell.borrow().tracking_mouse;
+                let need_track = cell
+                    .try_borrow()
+                    .map(|st| !st.tracking_mouse)
+                    .unwrap_or(false);
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3544,16 +4154,18 @@ mod win32_gui {
                         dwHoverTime: 0,
                     };
                     if TrackMouseEvent(&mut tme).is_ok() {
-                        cell.borrow_mut().tracking_mouse = true;
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.tracking_mouse = true;
+                        }
                     }
                 }
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let (mxi, myi) = lparam_xy(lparam);
+                let mx = mxi as f32;
+                let my = myi as f32;
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let lay = Layout::compute(rc.right as f32, rc.bottom as f32, dpi_scale(hwnd));
-                let changed = {
-                    let mut st = cell.borrow_mut();
+                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
                     let phase = st
                         .progress
                         .lock()
@@ -3566,6 +4178,8 @@ mod win32_gui {
                     } else {
                         false
                     }
+                } else {
+                    false
                 };
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3574,8 +4188,7 @@ mod win32_gui {
             }
 
             WM_MOUSELEAVE => {
-                let changed = {
-                    let mut st = cell.borrow_mut();
+                let changed = if let Ok(mut st) = cell.try_borrow_mut() {
                     st.tracking_mouse = false;
                     if st.hover != HitZone::None {
                         st.hover = HitZone::None;
@@ -3583,6 +4196,8 @@ mod win32_gui {
                     } else {
                         false
                     }
+                } else {
+                    false
                 };
                 if changed {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3591,13 +4206,13 @@ mod win32_gui {
             }
 
             WM_LBUTTONDOWN => {
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let (mxi, myi) = lparam_xy(lparam);
+                let mx = mxi as f32;
+                let my = myi as f32;
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let lay = Layout::compute(rc.right as f32, rc.bottom as f32, dpi_scale(hwnd));
-                let pressed_any = {
-                    let mut st = cell.borrow_mut();
+                let pressed_any = if let Ok(mut st) = cell.try_borrow_mut() {
                     let phase = st
                         .progress
                         .lock()
@@ -3605,6 +4220,8 @@ mod win32_gui {
                         .unwrap_or(InstallPhase::Idle);
                     st.pressed = lay.hit_test(mx, my, phase);
                     st.pressed != HitZone::None
+                } else {
+                    false
                 };
                 if pressed_any {
                     SetCapture(hwnd);
@@ -3615,14 +4232,14 @@ mod win32_gui {
 
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                let mx = (lparam.0 & 0xFFFF) as i16 as f32;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let (mxi, myi) = lparam_xy(lparam);
+                let mx = mxi as f32;
+                let my = myi as f32;
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let lay = Layout::compute(rc.right as f32, rc.bottom as f32, dpi_scale(hwnd));
 
-                let (phase, clicked, cur_dir) = {
-                    let mut st = cell.borrow_mut();
+                let Some((phase, clicked, cur_dir)) = cell.try_borrow_mut().ok().map(|mut st| {
                     let phase = st
                         .progress
                         .lock()
@@ -3636,6 +4253,8 @@ mod win32_gui {
                     };
                     st.pressed = HitZone::None;
                     (phase, clicked, st.install_dir.clone())
+                }) else {
+                    return LRESULT(0);
                 };
 
                 match clicked {
@@ -3659,42 +4278,41 @@ mod win32_gui {
                             } else {
                                 chosen.join("Singularity")
                             };
-                            cell.borrow_mut().install_dir = final_dir.to_string_lossy().into_owned();
+                            if let Ok(mut st) = cell.try_borrow_mut() {
+                                st.install_dir = final_dir.to_string_lossy().into_owned();
+                                let mut g = st.progress.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.phase == InstallPhase::Error {
+                                    g.phase = InstallPhase::Idle;
+                                    g.error_msg.clear();
+                                    g.step_label =
+                                        "Ready to install Singularity on this computer.".into();
+                                }
+                            }
                         }
                     }
                     HitZone::ChkDesktop => {
-                        let mut st = cell.borrow_mut();
-                        st.chk_desktop = !st.chk_desktop;
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.chk_desktop = !st.chk_desktop;
+                        }
                     }
                     HitZone::ChkStartMenu => {
-                        let mut st = cell.borrow_mut();
-                        st.chk_start_menu = !st.chk_start_menu;
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.chk_start_menu = !st.chk_start_menu;
+                        }
                     }
                     HitZone::ChkRoaming => {
-                        let mut st = cell.borrow_mut();
-                        st.chk_roaming = !st.chk_roaming;
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.chk_roaming = !st.chk_roaming;
+                        }
                     }
                     HitZone::ChkLaunch => {
-                        let mut st = cell.borrow_mut();
-                        st.chk_launch = !st.chk_launch;
+                        if let Ok(mut st) = cell.try_borrow_mut() {
+                            st.chk_launch = !st.chk_launch;
+                        }
                     }
                     HitZone::PrimaryBtn => {
                         if phase == InstallPhase::Done {
-                            let (chk_launch, exe) = {
-                                let st = cell.borrow();
-                                let exe = st
-                                    .progress
-                                    .lock()
-                                    .map(|g| g.installed_exe.clone())
-                                    .unwrap_or_default();
-                                (st.chk_launch, exe)
-                            };
-                            if chk_launch && !exe.is_empty() {
-                                let p = Path::new(&exe);
-                                let wd = p.parent().unwrap_or_else(|| Path::new("."));
-                                launch_exe_detached(p, wd);
-                            }
-                            let _ = DestroyWindow(hwnd);
+                            finish_and_close(hwnd, cell);
                             return LRESULT(0);
                         } else if phase == InstallPhase::Idle || phase == InstallPhase::Error {
                             start_async_install(hwnd, cell);
@@ -3706,6 +4324,29 @@ mod win32_gui {
                 LRESULT(0)
             }
 
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                let phase = cell
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.progress.lock().ok().map(|g| g.phase))
+                    .unwrap_or(InstallPhase::Idle);
+                if vk == VK_ESCAPE.0 && phase != InstallPhase::Running {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                if vk == VK_RETURN.0 {
+                    if phase == InstallPhase::Done {
+                        finish_and_close(hwnd, cell);
+                        return LRESULT(0);
+                    } else if phase == InstallPhase::Idle || phase == InstallPhase::Error {
+                        start_async_install(hwnd, cell);
+                        return LRESULT(0);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             WM_APP_PROGRESS => {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
@@ -3713,10 +4354,9 @@ mod win32_gui {
 
             WM_CLOSE => {
                 let phase = cell
-                    .borrow()
-                    .progress
-                    .lock()
-                    .map(|g| g.phase)
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.progress.lock().ok().map(|g| g.phase))
                     .unwrap_or(InstallPhase::Idle);
                 if phase != InstallPhase::Running {
                     let _ = DestroyWindow(hwnd);
@@ -3728,8 +4368,7 @@ mod win32_gui {
                 if wparam.0 == TIMER_ANIM {
                     let mut kill = false;
                     let mut redraw = false;
-                    {
-                        let mut st = cell.borrow_mut();
+                    if let Ok(mut st) = cell.try_borrow_mut() {
                         let (phase, target) = {
                             let g = st.progress.lock().unwrap_or_else(|e| e.into_inner());
                             (g.phase, g.target_pct)
@@ -3827,6 +4466,17 @@ mod win32_gui {
         (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - rad
     }
 
+    #[inline]
+    fn clamp_span(start: f32, end: f32, limit: usize) -> (usize, usize) {
+        if limit == 0 || !start.is_finite() || !end.is_finite() {
+            return (0, 0);
+        }
+        let max_f = limit as f32;
+        let s = start.floor().clamp(0.0, max_f) as usize;
+        let e = end.ceil().clamp(0.0, max_f) as usize;
+        (s.min(e), e)
+    }
+
     fn draw_rounded_box(
         buf: &mut [u32],
         bw: usize,
@@ -3836,10 +4486,11 @@ mod win32_gui {
         fill: (u8, u8, u8, f32),
         border: Option<(u8, u8, u8, f32)>,
     ) {
-        let x0 = (rect.x0.floor() as isize - 2).max(0) as usize;
-        let y0 = (rect.y0.floor() as isize - 2).max(0) as usize;
-        let x1 = (rect.x1.ceil() as usize + 2).min(bw);
-        let y1 = (rect.y1.ceil() as usize + 2).min(bh);
+        if buf.len() < bw.saturating_mul(bh) {
+            return;
+        }
+        let (x0, x1) = clamp_span(rect.x0 - 2.0, rect.x1 + 2.0, bw);
+        let (y0, y1) = clamp_span(rect.y0 - 2.0, rect.y1 + 2.0, bh);
 
         for y in y0..y1 {
             let py = y as f32 + 0.5;
@@ -3877,10 +4528,11 @@ mod win32_gui {
         bot_rgb: (u8, u8, u8),
         alpha: f32,
     ) {
-        let x0 = (rect.x0.floor() as isize - 2).max(0) as usize;
-        let y0 = (rect.y0.floor() as isize - 2).max(0) as usize;
-        let x1 = (rect.x1.ceil() as usize + 2).min(bw);
-        let y1 = (rect.y1.ceil() as usize + 2).min(bh);
+        if buf.len() < bw.saturating_mul(bh) {
+            return;
+        }
+        let (x0, x1) = clamp_span(rect.x0 - 2.0, rect.x1 + 2.0, bw);
+        let (y0, y1) = clamp_span(rect.y0 - 2.0, rect.y1 + 2.0, bh);
         let h_span = (rect.y1 - rect.y0).max(1.0);
 
         for y in y0..y1 {
@@ -3911,10 +4563,11 @@ mod win32_gui {
         rgb: (u8, u8, u8),
         alpha: f32,
     ) {
-        let x0 = ((cx - r - 2.0).floor() as isize).max(0) as usize;
-        let y0 = ((cy - r - 2.0).floor() as isize).max(0) as usize;
-        let x1 = ((cx + r + 2.0).ceil() as usize).min(bw);
-        let y1 = ((cy + r + 2.0).ceil() as usize).min(bh);
+        if buf.len() < bw.saturating_mul(bh) {
+            return;
+        }
+        let (x0, x1) = clamp_span(cx - r - 2.0, cx + r + 2.0, bw);
+        let (y0, y1) = clamp_span(cy - r - 2.0, cy + r + 2.0, bh);
 
         for y in y0..y1 {
             let dy = y as f32 + 0.5 - cy;
@@ -3941,11 +4594,12 @@ mod win32_gui {
         thickness: f32,
         rgb: (u8, u8, u8),
     ) {
+        if buf.len() < bw.saturating_mul(bh) {
+            return;
+        }
         let pad = thickness + 2.0;
-        let x0 = ((ax.min(bx) - pad).floor() as isize).max(0) as usize;
-        let y0 = ((ay.min(by) - pad).floor() as isize).max(0) as usize;
-        let x1 = ((ax.max(bx) + pad).ceil() as usize).min(bw);
-        let y1 = ((ay.max(by) + pad).ceil() as usize).min(bh);
+        let (x0, x1) = clamp_span(ax.min(bx) - pad, ax.max(bx) + pad, bw);
+        let (y0, y1) = clamp_span(ay.min(by) - pad, ay.max(by) + pad, bh);
         let vx = bx - ax;
         let vy = by - ay;
         let len2 = (vx * vx + vy * vy).max(0.0001);
@@ -3969,10 +4623,11 @@ mod win32_gui {
     }
 
     fn blit_logo_bilinear(buf: &mut [u32], bw: usize, bh: usize, dst: RectF) {
-        let x0 = (dst.x0.floor() as isize).max(0) as usize;
-        let y0 = (dst.y0.floor() as isize).max(0) as usize;
-        let x1 = (dst.x1.ceil() as usize).min(bw);
-        let y1 = (dst.y1.ceil() as usize).min(bh);
+        if buf.len() < bw.saturating_mul(bh) || EMBEDDED_LOGO_128_RGBA.len() < 128 * 128 * 4 {
+            return;
+        }
+        let (x0, x1) = clamp_span(dst.x0, dst.x1, bw);
+        let (y0, y1) = clamp_span(dst.y0, dst.y1, bh);
         let dw = (dst.x1 - dst.x0).max(1.0);
         let dh = (dst.y1 - dst.y0).max(1.0);
 
@@ -4082,6 +4737,10 @@ mod win32_gui {
         };
 
         let mem_dc = CreateCompatibleDC(Some(paint_dc));
+        if mem_dc.is_invalid() {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -4120,29 +4779,38 @@ mod win32_gui {
         let gx1 = wf * 0.82;
         let gy1 = hf * 0.14;
         let gr1 = 290.0 * s;
+        let gr1_sq = gr1 * gr1;
         let gx2 = (lay.logo_rect.x0 + lay.logo_rect.x1) * 0.5;
         let gy2 = (lay.logo_rect.y0 + lay.logo_rect.y1) * 0.5;
         let gr2 = 95.0 * s;
+        let gr2_sq = gr2 * gr2;
 
         for y in 0..bh {
             let py = y as f32;
             let row = y * bw;
             let in_tb = py < lay.titlebar_h;
+            let dy1_sq = (py - gy1) * (py - gy1);
+            let dy2_sq = (py - gy2) * (py - gy2);
+            let base_r = if in_tb { 12.0 } else { 7.0 };
+            let base_g = if in_tb { 13.0 } else { 7.0 };
+            let base_b = if in_tb { 18.0 } else { 10.0 };
             for x in 0..bw {
                 let px = x as f32;
-                let mut r = if in_tb { 12.0 } else { 7.0 };
-                let mut g = if in_tb { 13.0 } else { 7.0 };
-                let mut b = if in_tb { 18.0 } else { 10.0 };
+                let mut r = base_r;
+                let mut g = base_g;
+                let mut b = base_b;
 
-                let d1 = ((px - gx1).powi(2) + (py - gy1).powi(2)).sqrt() / gr1;
-                if d1 < 1.0 {
+                let dist1_sq = (px - gx1) * (px - gx1) + dy1_sq;
+                if dist1_sq < gr1_sq {
+                    let d1 = dist1_sq.sqrt() / gr1;
                     let k = (1.0 - d1).powi(2) * 0.11;
                     r += 240.0 * k;
                     g += 175.0 * k;
                     b += 85.0 * k;
                 }
-                let d2 = ((px - gx2).powi(2) + (py - gy2).powi(2)).sqrt() / gr2;
-                if d2 < 1.0 {
+                let dist2_sq = (px - gx2) * (px - gx2) + dy2_sq;
+                if dist2_sq < gr2_sq {
+                    let d2 = dist2_sq.sqrt() / gr2;
                     let k = (1.0 - d2).powi(2) * 0.18;
                     r += 240.0 * k;
                     g += 175.0 * k;
@@ -4155,7 +4823,7 @@ mod win32_gui {
         }
 
         // Subtle titlebar divider & outer window border
-        let tb_row = (lay.titlebar_h.round() as usize).min(bh - 1);
+        let tb_row = (lay.titlebar_h.round() as usize).min(bh.saturating_sub(1));
         for x in 0..bw {
             pixels[tb_row * bw + x] = blend_pixel(pixels[tb_row * bw + x], 255, 255, 255, 0.07);
         }
@@ -4652,7 +5320,7 @@ mod win32_gui {
             mem_dc,
             f_btn,
             c_gold,
-            &format!("{}%", st.visual_pct.round() as u32),
+            &format!("{}%", st.visual_pct.clamp(0.0, 100.0).round() as u32),
             RectF {
                 x0: lay.prog_bar.x1 - 50.0 * s,
                 y0: lay.prog_bar.y0 - 22.0 * s,
@@ -5511,5 +6179,155 @@ mod tests {
         assert_eq!(reader.seek(SeekFrom::End(i64::MAX)).unwrap(), 8);
         assert_eq!(reader.seek(SeekFrom::Start(u64::MAX)).unwrap(), 8);
         assert!(reader.seek(SeekFrom::Current(-100)).is_err());
+
+        // BoundedSectionReader::new rejects u64 range overflow
+        assert!(BoundedSectionReader::new(std::io::Cursor::new(&data[..]), u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn test_zip_preflight_rejects_ads_backslash_reserved_names_and_symlinks_without_writing() {
+        let prog = Arc::new(Mutex::new(SharedProgress {
+            phase: InstallPhase::Idle,
+            target_pct: 0.0,
+            step_label: String::new(),
+            installed_exe: String::new(),
+            error_msg: String::new(),
+        }));
+
+        for (case_idx, bad_name, as_symlink) in [
+            (0usize, r"..\escape.txt", false),
+            (1, "singularity.exe:hidden_stream", false),
+            (2, "C:\\evil.exe", false),
+            (3, "locales/CON.txt", false),
+            (4, "locales/nul", false),
+            (5, "trailing_dot.", false),
+            (6, "evil_link", true),
+        ] {
+            let mut zip_buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut zip_buf);
+                let ok_opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zw.start_file("singularity.exe", ok_opts).unwrap();
+                zw.write_all(b"MZ-valid-before-bad").unwrap();
+
+                if as_symlink {
+                    zw.add_symlink(bad_name, "/etc/passwd", ok_opts).unwrap();
+                } else {
+                    zw.start_file(bad_name, ok_opts).unwrap();
+                    zw.write_all(b"bad").unwrap();
+                }
+                zw.finish().unwrap();
+            }
+
+            let out_dir = std::env::temp_dir().join(format!(
+                "singularity_preflight_test_{}_{}",
+                std::process::id(),
+                case_idx
+            ));
+            let _ = std::fs::remove_dir_all(&out_dir);
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_buf.into_inner())).unwrap();
+            let res = extract_zip_archive_to_dir(&mut archive, &out_dir, &prog, &|| {});
+            assert!(res.is_err(), "malicious ZIP entry '{bad_name}' MUST be rejected");
+            assert!(
+                !out_dir.exists(),
+                "pre-flight validation must reject '{bad_name}' before creating target_dir or writing any file"
+            );
+        }
+
+        // Special Unix file modes (symlink, FIFO, char/block devices, socket) must also be rejected
+        assert!(validate_zip_entry_mode("link", false, Some(0o120_777)).is_err());
+        assert!(validate_zip_entry_mode("fifo", false, Some(0o010_644)).is_err());
+        assert!(validate_zip_entry_mode("chr", false, Some(0o020_600)).is_err());
+        assert!(validate_zip_entry_mode("sock", false, Some(0o140_755)).is_err());
+        assert!(validate_zip_entry_mode("ok.bin", false, Some(0o100_755)).is_ok());
+        assert!(validate_zip_entry_mode("locales/", false, Some(0o040_755)).is_ok());
+    }
+
+    #[test]
+    fn test_extraction_rollback_restores_existing_files_and_cleans_partial_writes() {
+        let prog = Arc::new(Mutex::new(SharedProgress {
+            phase: InstallPhase::Idle,
+            target_pct: 0.0,
+            step_label: String::new(),
+            installed_exe: String::new(),
+            error_msg: String::new(),
+        }));
+
+        // Build a valid 3-entry ZIP where entry #2 is a subdirectory file that will collide with
+        // a pre-existing regular file named `locales` to force a mid-extraction failure after
+        // entry #0 (`singularity.exe`) has already overwritten an existing file and entry #1
+        // (`new_file.bin`) has been newly created.
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("singularity.exe", opts).unwrap();
+            zw.write_all(b"NEW-V2-EXE").unwrap();
+            zw.start_file("new_file.bin", opts).unwrap();
+            zw.write_all(b"NEW-FILE-CONTENT").unwrap();
+            zw.start_file("locales/fr.pak", opts).unwrap();
+            zw.write_all(b"PAK-fr").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "singularity_rollback_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // Existing v1 binary that must be restored on failure
+        std::fs::write(out_dir.join("singularity.exe"), b"OLD-V1-EXE").unwrap();
+        // Blocking regular file at `locales` so creating directory `locales/` fails mid-extraction
+        std::fs::write(out_dir.join("locales"), b"not-a-dir").unwrap();
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+        let res = extract_zip_archive_to_dir(&mut archive, &out_dir, &prog, &|| {});
+        assert!(res.is_err(), "mid-extraction failure must return Err");
+
+        // Rollback must restore OLD-V1-EXE, delete newly created new_file.bin, and leave no .tmp files
+        assert_eq!(
+            std::fs::read(out_dir.join("singularity.exe")).unwrap(),
+            b"OLD-V1-EXE",
+            "existing singularity.exe must be restored after rollback"
+        );
+        assert!(
+            !out_dir.join("new_file.bin").exists(),
+            "partially extracted new_file.bin must be removed after rollback"
+        );
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "rollback must leave zero staging/backup .tmp files behind"
+        );
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn test_windows_extended_unc_and_device_paths_and_checked_cli_dir_args() {
+        // Extended \\?\UNC\ share root and Win32 device namespace paths must be rejected
+        assert!(validate_windows_install_dir_str(r"\\?\UNC\server\share", &[]).is_err());
+        assert!(validate_windows_install_dir_str(r"\\?\UNC\server\share\Singularity\..", &[]).is_err());
+        assert!(validate_windows_install_dir_str(r"\\?\UNC\server\share\Singularity", &[]).is_ok());
+        assert!(validate_windows_install_dir_str(r"\\.\PhysicalDrive0", &[]).is_err());
+        assert!(validate_windows_install_dir_str("C:\\Apps\\Singularity\0evil", &[]).is_err());
+
+        // Checked CLI --dir parsing rejects missing or empty arguments
+        let missing_val = vec!["setup".into(), "--dir".into()];
+        assert!(parse_custom_dir_arg_checked(&missing_val).is_err());
+        let empty_eq = vec!["setup".into(), "--dir=   ".into()];
+        assert!(parse_custom_dir_arg_checked(&empty_eq).is_err());
+        let valid_dir = vec!["setup".into(), "--dir".into(), "/opt/singularity".into()];
+        assert_eq!(
+            parse_custom_dir_arg_checked(&valid_dir).unwrap().as_deref(),
+            Some("/opt/singularity")
+        );
     }
 }

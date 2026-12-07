@@ -6783,11 +6783,8 @@ const sendPopoverAction = (action, payload, close) => popoverActions.push({{ act
   if (!hasFooter || footer.childNodes.length < 2) throw new Error("Expected Shields & Cookies shortcut buttons in footer");
   await footer.childNodes[0].dispatch("click");
   await footer.childNodes[1].dispatch("click");
-  if (!popoverActions.some((a) => a.action === "open_settings" && a.payload.section === "mullvad")) {{
-    throw new Error("Expected Shields shortcut to open mullvad settings");
-  }}
-  if (!popoverActions.some((a) => a.action === "open_settings" && a.payload.section === "tokens")) {{
-    throw new Error("Expected Cookies shortcut to open tokens settings");
+  if (popoverActions.filter((a) => a.action === "open_settings" && a.payload.section === "mullvad").length < 2) {{
+    throw new Error("Expected Shields & Cookies shortcuts to open mullvad settings");
   }}
 }})().catch((err) => {{
   console.error(err);

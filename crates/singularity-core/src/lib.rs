@@ -53,15 +53,15 @@ pub use downloader::{
 };
 pub use limiter::{
     BandwidthTokenBucket, OriginPerformancePolicy, PerformanceProfilePreset, ResourceLimiterConfig,
-    ResourceLimiterManager,
+    ResourceLimiterManager, ResourcePolicy, MAX_ORIGIN_POLICIES,
 };
 pub use memory_pressure::{
-    AdaptiveMemoryMode, MemoryPressureLevel, SystemMemorySnapshot, TabEvictionCandidate,
-    TabEvictionScorer,
+    AdaptiveMemoryMode, EvictionPolicy, MemoryPressureLevel, MemoryPressureReaction,
+    MemoryPressureReactor, SystemMemorySnapshot, TabEvictionCandidate, TabEvictionScorer,
 };
 pub use power::{
-    EnergySaverActivationPolicy, PowerAdaptationDecision, PowerPolicyOrchestrator, PowerTelemetry,
-    ShaderBatteryMode,
+    EnergySaverActivationPolicy, PowerAdaptationDecision, PowerPolicyOrchestrator,
+    PowerPolicyReactor, PowerTelemetry, ShaderBatteryMode,
 };
 pub use preconnect::{
     HoverIntentSignal, PreConnectedSession, PreloadLevel, SpeculationDecision,
@@ -70,16 +70,17 @@ pub use preconnect::{
 pub use tab_organizer::{
     find_duplicate_tabs, glob_matches, group_tabs_by_domain, normalize_url_for_dedup,
     suggest_domain_groups, AutoGroupRule, DuplicateTabCluster, SuggestedTabGroup, TabGroupColor,
-    TabOrganizer,
+    TabOrganizer, MAX_AUTO_GROUP_RULES,
 };
 pub use tabs::{
-    snap_split_ratio, snap_split_ratio_with_tolerance, BrowserTab, SplitLayoutTree,
-    SplitOrientation, TabLifecycleState, TabProtectionFlags, TabSleepDomainPolicy,
+    snap_split_ratio, snap_split_ratio_with_tolerance, BrowserTab, DomainSleepClass,
+    SplitLayoutTree, SplitOrientation, TabLifecycleState, TabProtectionFlags, TabSleepDomainPolicy,
     TabSuspensionManager, SPLIT_MAGNETIC_DETENTS, SPLIT_MAGNETIC_SNAP_TOLERANCE,
 };
 pub use telemetry::{
     HealthReport, HealthStatus, HistogramSummary, LocalHistogramRegistry, LogHistogram,
-    OptimizationAction, PerformanceHealthDetector, TabEmaMetrics, TabTelemetrySample,
+    OptimizationAction, PerformanceHealthDetector, SubsystemDiagnostics, SubsystemHealthSnapshot,
+    TabEmaMetrics, TabTelemetrySample, MAX_HISTOGRAM_METRICS, MAX_TRACKED_TABS,
 };
 pub use threat_guard::{
     confusable_ascii_skeleton, decode_idn_hostname, decode_punycode_label, levenshtein_distance,
@@ -155,6 +156,77 @@ impl SingularityCoreOrchestrator {
             histograms,
             download_manager,
         })
+    }
+
+    /// Evaluates host [`PowerTelemetry`] and propagates the resulting [`PowerAdaptationDecision`]
+    /// to all power-aware core subsystems via [`PowerPolicyReactor`].
+    pub fn apply_power_telemetry(&mut self, telemetry: PowerTelemetry) -> PowerAdaptationDecision {
+        let decision = self.power_orchestrator.evaluate(telemetry);
+        self.speculation_gate.apply_power_decision(&decision);
+        self.preconnect_pool.apply_power_decision(&decision);
+        self.tab_manager.apply_power_decision(&decision);
+        decision
+    }
+
+    /// Propagates a host [`SystemMemorySnapshot`] pressure tier to all core
+    /// [`MemoryPressureReactor`] subsystems, returning the aggregate reclaimed bytes and items.
+    pub fn handle_memory_pressure(
+        &mut self,
+        snapshot: &SystemMemorySnapshot,
+    ) -> MemoryPressureReaction {
+        let level = snapshot.pressure_level();
+        let mode = self.memory_scorer.mode;
+        self.asset_cache
+            .on_memory_pressure(level, mode)
+            .merge(self.preconnect_pool.on_memory_pressure(level, mode))
+            .merge(self.health_detector.on_memory_pressure(level, mode))
+    }
+
+    /// Collects structured offline health snapshots from all core runtime subsystems.
+    pub fn collect_subsystem_diagnostics(&self) -> Vec<SubsystemHealthSnapshot> {
+        self.collect_subsystem_diagnostics_with(&[])
+    }
+
+    /// Collects structured offline health snapshots from all core runtime subsystems plus any
+    /// externally registered [`SubsystemDiagnostics`] implementations.
+    pub fn collect_subsystem_diagnostics_with(
+        &self,
+        extra: &[&dyn SubsystemDiagnostics],
+    ) -> Vec<SubsystemHealthSnapshot> {
+        let core_subsystems: [&dyn SubsystemDiagnostics; 8] = [
+            &self.asset_cache,
+            &self.tab_manager,
+            &self.tab_organizer,
+            &self.resource_limiter,
+            &self.power_orchestrator,
+            &self.preconnect_pool,
+            &self.health_detector,
+            &self.histograms,
+        ];
+        let mut out = Vec::with_capacity(core_subsystems.len() + extra.len());
+        for sub in core_subsystems {
+            out.push(sub.health_snapshot());
+        }
+        for sub in extra {
+            out.push(sub.health_snapshot());
+        }
+        out
+    }
+
+    /// Publishes histogram samples from core subsystems (and optional external subsystems)
+    /// into the local offline [`LocalHistogramRegistry`].
+    pub fn sync_subsystem_histograms(&mut self, extra: &[&dyn SubsystemDiagnostics]) {
+        self.asset_cache.record_histograms(&mut self.histograms);
+        self.tab_manager.record_histograms(&mut self.histograms);
+        self.tab_organizer.record_histograms(&mut self.histograms);
+        self.resource_limiter.record_histograms(&mut self.histograms);
+        self.power_orchestrator
+            .record_histograms(&mut self.histograms);
+        self.preconnect_pool.record_histograms(&mut self.histograms);
+        self.health_detector.record_histograms(&mut self.histograms);
+        for sub in extra {
+            sub.record_histograms(&mut self.histograms);
+        }
     }
 }
 
@@ -604,5 +676,89 @@ mod tests {
         }
         let total_granted: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert_eq!(total_granted, 10_000);
+    }
+
+    #[test]
+    fn test_orchestrator_extensible_power_memory_and_diagnostics_contracts() {
+        let mut core = SingularityCoreOrchestrator::boot().expect("Boot Singularity Core");
+
+        // Warm preconnect session + cached asset
+        assert!(core
+            .preconnect_pool
+            .evaluate_link_intent("example.org", HoverIntentSignal::MouseDownImmediate)
+            .is_some());
+        assert!(core.asset_cache.put(
+            "example.org",
+            "https://example.org/app.bin",
+            "application/octet-stream",
+            vec![0x55; 8192],
+            u64::MAX,
+        ));
+
+        // 1. PowerPolicyReactor fan-out on critical battery
+        let decision = core.apply_power_telemetry(PowerTelemetry {
+            on_ac_power: false,
+            battery_percent: Some(8),
+            is_charging: false,
+            os_battery_saver: false,
+        });
+        assert!(decision.disable_speculative_preload);
+        assert!(core.speculation_gate.energy_saver_active);
+        assert_eq!(core.preconnect_pool.warm_session_count(), 0);
+        assert_eq!(core.tab_manager.freeze_timeout_seconds(), 30);
+        // Speculative preconnect stays suspended until AC returns
+        assert!(core
+            .preconnect_pool
+            .evaluate_link_intent("example.org", HoverIntentSignal::MouseDownImmediate)
+            .is_none());
+
+        // Returning to AC restores preconnect without losing PreloadLevel
+        let ac_decision = core.apply_power_telemetry(PowerTelemetry {
+            on_ac_power: true,
+            battery_percent: Some(80),
+            is_charging: true,
+            os_battery_saver: false,
+        });
+        assert!(!ac_decision.disable_speculative_preload);
+        assert!(core
+            .preconnect_pool
+            .evaluate_link_intent("example.org", HoverIntentSignal::MouseDownImmediate)
+            .is_some());
+
+        // 2. MemoryPressureReactor fan-out on critical snapshot
+        let critical_mem = SystemMemorySnapshot {
+            total_bytes: 8 * 1024 * 1024 * 1024,
+            available_bytes: 256 * 1024 * 1024,
+            used_bytes: (8 * 1024 - 256) * 1024 * 1024,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let reaction = core.handle_memory_pressure(&critical_mem);
+        assert!(reaction.reclaimed_bytes > 0);
+        assert!(reaction.evicted_items >= 2);
+        assert_eq!(core.preconnect_pool.warm_session_count(), 0);
+
+        // 3. Extensible SubsystemDiagnostics snapshot collection including external plugin
+        struct CustomSubsystem;
+        impl SubsystemDiagnostics for CustomSubsystem {
+            fn subsystem_name(&self) -> &'static str {
+                "custom_extension_sandbox"
+            }
+            fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+                SubsystemHealthSnapshot {
+                    subsystem: self.subsystem_name().into(),
+                    status: HealthStatus::Healthy,
+                    item_count: 3,
+                    memory_bytes: Some(4096),
+                    metrics: Default::default(),
+                }
+            }
+        }
+        let custom = CustomSubsystem;
+        let snaps = core.collect_subsystem_diagnostics_with(&[&custom]);
+        assert_eq!(snaps.len(), 9);
+        assert!(snaps.iter().any(|s| s.subsystem == "custom_extension_sandbox"));
+        assert!(snaps.iter().any(|s| s.subsystem == "btree_ram_asset_cache"));
+        core.sync_subsystem_histograms(&[&custom]);
     }
 }

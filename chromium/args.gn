@@ -19,32 +19,41 @@ use_lld = true
 treat_warnings_as_errors = false
 chrome_pgo_phase = 0
 
-# 2. COMPLETE GOOGLE TELEMETRY, UMA, UKM, RLZ & SYNC REMOVAL
+# 2. COMPLETE GOOGLE TELEMETRY, UMA, UKM, FINCH, RLZ & SYNC REMOVAL
+is_chrome_branded = false
+use_unofficial_version_number = false
 google_api_key = ""
 google_default_client_id = ""
 google_default_client_secret = ""
 use_official_google_api_keys = false
+disable_fieldtrial_testing_config = true
 enable_rlz = false
 enable_reporting = false
 enable_crash_service = false
+enable_updater = false
 enable_nacl = false
 enable_remoting = false
 enable_google_now = false
 enable_one_click_signin = false
 enable_dice_support = false
+enable_bound_session_credentials = false
 enable_autofill_assistant_api = false
 enable_feed_v2 = false
 enable_supervised_users = false
 enable_screen_ai_service = false
 enable_optimization_guide = false
+enable_lens_desktop_google_branded_features = false
 build_with_tflite_lib = false
 
-# 3. SAFE BROWSING, CRASHPAD & BACKGROUND PING ELIMINATION
+# 3. SAFE BROWSING, CRASHPAD, CAPTIVE PORTAL & BACKGROUND PING ELIMINATION
 safe_browsing_mode = 0
 enable_safe_browsing = false
+safe_browsing_use_unrar = false
 use_crash_key_stubs = true
 enable_breakpad = false
+enable_captive_portal_detection = false
 enable_hangout_services_extension = false
+enable_media_remoting = false
 enable_mdns = false
 enable_service_discovery = false
 enable_wifi_bootstrapping = false
@@ -79,8 +88,8 @@ v8_enable_wasm_simd256_revec = true
 # NOTICE: This reference args.gn file is not compiled or linked into official Singularity
 # releases. Enabling `proprietary_codecs = true` / `ffmpeg_branding = "Chrome"` in custom
 # Chromium builds may require third-party patent licenses (e.g., H.264/AAC/HEVC) depending
-# on your jurisdiction; set `proprietary_codecs = false` and `ffmpeg_branding = "Chromium"`
-# for strictly royalty-free builds.
+# on your jurisdiction; set `proprietary_codecs = false`, `rtc_use_h264 = false`, and
+# `ffmpeg_branding = "Chromium"` for strictly royalty-free builds.
 proprietary_codecs = true
 ffmpeg_branding = "Chrome"
 enable_av1_decoder = true

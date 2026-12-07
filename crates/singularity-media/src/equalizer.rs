@@ -32,7 +32,10 @@ const EQ_BLOCK_FRAMES: usize = 64;
 
 #[inline]
 fn db_to_linear(db: f64) -> f64 {
-    (db * DB_TO_LN_SCALE).exp()
+    if !db.is_finite() {
+        return 1.0;
+    }
+    (db.clamp(-180.0, 60.0) * DB_TO_LN_SCALE).exp()
 }
 
 /// ITU-R BS.1770-4 absolute silence gate threshold (`-70.0 LUFS`).
@@ -47,8 +50,11 @@ fn compute_smoothing_coeffs(
     release_ms: f64,
     sample_rate_hz: f64,
 ) -> (f64, f64, f64, f64) {
-    let attack_coeff_sample = (-1.0 / ((attack_ms / 1000.0) * sample_rate_hz)).exp();
-    let release_coeff_sample = (-1.0 / ((release_ms / 1000.0) * sample_rate_hz)).exp();
+    let safe_sr = sanitize_sample_rate(sample_rate_hz);
+    let safe_attack_ms = clamp_finite(attack_ms, 0.1, 10_000.0, 10.0);
+    let safe_release_ms = clamp_finite(release_ms, 0.1, 10_000.0, 150.0);
+    let attack_coeff_sample = (-1.0 / ((safe_attack_ms / 1000.0) * safe_sr)).exp();
+    let release_coeff_sample = (-1.0 / ((safe_release_ms / 1000.0) * safe_sr)).exp();
     let attack_coeff_full = attack_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
     let release_coeff_full = release_coeff_sample.powi(DSP_BLOCK_FRAMES as i32);
     (
@@ -166,6 +172,9 @@ impl BiquadFilter {
         let a0 = 1.0 + alpha / a;
         let a1 = -2.0 * cs;
         let a2 = 1.0 - alpha / a;
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return (1.0, 0.0, 0.0, 0.0, 0.0);
+        }
 
         (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
     }
@@ -196,6 +205,12 @@ impl BiquadFilter {
         let vh = 10.0_f64.powf(G_DB / 20.0);
         let vb = vh.powf(0.4996667741545416);
         let a0 = 1.0 + k / Q + k * k;
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return Self {
+                b0: 1.0,
+                ..Self::default()
+            };
+        }
 
         Self {
             b0: (vh + vb * k / Q + k * k) / a0,
@@ -218,6 +233,12 @@ impl BiquadFilter {
 
         let k = (PI * F0 / sr).tan();
         let a0 = 1.0 + k / Q + k * k;
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return Self {
+                b0: 1.0,
+                ..Self::default()
+            };
+        }
 
         Self {
             b0: 1.0,
@@ -343,9 +364,22 @@ fn apply_gain_ramp(
     prev_linear_gain: f64,
     next_linear_gain: f64,
 ) {
-    let gain_step = (next_linear_gain - prev_linear_gain) / (block.len() as f64);
+    if block.is_empty() {
+        return;
+    }
+    let start_gain = if prev_linear_gain.is_finite() {
+        prev_linear_gain
+    } else {
+        1.0
+    };
+    let end_gain = if next_linear_gain.is_finite() {
+        next_linear_gain
+    } else {
+        1.0
+    };
+    let gain_step = (end_gain - start_gain) / (block.len() as f64);
     for (i, frame) in block.iter_mut().enumerate() {
-        let linear_gain = prev_linear_gain + gain_step * ((i + 1) as f64);
+        let linear_gain = start_gain + gain_step * ((i + 1) as f64);
         frame[0] = soft_clip_sample(orig_l[i] * linear_gain) as f32;
         frame[1] = soft_clip_sample(orig_r[i] * linear_gain) as f32;
     }
@@ -353,7 +387,11 @@ fn apply_gain_ramp(
 
 #[inline]
 fn sanitize_sample_rate(sample_rate_hz: f64) -> f64 {
-    clamp_finite(sample_rate_hz, 8000.0, 384000.0, 48000.0)
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        48000.0
+    } else {
+        sample_rate_hz.clamp(8000.0, 384000.0)
+    }
 }
 
 #[inline]
@@ -455,7 +493,7 @@ impl TenBandParametricEqualizer {
     /// Dynamically updates the DSP sample rate (Hz) and recalculates all 10 biquad filter
     /// coefficients for the new Nyquist frequency.
     pub fn set_sample_rate(&mut self, sample_rate_hz: u32) {
-        let safe_sr = (sample_rate_hz as f64).clamp(8000.0, 384000.0);
+        let safe_sr = sanitize_sample_rate(sample_rate_hz as f64);
         if (self.sample_rate_hz - safe_sr).abs() < f64::EPSILON {
             return;
         }
@@ -516,7 +554,7 @@ impl TenBandParametricEqualizer {
     /// Sanitizes any non-finite (`NaN`/`±Inf`) input samples to `0.0` so filter state is never poisoned.
     pub fn process_interleaved_stereo_pcm(&mut self, pcm_stereo: &mut [f32]) {
         let linear_gain = self.volume_boost_percent / 100.0;
-        let stereo_chunks = pcm_stereo.as_chunks_mut::<2>().0;
+        let (stereo_chunks, remainder) = pcm_stereo.as_chunks_mut::<2>();
         let any_active_band = self.enabled && self.filters.iter().any(|f| !f.is_unity_idle());
 
         if !any_active_band {
@@ -552,10 +590,8 @@ impl TenBandParametricEqualizer {
         }
 
         // Sanitize trailing odd sample if buffer length is not a multiple of 2
-        if pcm_stereo.len() % 2 == 1 {
-            if let Some(last) = pcm_stereo.last_mut() {
-                *last = soft_clip_sample(sanitize_f32(*last) * linear_gain) as f32;
-            }
+        if let Some(last) = remainder.first_mut() {
+            *last = soft_clip_sample(sanitize_f32(*last) * linear_gain) as f32;
         }
     }
 }
@@ -733,8 +769,9 @@ impl LoudnessNormalizer {
         let mut kw_l = [0.0f64; DSP_BLOCK_FRAMES];
         let mut kw_r = [0.0f64; DSP_BLOCK_FRAMES];
         let mut prev_linear_gain = db_to_linear(self.current_gain_db);
+        let (stereo_chunks, remainder) = pcm_stereo.as_chunks_mut::<2>();
 
-        for block in pcm_stereo.as_chunks_mut::<2>().0.chunks_mut(DSP_BLOCK_FRAMES) {
+        for block in stereo_chunks.chunks_mut(DSP_BLOCK_FRAMES) {
             let n = block.len();
             for (i, frame) in block.iter().enumerate() {
                 let l = sanitize_f32(frame[0]);
@@ -753,11 +790,20 @@ impl LoudnessNormalizer {
 
             // 2. Fixed 64-bucket inline 400 ms mean-square energy ring buffer with exact resummation
             for i in 0..n {
-                let frame_energy = kw_l[i] * kw_l[i] + kw_r[i] * kw_r[i];
+                let raw_energy = kw_l[i] * kw_l[i] + kw_r[i] * kw_r[i];
+                let frame_energy = if raw_energy.is_finite() {
+                    raw_energy.min(1e12)
+                } else {
+                    0.0
+                };
                 self.partial_energy += frame_energy;
                 self.partial_frames += 1;
                 if self.partial_frames >= frames_per_bucket {
-                    let committed_energy = self.partial_energy;
+                    let committed_energy = if self.partial_energy.is_finite() {
+                        self.partial_energy
+                    } else {
+                        0.0
+                    };
                     let committed_frames = self.partial_frames;
                     let evicted_energy = self.bucket_energies[self.bucket_pos];
                     let evicted_frames = self.bucket_frames[self.bucket_pos] as usize;
@@ -778,17 +824,25 @@ impl LoudnessNormalizer {
                         self.running_energy_sum =
                             (self.running_energy_sum - evicted_energy + committed_energy).max(0.0);
                     }
+                    if !self.running_energy_sum.is_finite() {
+                        self.running_energy_sum = 0.0;
+                    }
                 }
             }
 
             // 3. Decimated control-rate loudness + smoothed makeup gain (1x per 32 frames)
             let total_frames = self.filled_frames + (self.partial_frames as usize);
             let mean_square = if total_frames > 0 {
-                (self.running_energy_sum + self.partial_energy).max(0.0) / (total_frames as f64)
+                let total_e = (self.running_energy_sum + self.partial_energy).max(0.0);
+                if total_e.is_finite() {
+                    total_e / (total_frames as f64)
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
-            let measured_lufs = if mean_square > 1e-12 {
+            let measured_lufs = if mean_square > 1e-12 && mean_square.is_finite() {
                 -0.691 + 10.0 * mean_square.log10()
             } else {
                 -120.0
@@ -809,12 +863,21 @@ impl LoudnessNormalizer {
                 self.attack_coeff_full,
                 self.release_coeff_full,
             );
-            self.current_gain_db =
-                coeff * self.current_gain_db + (1.0 - coeff) * target_gain_db;
+            let next_gain_db = coeff * self.current_gain_db + (1.0 - coeff) * target_gain_db;
+            self.current_gain_db = if next_gain_db.is_finite() {
+                next_gain_db.clamp(self.min_gain_db, self.max_gain_db)
+            } else {
+                0.0
+            };
 
             let next_linear_gain = db_to_linear(self.current_gain_db);
             apply_gain_ramp(block, &orig_l, &orig_r, prev_linear_gain, next_linear_gain);
             prev_linear_gain = next_linear_gain;
+        }
+
+        // Sanitize and scale trailing odd sample if buffer length is not a multiple of 2
+        if let Some(last) = remainder.first_mut() {
+            *last = soft_clip_sample(sanitize_f32(*last) * prev_linear_gain) as f32;
         }
     }
 }
@@ -1043,8 +1106,9 @@ impl DynamicRangeCompressor {
         let mut orig_l = [0.0f64; DSP_BLOCK_FRAMES];
         let mut orig_r = [0.0f64; DSP_BLOCK_FRAMES];
         let mut prev_linear_gain = db_to_linear(self.smoothed_gain_reduction_db + makeup);
+        let (stereo_chunks, remainder) = pcm_stereo.as_chunks_mut::<2>();
 
-        for block in pcm_stereo.as_chunks_mut::<2>().0.chunks_mut(DSP_BLOCK_FRAMES) {
+        for block in stereo_chunks.chunks_mut(DSP_BLOCK_FRAMES) {
             let n = block.len();
             let mut peak = 0.0f64;
             for (i, frame) in block.iter().enumerate() {
@@ -1055,8 +1119,11 @@ impl DynamicRangeCompressor {
                 peak = peak.max(l.abs().max(r.abs()));
             }
 
-            let level_db = if peak > 1e-9 {
-                20.0 * peak.log10()
+            // Bound detector peak ceiling (+12 dBFS) so extreme finite transients (e.g. f32::MAX)
+            // cannot wind up the gain-reduction envelope and mute subsequent normal audio.
+            let clamped_peak = peak.min(4.0);
+            let level_db = if clamped_peak > 1e-9 && clamped_peak.is_finite() {
+                20.0 * clamped_peak.log10()
             } else {
                 -180.0
             };
@@ -1070,7 +1137,8 @@ impl DynamicRangeCompressor {
                 overshoot * inv_ratio_minus_one
             } else {
                 0.0
-            };
+            }
+            .clamp(-48.0, 0.0);
 
             // Smooth gain reduction at control block rate (1x per 32 frames)
             let coeff = select_block_coeff(
@@ -1081,12 +1149,21 @@ impl DynamicRangeCompressor {
                 self.attack_coeff_full,
                 self.release_coeff_full,
             );
-            self.smoothed_gain_reduction_db =
-                coeff * self.smoothed_gain_reduction_db + (1.0 - coeff) * target_gr_db;
+            let next_gr = coeff * self.smoothed_gain_reduction_db + (1.0 - coeff) * target_gr_db;
+            self.smoothed_gain_reduction_db = if next_gr.is_finite() {
+                next_gr.clamp(-48.0, 0.0)
+            } else {
+                0.0
+            };
 
             let next_linear_gain = db_to_linear(self.smoothed_gain_reduction_db + makeup);
             apply_gain_ramp(block, &orig_l, &orig_r, prev_linear_gain, next_linear_gain);
             prev_linear_gain = next_linear_gain;
+        }
+
+        // Sanitize and scale trailing odd sample if buffer length is not a multiple of 2
+        if let Some(last) = remainder.first_mut() {
+            *last = soft_clip_sample(sanitize_f32(*last) * prev_linear_gain) as f32;
         }
     }
 }
@@ -1266,6 +1343,194 @@ impl PerTabAudioDspManager {
 
     pub fn sample_rate_hz(&self) -> f64 {
         self.sample_rate_hz
+    }
+
+    /// Dynamically updates the sample rate across the global profile and all per-tab profiles.
+    pub fn set_sample_rate(&mut self, sample_rate_hz: u32) {
+        let safe_sr = sanitize_sample_rate(sample_rate_hz as f64);
+        self.sample_rate_hz = safe_sr;
+        self.global_profile.set_sample_rate(safe_sr as u32);
+        for profile in self.tab_profiles.values_mut() {
+            profile.set_sample_rate(safe_sr as u32);
+        }
+    }
+}
+
+// ============================================================================
+// Composable AudioProcessor Trait & Dynamic DSP Stage Chain
+// ============================================================================
+
+/// Composable stereo float32 PCM DSP stage interface for chaining audio processors
+/// (equalizers, loudness normalizers, dynamic range compressors, and future custom effects).
+pub trait AudioProcessor: Send {
+    /// Stable human-readable processor stage identifier (e.g. `"ten_band_parametric_eq"`).
+    fn name(&self) -> &'static str;
+
+    /// Returns `true` when this stage actively processes audio (`false` = bypassed).
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    /// Processes an interleaved stereo float32 PCM buffer (`[L0, R0, L1, R1, ...]`) in-place.
+    /// Implementations must sanitize non-finite samples and handle odd-length buffers safely.
+    fn process_stereo(&mut self, pcm_stereo: &mut [f32]);
+
+    /// Updates the stage sample rate in Hz and recalculates rate-dependent DSP coefficients.
+    fn set_sample_rate(&mut self, sample_rate_hz: u32);
+
+    /// Resets internal filter/envelope delay state (e.g. on seek or stream switch).
+    fn reset(&mut self);
+}
+
+impl AudioProcessor for TenBandParametricEqualizer {
+    fn name(&self) -> &'static str {
+        "ten_band_parametric_eq"
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn process_stereo(&mut self, pcm_stereo: &mut [f32]) {
+        self.process_interleaved_stereo_pcm(pcm_stereo);
+    }
+
+    fn set_sample_rate(&mut self, sample_rate_hz: u32) {
+        TenBandParametricEqualizer::set_sample_rate(self, sample_rate_hz);
+    }
+
+    fn reset(&mut self) {
+        TenBandParametricEqualizer::reset(self);
+    }
+}
+
+impl AudioProcessor for LoudnessNormalizer {
+    fn name(&self) -> &'static str {
+        "ebu_r128_loudness_normalizer"
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn process_stereo(&mut self, pcm_stereo: &mut [f32]) {
+        self.process_interleaved_stereo_pcm(pcm_stereo);
+    }
+
+    fn set_sample_rate(&mut self, sample_rate_hz: u32) {
+        LoudnessNormalizer::set_sample_rate(self, sample_rate_hz);
+    }
+
+    fn reset(&mut self) {
+        LoudnessNormalizer::reset(self);
+    }
+}
+
+impl AudioProcessor for DynamicRangeCompressor {
+    fn name(&self) -> &'static str {
+        "dynamic_range_compressor"
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    fn process_stereo(&mut self, pcm_stereo: &mut [f32]) {
+        self.process_interleaved_stereo_pcm(pcm_stereo);
+    }
+
+    fn set_sample_rate(&mut self, sample_rate_hz: u32) {
+        DynamicRangeCompressor::set_sample_rate(self, sample_rate_hz);
+    }
+
+    fn reset(&mut self) {
+        DynamicRangeCompressor::reset(self);
+    }
+}
+
+impl AudioProcessor for TabAudioDspProfile {
+    fn name(&self) -> &'static str {
+        "tab_audio_dsp_profile"
+    }
+
+    fn is_enabled(&self) -> bool {
+        !self.muted
+    }
+
+    fn process_stereo(&mut self, pcm_stereo: &mut [f32]) {
+        self.process_interleaved_stereo_pcm(pcm_stereo);
+    }
+
+    fn set_sample_rate(&mut self, sample_rate_hz: u32) {
+        TabAudioDspProfile::set_sample_rate(self, sample_rate_hz);
+    }
+
+    fn reset(&mut self) {
+        TabAudioDspProfile::reset(self);
+    }
+}
+
+/// Ordered chain of composable [`AudioProcessor`] DSP stages executing in sequence.
+#[derive(Default)]
+pub struct AudioDspChain {
+    stages: Vec<Box<dyn AudioProcessor>>,
+}
+
+impl AudioDspChain {
+    pub fn new() -> Self {
+        Self { stages: Vec::new() }
+    }
+
+    /// Appends a DSP processor stage to the end of the processing chain.
+    pub fn push_stage<P: AudioProcessor + 'static>(&mut self, processor: P) -> &mut Self {
+        self.stages.push(Box::new(processor));
+        self
+    }
+
+    /// Appends a pre-boxed DSP processor stage to the end of the processing chain.
+    pub fn push_boxed(&mut self, processor: Box<dyn AudioProcessor>) -> &mut Self {
+        self.stages.push(processor);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.stages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stages.is_empty()
+    }
+
+    pub fn stage_names(&self) -> Vec<&'static str> {
+        self.stages.iter().map(|s| s.name()).collect()
+    }
+}
+
+impl AudioProcessor for AudioDspChain {
+    fn name(&self) -> &'static str {
+        "audio_dsp_chain"
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.stages.iter().any(|s| s.is_enabled())
+    }
+
+    fn process_stereo(&mut self, pcm_stereo: &mut [f32]) {
+        for stage in &mut self.stages {
+            stage.process_stereo(pcm_stereo);
+        }
+    }
+
+    fn set_sample_rate(&mut self, sample_rate_hz: u32) {
+        for stage in &mut self.stages {
+            stage.set_sample_rate(sample_rate_hz);
+        }
+    }
+
+    fn reset(&mut self) {
+        for stage in &mut self.stages {
+            stage.reset();
+        }
     }
 }
 
@@ -1528,5 +1793,95 @@ mod tests {
         comp.set_sample_rate(96_000);
         assert_ne!(comp.attack_coeff_full, c_48k.0);
         assert_ne!(comp.release_coeff_full, c_48k.1);
+    }
+
+    #[test]
+    fn test_dsp_edge_cases_zero_sample_rate_odd_buffers_extreme_gains_and_audio_processor_chain() {
+        // 1. sample_rate = 0 / NaN / negative falls back to safe 48 kHz with zero div-by-zero
+        let mut eq = TenBandParametricEqualizer::new(0.0);
+        assert_eq!(eq.sample_rate_hz(), 48000.0);
+        eq.set_sample_rate(0);
+        assert_eq!(eq.sample_rate_hz(), 48000.0);
+        eq.set_band_gain_db(0, 9999.0, 0.0); // extreme gain + tiny Q clamped safely
+        eq.set_band_gain_db(1, f64::NAN, f64::INFINITY); // non-finite ignored safely
+        assert_eq!(eq.bands()[0].gain_db, 24.0);
+        assert_eq!(eq.bands()[0].q_factor, 0.2);
+
+        let mut norm = LoudnessNormalizer::new(0.0, f64::NAN);
+        assert_eq!(norm.sample_rate_hz(), 48000.0);
+        assert_eq!(norm.target_lufs(), LUFS_TARGET_STREAMING);
+
+        let mut comp = DynamicRangeCompressor::with_config(
+            f64::NEG_INFINITY,
+            CompressorConfig {
+                enabled: true,
+                threshold_db: f64::NAN,
+                ratio: 0.0,
+                attack_ms: 0.0,
+                release_ms: -5.0,
+                makeup_gain_db: f64::INFINITY,
+                knee_db: f64::NAN,
+            },
+        );
+        assert_eq!(comp.sample_rate_hz(), 48000.0);
+
+        // 2. Odd-length PCM buffers with trailing NaN/Inf and extreme finite values
+        let mut odd_norm = vec![0.25f32, -0.25, f32::MAX, -f32::MAX, f32::NAN];
+        norm.process_interleaved_stereo_pcm(&mut odd_norm);
+        for &s in &odd_norm {
+            assert!(s.is_finite() && (-1.0..=1.0).contains(&s), "odd norm sample: {s}");
+        }
+
+        let mut odd_comp = vec![0.5f32, -0.5, f32::INFINITY];
+        comp.process_interleaved_stereo_pcm(&mut odd_comp);
+        for &s in &odd_comp {
+            assert!(s.is_finite() && (-1.0..=1.0).contains(&s), "odd comp sample: {s}");
+        }
+
+        // 3. PerTabAudioDspManager::set_sample_rate propagates to global and per-tab profiles
+        let mut mgr = PerTabAudioDspManager::new(48000.0);
+        mgr.set_tab_preset(7, EqualizerPreset::Cinema);
+        mgr.set_sample_rate(96_000);
+        assert_eq!(mgr.sample_rate_hz(), 96_000.0);
+        assert_eq!(mgr.global().equalizer.sample_rate_hz(), 96_000.0);
+        assert_eq!(mgr.get_tab(7).unwrap().equalizer.sample_rate_hz(), 96_000.0);
+
+        // 4. Composable AudioProcessor + AudioDspChain
+        struct HalfGainStage;
+        impl AudioProcessor for HalfGainStage {
+            fn name(&self) -> &'static str {
+                "half_gain_custom"
+            }
+            fn process_stereo(&mut self, pcm_stereo: &mut [f32]) {
+                for s in pcm_stereo.iter_mut() {
+                    *s = if s.is_finite() { *s * 0.5 } else { 0.0 };
+                }
+            }
+            fn set_sample_rate(&mut self, _sample_rate_hz: u32) {}
+            fn reset(&mut self) {}
+        }
+
+        let mut chain = AudioDspChain::new();
+        chain
+            .push_stage(LoudnessNormalizer::new(48000.0, LUFS_TARGET_STREAMING))
+            .push_stage(DynamicRangeCompressor::vocal_clarity(48000.0))
+            .push_stage(TenBandParametricEqualizer::new(48000.0))
+            .push_stage(HalfGainStage);
+        assert_eq!(
+            chain.stage_names(),
+            vec![
+                "ebu_r128_loudness_normalizer",
+                "dynamic_range_compressor",
+                "ten_band_parametric_eq",
+                "half_gain_custom",
+            ]
+        );
+        chain.set_sample_rate(44_100);
+        chain.reset();
+        let mut chain_buf = vec![0.4f32, -0.4, f32::NAN];
+        chain.process_stereo(&mut chain_buf);
+        for &s in &chain_buf {
+            assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+        }
     }
 }

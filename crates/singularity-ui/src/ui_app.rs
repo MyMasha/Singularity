@@ -33,6 +33,13 @@ pub fn load_ui_html() -> Cow<'static, str> {
     Cow::Borrowed(SINGULARITY_UI_HTML)
 }
 
+/// Fallible counterpart to [`load_ui_html`]. Always succeeds in release builds.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn try_load_ui_html() -> Result<Cow<'static, str>, String> {
+    Ok(Cow::Borrowed(SINGULARITY_UI_HTML))
+}
+
 #[cfg(debug_assertions)]
 mod dev_hot_reload {
     use std::borrow::Cow;
@@ -57,12 +64,16 @@ mod dev_hot_reload {
          <p>Set <code>SINGULARITY_UI_DEV_DIR</code> to <code>crates/singularity-ui/assets/ui</code> \
          or run from the repository checkout.</p></body></html>";
 
+    fn has_all_ui_assets(dir: &Path) -> bool {
+        UI_ASSET_FILES.iter().all(|name| dir.join(name).is_file())
+    }
+
     fn resolve_candidate_dir(base: &Path) -> Option<PathBuf> {
-        if base.join(UI_ASSET_FILES[0]).is_file() {
+        if has_all_ui_assets(base) {
             return Some(base.to_path_buf());
         }
         let nested = base.join("assets").join("ui");
-        if nested.join(UI_ASSET_FILES[0]).is_file() {
+        if has_all_ui_assets(&nested) {
             return Some(nested);
         }
         None
@@ -70,34 +81,43 @@ mod dev_hot_reload {
 
     pub(super) fn read_ui_html_from_dir(dir: &Path) -> std::io::Result<String> {
         use std::io::Read;
+        const MAX_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
+        let paths = UI_ASSET_FILES.map(|name| dir.join(name));
         let mut total_bytes = 0usize;
-        for name in UI_ASSET_FILES {
-            if let Ok(meta) = std::fs::metadata(dir.join(name)) {
-                total_bytes = total_bytes.saturating_add(meta.len() as usize);
+        for path in &paths {
+            if let Ok(meta) = std::fs::metadata(path) {
+                let len = usize::try_from(meta.len()).unwrap_or(MAX_PREALLOC_BYTES);
+                total_bytes = total_bytes.saturating_add(len).min(MAX_PREALLOC_BYTES);
             }
         }
         let mut assembled = String::with_capacity(total_bytes);
-        for name in UI_ASSET_FILES {
-            std::fs::File::open(dir.join(name))?.read_to_string(&mut assembled)?;
+        for path in &paths {
+            let mut file = std::fs::File::open(path).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("failed to open {}: {}", path.display(), e))
+            })?;
+            file.read_to_string(&mut assembled).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("failed to read {}: {}", path.display(), e))
+            })?;
         }
         Ok(assembled)
     }
 
-    /// Loads the assembled Singularity UI HTML directly from disk on every call (dev hot-reload).
-    ///
-    /// Lookup order:
-    /// 1. `SINGULARITY_UI_DEV_DIR` (accepts `<dir>` containing `head.html` or `<dir>/assets/ui`)
-    /// 2. `CARGO_MANIFEST_DIR/assets/ui`
-    /// 3. Relative fallbacks (`<cwd>/crates/singularity-ui/assets/ui`, `<cwd>/assets/ui`, `<exe_dir>/assets/ui`)
-    /// 4. Safe diagnostic fallback HTML if no asset directory is readable.
-    pub fn load_ui_html() -> Cow<'static, str> {
+    /// Fallible dev hot-reload loader returning an actionable error summary when no asset directory
+    /// is readable.
+    pub fn try_load_ui_html() -> Result<Cow<'static, str>, String> {
         let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+        let mut errors: Vec<String> = Vec::new();
 
         if let Ok(raw) = std::env::var("SINGULARITY_UI_DEV_DIR") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 if let Some(dir) = resolve_candidate_dir(Path::new(trimmed)) {
                     candidates.push(dir);
+                } else {
+                    errors.push(format!(
+                        "SINGULARITY_UI_DEV_DIR={} missing required UI assets",
+                        trimmed
+                    ));
                 }
             }
         }
@@ -133,12 +153,30 @@ mod dev_hot_reload {
         }
 
         for dir in &candidates {
-            if let Ok(html) = read_ui_html_from_dir(dir) {
-                return Cow::Owned(html);
+            match read_ui_html_from_dir(dir) {
+                Ok(html) => return Ok(Cow::Owned(html)),
+                Err(e) => errors.push(format!("{} ({})", dir.display(), e)),
             }
         }
 
-        Cow::Borrowed(DEV_FALLBACK_HTML)
+        Err(errors.join("; "))
+    }
+
+    /// Loads the assembled Singularity UI HTML directly from disk on every call (dev hot-reload).
+    ///
+    /// Lookup order:
+    /// 1. `SINGULARITY_UI_DEV_DIR` (accepts `<dir>` containing all UI assets or `<dir>/assets/ui`)
+    /// 2. `CARGO_MANIFEST_DIR/assets/ui`
+    /// 3. Relative fallbacks (`<cwd>/crates/singularity-ui/assets/ui`, `<cwd>/assets/ui`, `<exe_dir>/assets/ui`)
+    /// 4. Safe diagnostic fallback HTML if no asset directory is readable.
+    pub fn load_ui_html() -> Cow<'static, str> {
+        match try_load_ui_html() {
+            Ok(html) => html,
+            Err(err) => {
+                eprintln!("[singularity-ui] dev hot-reload fallback: {}", err);
+                Cow::Borrowed(DEV_FALLBACK_HTML)
+            }
+        }
     }
 
     /// Zero-sized debug handle that dereferences to `&'static str`, keeping `SINGULARITY_UI_HTML`
@@ -200,7 +238,7 @@ mod dev_hot_reload {
 }
 
 #[cfg(debug_assertions)]
-pub use dev_hot_reload::{load_ui_html, DevUiHtml};
+pub use dev_hot_reload::{load_ui_html, try_load_ui_html, DevUiHtml};
 
 #[cfg(debug_assertions)]
 pub const SINGULARITY_UI_HTML: &DevUiHtml = &DevUiHtml;
@@ -240,6 +278,19 @@ mod tests {
         let second = dev_hot_reload::read_ui_html_from_dir(&tmp).expect("read v2");
         assert_eq!(second, "<h1>av2-hotb</h1>");
 
+        // Missing asset reports exact filename in error
+        std::fs::remove_file(tmp.join("app.js")).unwrap();
+        let missing_err = dev_hot_reload::read_ui_html_from_dir(&tmp)
+            .expect_err("missing app.js must error");
+        assert!(missing_err.to_string().contains("app.js"));
+
+        // Invalid UTF-8 asset reports exact filename in error
+        std::fs::write(tmp.join("app.js"), [0xffu8, 0xfe]).unwrap();
+        let utf8_err = dev_hot_reload::read_ui_html_from_dir(&tmp)
+            .expect_err("invalid utf8 must error");
+        assert!(utf8_err.to_string().contains("app.js"));
+
+        assert!(try_load_ui_html().is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

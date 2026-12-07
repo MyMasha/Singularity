@@ -106,18 +106,24 @@ impl MullvadWireGuardRelay {
     pub fn supports_obfuscation(&self, mode: ObfuscationMode) -> bool {
         match mode {
             ObfuscationMode::Auto | ObfuscationMode::Off => true,
-            ObfuscationMode::Udp2Tcp443 => self.obfuscation_udp2tcp_port.is_some(),
-            ObfuscationMode::Shadowsocks => self.obfuscation_shadowsocks_port.is_some(),
+            ObfuscationMode::Udp2Tcp443 => self.obfuscation_udp2tcp_port.is_some_and(|p| p != 0),
+            ObfuscationMode::Shadowsocks => self.obfuscation_shadowsocks_port.is_some_and(|p| p != 0),
         }
     }
 
     /// Computes the effective destination port for this relay given an obfuscation mode and hop mode.
     pub fn effective_port(&self, mode: ObfuscationMode, multihop: bool) -> u16 {
         match mode {
-            ObfuscationMode::Udp2Tcp443 => self.obfuscation_udp2tcp_port.unwrap_or(443),
-            ObfuscationMode::Shadowsocks => self.obfuscation_shadowsocks_port.unwrap_or(443),
+            ObfuscationMode::Udp2Tcp443 => self
+                .obfuscation_udp2tcp_port
+                .filter(|&p| p != 0)
+                .unwrap_or(443),
+            ObfuscationMode::Shadowsocks => self
+                .obfuscation_shadowsocks_port
+                .filter(|&p| p != 0)
+                .unwrap_or(443),
             ObfuscationMode::Auto | ObfuscationMode::Off => {
-                if multihop {
+                if multihop && self.multihop_port != 0 {
                     self.multihop_port
                 } else {
                     51820
@@ -406,58 +412,73 @@ impl RelayRouteSelection {
     }
 }
 
+struct BuiltinRelaySpec(
+    &'static str, &'static str, &'static str, &'static str, &'static str,
+    &'static str, &'static str, &'static str, u16, bool, bool, bool, u32, u32,
+    Option<u16>, Option<u16>,
+);
+
+impl BuiltinRelaySpec {
+    fn to_relay(&self) -> MullvadWireGuardRelay {
+        MullvadWireGuardRelay {
+            hostname: self.0.into(),
+            country_code: self.1.into(),
+            country_name: self.2.into(),
+            city_code: self.3.into(),
+            city_name: self.4.into(),
+            ipv4_addr_in: self.5.into(),
+            ipv6_addr_in: self.6.into(),
+            public_key_base64: self.7.into(),
+            multihop_port: self.8,
+            daita_supported: self.9,
+            quantum_resistant_supported: self.10,
+            mullvad_owned_bare_metal: self.11,
+            uplink_speed_gbps: self.12,
+            latency_ms: Some(self.13),
+            obfuscation_udp2tcp_port: self.14,
+            obfuscation_shadowsocks_port: self.15,
+        }
+    }
+}
+
+const BUILTIN_RELAY_SPECS: [BuiltinRelaySpec; 19] = [
+    BuiltinRelaySpec("se-got-wg-001", "se", "Sweden", "got", "Gothenburg", "185.65.134.66", "2a03:1b20:5:f011::a01f", "m3bV8K2pL9qR4sT6uW1xY5zA7bC0dE3fG8hJ2kM4nP0=", 3101, true, true, true, 20, 18, Some(443), Some(443)),
+    BuiltinRelaySpec("se-sto-wg-004", "se", "Sweden", "sto", "Stockholm", "185.213.154.68", "2a03:1b20:3:f011::a004", "p9xM2vQ7N4wK8rT1yB6cD3fH5jL0sZ9aW2eR7uY1vK4=", 3104, true, true, true, 20, 21, Some(443), Some(443)),
+    BuiltinRelaySpec("ch-zrh-wg-001", "ch", "Switzerland", "zrh", "Zurich", "193.32.127.66", "2a03:1b20:a:f011::a001", "q7cF5nB2V8mK1pX9zL4wR6tY3hJ0gS8dN5aQ2kE7xM8=", 3201, true, true, true, 20, 25, Some(443), Some(443)),
+    BuiltinRelaySpec("is-rek-wg-001", "is", "Iceland", "rek", "Reykjavik", "37.120.212.66", "2a03:1b20:c:f011::a001", "r4hW9zP1M6xT3vC8nK2bF5qL7yR0jD4sH1gV8mU3cQA=", 3301, true, true, true, 10, 46, Some(443), Some(443)),
+    BuiltinRelaySpec("nl-ams-wg-002", "nl", "Netherlands", "ams", "Amsterdam", "193.138.7.157", "2a03:1b20:8:f011::a002", "s8kR3wN6B1yV7mH4pD9xT2cF0jL5vZ8qK3rM6nW1bGE=", 3402, true, true, true, 20, 19, Some(443), Some(443)),
+    BuiltinRelaySpec("de-fra-wg-003", "de", "Germany", "fra", "Frankfurt", "185.209.196.67", "2a03:1b20:7:f011::a003", "t2mY6qL8X4pR9kB1wV5nC7hD3sF0zJ6gM8eK1uT4yNI=", 3503, true, true, true, 20, 20, Some(443), Some(443)),
+    BuiltinRelaySpec("no-osl-wg-001", "no", "Norway", "osl", "Oslo", "176.125.235.66", "2a03:1b20:4:f011::a001", "u5nZ1rK4W8tM2xQ7vC3pH9bL6fS0yG1dR4jV7mP2kWM=", 3601, true, true, true, 10, 23, Some(443), Some(443)),
+    BuiltinRelaySpec("jp-tyo-wg-001", "jp", "Japan", "tyo", "Tokyo", "138.199.21.226", "2404:f780:8:f011::a001", "v9pA4sM7Y2wN5cR8xH1qK6fB3tL0zD9gV5kW8nE3jYQ=", 3701, true, true, true, 10, 182, Some(443), Some(443)),
+    BuiltinRelaySpec("us-nyc-wg-301", "us", "United States", "nyc", "New York, NY", "198.54.132.98", "2607:9000:101:f011::a301", "w3qB7tN1Z5xP8dS2yJ4rM9gC6uK0aF3hW7mX1pR6hCU=", 3801, true, true, true, 20, 88, Some(443), Some(443)),
+    BuiltinRelaySpec("fr-par-wg-001", "fr", "France", "par", "Paris", "193.32.126.66", "2a03:1b20:9:f011::a001", "a4dE8fG2hJ6kL0mN3pQ7rS1tU5vW9xY2zB4cD6eF8gY=", 3901, true, true, true, 20, 24, Some(443), Some(443)),
+    BuiltinRelaySpec("gb-lon-wg-002", "gb", "United Kingdom", "lon", "London", "185.195.233.67", "2a03:1b20:6:f011::a002", "b7eF1gH5jK9mN2pQ6rS0tU4vW8xY1zA3cD5eF7gH9kc=", 3902, true, true, true, 20, 22, Some(443), Some(443)),
+    BuiltinRelaySpec("ca-tor-wg-001", "ca", "Canada", "tor", "Toronto", "198.54.129.66", "2607:9000:201:f011::a001", "c9fG2hJ6kL1mN4pQ8rS3tU7vW0xY5zA2bC4dE6fG8mg=", 3903, true, true, true, 10, 96, Some(443), Some(443)),
+    BuiltinRelaySpec("sg-sin-wg-001", "sg", "Singapore", "sin", "Singapore", "138.199.60.2", "2404:f780:12:f011::a001", "d1gH4jK7mN0pQ3rS6tU9vW2xY5zA8bC1dE4fG7hJ0pk=", 3904, true, true, false, 10, 168, Some(443), Some(80)),
+    BuiltinRelaySpec("fi-hel-wg-001", "fi", "Finland", "hel", "Helsinki", "193.138.218.220", "2a03:1b20:2:f011::a001", "e3hJ6kL9mN2pQ5rS8tU1vW4xY7zA0bC3dE6fG9hJ2ro=", 3905, true, true, true, 20, 27, Some(443), Some(443)),
+    BuiltinRelaySpec("at-vie-wg-001", "at", "Austria", "vie", "Vienna", "185.213.155.66", "2a03:1b20:b:f011::a001", "f5jK8mN1pQ4rS7tU0vW3xY6zA9bC2dE5fG8hJ1kL4ts=", 3906, false, true, true, 10, 31, Some(443), Some(443)),
+    BuiltinRelaySpec("es-mad-wg-001", "es", "Spain", "mad", "Madrid", "185.209.198.66", "2a03:1b20:d:f011::a001", "g7kL0mN3pQ6rS9tU2vW5xY8zA1bC4dE7fG0hJ3kL6vw=", 3907, true, true, true, 10, 39, Some(443), None),
+    BuiltinRelaySpec("it-mil-wg-001", "it", "Italy", "mil", "Milan", "193.32.248.66", "2a03:1b20:e:f011::a001", "h9mN2pQ5rS8tU1vW4xY7zA0bC3dE6fG9hJ2kL5mN8x0=", 3908, false, true, false, 10, 34, Some(80), Some(443)),
+    BuiltinRelaySpec("au-syd-wg-001", "au", "Australia", "syd", "Sydney", "103.214.20.2", "2404:f780:16:f011::a001", "j1pQ4rS7tU0vW3xY6zA9bC2dE5fG8hJ1kL4mN7pQ0z4=", 3909, false, true, false, 10, 245, Some(443), Some(443)),
+    BuiltinRelaySpec("br-sao-wg-001", "br", "Brazil", "sao", "Sao Paulo", "169.150.198.2", "2804:4c40:1:f011::a001", "k3rS6tU9vW2xY5zA8bC1dE4fG7hJ0kL3mN6pQ9rS2b8=", 3910, false, false, false, 10, 212, Some(443), None),
+];
+
+/// Returns the default multihop `(entry_relay, exit_relay)` pair (`se-got-wg-001` -> `ch-zrh-wg-001`)
+/// directly from the fixed-size catalog without runtime `Vec` indexing.
+pub(crate) fn default_entry_exit_relays() -> (MullvadWireGuardRelay, MullvadWireGuardRelay) {
+    (
+        BUILTIN_RELAY_SPECS[0].to_relay(),
+        BUILTIN_RELAY_SPECS[2].to_relay(),
+    )
+}
+
 /// Curated global catalog of 19 Mullvad RAM-only WireGuard relays across 18 countries
 /// (SE, CH, IS, NL, DE, NO, JP, US, FR, GB, CA, SG, FI, AT, ES, IT, AU, BR)
 /// for instant offline/online bootstrap.
 pub fn builtin_mullvad_relays() -> Vec<MullvadWireGuardRelay> {
-    struct RelaySpec(
-        &'static str, &'static str, &'static str, &'static str, &'static str,
-        &'static str, &'static str, &'static str, u16, bool, bool, bool, u32, u32,
-        Option<u16>, Option<u16>,
-    );
-
-    const SPECS: &[RelaySpec] = &[
-        RelaySpec("se-got-wg-001", "se", "Sweden", "got", "Gothenburg", "185.65.134.66", "2a03:1b20:5:f011::a01f", "m3bV8K2pL9qR4sT6uW1xY5zA7bC0dE3fG8hJ2kM4nP0=", 3101, true, true, true, 20, 18, Some(443), Some(443)),
-        RelaySpec("se-sto-wg-004", "se", "Sweden", "sto", "Stockholm", "185.213.154.68", "2a03:1b20:3:f011::a004", "p9xM2vQ7N4wK8rT1yB6cD3fH5jL0sZ9aW2eR7uY1vK4=", 3104, true, true, true, 20, 21, Some(443), Some(443)),
-        RelaySpec("ch-zrh-wg-001", "ch", "Switzerland", "zrh", "Zurich", "193.32.127.66", "2a03:1b20:a:f011::a001", "q7cF5nB2V8mK1pX9zL4wR6tY3hJ0gS8dN5aQ2kE7xM8=", 3201, true, true, true, 20, 25, Some(443), Some(443)),
-        RelaySpec("is-rek-wg-001", "is", "Iceland", "rek", "Reykjavik", "37.120.212.66", "2a03:1b20:c:f011::a001", "r4hW9zP1M6xT3vC8nK2bF5qL7yR0jD4sH1gV8mU3cQA=", 3301, true, true, true, 10, 46, Some(443), Some(443)),
-        RelaySpec("nl-ams-wg-002", "nl", "Netherlands", "ams", "Amsterdam", "193.138.7.157", "2a03:1b20:8:f011::a002", "s8kR3wN6B1yV7mH4pD9xT2cF0jL5vZ8qK3rM6nW1bGE=", 3402, true, true, true, 20, 19, Some(443), Some(443)),
-        RelaySpec("de-fra-wg-003", "de", "Germany", "fra", "Frankfurt", "185.209.196.67", "2a03:1b20:7:f011::a003", "t2mY6qL8X4pR9kB1wV5nC7hD3sF0zJ6gM8eK1uT4yNI=", 3503, true, true, true, 20, 20, Some(443), Some(443)),
-        RelaySpec("no-osl-wg-001", "no", "Norway", "osl", "Oslo", "176.125.235.66", "2a03:1b20:4:f011::a001", "u5nZ1rK4W8tM2xQ7vC3pH9bL6fS0yG1dR4jV7mP2kWM=", 3601, true, true, true, 10, 23, Some(443), Some(443)),
-        RelaySpec("jp-tyo-wg-001", "jp", "Japan", "tyo", "Tokyo", "138.199.21.226", "2404:f780:8:f011::a001", "v9pA4sM7Y2wN5cR8xH1qK6fB3tL0zD9gV5kW8nE3jYQ=", 3701, true, true, true, 10, 182, Some(443), Some(443)),
-        RelaySpec("us-nyc-wg-301", "us", "United States", "nyc", "New York, NY", "198.54.132.98", "2607:9000:101:f011::a301", "w3qB7tN1Z5xP8dS2yJ4rM9gC6uK0aF3hW7mX1pR6hCU=", 3801, true, true, true, 20, 88, Some(443), Some(443)),
-        RelaySpec("fr-par-wg-001", "fr", "France", "par", "Paris", "193.32.126.66", "2a03:1b20:9:f011::a001", "a4dE8fG2hJ6kL0mN3pQ7rS1tU5vW9xY2zB4cD6eF8gY=", 3901, true, true, true, 20, 24, Some(443), Some(443)),
-        RelaySpec("gb-lon-wg-002", "gb", "United Kingdom", "lon", "London", "185.195.233.67", "2a03:1b20:6:f011::a002", "b7eF1gH5jK9mN2pQ6rS0tU4vW8xY1zA3cD5eF7gH9kc=", 3902, true, true, true, 20, 22, Some(443), Some(443)),
-        RelaySpec("ca-tor-wg-001", "ca", "Canada", "tor", "Toronto", "198.54.129.66", "2607:9000:201:f011::a001", "c9fG2hJ6kL1mN4pQ8rS3tU7vW0xY5zA2bC4dE6fG8mg=", 3903, true, true, true, 10, 96, Some(443), Some(443)),
-        RelaySpec("sg-sin-wg-001", "sg", "Singapore", "sin", "Singapore", "138.199.60.2", "2404:f780:12:f011::a001", "d1gH4jK7mN0pQ3rS6tU9vW2xY5zA8bC1dE4fG7hJ0pk=", 3904, true, true, false, 10, 168, Some(443), Some(80)),
-        RelaySpec("fi-hel-wg-001", "fi", "Finland", "hel", "Helsinki", "193.138.218.220", "2a03:1b20:2:f011::a001", "e3hJ6kL9mN2pQ5rS8tU1vW4xY7zA0bC3dE6fG9hJ2ro=", 3905, true, true, true, 20, 27, Some(443), Some(443)),
-        RelaySpec("at-vie-wg-001", "at", "Austria", "vie", "Vienna", "185.213.155.66", "2a03:1b20:b:f011::a001", "f5jK8mN1pQ4rS7tU0vW3xY6zA9bC2dE5fG8hJ1kL4ts=", 3906, false, true, true, 10, 31, Some(443), Some(443)),
-        RelaySpec("es-mad-wg-001", "es", "Spain", "mad", "Madrid", "185.209.198.66", "2a03:1b20:d:f011::a001", "g7kL0mN3pQ6rS9tU2vW5xY8zA1bC4dE7fG0hJ3kL6vw=", 3907, true, true, true, 10, 39, Some(443), None),
-        RelaySpec("it-mil-wg-001", "it", "Italy", "mil", "Milan", "193.32.248.66", "2a03:1b20:e:f011::a001", "h9mN2pQ5rS8tU1vW4xY7zA0bC3dE6fG9hJ2kL5mN8x0=", 3908, false, true, false, 10, 34, Some(80), Some(443)),
-        RelaySpec("au-syd-wg-001", "au", "Australia", "syd", "Sydney", "103.214.20.2", "2404:f780:16:f011::a001", "j1pQ4rS7tU0vW3xY6zA9bC2dE5fG8hJ1kL4mN7pQ0z4=", 3909, false, true, false, 10, 245, Some(443), Some(443)),
-        RelaySpec("br-sao-wg-001", "br", "Brazil", "sao", "Sao Paulo", "169.150.198.2", "2804:4c40:1:f011::a001", "k3rS6tU9vW2xY5zA8bC1dE4fG7hJ0kL3mN6pQ9rS2b8=", 3910, false, false, false, 10, 212, Some(443), None),
-    ];
-
-    SPECS
+    BUILTIN_RELAY_SPECS
         .iter()
-        .map(|s| MullvadWireGuardRelay {
-            hostname: s.0.into(),
-            country_code: s.1.into(),
-            country_name: s.2.into(),
-            city_code: s.3.into(),
-            city_name: s.4.into(),
-            ipv4_addr_in: s.5.into(),
-            ipv6_addr_in: s.6.into(),
-            public_key_base64: s.7.into(),
-            multihop_port: s.8,
-            daita_supported: s.9,
-            quantum_resistant_supported: s.10,
-            mullvad_owned_bare_metal: s.11,
-            uplink_speed_gbps: s.12,
-            latency_ms: Some(s.13),
-            obfuscation_udp2tcp_port: s.14,
-            obfuscation_shadowsocks_port: s.15,
-        })
+        .map(BuiltinRelaySpec::to_relay)
         .collect()
 }
 

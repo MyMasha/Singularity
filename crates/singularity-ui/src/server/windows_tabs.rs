@@ -39,10 +39,11 @@ pub(super) fn spawn_content_tab(
     download_resolver: &CefDownloadResolver,
 ) {
     let phys = st.window.inner_size();
-    let scale = st.window.scale_factor();
+    let scale = sanitize_scale_factor(st.window.scale_factor());
     let bar_h = (((APPLE_BAR_LOGICAL_HEIGHT + st.top_bar_extra_logical_px as f64) * scale)
         .round() as u32)
-        .min(phys.height.max(1));
+        .min(phys.height.max(1))
+        .min(i32::MAX as u32);
     let effective_url: Cow<'_, str> = match resume_time_sec.filter(|&t| t >= 3) {
         Some(t) => Cow::Owned(apply_media_timestamp_to_url(url, t)),
         None => Cow::Borrowed(url),
@@ -361,7 +362,7 @@ fn perform_tab_history_step(
     }
     let advance_nav = |nav: &mut TabNavHistory| {
         if forward {
-            if nav.index + 1 < nav.entries.len() {
+            if nav.index.saturating_add(1) < nav.entries.len() {
                 nav.index += 1;
                 nav.pending_traversal_at = Some(now);
             }
@@ -378,7 +379,7 @@ fn perform_tab_history_step(
                 if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
                     nav.pending_traversal_at = Some(now);
                     if forward {
-                        if nav.index + 1 < nav.entries.len() {
+                        if nav.index.saturating_add(1) < nav.entries.len() {
                             nav.index += 1;
                         }
                     } else if nav.index > 0 {
@@ -395,7 +396,10 @@ fn perform_tab_history_step(
     // tabs whose Chromium NavigationController reset, and restored sessions).
     let peek_target = st.tab_nav_history.get(&tid).and_then(|nav| {
         if forward {
-            nav.entries.get(nav.index + 1).cloned()
+            nav.index
+                .checked_add(1)
+                .and_then(|idx| nav.entries.get(idx))
+                .cloned()
         } else if nav.index > 0 {
             nav.entries.get(nav.index - 1).cloned()
         } else {
@@ -409,6 +413,7 @@ fn perform_tab_history_step(
                 if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
                     advance_nav(nav);
                 }
+                cef_runtime::cef_cancel_tab_permission_prompts(tid);
                 // Smoothly step back to the New Tab page while preserving forward history!
                 if let Some(old) = st.tab_browsers.remove(&tid) {
                     if old.is_drm() {
@@ -417,8 +422,14 @@ fn perform_tab_history_step(
                     drop(old);
                 }
                 st.layout_cache.invalidate_tab(Some(tid));
+                st.remove_hot_tab(tid);
                 st.loading_tabs.remove(&tid);
                 st.tab_is_loading.remove(&tid);
+                st.blocked_ads_by_tab.remove(&tid);
+                st.tab_security_info.remove(&tid);
+                if let Ok(mut shell) = shared_shell.lock() {
+                    shell.media_sessions.remove_tab(tid);
+                }
                 st.web_visible = false;
                 st.sync_layout();
                 let (can_back, can_fwd) = st
@@ -665,12 +676,16 @@ pub(super) fn apply_private_mode_all_windows(
         let active_sec = st.tab_media_times.get(&st.active_tab_id).copied();
         let active_sy = st.tab_scroll_ys.get(&st.active_tab_id).copied();
         let active_tid = st.active_tab_id;
-        for (_, old) in st.tab_browsers.drain() {
+        for (tid, old) in st.tab_browsers.drain() {
+            cef_runtime::cef_cancel_tab_permission_prompts(tid);
             if old.is_drm() {
                 old.close_force();
             }
             drop(old);
         }
+        st.loading_tabs.clear();
+        st.tab_is_loading.clear();
+        st.recent_hot_tabs.clear();
         st.layout_cache.invalidate_tab(None);
         if st.web_visible {
             if let Some(u) = active_url {

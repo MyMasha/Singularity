@@ -23,7 +23,9 @@ pub fn unix_now() -> u64 {
 /// Howard Hinnant's civil-from-days algorithm: converts days since 1970-01-01 to `(year, month, day)`.
 #[inline]
 pub fn epoch_day_to_ymd(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
+    // Clamp to ±10 billion years (~3.65e12 days) so intermediate i64 arithmetic never overflows.
+    let safe_days = days.clamp(-3_652_425_000_000, 3_652_425_000_000);
+    let z = safe_days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]

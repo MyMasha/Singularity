@@ -1,108 +1,26 @@
 use super::{
-    enforce_v3_vault_auto_lock, err_json, extract_display_host, generate_v3_cred_id,
-    host_matches_domain, jbool, jstr, jstr_opt, jstr_or, lock_shell, normalize_vault_domain,
-    ok_flag, ok_json, ok_true, param_str, peek_pending_password_prompt,
-    persist_unlocked_vault_off_lock, post_body, require_post, take_pending_password_prompt,
-    vault_domain_matches_never_save,
+    deserialize_json, enforce_v3_vault_auto_lock, err_json, extract_display_host,
+    generate_v3_cred_id, has_control_chars, host_matches_domain, j_opt_u32, j_opt_u64, j_opt_usize,
+    jbool, jstr, jstr_opt, jstr_or, lock_shell, normalize_vault_domain, ok_flag, ok_json, ok_true,
+    parse_canonical_http_origin, peek_pending_password_prompt, persist_unlocked_vault_off_lock,
+    take_pending_password_prompt, try_resp, validate_bounded_str, validate_nonempty_str,
+    vault_domain_matches_never_save, ApiRouteModule, RouteContext,
 };
 use crate::roaming_store::unix_now;
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::server::{HttpResponse, ServerConfig};
 use crate::shell::SingularityBrowserShell;
 use singularity_vault::{
     serialize_cxf_json, ConflictResolution, PasskeyAlgorithm, PassphraseConfig,
-    PasswordGeneratorConfig, SendPayloadType, SingularitySendEnvelope, StoredPasskeyCredential,
-    VaultFolder, VaultItem, WordCapitalization, WordlistLanguage,
+    PasswordGeneratorConfig, SendPayloadType, SingularitySendEnvelope, VaultFolder, VaultItem,
+    WordCapitalization, WordlistLanguage,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-fn parse_nonzero_port(p_str: &str) -> Option<u16> {
-    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    p_str.parse::<u16>().ok().filter(|&p| p > 0)
-}
-
-/// Parses a URL into a canonical lowercase origin (`scheme://host[:port]`) ONLY if it is
-/// cryptographically safe for credential autofill:
-/// - `https://` on any valid hostname/IP, OR
-/// - `http://` strictly on loopback (`localhost`, `127.0.0.1`, `[::1]`).
-///
-/// Rejects public HTTP, `javascript:`, `file:`, `data:`, `blob:`, `about:`, userinfo (`user@host`),
-/// authority backslashes (`\`), control characters, whitespace, and malformed host/port pairs.
-fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.len() > 2048 || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return None;
-    }
-    let (scheme_raw, rest) = raw.split_once("://")?;
-    let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
-        "https"
-    } else if scheme_raw.eq_ignore_ascii_case("http") {
-        "http"
-    } else {
-        return None;
-    };
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return None;
-    }
-
-    let (host, is_ipv6, port_opt): (String, bool, Option<u16>) = if authority.starts_with('[') {
-        let close_idx = authority.find(']')?;
-        let ipv6_addr = authority[1..close_idx].parse::<std::net::Ipv6Addr>().ok()?;
-        let after = &authority[close_idx + 1..];
-        let port = if after.is_empty() {
-            None
-        } else {
-            Some(parse_nonzero_port(after.strip_prefix(':')?)?)
-        };
-        (ipv6_addr.to_string(), true, port)
-    } else {
-        let mut parts = authority.split(':');
-        let host_raw = parts.next()?;
-        let port_raw = parts.next();
-        if parts.next().is_some()
-            || host_raw.is_empty()
-            || host_raw.starts_with('.')
-            || host_raw.ends_with('.')
-            || host_raw.contains("..")
-            || !host_raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        {
-            return None;
-        }
-        let port = match port_raw {
-            None => None,
-            Some(p_str) => Some(parse_nonzero_port(p_str)?),
-        };
-        (host_raw.to_ascii_lowercase(), false, port)
-    };
-
-    if scheme == "http" {
-        let is_loopback = if is_ipv6 {
-            host == "::1"
-        } else {
-            host == "localhost" || host == "127.0.0.1"
-        };
-        if !is_loopback {
-            return None;
-        }
-    }
-
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let port = port_opt.unwrap_or(default_port);
-    let canonical = match (is_ipv6, port == default_port) {
-        (true, true) => format!("{scheme}://[{host}]"),
-        (true, false) => format!("{scheme}://[{host}]:{port}"),
-        (false, true) => format!("{scheme}://{host}"),
-        (false, false) => format!("{scheme}://{host}:{port}"),
-    };
-    Some(canonical)
-}
+const MAX_VAULT_SEND_TEXT_BYTES: usize = 256 * 1024;
+const MAX_VAULT_SEND_TTL_SECS: u64 = 30 * 86_400;
 
 /// Validates that both `page_url` and `frame_url` belong to the exact same safe origin
 /// (`https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`).
@@ -110,9 +28,33 @@ fn parse_canonical_safe_autofill_origin(raw: &str) -> Option<String> {
 /// Rejects public HTTP, non-HTTP schemes, userinfo spoofing, and cross-origin iframes.
 /// Returns the canonical origin (`scheme://host[:port]`) when safe.
 pub fn is_safe_autofill_origin(page_url: &str, frame_url: &str) -> Option<String> {
-    let page_origin = parse_canonical_safe_autofill_origin(page_url)?;
-    let frame_origin = parse_canonical_safe_autofill_origin(frame_url)?;
+    let page_origin = parse_canonical_http_origin(page_url, true)?;
+    let frame_origin = parse_canonical_http_origin(frame_url, true)?;
     (page_origin == frame_origin).then_some(page_origin)
+}
+
+fn validate_vault_login_origin(raw: &str) -> Result<String, HttpResponse> {
+    let trimmed = validate_nonempty_str(raw, "origin", 2048)?;
+    if trimmed.contains("://") {
+        if crate::server::parse_http_url_authority(trimmed).is_err() {
+            return Err(err_json(
+                "400 Bad Request",
+                "Invalid credential origin URL: only http:// and https:// URLs are allowed.",
+            ));
+        }
+    } else if let Some((prefix, _)) = trimmed.split_once(':') {
+        let lower_pref = prefix.trim().to_ascii_lowercase();
+        if matches!(
+            lower_pref.as_str(),
+            "javascript" | "data" | "file" | "blob" | "vbscript" | "about"
+        ) {
+            return Err(err_json(
+                "400 Bad Request",
+                "Disallowed URI scheme in credential origin.",
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Classification of a submitted web login form against existing unlocked Vault credentials.
@@ -296,22 +238,32 @@ fn touch_vault_if_unlocked(
     }
 }
 
-pub(super) fn handle(
-    path: &str,
-    req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    cfg: Option<&ServerConfig>,
-) -> Option<HttpResponse> {
-    let resp = match path {
+pub(super) struct VaultRoutes;
+
+impl ApiRouteModule for VaultRoutes {
+    fn name(&self) -> &'static str {
+        "vault"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/vault/"]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle(ctx)
+    }
+}
+
+fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let shell_mutex = ctx.shell_mutex;
+    let cfg = ctx.cfg;
+    let resp = match ctx.path {
         // ====================================================================
         // DOMAIN 5: VAULT V2, GENERATOR, HEALTH, PASSKEYS, TOTP, IMPORT/EXPORT, CXF, SEND
         // ====================================================================
         "/api/vault/autofill/matches" => {
-            if !req.method.eq_ignore_ascii_case("GET") {
-                return Some(err_json("405 Method Not Allowed", "GET required"));
-            }
-            let raw_url = param_str(params, "url").trim();
+            try_resp!(ctx.require_get());
+            let raw_url = ctx.param("url").trim();
             let Some(safe_origin) = is_safe_autofill_origin(raw_url, raw_url) else {
                 return Some(ok_json(&serde_json::json!({
                     "ok": true,
@@ -368,9 +320,13 @@ pub(super) fn handle(
             }))
         }
         "/api/vault/prompt_reveal" => {
-            let body = post_body!(req);
-            let Some((_, _, _, secret_pw)) = peek_pending_password_prompt(jstr(&body, "prompt_id"))
-            else {
+            let body = try_resp!(ctx.post_json());
+            let prompt_id = try_resp!(validate_nonempty_str(
+                jstr(&body, "prompt_id"),
+                "prompt_id",
+                64
+            ));
+            let Some((_, _, _, secret_pw)) = peek_pending_password_prompt(prompt_id) else {
                 return Some(err_json(
                     "404 Not Found",
                     "Pending password prompt expired or not found.",
@@ -387,7 +343,7 @@ pub(super) fn handle(
             })
         }
         "/api/vault/save_prompt_decision" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let prompt_id = jstr(&body, "prompt_id").trim();
             let pending_entry = (!prompt_id.is_empty())
                 .then(|| peek_pending_password_prompt(prompt_id))
@@ -397,7 +353,7 @@ pub(super) fn handle(
             let username = {
                 let supplied = jstr(&body, "username").trim();
                 if !supplied.is_empty() {
-                    supplied.to_string()
+                    try_resp!(validate_bounded_str(supplied, "username", 512, false)).to_string()
                 } else {
                     pending_entry
                         .as_ref()
@@ -408,6 +364,9 @@ pub(super) fn handle(
             let password = {
                 let supplied = jstr(&body, "password");
                 if !supplied.is_empty() {
+                    if supplied.len() > 4096 {
+                        return Some(err_json("400 Bad Request", "Password exceeds maximum length."));
+                    }
                     Zeroizing::new(supplied.to_string())
                 } else if let Some((_, _, _, ref stored_pw)) = pending_entry {
                     stored_pw.clone()
@@ -514,9 +473,15 @@ pub(super) fn handle(
                     }
                     let origin_url = {
                         let trimmed_url = raw_url.trim();
-                        if !trimmed_url.is_empty()
+                        let url_matches_domain = !trimmed_url.is_empty()
+                            && trimmed_url.len() <= 2048
+                            && !has_control_chars(trimmed_url)
                             && crate::server::parse_http_url_authority(trimmed_url).is_ok()
-                        {
+                            && normalize_vault_domain(trimmed_url).is_some_and(|url_dom| {
+                                host_matches_domain(&url_dom, &norm_domain)
+                                    || host_matches_domain(&norm_domain, &url_dom)
+                            });
+                        if url_matches_domain {
                             trimmed_url.to_string()
                         } else {
                             format!("https://{}", norm_domain)
@@ -537,10 +502,20 @@ pub(super) fn handle(
                         let req_existing_id = jstr_opt(&body, "existing_id")
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
+                        let mut cross_domain_id_mismatch = false;
                         let existing = shell.vault.credentials().ok().and_then(|creds| {
                             if let Some(eid) = req_existing_id {
                                 if let Some(found) = creds.iter().find(|c| c.id == eid) {
-                                    return Some(found.clone());
+                                    let f_dom = normalize_vault_domain(&found.origin_url)
+                                        .unwrap_or_else(|| extract_display_host(&found.origin_url));
+                                    if host_matches_domain(&f_dom, &norm_domain)
+                                        || host_matches_domain(&norm_domain, &f_dom)
+                                    {
+                                        return Some(found.clone());
+                                    } else {
+                                        cross_domain_id_mismatch = true;
+                                        return None;
+                                    }
                                 }
                             }
                             creds
@@ -553,6 +528,12 @@ pub(super) fn handle(
                                 })
                                 .cloned()
                         });
+                        if cross_domain_id_mismatch {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "existing_id does not belong to the target domain.",
+                            ));
+                        }
                         let was_existing = existing.is_some();
                         let cred_id = existing
                             .as_ref()
@@ -603,20 +584,23 @@ pub(super) fn handle(
                     }
                     {
                         let mut shell = lock_shell(shell_mutex);
-                        shell
-                            .roaming
-                            .profile
-                            .password_dismiss_counts
-                            .remove(&norm_domain);
-                        shell
-                            .roaming
-                            .profile
-                            .password_never_save_domains
-                            .retain(|d| {
-                                normalize_vault_domain(d).as_deref() != Some(norm_domain.as_str())
-                                    && !d.eq_ignore_ascii_case(&norm_domain)
-                            });
-                        shell.roaming.schedule_save_profile();
+                        if !shell.private_browsing_active {
+                            shell
+                                .roaming
+                                .profile
+                                .password_dismiss_counts
+                                .remove(&norm_domain);
+                            shell
+                                .roaming
+                                .profile
+                                .password_never_save_domains
+                                .retain(|d| {
+                                    normalize_vault_domain(d).as_deref()
+                                        != Some(norm_domain.as_str())
+                                        && !d.eq_ignore_ascii_case(&norm_domain)
+                                });
+                            shell.roaming.schedule_save_profile();
+                        }
                     }
                     ok_json(&serde_json::json!({
                         "ok": true,
@@ -633,8 +617,11 @@ pub(super) fn handle(
             }
         }
         "/api/vault/never_save_remove" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw_domain = jstr(&body, "domain");
+            if raw_domain.len() > 512 || has_control_chars(raw_domain) {
+                return Some(err_json("400 Bad Request", "Invalid domain."));
+            }
             let norm_domain = normalize_vault_domain(raw_domain).unwrap_or_else(|| {
                 raw_domain
                     .trim()
@@ -669,13 +656,13 @@ pub(super) fn handle(
             }))
         }
         "/api/vault/items" => {
-            let q = param_str(params, "q");
+            let q = ctx.param("q");
+            if q.len() > 512 || has_control_chars(q) {
+                return Some(err_json("400 Bad Request", "Invalid vault search query"));
+            }
             let (items, trashed) = {
                 let _vault_op = lock_vault_op(cfg);
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 shell.touch_vault_activity();
                 let items = if q.is_empty() {
                     match shell.vault.active_items() {
@@ -702,19 +689,31 @@ pub(super) fn handle(
             })
         }
         "/api/vault/items/upsert" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let (item_id, prev_item) = if body.get("kind").is_some() {
-                let Ok(item) = serde_json::from_value::<VaultItem>(body) else {
-                    return Some(err_json("400 Bad Request", "Invalid VaultItem JSON"));
-                };
+                let item: VaultItem = try_resp!(deserialize_json(body, "Invalid VaultItem JSON"));
+                try_resp!(validate_nonempty_str(&item.id, "id", 128));
+                try_resp!(validate_bounded_str(&item.name, "name", 512, false));
+                if let singularity_vault::VaultItemKind::Login(ref login) = item.kind {
+                    try_resp!(validate_bounded_str(&login.username, "username", 512, false));
+                    if login.password.len() > 4096 {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Password exceeds maximum length.",
+                        ));
+                    }
+                    for uri_entry in &login.uris {
+                        let raw_u = uri_entry.uri.trim();
+                        if !raw_u.is_empty() {
+                            let _ = try_resp!(validate_vault_login_origin(raw_u));
+                        }
+                    }
+                }
                 let item_id = item.id.clone();
                 let prev_item = {
-                    let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                        Ok(s) => s,
-                        Err(r) => return Some(r),
-                    };
+                    let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                     let prev = shell.vault.get_item(&item_id).ok().flatten().cloned();
                     match shell.vault.upsert_item(item, now) {
                         Ok(()) => {
@@ -726,35 +725,39 @@ pub(super) fn handle(
                 };
                 (item_id, prev_item)
             } else {
-                let origin = jstr_opt(&body, "origin")
+                let raw_origin = jstr_opt(&body, "origin")
                     .or_else(|| jstr_opt(&body, "site"))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let username = jstr_opt(&body, "username")
-                    .or_else(|| jstr_opt(&body, "user"))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let supplied_pw = Zeroizing::new(
-                    jstr_opt(&body, "password")
-                        .or_else(|| jstr_opt(&body, "pass"))
+                    .unwrap_or("");
+                let origin = try_resp!(validate_vault_login_origin(raw_origin));
+                let username = try_resp!(validate_bounded_str(
+                    jstr_opt(&body, "username")
+                        .or_else(|| jstr_opt(&body, "user"))
                         .unwrap_or("")
-                        .to_string(),
-                );
-                let totp_supplied = jstr_opt(&body, "totp").map(str::trim).filter(|s| !s.is_empty());
-                let clear_totp = jbool(&body, "clear_totp", false);
-                let req_id = jstr_opt(&body, "id")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if origin.is_empty() {
-                    return Some(err_json("400 Bad Request", "Site / origin is required."));
+                        .trim(),
+                    "username",
+                    512,
+                    false,
+                ))
+                .to_string();
+                let supplied_pw_raw = jstr_opt(&body, "password")
+                    .or_else(|| jstr_opt(&body, "pass"))
+                    .unwrap_or("");
+                if supplied_pw_raw.len() > 4096 {
+                    return Some(err_json("400 Bad Request", "Password exceeds maximum length."));
                 }
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
+                let supplied_pw = Zeroizing::new(supplied_pw_raw.to_string());
+                let totp_supplied = jstr_opt(&body, "totp")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(t) = totp_supplied {
+                    try_resp!(validate_bounded_str(t, "totp", 256, false));
+                }
+                let clear_totp = jbool(&body, "clear_totp", false);
+                let req_id = match jstr_opt(&body, "id").map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw_id) => Some(try_resp!(validate_nonempty_str(raw_id, "id", 128)).to_string()),
+                    None => None,
                 };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 let item_id = req_id.unwrap_or_else(generate_v3_cred_id);
                 let prev = shell.vault.get_item(&item_id).ok().flatten().cloned();
                 let next_item = if let Some(mut existing) = prev.clone() {
@@ -828,15 +831,12 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "id": item_id }))
         }
         "/api/vault/items/trash" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id");
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let (trashed, was_already_trashed) = {
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 let already = shell
                     .vault
                     .get_item(id)
@@ -864,15 +864,12 @@ pub(super) fn handle(
             ok_flag(trashed)
         }
         "/api/vault/items/restore" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id");
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let (restored, prev_trashed_at) = {
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 let prev_ts = shell
                     .vault
                     .get_item(id)
@@ -903,10 +900,7 @@ pub(super) fn handle(
         "/api/vault/folders" => {
             let folders: Vec<VaultFolder> = {
                 let _vault_op = lock_vault_op(cfg);
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 shell.touch_vault_activity();
                 match shell.vault.folders() {
                     Ok(f) => f.to_vec(),
@@ -920,18 +914,15 @@ pub(super) fn handle(
             ok_json(&VaultFoldersResp { folders })
         }
         "/api/vault/folders/upsert" => {
-            let body = post_body!(req);
-            let Ok(folder) = serde_json::from_value::<VaultFolder>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid VaultFolder JSON"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let folder: VaultFolder = try_resp!(deserialize_json(body, "Invalid VaultFolder JSON"));
+            try_resp!(validate_nonempty_str(&folder.id, "id", 128));
+            try_resp!(validate_nonempty_str(&folder.name, "name", 128));
             let folder_id = folder.id.clone();
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let prev_folder = {
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 let prev = shell
                     .vault
                     .folders()
@@ -960,25 +951,33 @@ pub(super) fn handle(
             ok_true()
         }
         "/api/vault/generate" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let mode = jstr_or(&body, "mode", "password");
-            let origin = jstr_opt(&body, "origin").map(String::from);
+            if mode != "password" && mode != "passphrase" {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid generator mode (expected 'password' or 'passphrase')",
+                ));
+            }
+            let origin = jstr_opt(&body, "origin")
+                .map(|o| validate_bounded_str(o, "origin", 512, false))
+                .transpose();
+            let origin = try_resp!(origin).map(String::from);
             let _vault_op = lock_vault_op(cfg);
             let mut shell = lock_shell(shell_mutex);
             enforce_v3_vault_auto_lock(&mut shell, cfg);
             let res = if mode == "passphrase" {
-                let word_count: usize = match body.get("words") {
-                    None | Some(serde_json::Value::Null) => 5,
-                    Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                        Some(w) => w,
-                        None => {
-                            return Some(err_json("400 Bad Request", "Invalid passphrase word count"));
-                        }
-                    },
-                };
+                let word_count =
+                    try_resp!(j_opt_usize(&body, "words", 5, "Invalid passphrase word count"));
+                let separator = try_resp!(validate_bounded_str(
+                    jstr_or(&body, "separator", "-"),
+                    "separator",
+                    8,
+                    false,
+                ));
                 let pp_cfg = PassphraseConfig {
                     word_count,
-                    separator: jstr_or(&body, "separator", "-").to_string(),
+                    separator: separator.to_string(),
                     capitalization: match jstr_or(&body, "capitalization", "title") {
                         "lower" => WordCapitalization::Lowercase,
                         "upper" => WordCapitalization::Uppercase,
@@ -1060,10 +1059,7 @@ pub(super) fn handle(
         }
         "/api/vault/generator_history" => {
             let _vault_op = lock_vault_op(cfg);
-            let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                Ok(s) => s,
-                Err(r) => return Some(r),
-            };
+            let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
             shell.touch_vault_activity();
             match shell.vault.generator_history() {
                 Ok(h) => ok_json(&serde_json::json!({ "history": h })),
@@ -1073,10 +1069,7 @@ pub(super) fn handle(
         "/api/vault/health" => {
             let report = {
                 let _vault_op = lock_vault_op(cfg);
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 shell.touch_vault_activity();
                 match shell.vault.generate_health_report(unix_now()) {
                     Ok(report) => report,
@@ -1086,39 +1079,52 @@ pub(super) fn handle(
             ok_json(&report)
         }
         "/api/vault/passkeys" => {
-            let passkeys: Vec<StoredPasskeyCredential> = {
+            let passkeys: Vec<serde_json::Value> = {
                 let _vault_op = lock_vault_op(cfg);
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 shell.touch_vault_activity();
                 match shell.vault.passkeys() {
-                    Ok(list) => list.to_vec(),
+                    Ok(list) => list
+                        .iter()
+                        .filter_map(|p| {
+                            let mut val = serde_json::to_value(p).ok()?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.remove("secret_seed_hex");
+                            }
+                            Some(val)
+                        })
+                        .collect(),
                     Err(e) => return Some(err_json("423 Locked", e)),
                 }
             };
-            #[derive(serde::Serialize)]
-            struct VaultPasskeysResp {
-                passkeys: Vec<StoredPasskeyCredential>,
-            }
-            ok_json(&VaultPasskeysResp { passkeys })
+            ok_json(&serde_json::json!({ "passkeys": passkeys }))
         }
         "/api/vault/passkeys/enroll" => {
-            let body = post_body!(req);
-            let rp_id = jstr(&body, "rp_id");
-            let rp_name = jstr_or(&body, "rp_name", rp_id);
-            let user_name = jstr(&body, "user_name");
-            let display_name = jstr_or(&body, "display_name", user_name);
+            let body = try_resp!(ctx.post_json());
+            let raw_rp_id = try_resp!(validate_nonempty_str(jstr(&body, "rp_id"), "rp_id", 253));
+            let Some(rp_id) = normalize_vault_domain(raw_rp_id) else {
+                return Some(err_json("400 Bad Request", "Invalid passkey rp_id domain"));
+            };
+            let rp_name = try_resp!(validate_bounded_str(
+                jstr_or(&body, "rp_name", &rp_id),
+                "rp_name",
+                256,
+                false,
+            ));
+            let user_name =
+                try_resp!(validate_nonempty_str(jstr(&body, "user_name"), "user_name", 256));
+            let display_name = try_resp!(validate_bounded_str(
+                jstr_or(&body, "display_name", user_name),
+                "display_name",
+                256,
+                false,
+            ));
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let cred = {
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 match shell.vault.enroll_passkey_v2(
-                    rp_id,
+                    &rp_id,
                     rp_name,
                     user_name,
                     display_name,
@@ -1144,26 +1150,19 @@ pub(super) fn handle(
                     format!("Failed to persist vault to disk: {}", e),
                 ));
             }
-            ok_json(&serde_json::json!({ "ok": true, "passkey": cred }))
+            let mut public_cred = serde_json::to_value(&cred).unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = public_cred.as_object_mut() {
+                obj.remove("secret_seed_hex");
+            }
+            ok_json(&serde_json::json!({ "ok": true, "passkey": public_cred }))
         }
         "/api/vault/totp_live" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             touch_vault_if_unlocked(shell_mutex, cfg);
-            let secret = Zeroizing::new(jstr(&body, "secret").to_string());
-            let digits: u32 = match body.get("digits") {
-                None | Some(serde_json::Value::Null) => 6,
-                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                    Some(d) => d,
-                    None => return Some(err_json("400 Bad Request", "Invalid TOTP digits")),
-                },
-            };
-            let period: u64 = match body.get("period") {
-                None | Some(serde_json::Value::Null) => 30,
-                Some(v) => match v.as_u64() {
-                    Some(p) => p,
-                    None => return Some(err_json("400 Bad Request", "Invalid TOTP period")),
-                },
-            };
+            let raw_secret = try_resp!(validate_nonempty_str(jstr(&body, "secret"), "secret", 256));
+            let secret = Zeroizing::new(raw_secret.to_string());
+            let digits = try_resp!(j_opt_u32(&body, "digits", 6, "Invalid TOTP digits"));
+            let period = try_resp!(j_opt_u64(&body, "period", 30, "Invalid TOTP period"));
             let algorithm = match body.get("algorithm") {
                 None | Some(serde_json::Value::Null) => singularity_vault::TotpAlgorithm::Sha1,
                 Some(v) => {
@@ -1192,17 +1191,12 @@ pub(super) fn handle(
             }
         }
         "/api/vault/recovery_key" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
+            try_resp!(ctx.require_post());
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let has_cached_master = cfg.and_then(|c| c.cached_vault_master()).is_some();
             let key_zero = {
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 if !has_cached_master && shell.verified_vault_master_bytes().is_none() {
                     return Some(err_json(
                         "500 Internal Server Error",
@@ -1225,21 +1219,19 @@ pub(super) fn handle(
                 ok: bool,
                 recovery_key: &'a str,
             }
-            let json_bytes = serde_json::to_vec(&RecoveryKeyResp {
+            ok_json(&RecoveryKeyResp {
                 ok: true,
                 recovery_key: key_zero.as_str(),
             })
-            .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-            HttpResponse::new("200 OK", "application/json; charset=utf-8", json_bytes)
         }
         "/api/vault/import_preview" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw = Zeroizing::new(jstr(&body, "data").to_string());
+            if raw.trim().is_empty() {
+                return Some(err_json("400 Bad Request", "Missing vault import data"));
+            }
             let _vault_op = lock_vault_op(cfg);
-            let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                Ok(s) => s,
-                Err(r) => return Some(r),
-            };
+            let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
             shell.touch_vault_activity();
             match shell.vault.preview_import(raw.as_str(), None, unix_now()) {
                 Ok(prev) => ok_json(&prev),
@@ -1247,20 +1239,26 @@ pub(super) fn handle(
             }
         }
         "/api/vault/import_commit" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw = Zeroizing::new(jstr(&body, "data").to_string());
+            if raw.trim().is_empty() {
+                return Some(err_json("400 Bad Request", "Missing vault import data"));
+            }
             let strategy = match jstr_or(&body, "strategy", "skip") {
+                "skip" => ConflictResolution::Skip,
                 "overwrite" => ConflictResolution::Overwrite,
                 "keep_both" => ConflictResolution::KeepBoth,
-                _ => ConflictResolution::Skip,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid conflict strategy (expected 'skip', 'overwrite', or 'keep_both')",
+                    ));
+                }
             };
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
             let (res, prev_items, prev_folders) = {
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 let prev_items = shell.vault.items().map(|s| s.to_vec()).unwrap_or_default();
                 let prev_folders = shell.vault.folders().map(|s| s.to_vec()).unwrap_or_default();
                 let preview = match shell.vault.preview_import(raw.as_str(), None, now) {
@@ -1323,16 +1321,21 @@ pub(super) fn handle(
             ok_json(&res)
         }
         "/api/vault/export_format" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let fmt = jstr_opt(&body, "format")
-                .or_else(|| params.get("format").map(String::as_str))
+                .or_else(|| ctx.params.get("format").map(String::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("json");
+            if !matches!(fmt, "json" | "csv" | "cxf") {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Unsupported vault export format (expected 'json', 'csv', or 'cxf')",
+                ));
+            }
             let res = {
                 let _vault_op = lock_vault_op(cfg);
-                let mut shell = match lock_unlocked_vault(shell_mutex, cfg) {
-                    Ok(s) => s,
-                    Err(r) => return Some(r),
-                };
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
                 shell.touch_vault_activity();
                 match fmt {
                     "csv" => shell.vault.export_csv().map(Zeroizing::new),
@@ -1362,24 +1365,26 @@ pub(super) fn handle(
             }
         }
         "/api/vault/send_create" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             touch_vault_if_unlocked(shell_mutex, cfg);
             let text = Zeroizing::new(jstr(&body, "text").to_string());
+            if text.is_empty() || text.len() > MAX_VAULT_SEND_TEXT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Send payload text must be non-empty and within size limits",
+                ));
+            }
             let password = Zeroizing::new(jstr(&body, "password").to_string());
-            let ttl_secs = match body.get("ttl_secs") {
-                None | Some(serde_json::Value::Null) => 3600,
-                Some(v) => match v.as_u64() {
-                    Some(t) => t.max(60),
-                    None => return Some(err_json("400 Bad Request", "Invalid ttl_secs")),
-                },
-            };
-            let max_views: u32 = match body.get("max_views") {
-                None | Some(serde_json::Value::Null) => 1,
-                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                    Some(m) => m.max(1),
-                    None => return Some(err_json("400 Bad Request", "Invalid max_views")),
-                },
-            };
+            if password.is_empty() || password.len() > 1024 {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Send password must be 1..=1024 bytes",
+                ));
+            }
+            let ttl_secs = try_resp!(j_opt_u64(&body, "ttl_secs", 3600, "Invalid ttl_secs"))
+                .clamp(60, MAX_VAULT_SEND_TTL_SECS);
+            let max_views =
+                try_resp!(j_opt_u32(&body, "max_views", 1, "Invalid max_views")).max(1);
             let now = unix_now();
             match SingularitySendEnvelope::seal_with_password(
                 format!("send-{}", now),

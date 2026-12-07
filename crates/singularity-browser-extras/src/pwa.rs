@@ -193,6 +193,12 @@ struct ParsedOriginUrl {
 impl ParsedOriginUrl {
     fn parse(raw: &str) -> Result<Self, PwaError> {
         let trimmed = raw.trim();
+        if trimmed.chars().any(char::is_control) {
+            return Err(PwaError::InvalidUrl(
+                raw.to_string(),
+                "URL contains control characters".into(),
+            ));
+        }
         let Some(sep) = trimmed.find("://") else {
             return Err(PwaError::InvalidUrl(
                 raw.to_string(),
@@ -235,9 +241,13 @@ impl ParsedOriginUrl {
                 if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(PwaError::InvalidUrl(raw.into(), "invalid port".into()));
                 }
-                port_s
+                let parsed_p = port_s
                     .parse::<u16>()
-                    .map_err(|_| PwaError::InvalidUrl(raw.into(), "invalid port".into()))?
+                    .map_err(|_| PwaError::InvalidUrl(raw.into(), "invalid port".into()))?;
+                if parsed_p == 0 {
+                    return Err(PwaError::InvalidUrl(raw.into(), "invalid port".into()));
+                }
+                parsed_p
             } else {
                 return Err(PwaError::InvalidUrl(
                     raw.into(),
@@ -246,12 +256,15 @@ impl ParsedOriginUrl {
             };
             (h, p)
         } else if let Some((h, p_s)) = authority.rsplit_once(':') {
-            if p_s.is_empty() || !p_s.bytes().all(|b| b.is_ascii_digit()) {
+            if h.contains(':') || p_s.is_empty() || !p_s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(PwaError::InvalidUrl(raw.into(), "invalid port".into()));
             }
             let p = p_s
                 .parse::<u16>()
                 .map_err(|_| PwaError::InvalidUrl(raw.into(), "invalid port".into()))?;
+            if p == 0 {
+                return Err(PwaError::InvalidUrl(raw.into(), "invalid port".into()));
+            }
             (h.to_ascii_lowercase(), p)
         } else {
             (authority.to_ascii_lowercase(), default_port)
@@ -321,6 +334,40 @@ impl ParsedOriginUrl {
         out
     }
 
+    fn is_loopback_or_local(&self) -> bool {
+        let bare = self
+            .host
+            .trim_end_matches('.')
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if bare == "localhost"
+            || bare.ends_with(".localhost")
+            || bare == "::1"
+            || bare == "::"
+            || bare == "0.0.0.0"
+        {
+            return true;
+        }
+        if let Some(v4) = parse_flexible_ipv4(bare) {
+            return v4.is_loopback() || v4.is_unspecified() || v4.is_link_local();
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            return match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+                }
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.to_ipv4_mapped().is_some_and(|v4| {
+                            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+                        })
+                }
+            };
+        }
+        false
+    }
+
     fn is_secure_context(&self) -> bool {
         self.scheme == "https"
             || self.host == "localhost"
@@ -345,7 +392,9 @@ fn decode_pct_dots(input: &str) -> std::borrow::Cow<'_, str> {
             out.push('.');
             i += 3;
         } else {
-            let ch = input[i..].chars().next().unwrap();
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -812,11 +861,25 @@ pub fn parse_web_app_manifest(json: &str, base_url: &str) -> Result<WebAppManife
         .or_else(|| raw.short_name.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| base.host.clone());
 
+    let base_is_local = base.is_loopback_or_local();
+    let resolve_safe_asset_url = |raw_src: &str| -> Option<String> {
+        if raw_src.trim().is_empty() {
+            return None;
+        }
+        let resolved = resolve_manifest_url(base_url, raw_src).ok()?;
+        let parsed = ParsedOriginUrl::parse(&resolved).ok()?;
+        // Block public manifests from pointing icon/screenshot fetches at loopback/local services
+        if !base_is_local && parsed.is_loopback_or_local() {
+            return None;
+        }
+        Some(resolved)
+    };
+
     let icons = raw
         .icons
         .into_iter()
         .filter_map(|mut ic| {
-            ic.src = resolve_manifest_url(base_url, &ic.src).ok()?;
+            ic.src = resolve_safe_asset_url(&ic.src)?;
             Some(ic)
         })
         .collect();
@@ -825,7 +888,7 @@ pub fn parse_web_app_manifest(json: &str, base_url: &str) -> Result<WebAppManife
         .screenshots
         .into_iter()
         .filter_map(|mut sc| {
-            sc.src = resolve_manifest_url(base_url, &sc.src).ok()?;
+            sc.src = resolve_safe_asset_url(&sc.src)?;
             Some(sc)
         })
         .collect();
@@ -843,7 +906,7 @@ pub fn parse_web_app_manifest(json: &str, base_url: &str) -> Result<WebAppManife
                 .icons
                 .into_iter()
                 .filter_map(|mut ic| {
-                    ic.src = resolve_manifest_url(base_url, &ic.src).ok()?;
+                    ic.src = resolve_safe_asset_url(&ic.src)?;
                     Some(ic)
                 })
                 .collect();
@@ -1125,6 +1188,80 @@ fn sanitize_xdg_value(raw: &str) -> String {
         .collect()
 }
 
+fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut vals = [0u32; 4];
+    let mut len = 0usize;
+    for p in host.split('.') {
+        if len >= 4 || p.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.starts_with('0') && p.len() > 1 {
+            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u32::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u32>().ok()?
+        };
+        vals[len] = v;
+        len += 1;
+    }
+    let addr = match &vals[..len] {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+/// Validates a local OS icon path or icon theme name for `.desktop` / `.lnk` shortcut generation,
+/// rejecting path traversal (`..`), UNC/network shares (including mixed-slash `/\` and `\/`),
+/// URL schemes, NTFS ADS, and control chars.
+fn sanitize_local_icon_path(icon_path: Option<&str>) -> Option<String> {
+    let raw = icon_path?.trim();
+    let bytes = raw.as_bytes();
+    let starts_with_unc_slashes = bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\');
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.chars().any(char::is_control)
+        || starts_with_unc_slashes
+        || raw.contains("://")
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return None;
+    }
+    // Reject NTFS alternate data streams (any ':' after an optional Windows drive prefix like `C:`)
+    let colon_ok = match raw.as_bytes() {
+        [drive, b':', rest @ ..] if drive.is_ascii_alphabetic() => !rest.contains(&b':'),
+        _ => !raw.contains(':'),
+    };
+    if !colon_ok {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn sanitize_pwa_cli_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
+}
+
 /// Escapes an argument placed inside double quotes (`"..."`) in a FreeDesktop Desktop Entry
 /// `Exec=` line:
 /// - Strips control characters (`\r`, `\n`, etc.).
@@ -1157,7 +1294,7 @@ pub fn generate_linux_desktop_file(
     use std::fmt::Write as _;
 
     let exe = escape_xdg_exec_quoted_arg(executable_path);
-    let safe_id = escape_xdg_exec_quoted_arg(&app.id);
+    let safe_id = escape_xdg_exec_quoted_arg(&sanitize_pwa_cli_id(&app.id));
     let name = sanitize_xdg_value(app.manifest.display_title());
     let comment = sanitize_xdg_value(
         app.manifest
@@ -1165,19 +1302,22 @@ pub fn generate_linux_desktop_file(
             .as_deref()
             .unwrap_or("Singularity Installed Web Application"),
     );
-    let icon = sanitize_xdg_value(icon_path.unwrap_or("singularity"));
+    let icon = sanitize_local_icon_path(icon_path).unwrap_or_else(|| "singularity".to_string());
 
     let mut mime_types: Vec<String> = Vec::new();
     for ph in &app.manifest.protocol_handlers {
         if validate_protocol_handler(ph, &app.manifest.start_url).is_ok() {
-            mime_types.push(format!("x-scheme-handler/{}", ph.protocol.to_ascii_lowercase()));
+            let clean_proto = sanitize_xdg_value(ph.protocol.trim()).to_ascii_lowercase();
+            if !clean_proto.is_empty() {
+                mime_types.push(format!("x-scheme-handler/{clean_proto}"));
+            }
         }
     }
     for fh in &app.manifest.file_handlers {
         if validate_file_handler(fh, &app.manifest.start_url).is_ok() {
             for mime in fh.accept.keys() {
-                let m = mime.trim().to_ascii_lowercase();
-                if !mime_types.contains(&m) {
+                let m = sanitize_xdg_value(mime.trim()).to_ascii_lowercase();
+                if !m.is_empty() && !mime_types.contains(&m) {
                     mime_types.push(m);
                 }
             }
@@ -1253,6 +1393,7 @@ pub fn generate_windows_shortcut_descriptor(
     executable_path: &str,
     icon_path: Option<&str>,
 ) -> WindowsShortcutDescriptor {
+    let safe_id = sanitize_pwa_cli_id(&app.id);
     let jump_list_tasks = app
         .manifest
         .shortcuts
@@ -1261,8 +1402,10 @@ pub fn generate_windows_shortcut_descriptor(
             title: sanitize_xdg_value(&s.name),
             arguments: format!(
                 "--app-id={} --app-url=\"{}\"",
-                app.id,
-                sanitize_xdg_value(&s.url).replace('"', "")
+                safe_id,
+                sanitize_xdg_value(&s.url)
+                    .replace('"', "")
+                    .replace('\\', "/")
             ),
         })
         .collect();
@@ -1272,7 +1415,8 @@ pub fn generate_windows_shortcut_descriptor(
         .protocol_handlers
         .iter()
         .filter(|ph| validate_protocol_handler(ph, &app.manifest.start_url).is_ok())
-        .map(|ph| ph.protocol.to_ascii_lowercase())
+        .map(|ph| sanitize_xdg_value(ph.protocol.trim()).to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
         .collect();
 
     let mut registered_extensions = Vec::new();
@@ -1290,9 +1434,9 @@ pub fn generate_windows_shortcut_descriptor(
     }
 
     WindowsShortcutDescriptor {
-        app_user_model_id: format!("Singularity.PWA.{}", app.id),
+        app_user_model_id: format!("Singularity.PWA.{}", safe_id),
         target_executable: executable_path.to_string(),
-        arguments: format!("--app-id={}", app.id),
+        arguments: format!("--app-id={}", safe_id),
         display_name: sanitize_xdg_value(app.manifest.display_title()),
         description: sanitize_xdg_value(
             app.manifest
@@ -1300,7 +1444,7 @@ pub fn generate_windows_shortcut_descriptor(
                 .as_deref()
                 .unwrap_or("Singularity Installed Web Application"),
         ),
-        icon_location: icon_path.map(String::from),
+        icon_location: sanitize_local_icon_path(icon_path),
         jump_list_tasks,
         registered_protocols,
         registered_extensions,
@@ -1659,5 +1803,74 @@ mod tests {
             url: "http://[0:0:0:0:0:0:0:1]:8080/open?u=%s".into(),
         };
         assert!(validate_protocol_handler(&v6_handler, "http://[::1]:8080/app").is_ok());
+    }
+
+    #[test]
+    fn test_manifest_icon_path_traversal_ssrf_and_control_chars_blocked() {
+        // Public manifest referencing loopback icon, empty icon, and control-char URL
+        let manifest_json = r#"{
+            "name": "Test App",
+            "start_url": "/index.html",
+            "icons": [
+                { "src": "" },
+                { "src": "http://127.0.0.1:8080/admin.png" },
+                { "src": "http://localhost/secret.png" },
+                { "src": "https://cdn.example.com/icon.png\r\nX-Inject: 1" },
+                { "src": "https://cdn.example.com/valid.png" }
+            ]
+        }"#;
+        let parsed = parse_web_app_manifest(manifest_json, "https://app.example.com/manifest.json")
+            .expect("parse manifest");
+        assert_eq!(parsed.icons.len(), 1);
+        assert_eq!(parsed.icons[0].src, "https://cdn.example.com/valid.png");
+
+        // Local icon path traversal, UNC shares, URL schemes, and ADS rejected in OS shortcuts
+        let app = InstalledPwa {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            manifest: parsed,
+            is_synthetic: false,
+            open_in_window: true,
+            launch_at_os_login: false,
+            capture_links: true,
+            badge_count: 0,
+            installed_unix: 0,
+        };
+        for bad_icon in [
+            "../../../etc/passwd",
+            r"..\..\Windows\System32\cmd.exe",
+            r"\\attacker\share\icon.ico",
+            "//attacker/share/icon.png",
+            "file:///etc/passwd",
+            r"C:\icons\app.ico:evilstream",
+            "/icons/ok\nExec=evil",
+        ] {
+            let desktop = generate_linux_desktop_file(&app, "/usr/bin/singularity", Some(bad_icon));
+            assert!(
+                desktop.contains("\nIcon=singularity\n"),
+                "traversal/unsafe icon {:?} must fall back to default icon in .desktop",
+                bad_icon
+            );
+            let win = generate_windows_shortcut_descriptor(
+                &app,
+                r"C:\Program Files\Singularity\singularity.exe",
+                Some(bad_icon),
+            );
+            assert!(
+                win.icon_location.is_none(),
+                "traversal/unsafe icon {:?} must be rejected in Windows shortcut descriptor",
+                bad_icon
+            );
+        }
+
+        // Valid Windows local drive icon path is preserved
+        let ok_win = generate_windows_shortcut_descriptor(
+            &app,
+            r"C:\Program Files\Singularity\singularity.exe",
+            Some(r"C:\Users\alice\AppData\Local\Singularity\icons\app.ico"),
+        );
+        assert_eq!(
+            ok_win.icon_location.as_deref(),
+            Some(r"C:\Users\alice\AppData\Local\Singularity\icons\app.ico")
+        );
     }
 }

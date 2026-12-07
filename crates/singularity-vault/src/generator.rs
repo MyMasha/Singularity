@@ -101,10 +101,12 @@ fn random_index_unbiased(bound: usize) -> usize {
         return 0;
     }
     let bound_u64 = bound as u64;
-    let zone = u64::MAX - (u64::MAX % bound_u64);
+    // OpenBSD arc4random_uniform threshold: `2^64 % bound_u64` via wrapping_neg.
+    // Guarantees zero modulo bias and zero rejections when `bound_u64` is a power of two.
+    let threshold = bound_u64.wrapping_neg() % bound_u64;
     loop {
         let sample = OsRng.next_u64();
-        if sample < zone {
+        if sample >= threshold {
             return (sample % bound_u64) as usize;
         }
     }
@@ -121,13 +123,39 @@ fn fisher_yates_shuffle<T>(slice: &mut [T]) {
     }
 }
 
+/// Fast O(1)-amortized character deduplicator using a 128-bit ASCII bitset + fallback HashSet.
+#[derive(Default)]
+struct CharDeduper {
+    ascii_bits: [u64; 2],
+    non_ascii: std::collections::HashSet<char>,
+}
+
+impl CharDeduper {
+    #[inline]
+    fn insert(&mut self, ch: char) -> bool {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            let word = (b >> 6) as usize;
+            let mask = 1u64 << (b & 63);
+            if (self.ascii_bits[word] & mask) != 0 {
+                return false;
+            }
+            self.ascii_bits[word] |= mask;
+            true
+        } else {
+            self.non_ascii.insert(ch)
+        }
+    }
+}
+
 fn filter_pool(raw: &str, exclude_ambiguous: bool) -> Vec<char> {
-    let mut chars = Vec::new();
+    let mut chars = Vec::with_capacity(raw.len().min(96));
+    let mut seen = CharDeduper::default();
     for ch in raw.chars() {
         if exclude_ambiguous && AMBIGUOUS_CHARS.contains(ch) {
             continue;
         }
-        if !chars.contains(&ch) {
+        if seen.insert(ch) {
             chars.push(ch);
         }
     }
@@ -153,13 +181,16 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
     // Reconcile effective length with HTML form input constraints
     let mut effective_length = cfg.length;
     if let Some(min_h) = cfg.html_minlength {
+        if min_h > MAX_PASSWORD_LENGTH {
+            return Err(GeneratorError::InvalidLength(min_h));
+        }
         if effective_length < min_h {
-            effective_length = min_h.min(MAX_PASSWORD_LENGTH);
+            effective_length = min_h;
         }
     }
     if let Some(max_h) = cfg.html_maxlength {
-        if max_h == 0 {
-            return Err(GeneratorError::InvalidLength(0));
+        if max_h < MIN_PASSWORD_LENGTH {
+            return Err(GeneratorError::InvalidLength(max_h));
         }
         if effective_length > max_h {
             effective_length = max_h;
@@ -191,46 +222,49 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
         Vec::new()
     };
 
-    let mut combined_pool: Vec<char> = Vec::new();
-    for ch in upper_pool
+    // Fail closed if an explicitly enabled class demands >= 1 char but its filtered pool is empty
+    // (e.g. symbols=true, custom_symbols=Some("|"), exclude_ambiguous=true, min_symbols=1).
+    let class_specs = [
+        (cfg.uppercase, &upper_pool, cfg.min_uppercase),
+        (cfg.lowercase, &lower_pool, cfg.min_lowercase),
+        (cfg.digits, &digit_pool, cfg.min_digits),
+        (cfg.symbols, &symbol_pool, cfg.min_symbols),
+    ];
+    for &(enabled, pool, min_req) in &class_specs {
+        if enabled && min_req > 0 && pool.is_empty() {
+            return Err(GeneratorError::EmptyAlphabet);
+        }
+    }
+
+    let mut combined_pool: Vec<char> = Vec::with_capacity(
+        upper_pool.len() + lower_pool.len() + digit_pool.len() + symbol_pool.len(),
+    );
+    let mut combined_seen = CharDeduper::default();
+    for &ch in upper_pool
         .iter()
         .chain(lower_pool.iter())
         .chain(digit_pool.iter())
         .chain(symbol_pool.iter())
     {
-        if !combined_pool.contains(ch) {
-            combined_pool.push(*ch);
+        if combined_seen.insert(ch) {
+            combined_pool.push(ch);
         }
     }
     if combined_pool.is_empty() {
         return Err(GeneratorError::EmptyAlphabet);
     }
 
-    let req_upper = if upper_pool.is_empty() {
-        0
-    } else {
-        cfg.min_uppercase
-    };
-    let req_lower = if lower_pool.is_empty() {
-        0
-    } else {
-        cfg.min_lowercase
-    };
-    let req_digits = if digit_pool.is_empty() {
-        0
-    } else {
-        cfg.min_digits
-    };
-    let req_symbols = if symbol_pool.is_empty() {
-        0
-    } else {
-        cfg.min_symbols
-    };
+    let req_counts: [usize; 4] = [
+        if upper_pool.is_empty() { 0 } else { cfg.min_uppercase },
+        if lower_pool.is_empty() { 0 } else { cfg.min_lowercase },
+        if digit_pool.is_empty() { 0 } else { cfg.min_digits },
+        if symbol_pool.is_empty() { 0 } else { cfg.min_symbols },
+    ];
 
-    let total_required = req_upper
-        .saturating_add(req_lower)
-        .saturating_add(req_digits)
-        .saturating_add(req_symbols);
+    let total_required = req_counts
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
     if total_required > effective_length {
         return Err(GeneratorError::MinimumsExceedLength {
             required: total_required,
@@ -241,12 +275,7 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
     let mut output_chars = zeroize::Zeroizing::new([0u32; MAX_PASSWORD_LENGTH]);
     let mut out_len = 0usize;
 
-    for (pool, req) in [
-        (&upper_pool, req_upper),
-        (&lower_pool, req_lower),
-        (&digit_pool, req_digits),
-        (&symbol_pool, req_symbols),
-    ] {
+    for ((_, pool, _), req) in class_specs.iter().zip(req_counts) {
         for _ in 0..req {
             output_chars[out_len] = pool[random_index_unbiased(pool.len())] as u32;
             out_len += 1;
@@ -260,10 +289,18 @@ pub fn generate_password(cfg: &PasswordGeneratorConfig) -> Result<GeneratedSecre
 
     fisher_yates_shuffle(&mut output_chars[..out_len]);
 
-    let value: String = output_chars[..out_len]
+    // Pre-compute exact UTF-8 byte length so `value` allocates once with zero secret-prefix reallocs.
+    let exact_bytes: usize = output_chars[..out_len]
         .iter()
         .filter_map(|&cp| char::from_u32(cp))
-        .collect();
+        .map(char::len_utf8)
+        .sum();
+    let mut value = String::with_capacity(exact_bytes);
+    for &cp in &output_chars[..out_len] {
+        if let Some(ch) = char::from_u32(cp) {
+            value.push(ch);
+        }
+    }
     drop(output_chars);
 
     let entropy_bits = (effective_length as f64) * (combined_pool.len() as f64).log2();
@@ -365,12 +402,15 @@ fn push_word_cased(out: &mut String, word: &str, mode: WordCapitalization, is_ra
                 out.push(b.to_ascii_uppercase() as char);
             }
         }
-        WordCapitalization::RandomWordUppercase if is_random_upper => {
-            for b in word.bytes() {
-                out.push(b.to_ascii_uppercase() as char);
+        WordCapitalization::RandomWordUppercase => {
+            if is_random_upper {
+                for b in word.bytes() {
+                    out.push(b.to_ascii_uppercase() as char);
+                }
+            } else {
+                out.push_str(word);
             }
         }
-        WordCapitalization::RandomWordUppercase => out.push_str(word),
     }
 }
 
@@ -393,18 +433,35 @@ pub fn generate_passphrase(cfg: &PassphraseConfig) -> Result<GeneratedSecret, Ge
         '0'
     };
 
-    let mut value =
-        String::with_capacity(cfg.word_count * (10 + cfg.separator.len()) + 2);
-    for i in 0..cfg.word_count {
+    // Select word indices on stack first so `value` allocates exact capacity once with zero reallocs.
+    let mut word_indices = zeroize::Zeroizing::new([0usize; MAX_PASSPHRASE_WORDS]);
+    let mut exact_bytes = cfg
+        .separator
+        .len()
+        .saturating_mul(cfg.word_count.saturating_sub(1))
+        .saturating_add(usize::from(cfg.include_number));
+    for idx_slot in &mut word_indices[..cfg.word_count] {
+        let picked = random_index_unbiased(dict.len());
+        *idx_slot = picked;
+        exact_bytes = exact_bytes.saturating_add(dict[picked].len());
+    }
+
+    let mut value = String::with_capacity(exact_bytes);
+    for (i, &picked) in word_indices[..cfg.word_count].iter().enumerate() {
         if i > 0 {
             value.push_str(&cfg.separator);
         }
-        let raw = dict[random_index_unbiased(dict.len())];
-        push_word_cased(&mut value, raw, cfg.capitalization, random_upper_idx == Some(i));
+        push_word_cased(
+            &mut value,
+            dict[picked],
+            cfg.capitalization,
+            random_upper_idx == Some(i),
+        );
         if number_word_idx == Some(i) {
             value.push(random_digit);
         }
     }
+    drop(word_indices);
 
     let entropy_bits = calculate_passphrase_entropy_bits(cfg);
     Ok(GeneratedSecret {
@@ -721,5 +778,40 @@ mod tests {
         let max_bits = calculate_passphrase_entropy_bits(&max_cfg);
         assert!(max_bits.is_finite(), "Entropy must be finite, got {}", max_bits);
         assert!(max_bits > 0.0);
+    }
+
+    #[test]
+    fn test_impossible_charset_constraints_and_oversized_html_minlength_fail_closed() {
+        // Enabled symbols with min_symbols=1, but custom_symbols only contains ambiguous '|'
+        let impossible_sym = PasswordGeneratorConfig {
+            length: 16,
+            symbols: true,
+            min_symbols: 1,
+            exclude_ambiguous: true,
+            custom_symbols: Some("|".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            generate_password(&impossible_sym).unwrap_err(),
+            GeneratorError::EmptyAlphabet
+        );
+
+        // Disabled symbols with Default's min_symbols=1 must continue to succeed
+        let no_symbols = PasswordGeneratorConfig {
+            symbols: false,
+            ..Default::default()
+        };
+        assert_eq!(generate_password(&no_symbols).unwrap().value.len(), 20);
+
+        // html_minlength exceeding MAX_PASSWORD_LENGTH must fail instead of silently clamping
+        let huge_min = PasswordGeneratorConfig {
+            length: 20,
+            html_minlength: Some(MAX_PASSWORD_LENGTH + 1),
+            ..Default::default()
+        };
+        assert_eq!(
+            generate_password(&huge_min).unwrap_err(),
+            GeneratorError::InvalidLength(MAX_PASSWORD_LENGTH + 1)
+        );
     }
 }

@@ -122,11 +122,7 @@ impl CollectionsStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, PageToolsError> {
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-        let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        load_json_with_backup(path, Self::new)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), PageToolsError> {
@@ -411,11 +407,7 @@ impl NotesStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, PageToolsError> {
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-        let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        load_json_with_backup(path, Self::new)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), PageToolsError> {
@@ -1297,11 +1289,7 @@ impl ReadingListStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, PageToolsError> {
-        if !path.exists() {
-            return Ok(Self::new());
-        }
-        let raw = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&raw)?)
+        load_json_with_backup(path, Self::new)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), PageToolsError> {
@@ -1465,18 +1453,28 @@ pub fn sanitize_html_for_offline_archive(html: &str) -> String {
             };
             let open_tag = &html[lt..=lt + open_end_rel];
             let after_open = lt + open_end_rel + 1;
-            if open_tag.ends_with("/>") || (unclosed_mask & (1u32 << tag_idx)) != 0 {
+            let tag_name = STRIP_TAGS[tag_idx];
+            // In HTML5, only void elements (`<embed>`) are self-closing; `<script/>` opens a
+            // raw-text script block whose body runs until `</script>` or EOF.
+            let is_void_tag = tag_name == "embed";
+            if is_void_tag && open_tag.ends_with("/>") {
                 i = after_open;
-            } else if let Some(close_rel) = find_close_tag_ci(&html[after_open..], STRIP_TAGS[tag_idx]) {
+            } else if is_void_tag && (unclosed_mask & (1u32 << tag_idx)) != 0 {
+                i = after_open;
+            } else if let Some(close_rel) = find_close_tag_ci(&html[after_open..], tag_name) {
                 let close_start = after_open + close_rel;
                 if let Some(close_end_rel) = html[close_start..].find('>') {
                     i = close_start + close_end_rel + 1;
                 } else {
                     break;
                 }
-            } else {
+            } else if is_void_tag {
                 unclosed_mask |= 1u32 << tag_idx;
                 i = after_open;
+            } else {
+                // Unclosed non-void dangerous element (e.g. `<script>...` without `</script>`):
+                // consume to EOF so its script/style/iframe payload is never emitted as text.
+                break;
             }
             continue;
         }
@@ -1889,7 +1887,7 @@ impl ReaderModeExtractor {
             words = article.word_count,
             mins = article.reading_time_minutes,
             toc = toc_html,
-            content = article.content_html,
+            content = sanitize_html_for_offline_archive(&article.content_html),
         )
     }
 }
@@ -2437,6 +2435,8 @@ impl CaptureAnnotationDocument {
 
     /// Renders all visible capture annotations to a standalone vector SVG overlay.
     pub fn render_overlay_svg(&self) -> String {
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let fin_non_neg = |v: f32| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
         let mut body = String::new();
         for item in &self.items {
             if !item.visible {
@@ -2444,65 +2444,74 @@ impl CaptureAnnotationDocument {
             }
             match &item.tool {
                 CaptureToolKind::Crop { x, y, width, height } => {
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#38D9F5\" stroke-dasharray=\"6 4\" stroke-width=\"2\"/>",
-                        x, y, width, height
-                    ));
+                        fin(*x), fin(*y), fin_non_neg(*width), fin_non_neg(*height)
+                    );
                 }
                 CaptureToolKind::Arrow { x1, y1, x2, y2, color_hex, stroke_width } => {
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\"/>",
-                        x1, y1, x2, y2, html_escape(color_hex), stroke_width
-                    ));
+                        fin(*x1), fin(*y1), fin(*x2), fin(*y2), html_escape(color_hex), fin_non_neg(*stroke_width)
+                    );
                 }
                 CaptureToolKind::Rect { x, y, width, height, color_hex, stroke_width, fill_hex } => {
                     let fill = fill_hex.as_deref().unwrap_or("none");
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{}\"/>",
-                        x, y, width, height, html_escape(fill), html_escape(color_hex), stroke_width
-                    ));
+                        fin(*x), fin(*y), fin_non_neg(*width), fin_non_neg(*height), html_escape(fill), html_escape(color_hex), fin_non_neg(*stroke_width)
+                    );
                 }
                 CaptureToolKind::Pen { points, color_hex, stroke_width } => {
                     if !points.is_empty() {
                         let pts: String = points
                             .iter()
-                            .map(|(px, py)| format!("{},{}", px, py))
+                            .map(|(px, py)| format!("{},{}", fin(*px), fin(*py)))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        body.push_str(&format!(
+                        let _ = write!(
+                            body,
                             "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
-                            pts, html_escape(color_hex), stroke_width
-                        ));
+                            pts, html_escape(color_hex), fin_non_neg(*stroke_width)
+                        );
                     }
                 }
                 CaptureToolKind::Blur { x, y, width, height, radius } => {
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"rgba(0,0,0,0.45)\" data-blur-radius=\"{}\"/>",
-                        x, y, width, height, radius
-                    ));
+                        fin(*x), fin(*y), fin_non_neg(*width), fin_non_neg(*height), fin_non_neg(*radius)
+                    );
                 }
                 CaptureToolKind::Pixelate { x, y, width, height, block_size } => {
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"rgba(0,0,0,0.65)\" data-pixel-block=\"{}\"/>",
-                        x, y, width, height, block_size
-                    ));
+                        fin(*x), fin(*y), fin_non_neg(*width), fin_non_neg(*height), block_size
+                    );
                 }
                 CaptureToolKind::Text { x, y, content, font_size, color_hex, .. } => {
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" font-family=\"system-ui,sans-serif\">{}</text>",
-                        x, y, font_size, html_escape(color_hex), html_escape(content)
-                    ));
+                        fin(*x), fin(*y), fin_non_neg(*font_size), html_escape(color_hex), html_escape(content)
+                    );
                 }
                 CaptureToolKind::StepBadge { x, y, step_number, radius, color_hex } => {
-                    body.push_str(&format!(
+                    let safe_r = fin_non_neg(*radius);
+                    let _ = write!(
+                        body,
                         "<g><circle cx=\"{x}\" cy=\"{y}\" r=\"{r}\" fill=\"{c}\"/><text x=\"{x}\" y=\"{y}\" text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"#000000\" font-weight=\"700\" font-size=\"{fs}\">{n}</text></g>",
-                        x = x,
-                        y = y,
-                        r = radius,
+                        x = fin(*x),
+                        y = fin(*y),
+                        r = safe_r,
                         c = html_escape(color_hex),
-                        fs = (radius * 1.1).max(10.0),
+                        fs = (safe_r * 1.1).max(10.0),
                         n = step_number
-                    ));
+                    );
                 }
             }
         }
@@ -2660,18 +2669,55 @@ pub fn format_view_source_html(url: &str, raw_html: &str) -> String {
     out.push_str("</div><div class=\"src-wrap\">");
 
     let mut in_comment = false;
+    let mut open_folds: Vec<&'static str> = Vec::new();
+    const FOLD_TAGS: &[&str] = &["head", "style", "script"];
+
+    let detect_open_fold_tag = |trimmed: &str| -> Option<&'static str> {
+        for &tag in FOLD_TAGS {
+            if trimmed.len() >= 1 + tag.len()
+                && trimmed.as_bytes()[0] == b'<'
+                && trimmed[1..1 + tag.len()].eq_ignore_ascii_case(tag)
+            {
+                let next = trimmed.as_bytes().get(1 + tag.len()).copied();
+                if matches!(next, None | Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t')) {
+                    return Some(tag);
+                }
+            }
+        }
+        None
+    };
+
+    let detect_close_fold_tag = |trimmed: &str| -> Option<&'static str> {
+        for &tag in FOLD_TAGS {
+            if trimmed.len() >= 2 + tag.len()
+                && trimmed.starts_with("</")
+                && trimmed[2..2 + tag.len()].eq_ignore_ascii_case(tag)
+            {
+                let next = trimmed.as_bytes().get(2 + tag.len()).copied();
+                if matches!(next, Some(b'>') | Some(b' ') | Some(b'\t')) {
+                    return Some(tag);
+                }
+            }
+        }
+        None
+    };
+
+    let line_closes_tag = |trimmed: &str, tag: &str| -> bool {
+        find_close_tag_ci(trimmed, tag).is_some()
+    };
 
     for (idx, line) in raw_html.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
-        let is_collapsible_open = starts_with_ignore_ascii_case(trimmed, "<head")
-            || starts_with_ignore_ascii_case(trimmed, "<style")
-            || starts_with_ignore_ascii_case(trimmed, "<script");
-        let is_collapsible_close = starts_with_ignore_ascii_case(trimmed, "</head>")
-            || starts_with_ignore_ascii_case(trimmed, "</style>")
-            || starts_with_ignore_ascii_case(trimmed, "</script>");
+        let open_tag = detect_open_fold_tag(trimmed).filter(|&tag| !line_closes_tag(trimmed, tag));
+        let close_tag = if open_tag.is_none() {
+            detect_close_fold_tag(trimmed)
+        } else {
+            None
+        };
 
-        if is_collapsible_open {
+        if let Some(tag) = open_tag {
+            open_folds.push(tag);
             out.push_str("<details open class=\"fold\"><summary>");
         }
         let _ = write!(
@@ -2680,12 +2726,21 @@ pub fn format_view_source_html(url: &str, raw_html: &str) -> String {
         );
         highlight_html_source_line_into(line, &mut in_comment, &mut out);
         out.push_str("</span></div>\n");
-        if is_collapsible_open {
+        if open_tag.is_some() {
             out.push_str("</summary>");
         }
-        if is_collapsible_close {
-            out.push_str("</details>");
+        if let Some(tag) = close_tag {
+            if let Some(pos) = open_folds.iter().rposition(|&t| t == tag) {
+                while open_folds.len() > pos {
+                    open_folds.pop();
+                    out.push_str("</details>");
+                }
+            }
         }
+    }
+
+    while open_folds.pop().is_some() {
+        out.push_str("</details>");
     }
 
     out.push_str("</div></body></html>");
@@ -2733,10 +2788,10 @@ fn highlight_html_source_line_into(line: &str, in_comment: &mut bool, out: &mut 
         }
 
         if bytes[i] == b'<' {
-            let end_rel = find_tag_end(&line[i..]).unwrap_or(line.len() - i - 1);
-            let tag_slice = &line[i..=i + end_rel];
+            let end = find_tag_end(&line[i..]).map_or(line.len(), |r| i + r + 1);
+            let tag_slice = &line[i..end];
             highlight_tag_tokens_into(tag_slice, out);
-            i += end_rel + 1;
+            i = end;
         } else {
             let next_lt = line[i..].find('<').unwrap_or(line.len() - i);
             html_escape_into(out, &line[i..i + next_lt]);
@@ -2840,6 +2895,8 @@ enum JsonPathStep {
     Slice(Option<isize>, Option<isize>),
     Wildcard,
     RecursiveKey(String),
+    RecursiveIndex(isize),
+    RecursiveSlice(Option<isize>, Option<isize>),
     RecursiveWildcard,
 }
 
@@ -2848,7 +2905,7 @@ const MAX_QUERY_MATCHES: usize = 10_000;
 const MAX_XML_QUERY_DEPTH: usize = 96;
 const MAX_QUERY_VISITS: usize = 200_000;
 
-/// Evaluates JSONPath expressions (`$.a.b[0]`, `$..key`, `[*]`, `['key']`, `[-1]`, `[0:2]`)
+/// Evaluates JSONPath expressions (`$.a.b[0]`, `$..key`, `$..[0]`, `[*]`, `['key']`, `[-1]`, `[0:2]`)
 /// over a `serde_json::Value` in pure Rust with strict step, cardinality, and visit bounds.
 pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_json::Value> {
     let steps = match parse_jsonpath(expr) {
@@ -2874,7 +2931,7 @@ pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_jso
                 JsonPathStep::Index(idx) => {
                     if let Some(arr) = node.as_array() {
                         let resolved = if *idx < 0 {
-                            (arr.len() as isize) + *idx
+                            (arr.len() as isize).saturating_add(*idx)
                         } else {
                             *idx
                         };
@@ -2887,10 +2944,22 @@ pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_jso
                     if let Some(arr) = node.as_array() {
                         let len = arr.len() as isize;
                         let s = start_opt
-                            .map(|v| if v < 0 { (len + v).max(0) } else { v.min(len) })
+                            .map(|v| {
+                                if v < 0 {
+                                    len.saturating_add(v).max(0)
+                                } else {
+                                    v.min(len)
+                                }
+                            })
                             .unwrap_or(0) as usize;
                         let e = end_opt
-                            .map(|v| if v < 0 { (len + v).max(0) } else { v.min(len) })
+                            .map(|v| {
+                                if v < 0 {
+                                    len.saturating_add(v).max(0)
+                                } else {
+                                    v.min(len)
+                                }
+                            })
                             .unwrap_or(len) as usize;
                         if s < e {
                             let remaining = MAX_QUERY_MATCHES.saturating_sub(next.len());
@@ -2916,6 +2985,27 @@ pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_jso
                         &mut visit_budget,
                     );
                 }
+                JsonPathStep::RecursiveIndex(idx) => {
+                    collect_recursive_index_bounded(
+                        node,
+                        *idx,
+                        &mut next,
+                        0,
+                        MAX_QUERY_MATCHES,
+                        &mut visit_budget,
+                    );
+                }
+                JsonPathStep::RecursiveSlice(start_opt, end_opt) => {
+                    collect_recursive_slice_bounded(
+                        node,
+                        *start_opt,
+                        *end_opt,
+                        &mut next,
+                        0,
+                        MAX_QUERY_MATCHES,
+                        &mut visit_budget,
+                    );
+                }
                 JsonPathStep::RecursiveWildcard => {
                     collect_recursive_all_bounded(
                         node,
@@ -2932,6 +3022,120 @@ pub fn evaluate_jsonpath(value: &serde_json::Value, expr: &str) -> Vec<serde_jso
     }
 
     current.into_iter().cloned().collect()
+}
+
+fn collect_recursive_index_bounded<'a>(
+    node: &'a serde_json::Value,
+    idx: isize,
+    out: &mut Vec<&'a serde_json::Value>,
+    depth: usize,
+    limit: usize,
+    budget: &mut usize,
+) {
+    if depth > 64 || out.len() >= limit || *budget == 0 {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    match node {
+        serde_json::Value::Array(arr) => {
+            let resolved = if idx < 0 {
+                (arr.len() as isize).saturating_add(idx)
+            } else {
+                idx
+            };
+            if resolved >= 0 && (resolved as usize) < arr.len() && out.len() < limit {
+                out.push(&arr[resolved as usize]);
+            }
+            for item in arr {
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
+                collect_recursive_index_bounded(item, idx, out, depth + 1, limit, budget);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
+                collect_recursive_index_bounded(v, idx, out, depth + 1, limit, budget);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_recursive_slice_bounded<'a>(
+    node: &'a serde_json::Value,
+    start_opt: Option<isize>,
+    end_opt: Option<isize>,
+    out: &mut Vec<&'a serde_json::Value>,
+    depth: usize,
+    limit: usize,
+    budget: &mut usize,
+) {
+    if depth > 64 || out.len() >= limit || *budget == 0 {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    match node {
+        serde_json::Value::Array(arr) => {
+            let len = arr.len() as isize;
+            let s = start_opt
+                .map(|v| {
+                    if v < 0 {
+                        len.saturating_add(v).max(0)
+                    } else {
+                        v.min(len)
+                    }
+                })
+                .unwrap_or(0) as usize;
+            let e = end_opt
+                .map(|v| {
+                    if v < 0 {
+                        len.saturating_add(v).max(0)
+                    } else {
+                        v.min(len)
+                    }
+                })
+                .unwrap_or(len) as usize;
+            if s < e {
+                let remaining = limit.saturating_sub(out.len());
+                out.extend(arr[s..e].iter().take(remaining));
+            }
+            for item in arr {
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
+                collect_recursive_slice_bounded(
+                    item,
+                    start_opt,
+                    end_opt,
+                    out,
+                    depth + 1,
+                    limit,
+                    budget,
+                );
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values() {
+                if out.len() >= limit || *budget == 0 {
+                    break;
+                }
+                collect_recursive_slice_bounded(
+                    v,
+                    start_opt,
+                    end_opt,
+                    out,
+                    depth + 1,
+                    limit,
+                    budget,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_recursive_key_bounded<'a>(
@@ -3006,6 +3210,33 @@ fn collect_recursive_all_bounded<'a>(
     }
 }
 
+/// Finds the byte index of the closing `]` matching an opening `[` at index 0,
+/// respecting single- and double-quoted strings (including backslash escapes).
+fn find_matching_bracket(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b']' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn parse_jsonpath(expr: &str) -> Option<Vec<JsonPathStep>> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -3025,8 +3256,8 @@ fn parse_jsonpath(expr: &str) -> Option<Vec<JsonPathStep>> {
                 steps.push(JsonPathStep::RecursiveWildcard);
                 i += 1;
             } else if i < bytes.len() && bytes[i] == b'[' {
-                // `$..[0]` or `$..['k']`
-                let end = i + trimmed[i..].find(']')?;
+                // `$..[0]`, `$..[0:2]`, `$..[*]` or `$..['k']`
+                let end = i + find_matching_bracket(&trimmed[i..])?;
                 let inner = trimmed[i + 1..end].trim();
                 if inner == "*" {
                     steps.push(JsonPathStep::RecursiveWildcard);
@@ -3036,6 +3267,20 @@ fn parse_jsonpath(expr: &str) -> Option<Vec<JsonPathStep>> {
                     steps.push(JsonPathStep::RecursiveKey(
                         inner[1..inner.len() - 1].to_string(),
                     ));
+                } else if let Some((s_str, e_str)) = inner.split_once(':') {
+                    let s = if s_str.trim().is_empty() {
+                        None
+                    } else {
+                        Some(s_str.trim().parse::<isize>().ok()?)
+                    };
+                    let e = if e_str.trim().is_empty() {
+                        None
+                    } else {
+                        Some(e_str.trim().parse::<isize>().ok()?)
+                    };
+                    steps.push(JsonPathStep::RecursiveSlice(s, e));
+                } else if let Ok(idx) = inner.parse::<isize>() {
+                    steps.push(JsonPathStep::RecursiveIndex(idx));
                 } else {
                     return None;
                 }
@@ -3069,7 +3314,7 @@ fn parse_jsonpath(expr: &str) -> Option<Vec<JsonPathStep>> {
                 steps.push(JsonPathStep::Key(trimmed[start..i].to_string()));
             }
         } else if bytes[i] == b'[' {
-            let end = i + trimmed[i..].find(']')?;
+            let end = i + find_matching_bracket(&trimmed[i..])?;
             let inner = trimmed[i + 1..end].trim();
             if inner == "*" {
                 steps.push(JsonPathStep::Wildcard);
@@ -3215,10 +3460,17 @@ impl XmlElement {
     }
 
     pub fn append_text_content(&self, out: &mut String) {
+        self.append_text_content_bounded(out, 0);
+    }
+
+    fn append_text_content_bounded(&self, out: &mut String, depth: usize) {
+        if depth > MAX_XML_QUERY_DEPTH {
+            return;
+        }
         for ch in &self.children {
             match ch {
                 XmlNode::Text(t) | XmlNode::CData(t) => out.push_str(t),
-                XmlNode::Element(el) => el.append_text_content(out),
+                XmlNode::Element(el) => el.append_text_content_bounded(out, depth + 1),
                 XmlNode::Comment(_) => {}
             }
         }
@@ -4574,7 +4826,52 @@ fn extract_meta_content(html: &str, key_attr: &str, key_val: &str) -> Option<Str
     None
 }
 
+fn backup_path_for(path: &Path) -> Option<PathBuf> {
+    let base_name = path.file_name()?;
+    let mut bak_name = base_name.to_os_string();
+    bak_name.push(".bak");
+    Some(path.with_file_name(bak_name))
+}
+
+fn load_json_with_backup<T, F>(path: &Path, default_fn: F) -> Result<T, PageToolsError>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnOnce() -> T,
+{
+    let bak_path = backup_path_for(path);
+    if path.exists() {
+        let primary_res = std::fs::read_to_string(path)
+            .map_err(PageToolsError::from)
+            .and_then(|raw| serde_json::from_str(&raw).map_err(PageToolsError::from));
+        match primary_res {
+            Ok(val) => return Ok(val),
+            Err(primary_err) => {
+                if let Some(ref bak) = bak_path {
+                    if bak.exists() {
+                        if let Ok(raw) = std::fs::read_to_string(bak) {
+                            if let Ok(val) = serde_json::from_str(&raw) {
+                                return Ok(val);
+                            }
+                        }
+                    }
+                }
+                return Err(primary_err);
+            }
+        }
+    }
+    if let Some(ref bak) = bak_path {
+        if bak.exists() {
+            let raw = std::fs::read_to_string(bak)?;
+            return Ok(serde_json::from_str(&raw)?);
+        }
+    }
+    Ok(default_fn())
+}
+
 fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let base_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -4586,8 +4883,10 @@ fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Err
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut tmp_name = base_name.to_os_string();
-    tmp_name.push(".tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(base_name);
+    tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
     let tmp_path = path.with_file_name(tmp_name);
 
     let mut bak_name = base_name.to_os_string();
@@ -4595,7 +4894,10 @@ fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Err
     let bak_path: PathBuf = path.with_file_name(bak_name);
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = std::fs::File::create(&tmp_path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
@@ -5027,11 +5329,12 @@ mod tests {
 
         // 2,000 unclosed <script> tags + comments + dangerous attributes in sanitizer
         let hostile = format!(
-            "{}<!-- hidden comment --><div onclick=\"evil()\" data-x=\"1\"><a href=\"javascript:alert(1)\">bad</a><a href=\"https://example.org\">good</a></div>",
+            "<!-- hidden comment --><div onclick=\"evil()\" data-x=\"1\"><a href=\"javascript:alert(1)\">bad</a><a href=\"https://example.org\">good</a></div>{}",
             "<script>ignored ".repeat(2_000)
         );
         let sanitized = sanitize_html_for_offline_archive(&hostile);
         assert!(!sanitized.contains("<script"));
+        assert!(!sanitized.contains("ignored"));
         assert!(!sanitized.contains("hidden comment"));
         assert!(!sanitized.contains("onclick"));
         assert!(!sanitized.contains("javascript:"));
@@ -5361,5 +5664,73 @@ mod tests {
 
         // atomic_write_with_backup rejects empty path without filename
         assert!(atomic_write_with_backup(Path::new(""), b"hi").is_err());
+    }
+
+    #[test]
+    fn test_part15_reader_xss_svg_nan_jsonpath_overflow_and_bak_recovery() {
+        // 1. Reader page re-sanitizes externally constructed/deserialized ExtractedArticle.content_html
+        let malicious_article = ExtractedArticle {
+            url: "https://example.org/post".into(),
+            title: "Test <script>alert(1)</script>".into(),
+            byline: None,
+            site_name: None,
+            excerpt: String::new(),
+            content_html: "<p>Safe</p><script>alert('xss')</script><img src=\"javascript:alert(1)\" onerror=\"alert(2)\"/>".into(),
+            text_content: "Safe".into(),
+            word_count: 1,
+            reading_time_minutes: 1,
+            toc: Vec::new(),
+        };
+        let reader_html = ReaderModeExtractor::render_reader_page_html(
+            &malicious_article,
+            &ReaderRenderOptions::default(),
+        );
+        assert!(!reader_html.contains("<script>"));
+        assert!(!reader_html.contains("onerror="));
+        assert!(!reader_html.contains("javascript:"));
+        assert!(reader_html.contains("<p>Safe</p>"));
+
+        // 2. Capture SVG sanitizes NaN/Inf coordinates cleanly
+        let mut cap = CaptureAnnotationDocument::new("c1", None, 800, 600);
+        cap.add_item(CaptureToolKind::Rect {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            width: -5.0,
+            height: f32::NEG_INFINITY,
+            color_hex: "#FF0000".into(),
+            stroke_width: f32::NAN,
+            fill_hex: None,
+        });
+        let svg = cap.render_overlay_svg();
+        assert!(!svg.contains("NaN"));
+        assert!(!svg.contains("inf"));
+
+        // 3. JSONPath handles extreme negative indices/slices without overflow
+        let v = serde_json::json!([10, 20, 30]);
+        assert!(evaluate_jsonpath(&v, "$[-9223372036854775808]").is_empty());
+        assert_eq!(
+            evaluate_jsonpath(&v, "$[-9223372036854775808:2]"),
+            vec![serde_json::json!(10), serde_json::json!(20)]
+        );
+
+        // 4. CollectionsStore / NotesStore / ReadingListStore recover from .bak when primary is corrupted
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "singularity_pt_bak_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let col_path = tmp_dir.join("collections.json");
+        let mut cols = CollectionsStore::new();
+        cols.create_collection("Research", "Notes", None, 1000);
+        cols.save_to_path(&col_path).unwrap();
+        cols.create_collection("Second", "More", None, 1001);
+        cols.save_to_path(&col_path).unwrap(); // creates .bak containing "Research"
+        std::fs::write(&col_path, "{corrupt json").unwrap();
+        let recovered = CollectionsStore::load_from_path(&col_path).unwrap();
+        assert_eq!(recovered.collections.len(), 1);
+        assert_eq!(recovered.collections[0].title, "Research");
+        let _ = std::fs::remove_file(&col_path);
+        let _ = std::fs::remove_file(tmp_dir.join("collections.json.bak"));
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 }

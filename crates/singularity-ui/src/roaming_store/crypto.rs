@@ -6,6 +6,7 @@ use chacha20poly1305::{
 use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 #[cfg(not(target_os = "windows"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,6 @@ use super::{
     PersistedSyncChainRecord, SYNC_CHAIN_ENVELOPE_MAGIC,
 };
 
-#[cfg(not(target_os = "windows"))]
 pub(super) fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
     const BLOCK_LEN: usize = 64;
     let mut key_block = Zeroizing::new([0u8; BLOCK_LEN]);
@@ -55,7 +55,6 @@ pub(super) fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
 }
 
 /// RFC 5869 HKDF-SHA256 (Extract + 32-byte Expand).
-#[cfg(not(target_os = "windows"))]
 pub(super) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     let prk = hmac_sha256(salt, ikm);
     let mut expand_in = Zeroizing::new(Vec::with_capacity(info.len() + 1));
@@ -90,10 +89,18 @@ pub(super) fn read_unix_kek_seed_file(seed_path: &Path) -> Result<Zeroizing<[u8;
     if meta.len() != 32 {
         return Err("Corrupted kek.seed length (expected 32 bytes)".to_string());
     }
-    let bytes = Zeroizing::new(
-        std::fs::read(seed_path)
-            .map_err(|e| format!("Failed reading {}: {}", seed_path.display(), e))?,
-    );
+    let file = std::fs::File::open(seed_path)
+        .map_err(|e| format!("Failed reading {}: {}", seed_path.display(), e))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting {}: {}", seed_path.display(), e))?;
+    if !fmeta.is_file() || fmeta.len() != 32 {
+        return Err("Corrupted kek.seed length (expected 32 bytes)".to_string());
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(32));
+    file.take(33)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading {}: {}", seed_path.display(), e))?;
     let arr: [u8; 32] = bytes
         .as_slice()
         .try_into()
@@ -204,10 +211,17 @@ pub(super) fn try_load_unix_keyring_key(root_dir: &Path) -> Option<[u8; 32]> {
             .ok()?
     };
 
+    let mut stdout = Zeroizing::new(out.stdout);
     if !out.status.success() {
         return None;
     }
-    let raw = Zeroizing::new(String::from_utf8(out.stdout).ok()?);
+    let raw = match String::from_utf8(std::mem::take(&mut *stdout)) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            let _ = Zeroizing::new(e.into_bytes());
+            return None;
+        }
+    };
     let decoded = Zeroizing::new(BASE64.decode(raw.trim()).ok()?);
     decoded.as_slice().try_into().ok()
 }
@@ -286,9 +300,34 @@ pub(super) static MASTER_KEY_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex:
 
 #[cfg(target_os = "windows")]
 pub(super) fn read_dpapi_master_key(dpapi_path: &Path) -> Result<[u8; 32], String> {
+    const MAX_DPAPI_KEY_BYTES: u64 = 64 * 1024;
     // Fail closed if existing master.dpapi cannot be read or unprotected — NEVER silently overwrite!
-    let sealed = std::fs::read(dpapi_path)
+    let meta = std::fs::symlink_metadata(dpapi_path)
+        .map_err(|e| format!("Failed inspecting {}: {}", dpapi_path.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular master.dpapi at {}",
+            dpapi_path.display()
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_DPAPI_KEY_BYTES {
+        return Err("Corrupted master.dpapi size".to_string());
+    }
+    let file = std::fs::File::open(dpapi_path)
         .map_err(|e| format!("Failed reading {}: {}", dpapi_path.display(), e))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting {}: {}", dpapi_path.display(), e))?;
+    if !fmeta.is_file() || fmeta.len() == 0 || fmeta.len() > MAX_DPAPI_KEY_BYTES {
+        return Err("Corrupted master.dpapi size".to_string());
+    }
+    let mut sealed = Vec::with_capacity((fmeta.len() as usize).min(MAX_DPAPI_KEY_BYTES as usize));
+    file.take(MAX_DPAPI_KEY_BYTES + 1)
+        .read_to_end(&mut sealed)
+        .map_err(|e| format!("Failed reading {}: {}", dpapi_path.display(), e))?;
+    if sealed.is_empty() || sealed.len() as u64 > MAX_DPAPI_KEY_BYTES {
+        return Err("Corrupted master.dpapi size".to_string());
+    }
     let unsealed = Zeroizing::new(dpapi_unprotect(&sealed)?);
     let arr: [u8; 32] = unsealed
         .as_slice()
@@ -299,15 +338,36 @@ pub(super) fn read_dpapi_master_key(dpapi_path: &Path) -> Result<[u8; 32], Strin
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[u8; 32], String> {
+    const MAX_MASTER_KEY_BYTES: u64 = 64 * 1024;
     // Fail closed on existing key file — NEVER silently regenerate and destroy tokens.enc
     let meta = inspect_and_tighten_secret_file(key_path, "master.key")?;
-    if meta.len() > 64 * 1024 {
+    if meta.len() > MAX_MASTER_KEY_BYTES {
         return Err("Corrupted master.key exceeds maximum allowed size".to_string());
     }
-    let raw = Zeroizing::new(
-        std::fs::read_to_string(key_path)
-            .map_err(|e| format!("Failed reading {}: {}", key_path.display(), e))?,
-    );
+    let file = std::fs::File::open(key_path)
+        .map_err(|e| format!("Failed reading {}: {}", key_path.display(), e))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting {}: {}", key_path.display(), e))?;
+    if !fmeta.is_file() || fmeta.len() > MAX_MASTER_KEY_BYTES {
+        return Err("Corrupted master.key exceeds maximum allowed size".to_string());
+    }
+    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(
+        (fmeta.len() as usize).min(MAX_MASTER_KEY_BYTES as usize),
+    ));
+    file.take(MAX_MASTER_KEY_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("Failed reading {}: {}", key_path.display(), e))?;
+    if raw_bytes.len() as u64 > MAX_MASTER_KEY_BYTES {
+        return Err("Corrupted master.key exceeds maximum allowed size".to_string());
+    }
+    let raw = match String::from_utf8(std::mem::take(&mut *raw_bytes)) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            let _ = Zeroizing::new(e.into_bytes());
+            return Err("Corrupted master.key UTF-8 encoding".to_string());
+        }
+    };
     if let Ok(sealed) = serde_json::from_str::<UnixSealedMasterKey>(raw.trim()) {
         if sealed.magic != UNIX_SEALED_KEY_MAGIC {
             return Err("Unsupported Unix master.key magic header".into());
@@ -345,13 +405,13 @@ pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[
             .decode(raw.trim())
             .map_err(|_| "Corrupted master.key file".to_string())?,
     );
-    let arr: [u8; 32] = decoded
-        .as_slice()
-        .try_into()
-        .map_err(|_| "Invalid legacy master.key length".to_string())?;
+    let arr = Zeroizing::new(
+        <[u8; 32]>::try_from(decoded.as_slice())
+            .map_err(|_| "Invalid legacy master.key length".to_string())?,
+    );
     save_unix_sealed_master_key(key_path, root_dir, &arr)
         .map_err(|e| format!("Failed migrating legacy plaintext master.key to sealed v3 envelope: {}", e))?;
-    Ok(arr)
+    Ok(*arr)
 }
 
 #[cfg(target_os = "windows")]
@@ -506,14 +566,18 @@ pub fn derive_hybrid_dynamic_master_key() -> Zeroizing<[u8; 32]> {
     let dir_digest = Zeroizing::new(dir_digest_arr);
     dynamic_entropy.extend_from_slice(dir_digest.as_ref());
 
+    const HYBRID_KEY_INFO: &[u8] = b"Singularity-Roaming-Hybrid-MasterKey-v4";
     let mut derived = Zeroizing::new([0u8; 32]);
-    singularity_vault::hkdf_sha256(
+    if singularity_vault::hkdf_sha256(
         dynamic_entropy.as_ref(),
         os_ikm.as_ref(),
-        b"Singularity-Roaming-Hybrid-MasterKey-v4",
+        HYBRID_KEY_INFO,
         derived.as_mut(),
     )
-    .expect("32-byte HKDF-SHA256 output is always within RFC 5869 bounds");
+    .is_err()
+    {
+        derived = hkdf_sha256(dynamic_entropy.as_ref(), os_ikm.as_ref(), HYBRID_KEY_INFO);
+    }
     derived
 }
 
@@ -728,6 +792,9 @@ pub(super) fn dpapi_protect(secret: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(target_os = "windows")]
 pub(super) fn dpapi_unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    if sealed.is_empty() {
+        return Err("Sealed DPAPI payload is empty".into());
+    }
     let cb_data = u32::try_from(sealed.len())
         .map_err(|_| "Sealed payload exceeds Windows DPAPI maximum length".to_string())?;
     let data_in = CryptoApiBlob {
@@ -836,7 +903,20 @@ pub(super) fn load_aead_envelope_from_path<T: DeserializeOwned>(
     if meta.len() > max_bytes {
         return Err(format!("{} exceeds maximum allowed size", label));
     }
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting {}: {}", path.display(), e))?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes {
+        return Err(format!("{} exceeds maximum allowed size", label));
+    }
+    let mut raw = Vec::with_capacity((fmeta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > max_bytes {
+        return Err(format!("{} exceeds maximum allowed size", label));
+    }
     let env: EncryptedTokensEnvelope =
         serde_json::from_slice(&raw).map_err(|_| format!("Invalid {} envelope", label))?;
     if env.magic != expected_magic {

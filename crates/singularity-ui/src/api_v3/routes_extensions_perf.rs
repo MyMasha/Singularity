@@ -1,7 +1,9 @@
 use super::{
-    err_json, jbool, jstr, jstr_opt, jstr_or, jstr_vec, ju64, lock_shell, ok_flag, ok_json,
-    ok_true, param_flag, param_str, post_body, resolve_stage_review_allowed_roots_for,
-    verify_safe_local_path, MAX_STAGE_REVIEW_CRX_BYTES,
+    deserialize_field, deserialize_json, err_json, has_control_chars, j_opt_u8_max, jbool, jstr,
+    jstr_opt, jstr_or, jstr_vec_bounded, ju64, ok_flag, ok_json, ok_or_bad_req, ok_true,
+    resolve_stage_review_allowed_roots_for, try_resp, validate_bounded_str, validate_http_url,
+    validate_nonempty_str, validate_slug_id, verify_safe_local_path, ApiRouteModule, RouteContext,
+    MAX_STAGE_REVIEW_CRX_BYTES,
 };
 use crate::extensions::{
     clear_extension_errors, describe_extension_permissions, get_extension_errors,
@@ -10,8 +12,7 @@ use crate::extensions::{
     SiteAccessMode,
 };
 use crate::roaming_store::unix_now;
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
-use crate::shell::SingularityBrowserShell;
+use crate::server::HttpResponse;
 use singularity_core::{
     EnergySaverActivationPolicy, PerformanceProfilePreset, ResourceLimiterConfig,
     SystemMemorySnapshot,
@@ -20,86 +21,117 @@ use singularity_net_mullvad::{
     MullvadDnsContentBlocker, ObfuscationMode, ProxyProfileConfig, RelayFilterCriteria,
     SplitTunnelRule,
 };
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
-fn ok_or_bad_req(res: Result<(), impl AsRef<str>>) -> HttpResponse {
-    match res {
-        Ok(()) => ok_true(),
-        Err(e) => err_json("400 Bad Request", e),
+const MAX_USERSCRIPT_SOURCE_BYTES: usize = 512 * 1024;
+
+pub(super) struct ExtensionsPerfRoutes;
+
+impl ApiRouteModule for ExtensionsPerfRoutes {
+    fn name(&self) -> &'static str {
+        "extensions_perf"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[
+            "/api/extensions/",
+            "/api/userscripts/",
+            "/api/pwa/",
+            "/api/process/",
+            "/api/tabs/",
+            "/api/tracing/",
+            "/api/devtools/",
+            "/api/security/",
+            "/api/performance/",
+            "/api/mullvad/",
+        ]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle(ctx)
     }
 }
 
-pub(super) fn handle(
-    path: &str,
-    req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    _cfg: Option<&ServerConfig>,
-) -> Option<HttpResponse> {
-    let resp = match path {
+fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let resp = match ctx.path {
         // ====================================================================
         // DOMAIN 7: GRANULAR EXTENSIONS, USERSCRIPTS & PWA
         // ====================================================================
         "/api/extensions/site_access" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
             let mode = match jstr_or(&body, "mode", "on_all_sites") {
                 "on_click" => SiteAccessMode::OnClick,
                 "on_specific_sites" => SiteAccessMode::OnSpecificSites,
-                _ => SiteAccessMode::OnAllSites,
+                "on_all_sites" => SiteAccessMode::OnAllSites,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid site access mode (expected 'on_click', 'on_specific_sites', or 'on_all_sites')",
+                    ));
+                }
             };
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_or_bad_req(set_extension_site_access(
                 &root,
-                jstr(&body, "id"),
+                id,
                 mode,
-                jstr_vec(&body, "allowed_sites"),
+                jstr_vec_bounded(&body, "allowed_sites", 128, 512),
             ))
         }
         "/api/extensions/privacy_flags" => {
-            let body = post_body!(req);
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_or_bad_req(set_extension_privacy_flags(
                 &root,
-                jstr(&body, "id"),
+                id,
                 body.get("allow_in_incognito").and_then(|v| v.as_bool()),
                 body.get("allow_file_urls").and_then(|v| v.as_bool()),
                 body.get("allow_user_scripts").and_then(|v| v.as_bool()),
             ))
         }
         "/api/extensions/shortcut" => {
-            let body = post_body!(req);
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
-            ok_or_bad_req(set_extension_command_shortcut(
-                &root,
-                jstr(&body, "id"),
-                jstr(&body, "command"),
-                jstr_opt(&body, "shortcut").map(String::from),
-            ))
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
+            let command = try_resp!(validate_nonempty_str(jstr(&body, "command"), "command", 128));
+            let shortcut = jstr_opt(&body, "shortcut")
+                .map(|s| validate_bounded_str(s, "shortcut", 64, false))
+                .transpose();
+            let shortcut = try_resp!(shortcut).map(String::from);
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
+            ok_or_bad_req(set_extension_command_shortcut(&root, id, command, shortcut))
         }
         "/api/extensions/errors" => {
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+            let id = try_resp!(validate_slug_id(ctx.param("id"), "id", 128, true));
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_json(&serde_json::json!({
-                "errors": get_extension_errors(&root, param_str(params, "id"))
+                "errors": get_extension_errors(&root, id)
             }))
         }
         "/api/extensions/errors_clear" => {
-            let body = post_body!(req);
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
-            ok_or_bad_req(clear_extension_errors(&root, jstr(&body, "id")))
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
+            ok_or_bad_req(clear_extension_errors(&root, id))
         }
         "/api/extensions/badge" => {
-            let body = post_body!(req);
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
+            let text = try_resp!(validate_bounded_str(jstr(&body, "text"), "text", 32, false));
+            let bg_color = jstr_opt(&body, "bg_color")
+                .map(|s| validate_bounded_str(s, "bg_color", 32, false))
+                .transpose();
+            let bg_color = try_resp!(bg_color).map(String::from);
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_or_bad_req(set_extension_action_badge(
                 &root,
-                jstr(&body, "id"),
-                jstr(&body, "text").to_string(),
-                jstr_opt(&body, "bg_color").map(String::from),
+                id,
+                text.to_string(),
+                bg_color,
             ))
         }
         "/api/extensions/stage_review" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             if let Some(p) = jstr_opt(&body, "path") {
                 let canon_target = match verify_safe_local_path(
                     p,
@@ -110,7 +142,7 @@ pub(super) fn handle(
                     Ok(c) => c,
                     Err(e) => return Some(err_json("400 Bad Request", e)),
                 };
-                let roaming_root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+                let roaming_root = ctx.lock_shell().roaming.root_dir().to_path_buf();
                 if !resolve_stage_review_allowed_roots_for(&roaming_root)
                     .iter()
                     .any(|root| canon_target.starts_with(root))
@@ -135,75 +167,111 @@ pub(super) fn handle(
                     ),
                 }
             } else {
-                let perms = jstr_vec(&body, "permissions");
-                let hosts = jstr_vec(&body, "host_permissions");
+                let perms = jstr_vec_bounded(&body, "permissions", 256, 256);
+                let hosts = jstr_vec_bounded(&body, "host_permissions", 256, 256);
                 ok_json(&serde_json::json!({
                     "warnings": describe_extension_permissions(&perms, &hosts)
                 }))
             }
         }
-        "/api/extensions/parse_edge_id" => ok_json(&serde_json::json!({
-            "id": parse_edge_addons_id(param_str(params, "input"))
-        })),
+        "/api/extensions/parse_edge_id" => {
+            let input = ctx.param("input");
+            if input.len() > 2048 || has_control_chars(input) {
+                return Some(err_json("400 Bad Request", "Invalid Edge Add-ons input"));
+            }
+            ok_json(&serde_json::json!({
+                "id": parse_edge_addons_id(input)
+            }))
+        }
         "/api/userscripts/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({ "scripts": shell.userscripts.list() }))
         }
         "/api/userscripts/install" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            match shell.userscripts.install_source(jstr(&body, "source")) {
+            let body = try_resp!(ctx.post_json());
+            let source = jstr(&body, "source");
+            if source.trim().is_empty() || source.len() > MAX_USERSCRIPT_SOURCE_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing or oversized userscript source",
+                ));
+            }
+            let mut shell = ctx.lock_shell();
+            match shell.userscripts.install_source(source) {
                 Ok(rec) => ok_json(&serde_json::json!({ "ok": true, "script": rec })),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
         "/api/userscripts/toggle" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            ok_or_bad_req(
-                shell
-                    .userscripts
-                    .set_enabled(jstr(&body, "id"), jbool(&body, "enabled", true)),
-            )
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
+            ok_or_bad_req(shell.userscripts.set_enabled(id, jbool(&body, "enabled", true)))
         }
         "/api/userscripts/delete" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            match shell.userscripts.remove(jstr(&body, "id")) {
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
+            match shell.userscripts.remove(id) {
                 Ok(removed) => ok_flag(removed),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
         "/api/pwa/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({ "apps": shell.pwas.list() }))
         }
         "/api/pwa/install" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            match shell.pwas.install_site_as_app(
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_http_url(
                 jstr(&body, "url"),
+                2048,
+                "Invalid PWA URL: only http:// and https:// URLs are allowed",
+            ));
+            let title = try_resp!(validate_bounded_str(
                 jstr_or(&body, "title", "Singularity App"),
-                jstr_opt(&body, "theme_color"),
-            ) {
+                "title",
+                128,
+                false,
+            ));
+            let theme_color = match jstr_opt(&body, "theme_color")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_color) => {
+                    let s = try_resp!(validate_bounded_str(raw_color, "theme_color", 32, false));
+                    if !singularity_browser_data::appearance::theme::is_valid_hex_color(s) {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Invalid theme_color: expected strict CSS hex color (#RGB, #RGBA, #RRGGBB, or #RRGGBBAA)",
+                        ));
+                    }
+                    Some(s)
+                }
+                None => None,
+            };
+            let mut shell = ctx.lock_shell();
+            match shell.pwas.install_site_as_app(url, title, theme_color) {
                 Ok(app) => ok_json(&serde_json::json!({ "ok": true, "app": app })),
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
         "/api/pwa/uninstall" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            match shell.pwas.uninstall(jstr(&body, "id")) {
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
+            match shell.pwas.uninstall(id) {
                 Ok(removed) => ok_flag(removed),
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
         "/api/pwa/launch" => {
-            let body = post_body!(req);
-            let id = jstr_opt(&body, "id")
+            let body = try_resp!(ctx.post_json());
+            let raw_id = jstr_opt(&body, "id")
                 .or_else(|| jstr_opt(&body, "app_id"))
                 .unwrap_or("");
-            let shell = lock_shell(shell_mutex);
+            let id = try_resp!(validate_nonempty_str(raw_id, "id", 128));
+            let shell = ctx.lock_shell();
             match shell.pwas.get(id) {
                 Some(app) => ok_json(&serde_json::json!({
                     "ok": true,
@@ -214,10 +282,13 @@ pub(super) fn handle(
             }
         }
         "/api/process/action" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let pid = ju64(&body, "pid", 0);
-            let action = jstr(&body, "action");
-            let mut shell = lock_shell(shell_mutex);
+            if pid == 0 {
+                return Some(err_json("400 Bad Request", "Invalid or missing pid"));
+            }
+            let action = jstr(&body, "action").trim();
+            let mut shell = ctx.lock_shell();
             let core = &mut shell.core;
             let ok = match action {
                 "hibernate" => core.tab_manager.freeze_tab_soft(
@@ -232,7 +303,7 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": ok, "pid": pid, "action": action }))
         }
         "/api/tabs/discard" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let tab_id = body
                 .get("tab_id")
                 .and_then(|v| {
@@ -240,7 +311,10 @@ pub(super) fn handle(
                         .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
                 })
                 .unwrap_or(0);
-            let mut shell = lock_shell(shell_mutex);
+            if tab_id == 0 {
+                return Some(err_json("400 Bad Request", "Invalid or missing tab_id"));
+            }
+            let mut shell = ctx.lock_shell();
             let core = &mut shell.core;
             let discarded = core.tab_manager.discard_tab_with_reclaimed_ram(
                 tab_id,
@@ -250,29 +324,48 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": discarded, "tab_id": tab_id }))
         }
         "/api/tracing/toggle" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             ok_json(&serde_json::json!({ "ok": true, "active": jbool(&body, "active", false) }))
         }
         "/api/devtools/inspect" => {
-            let body = post_body!(req);
-            let target_id = jstr(&body, "target_id").trim();
-            if target_id.is_empty() {
-                return Some(err_json("400 Bad Request", "Missing target_id"));
-            }
+            let body = try_resp!(ctx.post_json());
+            let target_id = try_resp!(validate_nonempty_str(
+                jstr(&body, "target_id"),
+                "target_id",
+                128
+            ));
             ok_json(&serde_json::json!({ "ok": true, "target_id": target_id }))
         }
         "/api/security/cert_bypass" | "/api/security/allow_http_once" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let host = jstr(&body, "host").trim();
             let url = jstr(&body, "url").trim();
-            let indicator = if !url.is_empty() { url } else { host };
-            if indicator.is_empty() {
+            let indicator: String = if !url.is_empty() {
+                try_resp!(validate_http_url(
+                    url,
+                    2048,
+                    "Invalid security exception URL (must be http:// or https://)",
+                ))
+                .to_string()
+            } else if !host.is_empty() {
+                if host.len() > 255 || has_control_chars(host) || host.contains('*') {
+                    return Some(err_json("400 Bad Request", "Invalid host"));
+                }
+                let bare_ip = host.trim_start_matches('[').trim_end_matches(']');
+                if let Some(norm) = crate::server::normalize_safe_domain(host, false) {
+                    norm
+                } else if bare_ip.parse::<std::net::IpAddr>().is_ok() {
+                    bare_ip.to_string()
+                } else {
+                    return Some(err_json("400 Bad Request", "Invalid host"));
+                }
+            } else {
                 return Some(err_json("400 Bad Request", "Missing host or url"));
-            }
-            lock_shell(shell_mutex)
+            };
+            ctx.lock_shell()
                 .core
                 .threat_guard
-                .add_session_exception(indicator);
+                .add_session_exception(&indicator);
             ok_json(&serde_json::json!({
                 "ok": true,
                 "scope": "session",
@@ -285,7 +378,7 @@ pub(super) fn handle(
         // DOMAIN 1 & 9: TABS ORGANIZER, PERFORMANCE, LIMITERS, POWER, MULLVAD
         // ====================================================================
         "/api/tabs/organize_suggest" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             let tabs = shell.core.tab_manager.tabs();
             ok_json(&serde_json::json!({
                 "suggested_groups": singularity_core::suggest_domain_groups(tabs, 2),
@@ -295,7 +388,7 @@ pub(super) fn handle(
         "/api/performance/status" => {
             let mem = SystemMemorySnapshot::capture();
             let (limiter, power, health, reclaimed_ram_bytes, cache_bytes) = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 let power = shell.core.power_orchestrator.refresh_and_evaluate();
                 let health = shell.core.health_detector.evaluate_health();
                 let (_, _, cache_bytes) = shell.core.asset_cache.stats();
@@ -317,14 +410,20 @@ pub(super) fn handle(
             }))
         }
         "/api/performance/profile" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let preset = match jstr_or(&body, "preset", "balanced") {
+                "balanced" => PerformanceProfilePreset::Balanced,
                 "eco" | "battery" => PerformanceProfilePreset::EcoEfficiency,
                 "gaming" => PerformanceProfilePreset::GamingMode,
                 "ultra" | "max" => PerformanceProfilePreset::MaxPerformance200Hz,
-                _ => PerformanceProfilePreset::Balanced,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Unsupported performance preset",
+                    ));
+                }
             };
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             shell.core.resource_limiter.apply_preset(preset);
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -332,51 +431,48 @@ pub(super) fn handle(
             }))
         }
         "/api/performance/limiter" => {
-            let body = post_body!(req);
-            let Ok(cfg) = serde_json::from_value::<ResourceLimiterConfig>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid ResourceLimiterConfig"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let cfg: ResourceLimiterConfig =
+                try_resp!(deserialize_json(body, "Invalid ResourceLimiterConfig"));
+            let mut shell = ctx.lock_shell();
             ok_or_bad_req(shell.core.resource_limiter.set_config(cfg))
         }
         "/api/performance/power_policy" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let pol = match jstr_or(&body, "policy", "unplugged") {
+                "unplugged" | "on_battery" => EnergySaverActivationPolicy::OnBatteryOnly,
                 "always" => EnergySaverActivationPolicy::AlwaysOn,
                 "never" | "off" => EnergySaverActivationPolicy::Off,
                 "threshold" => {
-                    let pct: u8 = match body.get("percent") {
-                        None | Some(serde_json::Value::Null) => 20,
-                        Some(v) => match v.as_u64() {
-                            Some(n) if n <= 100 => n as u8,
-                            _ => {
-                                return Some(err_json(
-                                    "400 Bad Request",
-                                    "Battery threshold percent must be an integer between 0 and 100",
-                                ));
-                            }
-                        },
-                    };
+                    let pct = try_resp!(j_opt_u8_max(
+                        &body,
+                        "percent",
+                        20,
+                        100,
+                        "Battery threshold percent must be an integer between 0 and 100",
+                    ));
                     EnergySaverActivationPolicy::BelowBatteryPercent(pct)
                 }
                 "follow_os" => EnergySaverActivationPolicy::FollowOsBatterySaver,
-                _ => EnergySaverActivationPolicy::OnBatteryOnly,
+                _ => {
+                    return Some(err_json("400 Bad Request", "Unsupported power policy"));
+                }
             };
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             shell.core.power_orchestrator.set_policy(pol);
             let decision = shell.core.power_orchestrator.refresh_and_evaluate();
             ok_json(&serde_json::json!({ "ok": true, "decision": decision }))
         }
         "/api/mullvad/relays_filtered" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             let criteria = RelayFilterCriteria {
-                country_code: params.get("country").cloned(),
-                city: params.get("city").cloned(),
-                owned_only: param_flag(params, "owned"),
-                daita_only: param_flag(params, "daita"),
-                pq_only: param_flag(params, "pq"),
-                min_speed_gbps: params.get("min_speed").and_then(|v| v.parse().ok()),
-                search_query: params.get("q").cloned(),
+                country_code: ctx.params.get("country").cloned(),
+                city: ctx.params.get("city").cloned(),
+                owned_only: ctx.param_flag("owned"),
+                daita_only: ctx.param_flag("daita"),
+                pq_only: ctx.param_flag("pq"),
+                min_speed_gbps: ctx.params.get("min_speed").and_then(|v| v.parse().ok()),
+                search_query: ctx.params.get("q").cloned(),
                 obfuscation_mode: None,
             };
             ok_json(&serde_json::json!({
@@ -385,11 +481,10 @@ pub(super) fn handle(
             }))
         }
         "/api/mullvad/dns_blocker" => {
-            let body = post_body!(req);
-            let Ok(blocker) = serde_json::from_value::<MullvadDnsContentBlocker>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid MullvadDnsContentBlocker"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let blocker: MullvadDnsContentBlocker =
+                try_resp!(deserialize_json(body, "Invalid MullvadDnsContentBlocker"));
+            let mut shell = ctx.lock_shell();
             shell.core.mullvad_vpn.set_dns_blocker(blocker);
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -397,24 +492,26 @@ pub(super) fn handle(
             }))
         }
         "/api/mullvad/obfuscation" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let mode = match jstr_or(&body, "mode", "auto") {
+                "auto" => ObfuscationMode::Auto,
                 "off" => ObfuscationMode::Off,
                 "udp2tcp" => ObfuscationMode::Udp2Tcp443,
                 "shadowsocks" => ObfuscationMode::Shadowsocks,
-                _ => ObfuscationMode::Auto,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Unsupported Mullvad obfuscation mode",
+                    ));
+                }
             };
-            lock_shell(shell_mutex)
-                .core
-                .mullvad_vpn
-                .set_obfuscation_mode(mode);
+            ctx.lock_shell().core.mullvad_vpn.set_obfuscation_mode(mode);
             ok_json(&serde_json::json!({ "ok": true, "mode": mode }))
         }
         "/api/mullvad/split_tunnel" => {
-            let body = post_body!(req);
-            let Ok(mut rule) = serde_json::from_value::<SplitTunnelRule>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid SplitTunnelRule"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let mut rule: SplitTunnelRule =
+                try_resp!(deserialize_json(body, "Invalid SplitTunnelRule"));
             let Some(norm_pattern) = crate::server::normalize_safe_domain(&rule.pattern, true)
             else {
                 return Some(err_json(
@@ -423,7 +520,7 @@ pub(super) fn handle(
                 ));
             };
             rule.pattern = norm_pattern;
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             if shell.core.mullvad_vpn.split_tunnel_domain_rules().len() >= 256 {
                 return Some(err_json(
                     "400 Bad Request",
@@ -434,27 +531,28 @@ pub(super) fn handle(
             ok_true()
         }
         "/api/mullvad/proxy_config" => {
-            let body = post_body!(req);
-            let profile_id = jstr_or(&body, "profile_id", "default").trim();
-            if profile_id.is_empty()
-                || profile_id.len() > 64
-                || !profile_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
-                return Some(err_json("400 Bad Request", "Invalid proxy profile_id"));
-            }
-            let Ok(cfg) = serde_json::from_value::<ProxyProfileConfig>(
-                body.get("config")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-            ) else {
-                return Some(err_json("400 Bad Request", "Invalid ProxyProfileConfig"));
+            let body = try_resp!(ctx.post_json());
+            let profile_id = try_resp!(validate_slug_id(
+                jstr_or(&body, "profile_id", "default"),
+                "profile_id",
+                64,
+                false,
+            ));
+            let cfg: ProxyProfileConfig =
+                try_resp!(deserialize_field(&body, "config", "Invalid ProxyProfileConfig"));
+            let is_catchall_bypass = |raw: &str| -> bool {
+                let t = raw.trim();
+                t.is_empty()
+                    || t.eq_ignore_ascii_case("<all>")
+                    || t == "0.0.0.0/0"
+                    || t == "::/0"
+                    || t.ends_with("/0")
+                    || t.bytes().all(|b| matches!(b, b'*' | b'.' | b'?'))
             };
-            if cfg.bypass_list.len() > 256 || cfg.bypass_list.iter().any(|e| e.trim() == "*") {
+            if cfg.bypass_list.len() > 256 || cfg.bypass_list.iter().any(|e| is_catchall_bypass(e)) {
                 return Some(err_json(
                     "400 Bad Request",
-                    "Invalid proxy bypass_list (max 256 entries; wildcard '*' disallowed).",
+                    "Invalid proxy bypass_list (max 256 entries; catch-all wildcards and /0 CIDRs disallowed).",
                 ));
             }
             if let Err(err) = cfg.validate() {
@@ -464,7 +562,7 @@ pub(super) fn handle(
                 Ok(pref) => pref,
                 Err(err) => return Some(err_json("400 Bad Request", err)),
             };
-            lock_shell(shell_mutex)
+            ctx.lock_shell()
                 .core
                 .mullvad_vpn
                 .set_proxy_config(profile_id.to_string(), cfg);

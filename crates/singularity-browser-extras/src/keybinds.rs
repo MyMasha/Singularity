@@ -605,9 +605,22 @@ impl KeyChord {
         }
 
         // Special handling when literal '+' is the final key (e.g. "Ctrl++" or "+")
-        let (parts_str, trailing_plus) = if trimmed == "+" {
-            ("", true)
-        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+        if trimmed == "+" {
+            return Ok(Self {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+                key: "+".into(),
+            });
+        }
+        let (parts_str, trailing_plus) = if let Some(prefix) = trimmed.strip_suffix("++") {
+            if prefix.trim().is_empty() {
+                return Err(KeybindError::InvalidChord(format!(
+                    "malformed '++' chord in '{}'",
+                    raw
+                )));
+            }
             (prefix, true)
         } else {
             (trimmed, false)
@@ -619,7 +632,14 @@ impl KeyChord {
         let mut meta = false;
         let mut key: Option<String> = trailing_plus.then(|| "+".into());
 
-        for part in parts_str.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        for raw_part in parts_str.split('+') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err(KeybindError::InvalidChord(format!(
+                    "empty key segment in '{}'",
+                    raw
+                )));
+            }
             if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control") {
                 ctrl = true;
             } else if part.eq_ignore_ascii_case("alt") || part.eq_ignore_ascii_case("option") {
@@ -683,8 +703,8 @@ impl KeyChord {
 
 fn canonicalize_key_name(raw: &str) -> Result<String, KeybindError> {
     let k = raw.trim();
-    if k.is_empty() {
-        return Err(KeybindError::InvalidChord("empty key".into()));
+    if k.is_empty() || k.chars().any(char::is_control) {
+        return Err(KeybindError::InvalidChord("empty or control key".into()));
     }
     let lower = k.to_ascii_lowercase();
     let normalized = match lower.as_str() {
@@ -721,15 +741,18 @@ fn canonicalize_key_name(raw: &str) -> Result<String, KeybindError> {
                 return Err(KeybindError::InvalidChord(raw.into()));
             }
         }
-        _ if k.chars().count() == 1 => {
-            let ch = k.chars().next().unwrap();
-            if ch.is_ascii_alphabetic() {
-                ch.to_ascii_uppercase().to_string()
+        _ => {
+            let mut chars = k.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if ch.is_ascii_alphabetic() {
+                    ch.to_ascii_uppercase().to_string()
+                } else {
+                    ch.to_string()
+                }
             } else {
-                ch.to_string()
+                k.to_string()
             }
         }
-        _ => k.to_string(),
     };
     Ok(normalized)
 }
@@ -748,29 +771,41 @@ impl KeySequence {
             return Err(KeybindError::EmptySequence);
         }
 
-        // Split on comma that is NOT immediately preceded by '+' or standalone ","
+        // Split on comma that is NOT part of a modifier+comma chord (e.g. `Ctrl+,`)
+        // and NOT a standalone literal comma chord (`,` or `Ctrl+K, ,`).
         let mut chords = Vec::with_capacity(2);
         let mut seg_start = 0usize;
         let bytes = trimmed.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             if b == b',' {
                 let current = &trimmed[seg_start..i];
-                let prev_is_plus = current.trim_end().ends_with('+');
-                let current_empty = current.trim().is_empty();
-                if prev_is_plus || (current_empty && i + 1 == bytes.len()) {
+                let seg = current.trim();
+                let prev_is_modifier_plus =
+                    seg.ends_with('+') && KeyChord::parse(seg).is_err();
+                if prev_is_modifier_plus {
                     continue;
                 }
-                let seg = current.trim();
-                if !seg.is_empty() {
-                    chords.push(KeyChord::parse(seg)?);
+                if seg.is_empty() {
+                    if i + 1 == bytes.len() && (seg_start == 0 || !current.is_empty()) {
+                        continue;
+                    }
+                    return Err(KeybindError::InvalidChord(format!(
+                        "empty chord in sequence '{}'",
+                        raw
+                    )));
                 }
+                chords.push(KeyChord::parse(seg)?);
                 seg_start = i + 1;
             }
         }
         let tail = trimmed[seg_start..].trim();
-        if !tail.is_empty() {
-            chords.push(KeyChord::parse(tail)?);
+        if tail.is_empty() {
+            return Err(KeybindError::InvalidChord(format!(
+                "trailing comma in sequence '{}'",
+                raw
+            )));
         }
+        chords.push(KeyChord::parse(tail)?);
         if chords.is_empty() {
             return Err(KeybindError::EmptySequence);
         }
@@ -1009,6 +1044,15 @@ impl KeymapTable {
     }
 
     pub fn bind_override(&mut self, command_id: &str, sequence: KeySequence) {
+        if command_id.trim().is_empty()
+            || sequence.is_empty()
+            || sequence
+                .0
+                .iter()
+                .any(|c| c.key.trim().is_empty() || c.key.chars().any(char::is_control))
+        {
+            return;
+        }
         self.user_overrides
             .insert(command_id.to_string(), Some(sequence));
     }
@@ -1112,7 +1156,9 @@ impl KeymapTable {
         }
         for (cmd_id, override_seq) in &self.user_overrides {
             if let Some(seq) = override_seq {
-                by_seq.entry(seq).or_default().push(cmd_id.as_str());
+                if !seq.is_empty() {
+                    by_seq.entry(seq).or_default().push(cmd_id.as_str());
+                }
             }
         }
 
@@ -1153,7 +1199,29 @@ impl KeymapTable {
     }
 
     pub fn from_json(raw: &str) -> Result<Self, KeybindError> {
-        serde_json::from_str(raw).map_err(|e| KeybindError::Serialization(e.to_string()))
+        let table: Self =
+            serde_json::from_str(raw).map_err(|e| KeybindError::Serialization(e.to_string()))?;
+        for (cmd_id, override_seq) in &table.user_overrides {
+            if cmd_id.trim().is_empty() {
+                return Err(KeybindError::Serialization(
+                    "override command id cannot be empty".into(),
+                ));
+            }
+            if let Some(seq) = override_seq {
+                if seq.is_empty() {
+                    return Err(KeybindError::EmptySequence);
+                }
+                for chord in &seq.0 {
+                    if chord.key.trim().is_empty() || chord.key.chars().any(char::is_control) {
+                        return Err(KeybindError::InvalidChord(format!(
+                            "invalid persisted chord key for '{}'",
+                            cmd_id
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(table)
     }
 
     /// Persists `keybinds.json` atomically via write + flush + sync + rename.
@@ -1216,8 +1284,11 @@ impl CommandChainStore {
         }
         let mut clone = self.clone();
         clone.chains.insert(chain.id.clone(), chain.clone());
-        // Validate that inserting this chain introduces no cycles or limit overflows
-        clone.expand_chain(&chain.id)?;
+        // Validate that inserting or updating this chain introduces no cycles, depth overflows,
+        // or transitive MAX_CHAIN_STEPS overflows in ANY caller chain.
+        for existing_id in clone.chains.keys() {
+            clone.expand_chain(existing_id)?;
+        }
         self.chains.insert(chain.id.clone(), chain);
         Ok(())
     }
@@ -1319,6 +1390,11 @@ impl CommandChainStore {
         let parsed: Self = serde_json::from_str(raw)
             .map_err(|e| KeybindError::Serialization(e.to_string()))?;
         for id in parsed.chains.keys() {
+            if id.trim().is_empty() {
+                return Err(KeybindError::Serialization(
+                    "chain id cannot be empty".into(),
+                ));
+            }
             parsed.expand_chain(id)?;
         }
         Ok(parsed)
@@ -2150,5 +2226,46 @@ mod tests {
         let repeated_query = "tab ".repeat(10_000);
         let hits = reg.search_commands(&repeated_query);
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn test_malformed_empty_key_combos_and_persisted_overrides_rejected() {
+        for bad_chord in ["", "   ", "++", "+T", "Ctrl+", "Ctrl+++", "Ctrl+ +T", "Ctrl+\n"] {
+            assert!(
+                KeyChord::parse(bad_chord).is_err(),
+                "malformed chord {:?} must be rejected",
+                bad_chord
+            );
+        }
+        assert_eq!(KeyChord::parse("+").expect("+").to_canonical_string(), "+");
+        assert_eq!(
+            KeyChord::parse("Ctrl++").expect("Ctrl++").to_canonical_string(),
+            "Ctrl++"
+        );
+
+        for bad_seq in ["", "   ", "Ctrl+K, ", ", Ctrl+K", "Ctrl+K, , Ctrl+S", ",,"] {
+            assert!(
+                KeySequence::parse(bad_seq).is_err(),
+                "malformed sequence {:?} must be rejected",
+                bad_seq
+            );
+        }
+        assert_eq!(
+            KeySequence::parse(",").expect(",").to_canonical_string(),
+            ","
+        );
+        assert_eq!(
+            KeySequence::parse("Ctrl+,, Ctrl+S")
+                .expect("Ctrl+,, Ctrl+S")
+                .to_canonical_string(),
+            "Ctrl+,, Ctrl+S"
+        );
+
+        // Persisted JSON containing an empty KeySequence override must fail cleanly
+        let bad_json = r#"{"preset":"chrome_edge","user_overrides":{"tab.new":[]}}"#;
+        assert!(matches!(
+            KeymapTable::from_json(bad_json),
+            Err(KeybindError::EmptySequence)
+        ));
     }
 }

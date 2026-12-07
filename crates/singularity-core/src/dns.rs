@@ -7,7 +7,7 @@ use crate::blocker::{
 };
 use crate::net_util::{
     host_ends_in_ipv4_number, is_non_global_ip as is_disallowed_doh_ip, normalize_host_cow,
-    now_unix_sec, parse_non_canonical_ipv4, to_ascii_lowercase_cow,
+    now_unix_sec, parse_non_canonical_ipv4, to_ascii_lowercase_cow, validate_url_authority,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -83,7 +83,7 @@ struct DnsPresetDef {
     blocks_malware: bool,
 }
 
-const DNS_PRESET_TABLE: &[DnsPresetDef] = &[
+const DNS_PRESET_TABLE: &[DnsPresetDef; 11] = &[
     DnsPresetDef {
         preset: DnsProviderPreset::MullvadBase,
         display_name: "Mullvad DNS (Base)",
@@ -236,12 +236,24 @@ impl DnsPresetDef {
 }
 
 impl DnsProviderPreset {
+    const fn preset_def(self) -> &'static DnsPresetDef {
+        match self {
+            DnsProviderPreset::MullvadBase => &DNS_PRESET_TABLE[0],
+            DnsProviderPreset::MullvadAdblock => &DNS_PRESET_TABLE[1],
+            DnsProviderPreset::MullvadAll => &DNS_PRESET_TABLE[2],
+            DnsProviderPreset::Cloudflare => &DNS_PRESET_TABLE[3],
+            DnsProviderPreset::CloudflareSecurity => &DNS_PRESET_TABLE[4],
+            DnsProviderPreset::Quad9 => &DNS_PRESET_TABLE[5],
+            DnsProviderPreset::NextDns => &DNS_PRESET_TABLE[6],
+            DnsProviderPreset::AdGuard => &DNS_PRESET_TABLE[7],
+            DnsProviderPreset::ControlD => &DNS_PRESET_TABLE[8],
+            DnsProviderPreset::Wikimedia => &DNS_PRESET_TABLE[9],
+            DnsProviderPreset::Custom => &DNS_PRESET_TABLE[10],
+        }
+    }
+
     pub fn spec(self) -> DnsProviderSpec {
-        DNS_PRESET_TABLE
-            .iter()
-            .find(|d| d.preset == self)
-            .expect("all DnsProviderPreset variants exist in DNS_PRESET_TABLE")
-            .to_spec()
+        self.preset_def().to_spec()
     }
 
     pub fn all_presets() -> Vec<DnsProviderSpec> {
@@ -581,13 +593,7 @@ impl EncryptedDnsResolver {
         }
         fn validate_authority<'a>(rest: &'a str, err: &str) -> Result<&'a str, String> {
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-            if authority.is_empty()
-                || authority.contains('@')
-                || authority.contains('%')
-                || (!authority.starts_with('[') && authority.find(':') != authority.rfind(':'))
-            {
-                return Err(err.into());
-            }
+            validate_url_authority(authority).map_err(|_| err.to_string())?;
             Ok(authority)
         }
         let normalized = if let Some(rest) = ep.strip_prefix("https://") {
@@ -914,33 +920,80 @@ pub fn parse_svcb_https_rdata(
     let mut ipv4hint = Vec::new();
     let mut ipv6hint = Vec::new();
     let mut ech = None;
+    let mut prev_key: Option<u16> = None;
+    let mut mandatory_keys: Vec<u16> = Vec::new();
+    let mut present_keys: Vec<u16> = Vec::new();
 
     while pos < rdata.len() {
-        if pos + 4 > rdata.len() {
+        if rdata.len().saturating_sub(pos) < 4 {
             return Err("Truncated SVCB/HTTPS SvcParam header".into());
         }
         let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+        if key == 65535 {
+            return Err("SVCB/HTTPS reserved invalid SvcParamKey 65535 is forbidden (RFC 9460 §14.3.2)".into());
+        }
+        if prev_key.is_some_and(|prev| key <= prev) {
+            return Err("SVCB/HTTPS SvcParam keys must be strictly increasing (RFC 9460 §2.2)".into());
+        }
+        prev_key = Some(key);
+        present_keys.push(key);
         let val_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
         pos += 4;
-        if pos + val_len > rdata.len() {
+        if val_len > rdata.len().saturating_sub(pos) {
             return Err("Truncated SVCB/HTTPS SvcParam value".into());
         }
         let val = &rdata[pos..pos + val_len];
         pos += val_len;
 
         match key {
+            0 => {
+                // RFC 9460 §8: mandatory value must be a non-empty, strictly-increasing list of 2-byte keys
+                if val_len == 0 || !val_len.is_multiple_of(2) {
+                    return Err(
+                        "SVCB/HTTPS mandatory parameter must be a non-empty list of 2-byte keys (RFC 9460 §8)"
+                            .into(),
+                    );
+                }
+                let mut prev_req: Option<u16> = None;
+                for chunk in val.as_chunks::<2>().0 {
+                    let req_key = u16::from_be_bytes(*chunk);
+                    if req_key == 0 || req_key == 65535 {
+                        return Err(
+                            "SVCB/HTTPS mandatory parameter cannot list key 0 or reserved key 65535 (RFC 9460 §8)"
+                                .into(),
+                        );
+                    }
+                    if prev_req.is_some_and(|p| req_key <= p) {
+                        return Err(
+                            "SVCB/HTTPS mandatory keys must be strictly increasing without duplicates (RFC 9460 §8)"
+                                .into(),
+                        );
+                    }
+                    prev_req = Some(req_key);
+                    mandatory_keys.push(req_key);
+                }
+            }
             1 => {
-                // alpn: sequence of 1-byte length-prefixed protocol IDs
+                // RFC 9460 §7.1.1: alpn must contain at least one non-empty protocol ID
+                if val.is_empty() {
+                    return Err("SVCB/HTTPS alpn parameter must not be empty (RFC 9460 §7.1.1)".into());
+                }
                 let mut i = 0usize;
                 while i < val.len() {
+                    if alpn.len() >= 32 {
+                        return Err("SVCB/HTTPS alpn parameter exceeds maximum 32 entries".into());
+                    }
                     let plen = val[i] as usize;
                     i += 1;
-                    if plen == 0 || i + plen > val.len() {
+                    if plen == 0 || plen > val.len().saturating_sub(i) {
                         return Err("Malformed SVCB/HTTPS alpn parameter".into());
                     }
                     let proto = std::str::from_utf8(&val[i..i + plen])
                         .map_err(|_| "Non-UTF8 ALPN identifier in SVCB/HTTPS record".to_string())?;
-                    alpn.push(proto.to_string());
+                    if proto.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+                        return Err("Control character in SVCB/HTTPS ALPN identifier".into());
+                    }
+                    push_unique_string(&mut alpn, proto.to_string());
                     i += plen;
                 }
             }
@@ -983,6 +1036,15 @@ pub fn parse_svcb_https_rdata(
         }
     }
 
+    for req_key in mandatory_keys {
+        if !present_keys.contains(&req_key) {
+            return Err(format!(
+                "SVCB/HTTPS mandatory SvcParamKey {} is missing from record (RFC 9460 §8)",
+                req_key
+            ));
+        }
+    }
+
     Ok(SvcbHttpsRecord {
         rr_type,
         priority,
@@ -998,6 +1060,12 @@ pub fn parse_svcb_https_rdata(
 }
 
 fn parse_dns_wire_header(wire: &[u8]) -> Result<(usize, usize), String> {
+    if wire.len() > MAX_DOH_RESPONSE_BYTES {
+        return Err(format!(
+            "DNS wire response exceeds maximum allowed {} bytes",
+            MAX_DOH_RESPONSE_BYTES
+        ));
+    }
     if wire.len() < 12 {
         return Err("Truncated DNS wire response (< 12 bytes)".into());
     }
@@ -1018,7 +1086,7 @@ fn parse_dns_wire_header(wire: &[u8]) -> Result<(usize, usize), String> {
 }
 
 fn parse_dns_rr_header(wire: &[u8], next_off: usize) -> Result<(u16, u16, u32, usize, usize), String> {
-    if next_off + 10 > wire.len() {
+    if wire.len().saturating_sub(next_off) < 10 {
         return Err("Truncated DNS answer RR header".into());
     }
     let rtype = u16::from_be_bytes([wire[next_off], wire[next_off + 1]]);
@@ -1047,7 +1115,7 @@ pub fn parse_dns_wire_svcb_https_records(wire: &[u8]) -> Result<Vec<SvcbHttpsRec
     let mut offset = 12usize;
     for _ in 0..qdcount {
         let (_qname, next_off) = decode_dns_name(wire, offset)?;
-        if next_off + 4 > wire.len() {
+        if wire.len().saturating_sub(next_off) < 4 {
             return Err("Truncated DNS question section".into());
         }
         offset = next_off + 4;
@@ -1070,7 +1138,8 @@ pub fn parse_dns_wire_svcb_https_records(wire: &[u8]) -> Result<Vec<SvcbHttpsRec
 }
 
 /// Parses an RFC 1035 / RFC 8484 / RFC 9460 binary DNS wire response, extracting CNAME chains (with full
-/// RFC 1035 compression pointer decoding and loop defense), A, AAAA, SVCB (64), and HTTPS (65) records.
+/// RFC 1035 compression pointer decoding, out-of-order fixpoint resolution, and loop defense),
+/// A, AAAA, SVCB (64), and HTTPS (65) records.
 pub fn parse_dns_wire_response(
     query_hostname: &str,
     wire: &[u8],
@@ -1083,7 +1152,7 @@ pub fn parse_dns_wire_response(
     }
 
     let (qname, next_off) = decode_dns_name(wire, 12)?;
-    if next_off + 4 > wire.len() {
+    if wire.len().saturating_sub(next_off) < 4 {
         return Err("Truncated DNS question section".into());
     }
     if qname.trim_end_matches('.') != norm_query {
@@ -1094,6 +1163,32 @@ pub fn parse_dns_wire_response(
     }
     let mut offset = next_off + 4;
 
+    struct WireAnswer {
+        owner: String,
+        rtype: u16,
+        rclass: u16,
+        ttl: u32,
+        rdata_start: usize,
+        rdata_end: usize,
+    }
+
+    let mut answers = Vec::with_capacity(ancount.min(256));
+    for _ in 0..ancount {
+        let (mut rr_name, next_off) = decode_dns_name(wire, offset)?;
+        let (rtype, rclass, ttl, rdata_start, rdata_end) = parse_dns_rr_header(wire, next_off)?;
+        let trimmed_len = rr_name.trim_end_matches('.').len();
+        rr_name.truncate(trimmed_len);
+        answers.push(WireAnswer {
+            owner: rr_name,
+            rtype,
+            rclass,
+            ttl,
+            rdata_start,
+            rdata_end,
+        });
+        offset = rdata_end;
+    }
+
     let mut valid_owners = HashSet::new();
     valid_owners.insert(norm_query.clone());
 
@@ -1103,66 +1198,88 @@ pub fn parse_dns_wire_response(
     let mut ech_config_base64: Option<String> = None;
     let mut min_ttl: Option<u32> = None;
 
-    for _ in 0..ancount {
-        let (rr_name, next_off) = decode_dns_name(wire, offset)?;
-        let (rtype, rclass, ttl, rdata_start, rdata_end) = parse_dns_rr_header(wire, next_off)?;
-        let rdlength = rdata_end - rdata_start;
-
-        if rclass == 1 && valid_owners.contains(rr_name.trim_end_matches('.')) {
-            match rtype {
-                DNS_TYPE_CNAME => {
-                    if canonical_cname_chain.len() >= 16 {
-                        return Err("DNS CNAME chain exceeds maximum depth (16)".into());
-                    }
-                    let (mut cname, cname_end) = decode_dns_name(wire, rdata_start)?;
-                    if cname_end != rdata_end {
-                        return Err("Malformed CNAME RDATA length mismatch".into());
-                    }
-                    let trimmed_len = cname.trim_end_matches('.').len();
-                    cname.truncate(trimmed_len);
-                    if !cname.is_empty() && !canonical_cname_chain.contains(&cname) {
-                        valid_owners.insert(cname.clone());
-                        canonical_cname_chain.push(cname);
-                    }
-                    min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                }
-                DNS_TYPE_A => {
-                    let octets: [u8; 4] = wire[rdata_start..rdata_end]
-                        .try_into()
-                        .map_err(|_| "Invalid A record RDLENGTH (expected 4)".to_string())?;
-                    push_unique_string(&mut ipv4_addresses, Ipv4Addr::from(octets).to_string());
-                    min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                }
-                DNS_TYPE_AAAA => {
-                    if rdlength != 16 {
-                        return Err("Invalid AAAA record RDLENGTH (expected 16)".into());
-                    }
-                    let octets: [u8; 16] = wire[rdata_start..rdata_end]
-                        .try_into()
-                        .map_err(|_| "Invalid AAAA record RDLENGTH (expected 16)".to_string())?;
-                    push_unique_string(&mut ipv6_addresses, Ipv6Addr::from(octets).to_string());
-                    min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                }
-                DNS_TYPE_SVCB | DNS_TYPE_HTTPS => {
-                    let svcb = parse_svcb_https_rdata(&wire[rdata_start..rdata_end], rtype, ttl)?;
-                    if svcb.priority > 0 {
-                        if ech_config_base64.is_none() {
-                            ech_config_base64 = svcb.ech;
-                        }
-                        for v4 in svcb.ipv4hint {
-                            push_unique_string(&mut ipv4_addresses, v4);
-                        }
-                        for v6 in svcb.ipv6hint {
-                            push_unique_string(&mut ipv6_addresses, v6);
-                        }
-                    }
-                    min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                }
-                _ => {}
+    // Pass 1: Fixpoint CNAME unmasking so RFC 1035 out-of-order Answer sections are fully resolved.
+    let mut used_cname = vec![false; answers.len()];
+    loop {
+        let mut progressed = false;
+        for (idx, ans) in answers.iter().enumerate() {
+            if used_cname[idx]
+                || ans.rclass != 1
+                || ans.rtype != DNS_TYPE_CNAME
+                || !valid_owners.contains(&ans.owner)
+            {
+                continue;
             }
+            used_cname[idx] = true;
+            if canonical_cname_chain.len() >= 16 {
+                return Err("DNS CNAME chain exceeds maximum depth (16)".into());
+            }
+            let (mut cname, cname_end) = decode_dns_name(wire, ans.rdata_start)?;
+            if cname_end != ans.rdata_end {
+                return Err("Malformed CNAME RDATA length mismatch".into());
+            }
+            let trimmed_len = cname.trim_end_matches('.').len();
+            cname.truncate(trimmed_len);
+            if !cname.is_empty()
+                && cname != norm_query
+                && !canonical_cname_chain.contains(&cname)
+            {
+                valid_owners.insert(cname.clone());
+                canonical_cname_chain.push(cname);
+                progressed = true;
+            }
+            min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
         }
+        if !progressed {
+            break;
+        }
+    }
 
-        offset = rdata_end;
+    // Pass 2: Extract A, AAAA, SVCB, and HTTPS records for all owners in the resolved chain.
+    for ans in &answers {
+        if ans.rclass != 1 || ans.rtype == DNS_TYPE_CNAME || !valid_owners.contains(&ans.owner) {
+            continue;
+        }
+        let rdlength = ans.rdata_end - ans.rdata_start;
+        match ans.rtype {
+            DNS_TYPE_A => {
+                let octets: [u8; 4] = wire[ans.rdata_start..ans.rdata_end]
+                    .try_into()
+                    .map_err(|_| "Invalid A record RDLENGTH (expected 4)".to_string())?;
+                push_unique_string(&mut ipv4_addresses, Ipv4Addr::from(octets).to_string());
+                min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
+            }
+            DNS_TYPE_AAAA => {
+                if rdlength != 16 {
+                    return Err("Invalid AAAA record RDLENGTH (expected 16)".into());
+                }
+                let octets: [u8; 16] = wire[ans.rdata_start..ans.rdata_end]
+                    .try_into()
+                    .map_err(|_| "Invalid AAAA record RDLENGTH (expected 16)".to_string())?;
+                push_unique_string(&mut ipv6_addresses, Ipv6Addr::from(octets).to_string());
+                min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
+            }
+            DNS_TYPE_SVCB | DNS_TYPE_HTTPS => {
+                let svcb = parse_svcb_https_rdata(
+                    &wire[ans.rdata_start..ans.rdata_end],
+                    ans.rtype,
+                    ans.ttl,
+                )?;
+                if svcb.priority > 0 {
+                    if ech_config_base64.is_none() {
+                        ech_config_base64 = svcb.ech;
+                    }
+                    for v4 in svcb.ipv4hint {
+                        push_unique_string(&mut ipv4_addresses, v4);
+                    }
+                    for v6 in svcb.ipv6hint {
+                        push_unique_string(&mut ipv6_addresses, v6);
+                    }
+                }
+                min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
+            }
+            _ => {}
+        }
     }
 
     Ok(EncryptedDnsRecord {
@@ -1173,6 +1290,27 @@ pub fn parse_dns_wire_response(
         ech_config_base64,
         ttl_seconds: min_ttl.unwrap_or(60).clamp(1, 86_400),
     })
+}
+
+fn is_valid_dns_label_bytes(label: &[u8]) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label.iter().all(|&b| {
+            b > 0x20
+                && b < 0x7f
+                && !matches!(
+                    b,
+                    b'.' | b'/' | b'\\' | b'@' | b'?' | b'#' | b':' | b'[' | b']'
+                )
+        })
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .split('.')
+            .all(|label| is_valid_dns_label_bytes(label.as_bytes()))
 }
 
 fn append_lowercase_label(out: &mut String, label: &str) {
@@ -1204,15 +1342,23 @@ fn decode_uncompressed_dns_name(buf: &[u8], start: usize) -> Result<(String, usi
             return Err("Compression pointers are forbidden in SVCB/HTTPS TargetName (RFC 9460)".into());
         }
         let label_len = len as usize;
-        let end = pos + 1 + label_len;
+        let end = pos
+            .checked_add(1)
+            .and_then(|p| p.checked_add(label_len))
+            .ok_or_else(|| "SVCB/HTTPS TargetName offset overflow".to_string())?;
         if end > buf.len() {
             return Err("Truncated SVCB/HTTPS TargetName label".into());
         }
+        // Account for the terminating root 0x00 octet (RFC 1035 max 255 total wire octets).
         total_octets += label_len + 1;
-        if total_octets > 255 {
+        if total_octets > 254 {
             return Err("SVCB/HTTPS TargetName exceeds 255 octets".into());
         }
-        let label = std::str::from_utf8(&buf[pos + 1..end])
+        let raw_label = &buf[pos + 1..end];
+        if !is_valid_dns_label_bytes(raw_label) {
+            return Err("Invalid character in SVCB/HTTPS TargetName label".into());
+        }
+        let label = std::str::from_utf8(raw_label)
             .map_err(|_| "Non-UTF8 SVCB/HTTPS TargetName label".to_string())?;
         append_lowercase_label(&mut name, label);
         pos = end;
@@ -1239,12 +1385,15 @@ fn decode_dns_name(wire: &[u8], start: usize) -> Result<(String, usize), String>
         }
         match len & 0xC0 {
             0xC0 => {
-                if pos + 1 >= wire.len() {
+                if wire.len().saturating_sub(pos) < 2 {
                     return Err("Truncated DNS compression pointer".into());
                 }
                 let ptr = (((len & 0x3F) as usize) << 8) | (wire[pos + 1] as usize);
-                if ptr >= wire.len() {
+                if ptr < 12 || ptr >= wire.len() {
                     return Err("Out-of-bounds DNS compression pointer".into());
+                }
+                if ptr == pos {
+                    return Err("DNS compression pointer self-loop detected".into());
                 }
                 jumps += 1;
                 if jumps > 64 {
@@ -1257,15 +1406,23 @@ fn decode_dns_name(wire: &[u8], start: usize) -> Result<(String, usize), String>
             }
             0x00 => {
                 let label_len = len as usize;
-                let end = pos + 1 + label_len;
+                let end = pos
+                    .checked_add(1)
+                    .and_then(|p| p.checked_add(label_len))
+                    .ok_or_else(|| "DNS label offset overflow".to_string())?;
                 if end > wire.len() {
                     return Err("Truncated DNS label".into());
                 }
+                // Account for the terminating root 0x00 octet (RFC 1035 max 255 total wire octets).
                 total_octets += label_len + 1;
-                if total_octets > 255 {
+                if total_octets > 254 {
                     return Err("DNS name exceeds maximum 255 octets".into());
                 }
-                let label = std::str::from_utf8(&wire[pos + 1..end])
+                let raw_label = &wire[pos + 1..end];
+                if !is_valid_dns_label_bytes(raw_label) {
+                    return Err("Invalid character in DNS label".into());
+                }
+                let label = std::str::from_utf8(raw_label)
                     .map_err(|_| "Non-UTF8 DNS label".to_string())?;
                 append_lowercase_label(&mut name, label);
                 pos = end;
@@ -1279,7 +1436,7 @@ fn decode_dns_name(wire: &[u8], start: usize) -> Result<(String, usize), String>
 
 fn encode_base64_standard(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
@@ -1320,6 +1477,8 @@ fn default_ttl() -> u32 {
 struct DohJsonResponse {
     #[serde(rename = "Status")]
     status: u16,
+    #[serde(rename = "TC", default)]
+    truncated: bool,
     #[serde(rename = "Answer", default)]
     answer: Vec<DohJsonAnswer>,
 }
@@ -1329,8 +1488,17 @@ pub fn parse_doh_json_response(
     query_hostname: &str,
     json_bytes: &[u8],
 ) -> Result<EncryptedDnsRecord, String> {
+    if json_bytes.len() > MAX_DOH_RESPONSE_BYTES {
+        return Err(format!(
+            "DoH JSON response exceeds maximum allowed {} bytes",
+            MAX_DOH_RESPONSE_BYTES
+        ));
+    }
     let parsed: DohJsonResponse = serde_json::from_slice(json_bytes)
         .map_err(|e| format!("Invalid DoH JSON response: {}", e))?;
+    if parsed.truncated {
+        return Err("Truncated DoH JSON response (TC=true)".into());
+    }
     if parsed.status != 0 {
         return Err(format!("DoH JSON returned non-zero Status={}", parsed.status));
     }
@@ -1344,23 +1512,48 @@ pub fn parse_doh_json_response(
     let mut ipv6_addresses = Vec::new();
     let mut min_ttl: Option<u32> = None;
 
-    for ans in parsed.answer {
+    // Pass 1: Fixpoint CNAME resolution so out-of-order DoH JSON Answer arrays are fully unmasked.
+    let mut used_cname = vec![false; parsed.answer.len()];
+    loop {
+        let mut progressed = false;
+        for (idx, ans) in parsed.answer.iter().enumerate() {
+            if used_cname[idx] || ans.rr_type != DNS_TYPE_CNAME {
+                continue;
+            }
+            let rr_owner = to_ascii_lowercase_cow(ans.name.trim().trim_end_matches('.'));
+            if !valid_owners.contains(rr_owner.as_ref()) {
+                continue;
+            }
+            used_cname[idx] = true;
+            if canonical_cname_chain.len() >= 16 {
+                return Err("DoH JSON CNAME chain exceeds maximum depth (16)".into());
+            }
+            let cname = ans.data.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !is_valid_dns_hostname(&cname) {
+                return Err(format!("Invalid CNAME target in DoH JSON answer: '{}'", ans.data));
+            }
+            if cname != norm_query && !canonical_cname_chain.contains(&cname) {
+                valid_owners.insert(cname.clone());
+                canonical_cname_chain.push(cname);
+                progressed = true;
+            }
+            min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    // Pass 2: Extract A and AAAA records for all resolved owners.
+    for ans in &parsed.answer {
+        if ans.rr_type == DNS_TYPE_CNAME {
+            continue;
+        }
         let rr_owner = to_ascii_lowercase_cow(ans.name.trim().trim_end_matches('.'));
         if !valid_owners.contains(rr_owner.as_ref()) {
             continue;
         }
         match ans.rr_type {
-            DNS_TYPE_CNAME => {
-                if canonical_cname_chain.len() >= 16 {
-                    return Err("DoH JSON CNAME chain exceeds maximum depth (16)".into());
-                }
-                let cname = ans.data.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !cname.is_empty() && !canonical_cname_chain.contains(&cname) {
-                    valid_owners.insert(cname.clone());
-                    canonical_cname_chain.push(cname);
-                }
-                min_ttl = Some(min_ttl.map_or(ans.ttl, |cur| cur.min(ans.ttl)));
-            }
             DNS_TYPE_A => {
                 let ip: Ipv4Addr = ans
                     .data
@@ -1622,20 +1815,28 @@ impl PartitionedHstsStore {
 fn extract_https_host_and_port(doh_url: &str) -> Option<(String, u16)> {
     let rest = doh_url.trim().strip_prefix("https://")?;
     let authority = rest.split(['/', '\\', '?', '#']).next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
+    validate_url_authority(authority).ok()?;
     if let Some(bracketed) = authority.strip_prefix('[') {
         let (ipv6, tail) = bracketed.split_once(']')?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) if !p.is_empty() => p.parse::<u16>().ok()?,
-            None | Some("") => 443,
-            _ => return None,
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p) = tail.strip_prefix(':') {
+            if p.is_empty() {
+                443
+            } else {
+                p.parse::<u16>().ok().filter(|&v| v > 0)?
+            }
+        } else {
+            return None;
         };
         return Some((ipv6.to_ascii_lowercase(), port));
     }
     if let Some((host, port_str)) = authority.rsplit_once(':') {
-        let port = port_str.parse::<u16>().ok()?;
+        let port = if port_str.is_empty() {
+            443
+        } else {
+            port_str.parse::<u16>().ok().filter(|&v| v > 0)?
+        };
         let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if clean.is_empty() {
             return None;
@@ -2535,6 +2736,76 @@ mod tests {
                 .iter()
                 .any(|(k, seq)| k == "hot.example.test" && *seq == resolver.cache_insert_seq),
             "compaction must preserve the newly inserted entry in cache_order"
+        );
+    }
+
+    #[test]
+    fn test_dns_hardening_header_ptr_label_injection_svcb_order_and_ssrf_edges() {
+        // 1. Oversized wire & JSON responses (> 64 KiB) rejected cleanly
+        let huge = vec![0u8; MAX_DOH_RESPONSE_BYTES + 1];
+        assert!(parse_dns_wire_response("example.com", &huge).is_err());
+        assert!(parse_dns_wire_svcb_https_records(&huge).is_err());
+        assert!(parse_doh_json_response("example.com", &huge).is_err());
+
+        // 2. Compression pointer into 12-byte DNS header (ptr=0x0002 < 12) rejected
+        let hdr_ptr_pkt = vec![
+            0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x02,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(parse_dns_wire_response("example.com", &hdr_ptr_pkt).is_err());
+
+        // 3. Injected `@` / `/` in wire CNAME label or DoH JSON CNAME rejected
+        let injected_wire = build_mock_wire_cname_and_a_response(
+            "metrics.shop.example",
+            "trk.criteo.com@safe.example",
+            [93, 184, 216, 34],
+            60,
+        );
+        assert!(parse_dns_wire_response("metrics.shop.example", &injected_wire).is_err());
+        let injected_json = br#"{
+            "Status": 0,
+            "Answer": [
+                {"name": "metrics.shop.example.", "type": 5, "TTL": 60, "data": "trk.criteo.com@safe.example."}
+            ]
+        }"#;
+        assert!(parse_doh_json_response("metrics.shop.example", injected_json).is_err());
+
+        // 4. RFC 9460 §2.2 duplicate / out-of-order SvcParamKey rejected
+        let mut dup_svcb = vec![0x00, 0x01, 0x00]; // priority=1, target="."
+        dup_svcb.extend_from_slice(&3u16.to_be_bytes());
+        dup_svcb.extend_from_slice(&2u16.to_be_bytes());
+        dup_svcb.extend_from_slice(&443u16.to_be_bytes());
+        dup_svcb.extend_from_slice(&3u16.to_be_bytes()); // duplicate key 3
+        dup_svcb.extend_from_slice(&2u16.to_be_bytes());
+        dup_svcb.extend_from_slice(&8443u16.to_be_bytes());
+        assert!(parse_svcb_https_rdata(&dup_svcb, DNS_TYPE_HTTPS, 60).is_err());
+
+        // 5. Bracketed non-IPv6, invalid/zero ports, NAT64/6to4/SIIT/IDNA-dot DoH endpoints rejected
+        for bad_ep in [
+            "https://[dns.quad9.net]/dns-query",
+            "https://[1.1.1.1]/dns-query",
+            "https://dns.quad9.net:0/dns-query",
+            "https://dns.quad9.net:99999/dns-query",
+            "https://dns.quad9.net:abc/dns-query",
+            "https://[::ffff:0:127.0.0.1]/dns-query",
+            "https://[64:ff9b::127.0.0.1]/dns-query",
+            "https://[2002:7f00:0001::1]/dns-query",
+            "https://[2001::1]/dns-query",
+            "https://[fec0::1]/dns-query",
+            "https://127\u{3002}0\u{3002}0\u{3002}1/dns-query",
+        ] {
+            assert!(
+                EncryptedDnsResolver::new(bad_ep).doh_endpoint_url().is_err(),
+                "expected Err for {bad_ep}"
+            );
+        }
+
+        // 6. extract_https_host_and_port rejects trailing garbage after `]` and port 0
+        assert!(extract_https_host_and_port("https://[::1]evil/dns-query").is_none());
+        assert!(extract_https_host_and_port("https://dns.quad9.net:0/dns-query").is_none());
+        assert_eq!(
+            extract_https_host_and_port("https://[2606:4700:4700::1111]/dns-query"),
+            Some(("2606:4700:4700::1111".to_string(), 443))
         );
     }
 }

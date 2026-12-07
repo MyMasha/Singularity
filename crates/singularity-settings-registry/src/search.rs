@@ -1,6 +1,9 @@
 //! High-speed fuzzy search and virtualized viewport slicer for the 2,165+ Settings Registry.
 
-use crate::schema::{SettingCategory, SettingEntry};
+use crate::ascii_util::{
+    ascii_lower_cow, eq_ascii_lower, find_ascii_lower, starts_with_ascii_lower,
+};
+use crate::schema::{SettingCategory, SettingEntry, TargetSubsystem};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -21,6 +24,98 @@ pub struct VirtualizedViewport<'a> {
     pub top_spacer_height_px: usize,
     pub bottom_spacer_height_px: usize,
     pub visible_slice: Vec<&'a SettingEntry>,
+}
+
+/// Extensible fluent query builder for [`crate::SettingsRegistry::query`].
+///
+/// Centralizes category, subsystem, search, modified-only, policy-locked-only, and viewport
+/// slicing parameters so new filters can be added without breaking caller method signatures.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsQuery<'a> {
+    pub category: Option<SettingCategory>,
+    pub subsystem: Option<TargetSubsystem>,
+    pub search: &'a str,
+    pub modified_only: bool,
+    pub policy_locked_only: bool,
+    pub scroll_offset_px: usize,
+    pub viewport_height_px: usize,
+    pub row_height_px: usize,
+    pub overscan_rows: usize,
+}
+
+impl Default for SettingsQuery<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> SettingsQuery<'a> {
+    /// Creates a default unfiltered query with a standard 600px viewport, 54px rows, and 4 overscan rows.
+    pub const fn new() -> Self {
+        Self {
+            category: None,
+            subsystem: None,
+            search: "",
+            modified_only: false,
+            policy_locked_only: false,
+            scroll_offset_px: 0,
+            viewport_height_px: 600,
+            row_height_px: 54,
+            overscan_rows: 4,
+        }
+    }
+
+    pub const fn category(mut self, category: SettingCategory) -> Self {
+        self.category = Some(category);
+        self
+    }
+
+    pub const fn category_opt(mut self, category: Option<SettingCategory>) -> Self {
+        self.category = category;
+        self
+    }
+
+    pub const fn subsystem(mut self, subsystem: TargetSubsystem) -> Self {
+        self.subsystem = Some(subsystem);
+        self
+    }
+
+    pub const fn subsystem_opt(mut self, subsystem: Option<TargetSubsystem>) -> Self {
+        self.subsystem = subsystem;
+        self
+    }
+
+    pub const fn search(mut self, query: &'a str) -> Self {
+        self.search = query;
+        self
+    }
+
+    pub const fn modified_only(mut self, modified_only: bool) -> Self {
+        self.modified_only = modified_only;
+        self
+    }
+
+    pub const fn policy_locked_only(mut self, policy_locked_only: bool) -> Self {
+        self.policy_locked_only = policy_locked_only;
+        self
+    }
+
+    pub const fn viewport(
+        mut self,
+        scroll_offset_px: usize,
+        viewport_height_px: usize,
+        row_height_px: usize,
+    ) -> Self {
+        self.scroll_offset_px = scroll_offset_px;
+        self.viewport_height_px = viewport_height_px;
+        self.row_height_px = row_height_px;
+        self
+    }
+
+    pub const fn overscan(mut self, overscan_rows: usize) -> Self {
+        self.overscan_rows = overscan_rows;
+        self
+    }
 }
 
 const fn build_byte_mask_table() -> [u64; 256] {
@@ -250,61 +345,6 @@ impl<'a> QueryTokens<'a> {
     }
 }
 
-#[inline]
-fn eq_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    hb.len() == nb.len()
-        && hb
-            .iter()
-            .zip(nb.iter())
-            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-}
-
-#[inline]
-fn starts_with_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    hb.len() >= nb.len()
-        && hb
-            .iter()
-            .zip(nb.iter())
-            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-}
-
-#[inline]
-fn find_ascii_lower(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return Some(0);
-    }
-    let hb = haystack.as_bytes();
-    let nlen = nb.len();
-    if nlen > hb.len() {
-        return None;
-    }
-    let first = nb[0];
-    if first.is_ascii_uppercase() {
-        return None;
-    }
-    let first_upper = first.to_ascii_uppercase();
-    let limit = hb.len() - nlen;
-    let mut i = 0;
-    while i <= limit {
-        let b = hb[i];
-        if (b == first || b == first_upper)
-            && hb[i + 1..i + nlen]
-                .iter()
-                .zip(&nb[1..])
-                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-        {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 #[inline(always)]
 fn subsequence_score_impl<const LOWERCASE: bool>(haystack: &str, needle: &str) -> Option<i64> {
     if haystack.is_ascii() && needle.is_ascii() {
@@ -325,9 +365,9 @@ fn subsequence_score_impl<const LOWERCASE: bool>(haystack: &str, needle: &str) -
             let idx = h_idx + rel;
             if let Some(prev) = prev_idx {
                 if idx == prev + 1 {
-                    score += 15; // consecutive character bonus
+                    score = score.saturating_add(15); // consecutive character bonus
                 } else {
-                    score -= (idx - prev) as i64;
+                    score = score.saturating_sub((idx - prev) as i64);
                 }
             }
             prev_idx = Some(idx);
@@ -348,9 +388,9 @@ fn subsequence_score_impl<const LOWERCASE: bool>(haystack: &str, needle: &str) -
             if lhs == n_ch {
                 if let Some(prev) = prev_idx {
                     if idx == prev + 1 {
-                        score += 15; // consecutive character bonus
+                        score = score.saturating_add(15); // consecutive character bonus
                     } else {
-                        score -= (idx - prev) as i64;
+                        score = score.saturating_sub((idx - prev) as i64);
                     }
                 }
                 prev_idx = Some(idx);
@@ -377,6 +417,23 @@ fn subsequence_score_ascii_lower(haystack: &str, needle: &str) -> Option<i64> {
 }
 
 #[inline]
+fn score_key_substring(pos: usize) -> i64 {
+    // Bounded penalty keeps key substring matches in [550, 800], strictly above title matches (<= 500).
+    800 - (pos as i64).saturating_mul(2).min(250)
+}
+
+#[inline]
+fn score_title_substring(pos: usize) -> i64 {
+    // Bounded penalty keeps title matches in [250, 500], strictly above description matches (<= 200).
+    500 - (pos as i64).saturating_mul(2).min(250)
+}
+
+#[inline]
+fn score_desc_substring(pos: usize) -> i64 {
+    200 - (pos as i64).min(150)
+}
+
+#[inline]
 fn score_token_iter_ascii_lower<'a>(
     entry: &SettingEntry,
     tokens: impl Iterator<Item = &'a str>,
@@ -384,23 +441,24 @@ fn score_token_iter_ascii_lower<'a>(
     let mut total_score: i64 = 0;
 
     for token in tokens {
-        if eq_ascii_lower(&entry.key, token) {
-            total_score += 2000;
+        let delta = if eq_ascii_lower(&entry.key, token) {
+            2000
         } else if starts_with_ascii_lower(&entry.key, token) {
-            total_score += 1200;
+            1200
         } else if let Some(pos) = find_ascii_lower(&entry.key, token) {
-            total_score += 800 - (pos as i64 * 2);
+            score_key_substring(pos)
         } else if let Some(pos) = find_ascii_lower(&entry.title, token) {
-            total_score += 500 - (pos as i64 * 2);
+            score_title_substring(pos)
         } else if let Some(pos) = find_ascii_lower(&entry.description, token) {
-            total_score += 200 - (pos as i64).min(150);
+            score_desc_substring(pos)
         } else {
-            total_score += subsequence_score_ascii_lower(&entry.key, token)?;
-        }
+            subsequence_score_ascii_lower(&entry.key, token)?
+        };
+        total_score = total_score.saturating_add(delta);
     }
 
     if entry.is_modified() {
-        total_score += 25;
+        total_score = total_score.saturating_add(25);
     }
 
     Some(total_score)
@@ -425,30 +483,31 @@ fn score_tokens_precomputed(
 
     for (&token, &tok_mask) in tokens.iter().zip(token_masks.iter()) {
         let key_can_match = (key_mask & tok_mask) == tok_mask;
-        if key_can_match && key_lower == token {
-            total_score += 2000;
+        let delta = if key_can_match && key_lower == token {
+            2000
         } else if key_can_match && key_lower.starts_with(token) {
-            total_score += 1200;
+            1200
         } else if key_can_match {
             if let Some(pos) = key_lower.find(token) {
-                total_score += 800 - (pos as i64 * 2);
+                score_key_substring(pos)
             } else if let Some(pos) = title_lower.find(token) {
-                total_score += 500 - (pos as i64 * 2);
+                score_title_substring(pos)
             } else if let Some(pos) = desc_lower.find(token) {
-                total_score += 200 - (pos as i64).min(150);
+                score_desc_substring(pos)
             } else {
-                total_score += subsequence_score(key_lower, token)?;
+                subsequence_score(key_lower, token)?
             }
         } else if let Some(pos) = title_lower.find(token) {
-            total_score += 500 - (pos as i64 * 2);
+            score_title_substring(pos)
         } else {
             let pos = desc_lower.find(token)?;
-            total_score += 200 - (pos as i64).min(150);
-        }
+            score_desc_substring(pos)
+        };
+        total_score = total_score.saturating_add(delta);
     }
 
     if is_modified {
-        total_score += 25;
+        total_score = total_score.saturating_add(25);
     }
 
     Some(total_score)
@@ -456,12 +515,16 @@ fn score_tokens_precomputed(
 
 /// Computes a fast zero-allocation Smith-Waterman / subsequence fuzzy match score
 /// across `key`, `title`, and `description`.
+///
+/// Accepts both pre-lowercased and mixed/uppercase ASCII queries (zero-allocation when already lowercase).
 pub fn score_fuzzy_query(entry: &SettingEntry, query_lower: &str) -> Option<i64> {
-    if query_lower.trim().is_empty() {
+    let trimmed = query_lower.trim();
+    if trimmed.is_empty() {
         return Some(100);
     }
+    let normalized = ascii_lower_cow(trimmed);
     // Multi-token support: every whitespace-separated token must match either key, title, or description
-    score_token_iter_ascii_lower(entry, query_lower.split_whitespace())
+    score_token_iter_ascii_lower(entry, normalized.split_whitespace())
 }
 
 #[derive(Clone, Copy)]
@@ -555,7 +618,11 @@ fn compute_empty_query_viewport<'a>(
     if !modified_only {
         if let Some(cat_idxs) = category_indices {
             return build_viewport(cat_idxs.len(), vp, |first, end, out| {
-                out.extend(cat_idxs[first..end].iter().map(|&idx| &entries[idx]));
+                out.extend(
+                    cat_idxs[first..end]
+                        .iter()
+                        .filter_map(|&idx| entries.get(idx)),
+                );
             });
         }
     }
@@ -564,22 +631,20 @@ fn compute_empty_query_viewport<'a>(
     if modified_only {
         if let Some(mod_idxs) = modified_indices {
             let total_matching = match category_filter {
-                None => mod_idxs.len(),
+                None => mod_idxs.iter().filter(|&&idx| idx < entries.len()).count(),
                 Some(cat) => mod_idxs
                     .iter()
-                    .filter(|&&idx| entries[idx].category == cat)
+                    .filter(|&&idx| entries.get(idx).is_some_and(|e| e.category == cat))
                     .count(),
             };
             return build_viewport(total_matching, vp, |first, end, out| {
                 out.extend(
                     mod_idxs
                         .iter()
-                        .filter(|&&idx| {
-                            category_filter.is_none_or(|cat| entries[idx].category == cat)
-                        })
+                        .filter_map(|&idx| entries.get(idx))
+                        .filter(|e| category_filter.is_none_or(|cat| e.category == cat))
                         .skip(first)
-                        .take(end.saturating_sub(first))
-                        .map(|&idx| &entries[idx]),
+                        .take(end.saturating_sub(first)),
                 );
             });
         }
@@ -689,7 +754,7 @@ pub fn compute_virtualized_viewport_filtered<'a>(
         );
     }
 
-    let query_lower = trimmed.to_ascii_lowercase();
+    let query_lower = ascii_lower_cow(trimmed);
     let query_tokens = QueryTokens::split(&query_lower);
     let tokens = query_tokens.as_slice();
 
@@ -721,6 +786,7 @@ fn score_indexed_entry<'a>(
     tokens: &[&str],
     token_masks: &[u64],
 ) -> Option<ScoredEntry<'a>> {
+    let entry = entries.get(orig_idx)?;
     let score = if let Some(sp) = index.span(orig_idx) {
         if (sp.all_mask & query_all_mask) != query_all_mask {
             return None;
@@ -731,15 +797,15 @@ fn score_indexed_entry<'a>(
             key_l,
             title_l,
             desc_l,
-            entries[orig_idx].is_modified(),
+            entry.is_modified(),
             tokens,
             token_masks,
         )
     } else {
-        score_tokens_ascii_lower(&entries[orig_idx], tokens)
+        score_tokens_ascii_lower(entry, tokens)
     };
     score.map(|score| ScoredEntry {
-        entry: &entries[orig_idx],
+        entry,
         score,
         orig_idx,
     })
@@ -781,7 +847,7 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
     }
 
     let index = search_index.get_or_init(|| SearchIndex::build(entries));
-    let query_lower = trimmed.to_ascii_lowercase();
+    let query_lower = ascii_lower_cow(trimmed);
     let query_tokens = QueryTokens::split(&query_lower);
     let tokens = query_tokens.as_slice();
     let token_masks = query_tokens.masks_slice();
@@ -799,7 +865,9 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
     if modified_only {
         if let Some(mod_idxs) = modified_indices {
             for &orig_idx in mod_idxs {
-                if category_filter.is_none_or(|cat| entries[orig_idx].category == cat) {
+                if category_filter
+                    .is_none_or(|cat| entries.get(orig_idx).is_some_and(|e| e.category == cat))
+                {
                     push_if_match(orig_idx);
                 }
             }
@@ -848,6 +916,80 @@ pub(crate) fn compute_virtualized_viewport_indexed<'a>(
     } else {
         for orig_idx in 0..entries.len() {
             push_if_match(orig_idx);
+        }
+    }
+
+    finalize_scored_viewport(matched, vp)
+}
+
+/// Evaluates an extensible [`SettingsQuery`] against the registry using precomputed indices
+/// whenever possible and applying optional `subsystem` and `policy_locked_only` predicates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_virtualized_query_indexed<'a>(
+    entries: &'a [SettingEntry],
+    search_index: &OnceLock<SearchIndex>,
+    category_indices: Option<&[usize]>,
+    modified_indices: Option<&BTreeSet<usize>>,
+    mandatory_locked_keys: &BTreeSet<String>,
+    query: SettingsQuery<'_>,
+) -> VirtualizedViewport<'a> {
+    if query.subsystem.is_none() && !query.policy_locked_only {
+        return compute_virtualized_viewport_indexed(
+            entries,
+            search_index,
+            query.category,
+            category_indices,
+            modified_indices,
+            query.search,
+            query.modified_only,
+            query.scroll_offset_px,
+            query.viewport_height_px,
+            query.row_height_px,
+            query.overscan_rows,
+        );
+    }
+
+    let vp = ViewportParams {
+        scroll_offset_px: query.scroll_offset_px,
+        viewport_height_px: query.viewport_height_px,
+        row_h: query.row_height_px.clamp(24, 256),
+        safe_overscan: query.overscan_rows.min(64),
+    };
+
+    let passes_extra = |e: &SettingEntry| -> bool {
+        query.category.is_none_or(|cat| e.category == cat)
+            && query.subsystem.is_none_or(|sub| e.subsystem == sub)
+            && (!query.modified_only || e.is_modified())
+            && (!query.policy_locked_only || mandatory_locked_keys.contains(&e.key))
+    };
+
+    let trimmed = query.search.trim();
+    if trimmed.is_empty() {
+        let matching: Vec<&'a SettingEntry> = entries
+            .iter()
+            .filter(|e| passes_extra(e))
+            .collect();
+        return build_viewport(matching.len(), vp, |first, end, out| {
+            out.extend_from_slice(&matching[first..end]);
+        });
+    }
+
+    let index = search_index.get_or_init(|| SearchIndex::build(entries));
+    let query_lower = ascii_lower_cow(trimmed);
+    let query_tokens = QueryTokens::split(&query_lower);
+    let tokens = query_tokens.as_slice();
+    let token_masks = query_tokens.masks_slice();
+    let query_all_mask = query_tokens.all_mask();
+
+    let mut matched = Vec::with_capacity(64);
+    for (orig_idx, entry) in entries.iter().enumerate() {
+        if !passes_extra(entry) {
+            continue;
+        }
+        if let Some(scored) =
+            score_indexed_entry(entries, index, orig_idx, query_all_mask, tokens, token_masks)
+        {
+            matched.push(scored);
         }
     }
 
@@ -1129,5 +1271,30 @@ mod tests {
         let entries = dummy_entries(1);
         assert_eq!(score_fuzzy_query(&entries[0], ""), Some(100));
         assert_eq!(score_fuzzy_query(&entries[0], "   \t "), Some(100));
+    }
+
+    #[test]
+    fn test_score_fuzzy_query_uppercase_and_long_title_ranking_invariants() {
+        let mut entries = dummy_entries(2);
+        entries[0].key = "custom.long.title_match".into();
+        entries[0].title = format!("{} targetword", "a".repeat(300));
+        entries[0].description = "unrelated summary".into();
+
+        entries[1].key = "custom.desc.only_match".into();
+        entries[1].title = "Unrelated Short Title".into();
+        entries[1].description = "targetword appears at start of description".into();
+
+        // Mixed/uppercase direct query to score_fuzzy_query must match identically to lowercase.
+        assert_eq!(
+            score_fuzzy_query(&entries[0], "TARGETWORD"),
+            score_fuzzy_query(&entries[0], "targetword")
+        );
+        // Long title match must still outrank description match (no ranking inversion/negative score).
+        let title_score = score_fuzzy_query(&entries[0], "targetword").expect("title match");
+        let desc_score = score_fuzzy_query(&entries[1], "targetword").expect("desc match");
+        assert!(
+            title_score > desc_score,
+            "Expected long title match ({title_score}) > description match ({desc_score})"
+        );
     }
 }

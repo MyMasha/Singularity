@@ -77,7 +77,34 @@
   let activeSurfaceMode = "trou_noir";
   let toastClickActionCb = null;
   let toastAnimRaf = 0;
+  let toastRenderSeq = 0;
   let relayingPopoverToast = false;
+
+  function dismissToast() {
+    toastRenderSeq += 1;
+    clearTimeout(window.__toastTimer);
+    window.__toastTimer = null;
+    if (toastAnimRaf) {
+      cancelAnimationFrame(toastAnimRaf);
+      toastAnimRaf = 0;
+    }
+    const el = document.getElementById("toast");
+    const wasShown = !!(el && el.classList && el.classList.contains("show"));
+    if (el) {
+      el.classList.remove("show", "clickable", "hiding");
+      el.onclick = null;
+      el.onmouseenter = null;
+      el.onmouseleave = null;
+    }
+    const fillEl = document.getElementById("toast-progress-fill");
+    if (fillEl && fillEl.style) {
+      fillEl.style.transform = "scaleX(0)";
+    }
+    if (wasShown) {
+      toastClickActionCb = null;
+    }
+    return wasShown;
+  }
 
   function showToast(msg, onClickOrDur, durationOrOpts) {
     const text = String(msg == null ? "" : msg);
@@ -147,25 +174,34 @@
     if (!el) return;
     const msgEl = document.getElementById("toast-msg");
     const fillEl = document.getElementById("toast-progress-fill");
+
+    const mySeq = ++toastRenderSeq;
+    clearTimeout(window.__toastTimer);
+    window.__toastTimer = null;
+    if (toastAnimRaf) {
+      cancelAnimationFrame(toastAnimRaf);
+      toastAnimRaf = 0;
+    }
+    el.classList.remove("hiding", "clickable");
+    el.onclick = null;
+    el.onmouseenter = null;
+    el.onmouseleave = null;
+
     if (msgEl) msgEl.textContent = text;
     else el.textContent = text;
 
     if (typeof onClick === "function") {
       el.classList.add("clickable");
-      el.onclick = () => {
-        el.classList.remove("show", "clickable", "hiding");
-        el.onclick = null;
+      el.onclick = (ev) => {
+        if (ev && ev.target && typeof ev.target.closest === "function" && ev.target.closest("#toast-close")) {
+          return;
+        }
+        dismissToast();
         try { onClick(); } catch (_) {}
       };
-    } else {
-      el.classList.remove("clickable");
-      el.onclick = null;
     }
 
-    el.classList.remove("hiding");
     el.classList.add("show");
-    clearTimeout(window.__toastTimer);
-    if (toastAnimRaf) cancelAnimationFrame(toastAnimRaf);
 
     let elapsed = 0;
     let lastTs = performance.now();
@@ -174,25 +210,25 @@
     el.onmouseleave = () => { paused = false; lastTs = performance.now(); };
 
     const step = (now) => {
-      if (!el.classList.contains("show")) return;
+      if (mySeq !== toastRenderSeq || !el.classList.contains("show")) return;
       if (!paused) {
         elapsed += Math.max(0, now - lastTs);
       }
       lastTs = now;
       const ratio = Math.min(1, elapsed / durationMs);
-      if (fillEl) fillEl.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
+      if (fillEl && fillEl.style) fillEl.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
       if (elapsed >= durationMs) {
+        toastAnimRaf = 0;
         el.classList.add("hiding");
         window.__toastTimer = setTimeout(() => {
-          el.classList.remove("show", "clickable", "hiding");
-          el.onclick = null;
-          if (fillEl) fillEl.style.transform = "scaleX(0)";
+          if (mySeq !== toastRenderSeq) return;
+          dismissToast();
         }, 230);
         return;
       }
       toastAnimRaf = requestAnimationFrame(step);
     };
-    if (fillEl) fillEl.style.transform = "scaleX(0)";
+    if (fillEl && fillEl.style) fillEl.style.transform = "scaleX(0)";
     toastAnimRaf = requestAnimationFrame(step);
   }
 
@@ -657,10 +693,11 @@
     perf_powersaver_title: "Mode Économie d'énergie (PC portable)",
     perf_powersaver_desc: "Réduit les réveils en arrière-plan et la cadence des shaders pour prolonger l'autonomie.",
     btn_kb_reset_all: "Tout réinitialiser",
-    kb_filter_ph: "Filtrer les raccourcis (ex. onglet, split, téléchargements, privé)..."
+    kb_filter_ph: "Filtrer les raccourcis (ex. onglet, split, téléchargements, privé)...",
+    btn_close: "Fermer"
   };
 
-  const I18N_EN_CACHE = {};
+  const I18N_EN_CACHE = { btn_close: "Close" };
   let enDefaultsCaptured = false;
   let lastAppliedLang = "en";
   function captureEnglishDefaults() {
@@ -2131,6 +2168,9 @@
       pal.appendChild(dot);
     }
     bar.classList.add("open");
+    if (typeof window !== "undefined" && window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+      window.__v3.syncOverlayState(false);
+    }
     setTimeout(() => {
       inp.focus();
       inp.select();
@@ -2139,8 +2179,13 @@
 
   function closeGroupEditor() {
     const bar = document.getElementById("group-editor-bar");
+    const wasOpen = !!(bar && bar.classList.contains("open"));
     if (bar) bar.classList.remove("open");
     editingGroupId = null;
+    if (wasOpen && typeof window !== "undefined" && window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+      window.__v3.syncOverlayState(false);
+    }
+    return wasOpen;
   }
 
   function ungroupEditingGroup() {
@@ -3004,6 +3049,12 @@
         closeHtmlTabContextMenu();
       }
     });
+    window.addEventListener("blur", () => {
+      const m = document.getElementById("tab-context-menu");
+      if (m && m.classList.contains("open")) {
+        closeHtmlTabContextMenu();
+      }
+    });
 
     strip.addEventListener("wheel", (e) => {
       if (strip.scrollWidth > strip.clientWidth + 2) {
@@ -3462,7 +3513,7 @@
 
   function anyOverlayActive() {
     if (anyModalOpen()) return true;
-    const ids = ["omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel", "v3-internal-frame-modal", "clear-data-modal"];
+    const ids = ["omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel", "v3-internal-frame-modal", "clear-data-modal", "group-editor-bar", "tab-context-menu"];
     for (let i = 0; i < ids.length; i++) {
       const el = document.getElementById(ids[i]);
       if (el && el.classList.contains("open")) return true;
@@ -3532,12 +3583,19 @@
   // `actionMode`: "navigate" (new URL in active tab), "activate" (zero-reload tab switch), or "view" (overlay/home)
   function syncViewportToActiveTab(actionMode, opts) {
     const syncSeq = ++viewportSyncSeq;
+    if (typeof window !== "undefined" && typeof window.__sgCloseCustomSelectMenus === "function") {
+      window.__sgCloseCustomSelectMenus();
+    }
     if (window.__v3 && window.__v3.closeAllV3Popups) {
       window.__v3.closeAllV3Popups(true);
     }
     const groupEditorBar = document.getElementById("group-editor-bar");
     if (groupEditorBar && groupEditorBar.classList.contains("open")) {
       closeGroupEditor();
+    }
+    const tabCtxMenu = document.getElementById("tab-context-menu");
+    if (tabCtxMenu && tabCtxMenu.classList.contains("open") && typeof closeHtmlTabContextMenu === "function") {
+      closeHtmlTabContextMenu();
     }
     const tab = getActiveTab();
     tab.lastActiveAt = Date.now();
@@ -3671,7 +3729,7 @@
           if (window.__sgRamSweepTimer) clearTimeout(window.__sgRamSweepTimer);
           window.__sgRamSweepTimer = setTimeout(() => {
             window.__sgRamSweepTimer = 0;
-            sweepInactiveTabsForRam();
+            if (typeof sweepInactiveTabsForRam === "function") sweepInactiveTabsForRam();
           }, 400);
         } else {
           document.body.classList.remove("bar-only");
@@ -5031,8 +5089,8 @@
   }
 
   async function saveCustomRamDelay() {
-    const raw = parseInt(document.getElementById("ram-custom-val").value || "60", 10);
-    const unit = document.getElementById("ram-custom-unit").value;
+    const raw = parseInt(document.getElementById("ram-custom-val")?.value || "60", 10);
+    const unit = document.getElementById("ram-custom-unit")?.value || "minutes";
     if (!Number.isFinite(raw) || raw < 1) {
       showToast(L("Enter a valid duration (>= 1)", "Saisissez une durée valide (>= 1)"));
       return;
@@ -5552,7 +5610,7 @@
       onboardLanguagePicked = true;
       onboardThemePicked = true;
     }
-    document.getElementById("onboarding-overlay").classList.add("open");
+    document.getElementById("onboarding-overlay")?.classList.add("open");
     document.body.classList.remove("bar-only");
     setBlackHoleSuspended(false);
     if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
@@ -6014,7 +6072,7 @@
     // Silent background token encryption sync (never interrupts browsing with a noisy pop-up)
     if (msg.tokens_synced && msg.tokens_synced > 0) {
       refreshHeaderState();
-      if (document.getElementById("pane-tokens").style.display === "flex") loadTokensPanel();
+      if (document.getElementById("pane-tokens")?.style.display === "flex") loadTokensPanel();
     }
     if (msg.tokens_purged) {
       refreshHeaderState();
@@ -6316,13 +6374,16 @@
         currentZoomPct = 100;
         document.getElementById("image-viewer-stage")?.classList.remove("open");
         imageViewerState.activeId = "";
-        document.getElementById("settings-modal").classList.remove("open");
+        document.getElementById("settings-modal")?.classList.remove("open");
         if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
         stopVaultTotpTicker();
         document.body.classList.remove("bar-only");
-        document.getElementById("ntp-view").style.display = "flex";
-        document.getElementById("web-view").style.display = "none";
-        document.getElementById("omnibar-input").value = "";
+        const ntpViewEl = document.getElementById("ntp-view");
+        if (ntpViewEl) ntpViewEl.style.display = "flex";
+        const webViewEl = document.getElementById("web-view");
+        if (webViewEl) webViewEl.style.display = "none";
+        const omniHomeEl = document.getElementById("omnibar-input");
+        if (omniHomeEl) omniHomeEl.value = "";
         setBlackHoleSuspended(false);
         if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
         if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
@@ -6348,16 +6409,17 @@
         const tutorialOpen = anyModalOpen();
         document.getElementById("image-viewer-stage")?.classList.remove("open");
         imageViewerState.activeId = "";
-        document.getElementById("settings-modal").classList.remove("open");
+        document.getElementById("settings-modal")?.classList.remove("open");
         if (window.__v3 && window.__v3.clearSyncRecoveryDom) window.__v3.clearSyncRecoveryDom();
         stopVaultTotpTicker();
-        document.getElementById("ntp-view").style.display = "none";
+        const ntpRestoreEl = document.getElementById("ntp-view");
+        if (ntpRestoreEl) ntpRestoreEl.style.display = "none";
         document.body.classList.toggle("bar-only", !tutorialOpen);
         setBlackHoleSuspended(!tutorialOpen);
         if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
         if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
         const omni = document.getElementById("omnibar-input");
-        if (document.activeElement !== omni) omni.value = msg.url;
+        if (omni && document.activeElement !== omni) omni.value = msg.url;
         renderTabs(true);
         updateBookmarkStarState();
         updateDrmBadge(targetTab);
@@ -6491,6 +6553,9 @@
         e.stopImmediatePropagation();
         e.stopPropagation();
       }
+      return;
+    }
+    if (typeof document.querySelector === "function" && document.querySelector(".sg-kb-btn.capturing")) {
       return;
     }
     const ctrl = (e.ctrlKey || e.metaKey) && !e.altKey;
@@ -6661,6 +6726,17 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         e.stopPropagation();
+        if (!tutorialMandatoryLock) {
+          onboardOverlay.classList.remove("open");
+          if (typeof window !== "undefined" && window.__v3 && typeof window.__v3.syncOverlayState === "function") {
+            window.__v3.syncOverlayState(false);
+          } else if (typeof sendNativeIpc === "function") {
+            sendNativeIpc({ cmd: "set_overlay", open: anyOverlayActive() });
+          }
+          if (typeof syncViewportToActiveTab === "function") {
+            syncViewportToActiveTab("activate");
+          }
+        }
         return;
       }
       const internalModal = document.getElementById("v3-internal-frame-modal");
@@ -6670,6 +6746,19 @@
         e.stopPropagation();
         if (window.__v3 && window.__v3.closeInternalPage) window.__v3.closeInternalPage();
         return;
+      }
+      const aeForOmni = document.activeElement;
+      const aeOmniId = aeForOmni && aeForOmni.id ? aeForOmni.id : "";
+      if (aeOmniId === "omnibar-input" || aeOmniId === "ntp-search-input") {
+        const ddEl = document.getElementById(aeOmniId === "omnibar-input" ? "omnibox-dropdown" : "ntp-omnibox-dropdown");
+        const hasInlineSel = typeof aeForOmni.selectionStart === "number"
+          && typeof aeForOmni.selectionEnd === "number"
+          && aeForOmni.selectionEnd > aeForOmni.selectionStart;
+        if ((ddEl && ddEl.classList.contains("open")) || hasInlineSel) {
+          // Yield to attachAutocompleteInput's capture listener on the input so it restores
+          // lastTyped, aborts in-flight remote_suggest fetches, and bumps remoteSeq.
+          return;
+        }
       }
       const v3PopupIds = ["omnibox-dropdown", "ntp-omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel"];
       if (v3PopupIds.some((id) => document.getElementById(id)?.classList.contains("open"))) {
@@ -6687,6 +6776,23 @@
         if (window.__v3 && window.__v3.closeFindBar) window.__v3.closeFindBar(false);
         return;
       }
+      const bmEditPanel = document.getElementById("bm-edit-panel");
+      if (bmEditPanel && bmEditPanel.style && bmEditPanel.style.display && bmEditPanel.style.display !== "none") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        if (typeof bmMgrCloseEditPanel === "function") bmMgrCloseEditPanel();
+        else bmEditPanel.style.display = "none";
+        return;
+      }
+      const bmNewFolderBar = document.getElementById("bm-new-folder-bar");
+      if (bmNewFolderBar && bmNewFolderBar.style && bmNewFolderBar.style.display && bmNewFolderBar.style.display !== "none") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        bmNewFolderBar.style.display = "none";
+        return;
+      }
       const ae = document.activeElement;
       const tag = ae && ae.tagName ? ae.tagName.toUpperCase() : "";
       if (ae && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ae.isContentEditable)) {
@@ -6694,6 +6800,27 @@
         e.stopImmediatePropagation();
         e.stopPropagation();
         if (typeof ae.blur === "function") ae.blur();
+        return;
+      }
+      const toastEl = document.getElementById("toast");
+      if (toastEl && toastEl.classList && toastEl.classList.contains("show")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        if (typeof dismissToast === "function") dismissToast();
+        else toastEl.classList.remove("show", "clickable", "hiding");
+        return;
+      }
+      const sidebarEl = document.getElementById("v3-sidebar");
+      if (sidebarEl && sidebarEl.classList && sidebarEl.classList.contains("open")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.stopPropagation();
+        if (typeof window !== "undefined" && window.__v3 && typeof window.__v3.setSidebarOpen === "function") {
+          window.__v3.setSidebarOpen(false);
+        } else {
+          sidebarEl.classList.remove("open");
+        }
         return;
       }
       if (closeSheet()) {
@@ -7786,6 +7913,9 @@
       }
     }
 
+    if (sec !== "bookmarks" && typeof bmMgrCloseEditPanel === "function") {
+      bmMgrCloseEditPanel();
+    }
     if (typeof window.__sgFlushExtendedSettings === "function") {
       window.__sgFlushExtendedSettings(sec);
     }
@@ -7822,6 +7952,7 @@
   /* --- TAB 1: GENERAL & UPDATES (REAL-TIME DOWNLOAD PROGRESS BAR) --- */
   let updateProgressTimer = null;
   let lastUpdateSnapActive = false;
+  let updateFloatingBarDismissed = false;
 
   function syncUpdateFloatingBarVisibility() {
     const flBar = document.getElementById("update-floating-bar");
@@ -7829,11 +7960,16 @@
       document.getElementById("settings-modal")?.classList.contains("open")
       && document.getElementById("pane-general")?.style.display === "flex"
     );
-    const shouldShow = !!lastUpdateSnapActive && !generalVisible;
+    const shouldShow = !!lastUpdateSnapActive && !generalVisible && !updateFloatingBarDismissed;
     if (flBar) {
       flBar.classList.toggle("visible", shouldShow);
     }
     document.body.classList.toggle("has-update-bar", shouldShow);
+  }
+
+  function dismissUpdateFloatingBar() {
+    updateFloatingBarDismissed = true;
+    syncUpdateFloatingBarVisibility();
   }
 
   function formatUpdateBytes(bytes) {
@@ -7919,6 +8055,7 @@
     }
 
     lastUpdateSnapActive = !!snap.active;
+    if (!lastUpdateSnapActive) updateFloatingBarDismissed = false;
     if (flBar) {
       if (flPhase) flPhase.textContent = phaseText;
       if (flPct) flPct.textContent = pctText;
@@ -7993,6 +8130,7 @@
 
   async function checkUpdatesUI() {
     const box = document.getElementById("update-check-banner");
+    if (!box) return;
     box.style.display = "flex";
     box.textContent = L("Checking GitHub Releases...", "Vérification auprès de GitHub Releases...");
     try {
@@ -8031,6 +8169,7 @@
   }
 
   async function triggerUpdate() {
+    updateFloatingBarDismissed = false;
     renderUpdateProgress({
       phase: "checking",
       active: true,
@@ -8108,6 +8247,9 @@
   function closeClearDataModal() {
     const modal = document.getElementById("clear-data-modal");
     if (!modal || !modal.classList.contains("open")) return false;
+    if (typeof window !== "undefined" && typeof window.__sgCloseCustomSelectMenus === "function") {
+      window.__sgCloseCustomSelectMenus();
+    }
     modal.classList.remove("open");
     if (window.__v3 && typeof window.__v3.syncOverlayState === "function") {
       window.__v3.syncOverlayState(false);
@@ -8184,9 +8326,12 @@
     try {
       const res = await apiFetch("/api/tokens/list");
       const d = await res.json();
-      document.getElementById("tok-file-path").textContent = d.roaming_tokens_file || "";
-      document.getElementById("tok-cipher-label").textContent = L("Active cipher: ", "Chiffrement actif : ") + (d.cipher || "");
+      const pathEl = document.getElementById("tok-file-path");
+      if (pathEl) pathEl.textContent = d.roaming_tokens_file || "";
+      const cipherEl = document.getElementById("tok-cipher-label");
+      if (cipherEl) cipherEl.textContent = L("Active cipher: ", "Chiffrement actif : ") + (d.cipher || "");
       const list = document.getElementById("tok-list");
+      if (!list) return;
       list.replaceChildren();
       if (!d.items || d.items.length === 0) {
         const empty = document.createElement("div");
@@ -8242,23 +8387,28 @@
   }
 
   async function addManualEncryptedToken() {
-    const prov = document.getElementById("manual-tok-provider").value;
-    const dom = document.getElementById("manual-tok-domain").value || "local.oauth";
-    const name = document.getElementById("manual-tok-name").value || "oauth_token";
-    const sec = document.getElementById("manual-tok-secret").value || "";
+    const prov = document.getElementById("manual-tok-provider")?.value || "custom";
+    const dom = document.getElementById("manual-tok-domain")?.value || "local.oauth";
+    const name = document.getElementById("manual-tok-name")?.value || "oauth_token";
+    const secEl = document.getElementById("manual-tok-secret");
+    const sec = secEl ? (secEl.value || "") : "";
     if (!sec.trim()) { showToast(L("Enter a token to encrypt", "Saisissez un token à chiffrer")); return; }
-    const res = await apiPost("/api/tokens/add_manual", {
-      provider: prov,
-      domain: dom,
-      name: name,
-      secret: sec
-    });
-    const d = await res.json();
-    if (d.error) { showToast(d.error); return; }
-    document.getElementById("manual-tok-secret").value = "";
-    await loadTokensPanel();
-    await refreshHeaderState();
-    showToast(L("Token encrypted in .singularity/tokens.enc", "Token chiffré dans .singularity/tokens.enc"));
+    try {
+      const res = await apiPost("/api/tokens/add_manual", {
+        provider: prov,
+        domain: dom,
+        name: name,
+        secret: sec
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || d.error) { showToast(d.error || L("Failed to encrypt token", "Échec du chiffrement du token")); return; }
+      if (secEl) secEl.value = "";
+      await loadTokensPanel();
+      await refreshHeaderState();
+      showToast(L("Token encrypted in .singularity/tokens.enc", "Token chiffré dans .singularity/tokens.enc"));
+    } catch (_) {
+      showToast(L("Failed to encrypt token", "Échec du chiffrement du token"));
+    }
   }
 
   async function purgeTokenItem(targetId) {
@@ -9315,27 +9465,39 @@
       }
     }
     const inp = document.getElementById("v-pass");
-    inp.type = "text";
-    inp.value = out;
+    if (inp) {
+      inp.type = "text";
+      inp.value = out;
+    }
   }
 
   async function addVaultEntryUI() {
-    const origin = document.getElementById("v-origin").value.trim();
-    const user = document.getElementById("v-user").value.trim();
-    const pass = document.getElementById("v-pass").value;
-    const totp = document.getElementById("v-totp").value.trim();
+    const originEl = document.getElementById("v-origin");
+    const userEl = document.getElementById("v-user");
+    const passEl = document.getElementById("v-pass");
+    const totpEl = document.getElementById("v-totp");
+    const origin = (originEl ? originEl.value : "").trim();
+    const user = (userEl ? userEl.value : "").trim();
+    const pass = passEl ? passEl.value : "";
+    const totp = (totpEl ? totpEl.value : "").trim();
     if (!origin || !pass) { showToast(L("Site and password are required", "Site et mot de passe requis")); return; }
-    const res = await apiPost("/api/vault/add", { origin, user, pass, totp });
-    const d = await res.json();
-    if (d.error) { showToast(d.error); return; }
-    document.getElementById("v-origin").value = "";
-    document.getElementById("v-user").value = "";
-    document.getElementById("v-pass").value = "";
-    document.getElementById("v-pass").type = "password";
-    document.getElementById("v-totp").value = "";
-    await refreshVaultEntries();
-    if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
-    showToast(L("Credential encrypted and saved", "Identifiant chiffré et sauvegardé"));
+    try {
+      const res = await apiPost("/api/vault/add", { origin, user, pass, totp });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || d.error) { showToast(d.error || L("Failed to save credential", "Impossible d'enregistrer l'identifiant")); return; }
+      if (originEl) originEl.value = "";
+      if (userEl) userEl.value = "";
+      if (passEl) {
+        passEl.value = "";
+        passEl.type = "password";
+      }
+      if (totpEl) totpEl.value = "";
+      await refreshVaultEntries();
+      if (window.__sgRefreshVaultAutofill) window.__sgRefreshVaultAutofill(true);
+      showToast(L("Credential encrypted and saved", "Identifiant chiffré et sauvegardé"));
+    } catch (_) {
+      showToast(L("Failed to save credential", "Impossible d'enregistrer l'identifiant"));
+    }
   }
 
   async function refreshVaultEntries() {
@@ -9346,6 +9508,7 @@
     }
     const items = await res.json();
     const box = document.getElementById("vault-entries");
+    if (!box) return;
     box.replaceChildren();
     if (!items || items.length === 0) {
       if (typeof vaultEntriesCache !== "undefined") vaultEntriesCache = [];
@@ -9787,13 +9950,20 @@
   }
 
   async function runVaultAudit() {
-    const pw = document.getElementById("vault-audit-input").value || "";
-    const res = await apiPost("/api/vault/audit", { pw });
-    const d = await res.json();
-    document.getElementById("vault-audit-result").textContent = L(
-      `Entropy: ${Number(d.entropy || 0).toFixed(1)} bits — ${d.breached ? "Found in offline k-anonymity breach filter" : "No known offline breach detected"}`,
-      `Entropie : ${Number(d.entropy || 0).toFixed(1)} bits — ${d.breached ? "Compromis dans le filtre k-anonymat" : "Aucune fuite connue détectée hors-ligne"}`
-    );
+    const pw = document.getElementById("vault-audit-input")?.value || "";
+    try {
+      const res = await apiPost("/api/vault/audit", { pw });
+      const d = await res.json().catch(() => ({}));
+      const outEl = document.getElementById("vault-audit-result");
+      if (outEl) {
+        outEl.textContent = L(
+          `Entropy: ${Number(d.entropy || 0).toFixed(1)} bits — ${d.breached ? "Found in offline k-anonymity breach filter" : "No known offline breach detected"}`,
+          `Entropie : ${Number(d.entropy || 0).toFixed(1)} bits — ${d.breached ? "Compromis dans le filtre k-anonymat" : "Aucune fuite connue détectée hors-ligne"}`
+        );
+      }
+    } catch (_) {
+      showToast(L("Password audit unavailable", "Audit du mot de passe indisponible"));
+    }
   }
 
   /* --- TAB 5: MULLVAD WIREGUARD --- */
@@ -9804,76 +9974,103 @@
       const modeTag = d.real_tunnel
         ? L("OS tunnel active", "Tunnel système actif")
         : L("Local cryptographic simulation", "Simulation cryptographique locale");
-      document.getElementById("mv-route").textContent = d.connected
-        ? L(`${d.route_badge} [${modeTag}] • Account ${d.masked_account}`, `${d.route_badge} [${modeTag}] • Compte ${d.masked_account}`)
-        : L(`Direct Mode (Anti-Tracker Shield Active) • Account: ${d.masked_account}`, `Mode Direct (Bouclier Anti-Traqueurs Actif) • Compte : ${d.masked_account}`);
-      document.getElementById("mv-endpoints").textContent =
-        `IPv4: ${d.ipv4}  •  DNS: ${d.dns}`;
+      const routeEl = document.getElementById("mv-route");
+      if (routeEl) {
+        routeEl.textContent = d.connected
+          ? L(`${d.route_badge} [${modeTag}] • Account ${d.masked_account}`, `${d.route_badge} [${modeTag}] • Compte ${d.masked_account}`)
+          : L(`Direct Mode (Anti-Tracker Shield Active) • Account: ${d.masked_account}`, `Mode Direct (Bouclier Anti-Traqueurs Actif) • Compte : ${d.masked_account}`);
+      }
+      const endpointsEl = document.getElementById("mv-endpoints");
+      if (endpointsEl) {
+        endpointsEl.textContent = `IPv4: ${d.ipv4}  •  DNS: ${d.dns}`;
+      }
 
       const ksBtn = document.getElementById("btn-strict-ks");
-      ksBtn.classList.toggle("on", !!d.strict_killswitch);
-      ksBtn.textContent = d.strict_killswitch
-        ? L("Strict Kill-Switch: ON", "Kill-Switch Strict: ON")
-        : L("Strict Kill-Switch: OFF", "Kill-Switch Strict: OFF");
+      if (ksBtn) {
+        ksBtn.classList.toggle("on", !!d.strict_killswitch);
+        ksBtn.textContent = d.strict_killswitch
+          ? L("Strict Kill-Switch: ON", "Kill-Switch Strict: ON")
+          : L("Strict Kill-Switch: OFF", "Kill-Switch Strict: OFF");
+      }
 
       const relays = d.relays || [];
       const enSel = document.getElementById("mv-entry-sel");
       const exSel = document.getElementById("mv-exit-sel");
-      enSel.replaceChildren();
-      exSel.replaceChildren();
-      for (const r of relays) {
-        const label = `${(r.country_code || "").toUpperCase()} - ${r.city_name || r.hostname} (${r.hostname})`;
-        const opt1 = document.createElement("option");
-        opt1.value = r.hostname;
-        opt1.textContent = label;
-        const opt2 = opt1.cloneNode(true);
-        enSel.appendChild(opt1);
-        exSel.appendChild(opt2);
-      }
-      if (d.entry_hostname) enSel.value = d.entry_hostname;
-      if (d.exit_hostname) exSel.value = d.exit_hostname;
-      if (window.__sgRefreshSelect) {
-        window.__sgRefreshSelect(enSel);
-        window.__sgRefreshSelect(exSel);
+      if (enSel && exSel) {
+        enSel.replaceChildren();
+        exSel.replaceChildren();
+        for (const r of relays) {
+          const label = `${(r.country_code || "").toUpperCase()} - ${r.city_name || r.hostname} (${r.hostname})`;
+          const opt1 = document.createElement("option");
+          opt1.value = r.hostname;
+          opt1.textContent = label;
+          const opt2 = opt1.cloneNode(true);
+          enSel.appendChild(opt1);
+          exSel.appendChild(opt2);
+        }
+        if (d.entry_hostname) enSel.value = d.entry_hostname;
+        if (d.exit_hostname) exSel.value = d.exit_hostname;
+        if (window.__sgRefreshSelect) {
+          window.__sgRefreshSelect(enSel);
+          window.__sgRefreshSelect(exSel);
+        }
       }
     } catch (_) {}
   }
 
   async function connectMullvadUI() {
-    const acc = document.getElementById("mv-account-input").value.trim();
+    const accInp = document.getElementById("mv-account-input");
+    const acc = (accInp ? accInp.value : "").trim();
     if (!acc) { showToast(L("Enter your 16-digit Mullvad account number", "Saisissez vos 16 chiffres Mullvad")); return; }
-    const res = await apiPost("/api/mullvad/auth", { account: acc, remember: true });
-    const d = await res.json();
-    if (d.error) { showToast(d.error); return; }
-    document.getElementById("mv-account-input").value = "";
-    await loadMullvadPanel();
-    await refreshHeaderState();
-    showToast(d.real_tunnel
-      ? L("WireGuard + DAITA tunnel connected", "Tunnel WireGuard + DAITA connecté")
-      : L("WireGuard session (local cryptographic simulation) enabled", "Session WireGuard (simulation cryptographique) activée"));
+    try {
+      const res = await apiPost("/api/mullvad/auth", { account: acc, remember: true });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || d.error) { showToast(d.error || L("Mullvad authentication failed", "Échec d'authentification Mullvad")); return; }
+      if (accInp) accInp.value = "";
+      await loadMullvadPanel();
+      await refreshHeaderState();
+      showToast(d.real_tunnel
+        ? L("WireGuard + DAITA tunnel connected", "Tunnel WireGuard + DAITA connecté")
+        : L("WireGuard session (local cryptographic simulation) enabled", "Session WireGuard (simulation cryptographique) activée"));
+    } catch (_) {
+      showToast(L("Mullvad authentication failed", "Échec d'authentification Mullvad"));
+    }
   }
 
   async function disconnectMullvadUI() {
-    await apiPost("/api/mullvad/disconnect", {});
-    await loadMullvadPanel();
-    await refreshHeaderState();
-    showToast(L("WireGuard session disconnected", "Session WireGuard déconnectée"));
+    try {
+      await apiPost("/api/mullvad/disconnect", {});
+      await loadMullvadPanel();
+      await refreshHeaderState();
+      showToast(L("WireGuard session disconnected", "Session WireGuard déconnectée"));
+    } catch (_) {
+      showToast(L("Failed to disconnect WireGuard", "Échec de la déconnexion WireGuard"));
+    }
   }
 
   async function logoutMullvadUI() {
-    await apiPost("/api/mullvad/logout", {});
-    await loadMullvadPanel();
-    await refreshHeaderState();
-    showToast(L("Mullvad account forgotten", "Compte Mullvad oublié"));
+    try {
+      await apiPost("/api/mullvad/logout", {});
+      await loadMullvadPanel();
+      await refreshHeaderState();
+      showToast(L("Mullvad account forgotten", "Compte Mullvad oublié"));
+    } catch (_) {
+      showToast(L("Failed to forget Mullvad account", "Impossible d'oublier le compte Mullvad"));
+    }
   }
 
   async function applyMullvadRelays() {
-    const en = document.getElementById("mv-entry-sel").value;
-    const ex = document.getElementById("mv-exit-sel").value;
-    await apiPost("/api/mullvad/switch", { entry: en, exit: ex, multihop: true });
-    await loadMullvadPanel();
-    await refreshHeaderState();
-    showToast(L("Multi-Hop route updated", "Route Multi-Hop mise à jour"));
+    const en = document.getElementById("mv-entry-sel")?.value || "";
+    const ex = document.getElementById("mv-exit-sel")?.value || "";
+    if (!en || !ex) return;
+    try {
+      await apiPost("/api/mullvad/switch", { entry: en, exit: ex, multihop: true });
+      await loadMullvadPanel();
+      await refreshHeaderState();
+      showToast(L("Multi-Hop route updated", "Route Multi-Hop mise à jour"));
+    } catch (_) {
+      showToast(L("Failed to update Multi-Hop route", "Échec de la mise à jour Multi-Hop"));
+    }
   }
 
   async function toggleStrictKillSwitchUI() {
@@ -10006,8 +10203,9 @@
       clearTimeout(settingsScrollTimer);
       settingsScrollTimer = 0;
     }
-    const q = document.getElementById("settings-search").value || "";
+    const q = document.getElementById("settings-search")?.value || "";
     const list = document.getElementById("modal-rows-list");
+    if (!list) return;
     if (resetScroll) {
       list.scrollTop = 0;
       lastSettingsQueryKey = "";
@@ -10182,11 +10380,14 @@
       }
 
       const ver = st.version || "";
-      document.getElementById("gen-ver").textContent = ver ? ("v" + ver) : "";
+      const genVer = document.getElementById("gen-ver");
+      if (genVer) genVer.textContent = ver ? ("v" + ver) : "";
       const sideVer = document.getElementById("sidebar-ver-label");
       if (sideVer && ver) sideVer.textContent = "v" + ver;
-      document.getElementById("gen-roaming-dir").textContent = st.roaming_dir || "";
-      document.getElementById("gen-blocked-count").textContent = st.blocked_requests || 0;
+      const genRoaming = document.getElementById("gen-roaming-dir");
+      if (genRoaming) genRoaming.textContent = st.roaming_dir || "";
+      const genBlocked = document.getElementById("gen-blocked-count");
+      if (genBlocked) genBlocked.textContent = st.blocked_requests || 0;
 
       const dot = document.getElementById("vpn-dot");
       const kdot = document.getElementById("ntp-kicker-dot");
@@ -11445,11 +11646,25 @@
     onClick("btn-export-toml", () => exportSettingsToml());
     onClick("btn-reset-all-settings", () => resetAllSettingsUI());
 
-    onClick("btn-grp-ed-ok", () => closeGroupEditor());
+    onClick("btn-grp-ed-ok", () => {
+      closeGroupEditor();
+      persistOpenTabsIfEnabled(false);
+    });
+    onClick("btn-grp-ed-close", () => {
+      closeGroupEditor();
+      persistOpenTabsIfEnabled(false);
+    });
     onClick("btn-grp-ed-ungroup", () => ungroupEditingGroup());
 
     onClick("btn-crash-copy", () => copyCrashReport());
+    onClick("btn-crash-x", () => closeCrashReportModal());
     onClick("btn-crash-close", () => closeCrashReportModal());
+    const crashModalEl = document.getElementById("crash-report-modal");
+    if (crashModalEl) {
+      crashModalEl.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeCrashReportModal();
+      });
+    }
 
     onClick("btn-clear-data-close", () => closeClearDataModal());
     onClick("btn-clear-data-cancel", () => closeClearDataModal());
@@ -11458,6 +11673,15 @@
     if (clearDataModalEl) {
       clearDataModalEl.addEventListener("click", (e) => {
         if (e.target === e.currentTarget) closeClearDataModal();
+      });
+    }
+
+    onClick("btn-update-floating-close", () => dismissUpdateFloatingBar());
+    const toastCloseBtn = document.getElementById("toast-close");
+    if (toastCloseBtn) {
+      toastCloseBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        dismissToast();
       });
     }
   })();
@@ -14148,7 +14372,7 @@
       if (kind === "qr" && typeof window.__sgOpenFloatingPopover === "function") {
         const t = getActiveTab();
         const url = (t && t.url) || "https://singularity.browser";
-        window.__sgOpenFloatingPopover(byId("btn-v3-qr") || byId("omnibar-input"), "qr", 310, 360, { url });
+        window.__sgOpenFloatingPopover(byId("btn-qr-share") || byId("btn-v3-qr") || byId("omnibar-input"), "qr", 310, 360, { url });
         return;
       }
       const pop = byId("v3-popover-panel");
@@ -14567,6 +14791,8 @@
     byId("tab-search-input")?.addEventListener("keydown", (e) => {
       handleModalListKeydown(e, () => tabSearchEntries, () => tabSearchSelIdx, (i) => { tabSearchSelIdx = i; });
     });
+    byId("btn-command-palette-close")?.addEventListener("click", () => closeAllV3Popups(false));
+    byId("btn-tab-search-close")?.addEventListener("click", () => closeAllV3Popups(false));
     byId("command-palette-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeAllV3Popups(false); });
     byId("tab-search-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeAllV3Popups(false); });
     byId("v3-internal-frame-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeInternalPage(); });
@@ -14611,6 +14837,46 @@
       if (msg.type === "sg-open-internal") {
         const rawSlug = String(msg.slug || "").replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
         if (/^[a-z0-9][a-z0-9/_-]{0,63}$/i.test(rawSlug) && !rawSlug.includes("..")) {
+          const slugLower = rawSlug.toLowerCase().split("/")[0];
+          if (slugLower === "start" || slugLower === "newtab" || slugLower === "ntp") {
+            closeInternalPage();
+            if (typeof openUrlInActiveTab === "function") openUrlInActiveTab("singularity://newtab");
+            else if (typeof syncViewportToActiveTab === "function") syncViewportToActiveTab("view");
+            return;
+          }
+          if (slugLower === "settings") {
+            closeInternalPage();
+            if (typeof openSheet === "function") openSheet("general");
+            else if (typeof handleBrowserShortcut === "function") handleBrowserShortcut("open_settings", 0);
+            return;
+          }
+          if (slugLower === "bookmarks") {
+            closeInternalPage();
+            if (typeof openSheet === "function") openSheet("bookmarks");
+            else if (typeof handleBrowserShortcut === "function") handleBrowserShortcut("open_bookmarks_manager", 0);
+            return;
+          }
+          if (slugLower === "collections" || slugLower === "notes" || slugLower === "reading-list") {
+            closeInternalPage();
+            const sbTab = slugLower === "reading-list" ? "reading" : slugLower;
+            if (typeof setSidebarOpen === "function") setSidebarOpen(true);
+            if (typeof renderSidebarPanel === "function") renderSidebarPanel(sbTab);
+            return;
+          }
+          if (slugLower === "sessions") {
+            closeInternalPage();
+            if (typeof openSheet === "function") openSheet("general");
+            return;
+          }
+          if (slugLower === "reader") {
+            closeInternalPage();
+            if (typeof openReaderPreview === "function") openReaderPreview();
+            return;
+          }
+          if (slugLower === "pdf" || slugLower === "capture-editor") {
+            closeInternalPage();
+            return;
+          }
           openInternalPage(rawSlug);
         }
         return;
@@ -16385,7 +16651,7 @@
       if (window.__v3 && window.__v3.syncOverlayState) window.__v3.syncOverlayState(false);
       currentPopoverKind = kind;
       currentPopoverPayload = enrichedPayload;
-      renderPopoverContent(pop, kind, enrichedPayload);
+      Promise.resolve(renderPopoverContent(pop, kind, enrichedPayload)).catch(() => {});
     }
     window.__sgOpenFloatingPopover = openFloatingPopover;
 
@@ -18218,7 +18484,7 @@
         hasFooter = true;
         const siteFootStyle = "height:28px;padding:0 10px;font-size:11.5px;";
         footer.appendChild(mkSiteBtn("btn-subtle", L("Shields settings", "Paramètres Boucliers"), () => sendPopoverAction("open_settings", { section: "mullvad" }, true), siteFootStyle));
-        footer.appendChild(mkSiteBtn("btn-subtle", L("Cookies & Site Data", "Cookies & Données"), () => sendPopoverAction("open_settings", { section: "tokens" }, true), siteFootStyle));
+        footer.appendChild(mkSiteBtn("btn-subtle", L("Cookies & Site Data", "Cookies & Données"), () => sendPopoverAction("open_settings", { section: "mullvad" }, true), siteFootStyle));
       }
       // --- POPOVER: OMNIBAR ZOOM CONTROL (FEAT-11) ---
       else if (kind === "zoom_control") {
@@ -19856,12 +20122,20 @@
         "ntp-omnibox-dropdown",
         "v3-popover-panel",
         "v3-internal-frame-modal",
-        "clear-data-modal"
+        "clear-data-modal",
+        "v3-sidebar",
+        "image-viewer-stage"
       ];
       for (const elId of ids) {
         const node = byId(elId);
         if (node && node.classList && node.classList.contains("open")) return true;
       }
+      const bmEdit = byId("bm-edit-panel");
+      if (bmEdit && bmEdit.style && bmEdit.style.display && bmEdit.style.display !== "none") return true;
+      const bmFolder = byId("bm-new-folder-bar");
+      if (bmFolder && bmFolder.style && bmFolder.style.display && bmFolder.style.display !== "none") return true;
+      const toastEl = byId("toast");
+      if (toastEl && toastEl.classList && toastEl.classList.contains("show")) return true;
       return false;
     }
 
@@ -20614,7 +20888,7 @@
           window.__sgKeybindData = kb;
           rebuildUserKeybindMap(kb);
         }
-      });
+      }).catch(() => {});
 
       window.addEventListener("keydown", (e) => {
         if (e.defaultPrevented || activeKeybindCapture || (tutorialMandatoryLock && anyModalOpen())) return;

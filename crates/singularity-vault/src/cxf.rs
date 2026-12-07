@@ -6,18 +6,18 @@ use crate::crypto::{
     Argon2idConfig, DerivedVaultKey, VaultCryptoError,
 };
 use crate::format::{
-    CardPayload, IdentityPayload, LoginPayload, SecureNotePayload, VaultFolder, VaultItem,
-    VaultItemKind, VaultPlaintextPayloadV2,
+    parse_card_expiry, resolve_card_brand, CardPayload, IdentityPayload, LoginPayload,
+    SecureNotePayload, VaultFolder, VaultItem, VaultItemKind, VaultPlaintextPayloadV2,
 };
 use crate::matcher::VaultUriEntry;
 use crate::passkey::{PasskeyAlgorithm, StoredPasskeyCredential};
-use crate::payment::{detect_card_brand, mask_card_number, CardBrand};
+use crate::payment::mask_card_number;
 use crate::totp::{OtpKind, TotpAlgorithm};
-use crate::util::{default_totp_digits, default_totp_period};
+use crate::util::{default_totp_digits, default_totp_period, strip_utf8_bom};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -57,6 +57,18 @@ pub struct CxfExportDocument {
     pub timestamp: u64,
     #[serde(default)]
     pub accounts: Vec<CxfAccount>,
+}
+
+impl CxfExportDocument {
+    pub(crate) fn validate_version(&self) -> Result<(), CxfError> {
+        if self.version.major != 1 {
+            return Err(CxfError::UnsupportedVersion {
+                major: self.version.major,
+                minor: self.version.minor,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Account container inside a CXF export document.
@@ -543,9 +555,13 @@ pub fn export_vault_to_cxf(
             },
             subtitle: Some(pk.user_display_name.clone()),
             favorite: Some(false),
-            scope: Some(CxfScope {
-                urls: vec![format!("https://{}", pk.rp_id)],
-            }),
+            scope: if pk.rp_id.trim().is_empty() {
+                None
+            } else {
+                Some(CxfScope {
+                    urls: vec![format!("https://{}", pk.rp_id.trim())],
+                })
+            },
             credentials: vec![CxfCredential::Passkey(passkey_to_cxf(pk))],
             tags: vec!["passkey".to_string()],
         });
@@ -578,6 +594,29 @@ pub fn export_vault_to_cxf(
     }
 }
 
+fn normalize_cxf_totp(t: &CxfTotpCredential) -> (Option<String>, TotpAlgorithm, u32, u64) {
+    let secret = {
+        let trimmed = t.secret.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let alg = TotpAlgorithm::from_otpauth_str(&t.algorithm).unwrap_or(TotpAlgorithm::Sha1);
+    let digits = if (6..=8).contains(&t.digits) {
+        t.digits
+    } else {
+        default_totp_digits()
+    };
+    let period = if t.period == 0 {
+        default_totp_period()
+    } else {
+        t.period
+    };
+    (secret, alg, digits, period)
+}
+
 /// Converts a FIDO CXF document back into V2 `VaultItem`s, `VaultFolder`s, and `StoredPasskeyCredential`s.
 pub fn import_cxf_to_vault_parts(
     doc: &CxfExportDocument,
@@ -586,27 +625,60 @@ pub fn import_cxf_to_vault_parts(
     let mut items = Vec::new();
     let mut folders = Vec::new();
     let mut passkeys = Vec::new();
+    let mut seen_folder_ids: HashSet<String> = HashSet::new();
 
     for account in &doc.accounts {
-        // Reconstruct folder parent relationships from collections
-        let mut parent_map: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut item_folder_map: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        // Reconstruct folder parent relationships from collections (blocking self-loops)
+        let mut parent_map: HashMap<&str, &str> = HashMap::new();
+        let mut item_folder_map: HashMap<&str, &str> = HashMap::new();
 
         for col in &account.collections {
+            let col_id = col.id.trim();
+            if col_id.is_empty() {
+                continue;
+            }
             for sub in &col.sub_collections {
-                parent_map.insert(sub.clone(), col.id.clone());
+                let sub_id = sub.trim();
+                if sub_id.is_empty() || sub_id == col_id {
+                    continue;
+                }
+                // Walk existing ancestors of `col_id` to prevent 2-node and multi-node cycles
+                let mut creates_cycle = false;
+                let mut cursor = Some(col_id);
+                let mut steps = 0usize;
+                while let Some(curr) = cursor {
+                    if curr == sub_id || steps > account.collections.len() {
+                        creates_cycle = true;
+                        break;
+                    }
+                    steps += 1;
+                    cursor = parent_map.get(curr).copied();
+                }
+                if !creates_cycle {
+                    parent_map.insert(sub_id, col_id);
+                }
             }
             for item_id in &col.items {
-                item_folder_map.insert(item_id.clone(), col.id.clone());
+                let iid = item_id.trim();
+                if !iid.is_empty() {
+                    item_folder_map.insert(iid, col_id);
+                }
             }
         }
         for col in &account.collections {
+            let col_id = col.id.trim();
+            if col_id.is_empty() || !seen_folder_ids.insert(col_id.to_string()) {
+                continue;
+            }
+            let title = col.title.trim();
             folders.push(VaultFolder {
-                id: col.id.clone(),
-                name: col.title.clone(),
-                parent_id: parent_map.get(&col.id).cloned(),
+                id: col_id.to_string(),
+                name: if title.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    title.to_string()
+                },
+                parent_id: parent_map.get(col_id).map(|&p| p.to_string()),
                 icon: None,
                 color: None,
                 revision: 1,
@@ -617,6 +689,22 @@ pub fn import_cxf_to_vault_parts(
         for cxf_item in &account.items {
             let created = cxf_item.creation_at.unwrap_or(now_unix);
             let modified = cxf_item.modified_at.unwrap_or(now_unix);
+            let resolved_id = {
+                let trimmed = cxf_item.id.trim();
+                if trimmed.is_empty() {
+                    format!("cxf-item-{}", items.len() + 1)
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let resolved_title = {
+                let trimmed = cxf_item.title.trim();
+                if trimmed.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
 
             let mut basic_auth: Option<&CxfBasicAuthCredential> = None;
             let mut totp: Option<&CxfTotpCredential> = None;
@@ -634,10 +722,19 @@ pub fn import_cxf_to_vault_parts(
                     CxfCredential::CreditCard(c) => card = Some(c),
                     CxfCredential::Address(a) => addr = Some(a),
                     CxfCredential::Passkey(pk) => {
-                        item_passkeys.push(pk.credential_id.clone());
+                        let cred_id = pk.credential_id.trim();
+                        if cred_id.is_empty() {
+                            continue;
+                        }
+                        let Ok(normalized_rp) = crate::passkey::validate_rp_id(&pk.rp_id) else {
+                            continue;
+                        };
+                        if !item_passkeys.iter().any(|existing| existing == cred_id) {
+                            item_passkeys.push(cred_id.to_string());
+                        }
                         passkeys.push(StoredPasskeyCredential {
-                            credential_id_hex: pk.credential_id.clone(),
-                            rp_id: pk.rp_id.clone(),
+                            credential_id_hex: cred_id.to_string(),
+                            rp_id: normalized_rp,
                             user_handle_hex: pk.user_handle.clone(),
                             user_display_name: pk.user_display_name.clone(),
                             public_key_hex: pk.public_key.clone().unwrap_or_default(),
@@ -645,11 +742,11 @@ pub fn import_cxf_to_vault_parts(
                             sign_count: pk.sign_count,
                             algorithm: PasskeyAlgorithm::from_cose_alg_id(pk.algorithm)
                                 .unwrap_or(PasskeyAlgorithm::Ed25519),
-                            rp_name: cxf_item.title.clone(),
+                            rp_name: resolved_title.clone(),
                             user_name: pk.user_name.clone(),
                             created_at_unix: created,
                             last_used_at_unix: cxf_item.modified_at,
-                            linked_item_id: Some(cxf_item.id.clone()),
+                            linked_item_id: Some(resolved_id.clone()),
                             trashed_at: None,
                             audit_log: Vec::new(),
                         });
@@ -661,6 +758,7 @@ pub fn import_cxf_to_vault_parts(
                 let mut uris: Vec<VaultUriEntry> = b
                     .urls
                     .iter()
+                    .filter(|u| !u.trim().is_empty())
                     .map(|u| VaultUriEntry::base_domain(u.clone()))
                     .collect();
                 if uris.is_empty() {
@@ -668,18 +766,19 @@ pub fn import_cxf_to_vault_parts(
                         uris = scope
                             .urls
                             .iter()
+                            .filter(|u| !u.trim().is_empty())
                             .map(|u| VaultUriEntry::base_domain(u.clone()))
                             .collect();
                     }
                 }
                 let (totp_secret, totp_alg, totp_digits, totp_period) = match totp {
-                    Some(t) => (
-                        Some(t.secret.clone()),
-                        TotpAlgorithm::from_otpauth_str(&t.algorithm).unwrap_or(TotpAlgorithm::Sha1),
-                        t.digits,
-                        t.period,
+                    Some(t) => normalize_cxf_totp(t),
+                    None => (
+                        None,
+                        TotpAlgorithm::Sha1,
+                        default_totp_digits(),
+                        default_totp_period(),
                     ),
-                    None => (None, TotpAlgorithm::Sha1, 6, 30),
                 };
                 Some(VaultItemKind::Login(LoginPayload {
                     username: b.user_name.clone(),
@@ -696,11 +795,8 @@ pub fn import_cxf_to_vault_parts(
                     notes: note.map(|n| n.content.clone()).unwrap_or_default(),
                 }))
             } else if let Some(c) = card {
-                let (exp_year, exp_month) = parse_cxf_expiry(&c.expiry_date);
-                let brand = match CardBrand::from_name(&c.card_type) {
-                    CardBrand::Unknown => detect_card_brand(&c.number),
-                    known => known,
-                };
+                let (exp_year, exp_month) = parse_card_expiry(&c.expiry_date);
+                let brand = resolve_card_brand(&c.card_type, &c.number);
                 Some(VaultItemKind::Card(CardPayload {
                     cardholder_name: c.full_name.clone(),
                     number: c.number.clone(),
@@ -741,30 +837,35 @@ pub fn import_cxf_to_vault_parts(
                     .map(|s| {
                         s.urls
                             .iter()
+                            .filter(|u| !u.trim().is_empty())
                             .map(|u| VaultUriEntry::base_domain(u.clone()))
                             .collect()
                     })
                     .unwrap_or_default();
+                let (totp_secret, totp_alg, totp_digits, totp_period) = normalize_cxf_totp(t);
                 let mut lp = LoginPayload::default();
                 lp.username = cxf_item.subtitle.clone().unwrap_or_default();
                 lp.uris = uris;
-                lp.totp_secret_base32 = Some(t.secret.clone());
-                lp.totp_algorithm =
-                    TotpAlgorithm::from_otpauth_str(&t.algorithm).unwrap_or(TotpAlgorithm::Sha1);
-                lp.totp_digits = t.digits;
-                lp.totp_period_sec = t.period;
+                lp.totp_secret_base32 = totp_secret;
+                lp.totp_algorithm = totp_alg;
+                lp.totp_digits = totp_digits;
+                lp.totp_period_sec = totp_period;
                 lp.otp_kind = OtpKind::Totp;
+                lp.passkey_ids = item_passkeys;
                 Some(VaultItemKind::Login(lp))
             } else {
                 None
             };
 
             if let Some(item_kind) = kind {
-                let mut item = VaultItem::new(cxf_item.id.clone(), cxf_item.title.clone(), item_kind, created);
+                let folder_id = item_folder_map
+                    .get(cxf_item.id.trim())
+                    .map(|&fid| fid.to_string());
+                let mut item = VaultItem::new(resolved_id, resolved_title, item_kind, created);
                 item.updated_at_unix = modified;
                 item.favorite = cxf_item.favorite.unwrap_or(false);
                 item.tags = cxf_item.tags.clone();
-                item.folder_id = item_folder_map.get(&cxf_item.id).cloned();
+                item.folder_id = folder_id;
                 items.push(item);
             } else {
                 // Standalone passkey CXF item has no VaultItem counterpart; avoid dangling linked_item_id
@@ -778,36 +879,15 @@ pub fn import_cxf_to_vault_parts(
     (items, folders, passkeys)
 }
 
-fn parse_cxf_expiry(expiry: &str) -> (u16, u8) {
-    let trimmed = expiry.trim();
-    if let Some((y, m)) = trimmed.split_once('-') {
-        if let (Ok(yv), Ok(mv)) = (y.trim().parse::<u16>(), m.trim().parse::<u8>()) {
-            return (yv, mv);
-        }
-    }
-    if let Some((m, y)) = trimmed.split_once('/') {
-        if let (Ok(mv), Ok(yv)) = (m.trim().parse::<u8>(), y.trim().parse::<u16>()) {
-            let full_y = if yv < 100 { 2000 + yv } else { yv };
-            return (full_y, mv);
-        }
-    }
-    (0, 0)
-}
-
 pub fn serialize_cxf_json(doc: &CxfExportDocument) -> Result<String, CxfError> {
     serde_json::to_string_pretty(doc).map_err(|e| CxfError::Json(e.to_string()))
 }
 
 pub fn deserialize_cxf_json(json: &str) -> Result<CxfExportDocument, CxfError> {
-    let cleaned = json.strip_prefix('\u{FEFF}').unwrap_or(json).trim();
+    let cleaned = strip_utf8_bom(json).trim();
     let doc: CxfExportDocument =
         serde_json::from_str(cleaned).map_err(|e| CxfError::Json(e.to_string()))?;
-    if doc.version.major != 1 {
-        return Err(CxfError::UnsupportedVersion {
-            major: doc.version.major,
-            minor: doc.version.minor,
-        });
-    }
+    doc.validate_version()?;
     Ok(doc)
 }
 
@@ -841,7 +921,8 @@ pub struct CxpEncryptedEnvelope {
 }
 
 fn push_cxp_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(bytes);
 }
 
@@ -890,6 +971,21 @@ fn build_cxp_x25519_extra(eph_pub: &[u8; 32], salt: &[u8; 32]) -> [u8; 70] {
     extra[6..38].copy_from_slice(eph_pub);
     extra[38..70].copy_from_slice(salt);
     extra
+}
+
+fn derive_cxp_x25519_key(
+    salt: &[u8; 32],
+    eph_pub: &[u8; 32],
+    rec_pub: &[u8; 32],
+    shared_bytes: &[u8; 32],
+) -> Result<(DerivedVaultKey, [u8; 70]), VaultCryptoError> {
+    let info = build_cxp_x25519_info(eph_pub, rec_pub);
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
+    hkdf_sha256(salt, shared_bytes, &info, key_bytes.as_mut())?;
+    Ok((
+        DerivedVaultKey::from_bytes(*key_bytes),
+        build_cxp_x25519_extra(eph_pub, salt),
+    ))
 }
 
 fn estimate_cxf_doc_json_capacity(doc: &CxfExportDocument) -> usize {
@@ -951,12 +1047,7 @@ impl CxpEncryptedEnvelope {
         key.decrypt_in_place(&mut buf, xnonce, &aad)?;
         let doc = serde_json::from_slice::<CxfExportDocument>(&buf)
             .map_err(|e| CxfError::Json(e.to_string()))?;
-        if doc.version.major != 1 {
-            return Err(CxfError::UnsupportedVersion {
-                major: doc.version.major,
-                minor: doc.version.minor,
-            });
-        }
+        doc.validate_version()?;
         Ok(doc)
     }
 
@@ -996,11 +1087,8 @@ impl CxpEncryptedEnvelope {
             return Err(VaultCryptoError::InvalidKey("Non-contributory X25519 key".into()).into());
         }
 
-        let info = build_cxp_x25519_info(eph_pub.as_bytes(), rec_pub.as_bytes());
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
-        let key = DerivedVaultKey::from_bytes(*key_bytes);
-        let extra = build_cxp_x25519_extra(eph_pub.as_bytes(), &salt);
+        let (key, extra) =
+            derive_cxp_x25519_key(&salt, eph_pub.as_bytes(), rec_pub.as_bytes(), shared.as_bytes())?;
 
         Self::seal_with_key_and_extra(
             doc,
@@ -1061,11 +1149,8 @@ impl CxpEncryptedEnvelope {
             return Err(VaultCryptoError::DecryptionFailed.into());
         }
 
-        let info = build_cxp_x25519_info(eph_pub.as_bytes(), rec_pub.as_bytes());
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(&salt, shared.as_bytes(), &info, key_bytes.as_mut())?;
-        let key = DerivedVaultKey::from_bytes(*key_bytes);
-        let extra = build_cxp_x25519_extra(eph_pub.as_bytes(), &salt);
+        let (key, extra) =
+            derive_cxp_x25519_key(&salt, eph_pub.as_bytes(), rec_pub.as_bytes(), shared.as_bytes())?;
         self.unseal_with_key_and_extra(&key, &extra, &xnonce)
     }
 }
@@ -1074,6 +1159,7 @@ impl CxpEncryptedEnvelope {
 mod tests {
     use super::*;
     use crate::crypto::SendX25519Keypair;
+    use crate::payment::CardBrand;
 
     #[test]
     fn test_cxf_export_import_roundtrip_and_cxp_encrypted_envelopes() {
@@ -1348,5 +1434,117 @@ mod tests {
             env_x.unseal_with_x25519(kp.secret_key_bytes()),
             Err(CxfError::UnsupportedVersion { major: 2, minor: 0 })
         ));
+    }
+
+    #[test]
+    fn test_cxf_import_malformed_edge_cases_self_loop_totp_zero_and_empty_ids() {
+        let doc = CxfExportDocument {
+            version: CxfVersion::default(),
+            exporter: "External".into(),
+            timestamp: 1_000,
+            accounts: vec![CxfAccount {
+                id: "acc-1".into(),
+                user_name: "alice".into(),
+                email: "alice@example.com".into(),
+                full_name: None,
+                collections: vec![
+                    CxfCollection {
+                        id: "col-self".into(),
+                        title: "SelfLoop".into(),
+                        sub_collections: vec!["col-self".into()],
+                        items: vec![],
+                    },
+                    CxfCollection {
+                        id: "col-self".into(),
+                        title: "Duplicate".into(),
+                        sub_collections: vec![],
+                        items: vec![],
+                    },
+                ],
+                items: vec![
+                    CxfItem {
+                        id: "  ".into(),
+                        creation_at: None,
+                        modified_at: None,
+                        title: "".into(),
+                        subtitle: Some("alice".into()),
+                        favorite: None,
+                        scope: None,
+                        credentials: vec![
+                            CxfCredential::Totp(CxfTotpCredential {
+                                secret: "JBSWY3DPEHPK3PXP".into(),
+                                period: 0,
+                                digits: 0,
+                                algorithm: "SHA1".into(),
+                                issuer: None,
+                            }),
+                            CxfCredential::Passkey(CxfPasskeyCredential {
+                                credential_id: "cred-ok".into(),
+                                rp_id: "example.com".into(),
+                                user_name: "alice".into(),
+                                user_display_name: "Alice".into(),
+                                user_handle: "01".into(),
+                                key: "aa".into(),
+                                public_key: None,
+                                algorithm: -8,
+                                sign_count: 0,
+                            }),
+                            CxfCredential::Passkey(CxfPasskeyCredential {
+                                credential_id: "".into(),
+                                rp_id: "example.com".into(),
+                                user_name: "".into(),
+                                user_display_name: "".into(),
+                                user_handle: "".into(),
+                                key: "".into(),
+                                public_key: None,
+                                algorithm: -8,
+                                sign_count: 0,
+                            }),
+                        ],
+                        tags: vec![],
+                    },
+                    CxfItem {
+                        id: "card-iso".into(),
+                        creation_at: None,
+                        modified_at: None,
+                        title: "Card".into(),
+                        subtitle: None,
+                        favorite: None,
+                        scope: None,
+                        credentials: vec![CxfCredential::CreditCard(CxfCreditCardCredential {
+                            number: "4242424242424242".into(),
+                            full_name: "Alice".into(),
+                            card_type: "".into(),
+                            verification_number: "123".into(),
+                            expiry_date: "2030-07-15".into(),
+                        })],
+                        tags: vec![],
+                    },
+                ],
+            }],
+        };
+
+        let (items, folders, passkeys) = import_cxf_to_vault_parts(&doc, 2_000);
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].parent_id, None, "Self-referential collection parent must be dropped");
+        assert_eq!(items.len(), 2);
+        assert!(!items[0].id.is_empty());
+        assert_eq!(items[0].name, "Untitled");
+        assert_eq!(passkeys.len(), 1, "Empty credential_id passkey must be skipped");
+        assert_eq!(passkeys[0].linked_item_id.as_deref(), Some(items[0].id.as_str()));
+        if let VaultItemKind::Login(ref l) = items[0].kind {
+            assert_eq!(l.totp_period_sec, 30);
+            assert_eq!(l.totp_digits, 6);
+            assert_eq!(l.passkey_ids, vec!["cred-ok".to_string()]);
+        } else {
+            panic!("Expected standalone TOTP login item");
+        }
+        if let VaultItemKind::Card(ref c) = items[1].kind {
+            assert_eq!(c.exp_year, 2030);
+            assert_eq!(c.exp_month, 7);
+            assert_eq!(c.brand, CardBrand::Visa);
+        } else {
+            panic!("Expected Card item");
+        }
     }
 }

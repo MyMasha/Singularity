@@ -3,7 +3,7 @@
 //! `downloader`, `threat_guard`, `preconnect`, `tab_organizer`, `tabs`, `limiter`, `cache`).
 
 use std::borrow::Cow;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Returns the current Unix timestamp in seconds (clamped to 0 if clock precedes epoch).
@@ -101,6 +101,75 @@ pub fn strip_url_scheme(input: &str) -> &str {
     input.strip_prefix("//").unwrap_or(input)
 }
 
+#[inline]
+pub(crate) fn is_idna_label_separator(ch: char) -> bool {
+    matches!(ch, '\u{3002}' | '\u{FF0E}' | '\u{FF61}')
+}
+
+/// Validates a URL authority (`host[:port]` or `[ipv6][:port]`) for security-sensitive
+/// network consumers (DoH endpoints, download URLs):
+/// - Rejects empty authorities, embedded userinfo (`@`), percent-encoding (`%`), control chars,
+///   and whitespace.
+/// - Requires bracketed authorities (`[...]`) to contain a syntactically valid IPv6 address
+///   and an optional valid non-zero `u16` port.
+/// - Rejects stray `[` / `]`, unbracketed multi-colon IPv6, and invalid or zero ports.
+pub(crate) fn validate_url_authority(authority: &str) -> Result<(), &'static str> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('%')
+        || authority.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid URL authority or embedded credentials");
+    }
+
+    fn validate_port(port_str: &str) -> Result<(), &'static str> {
+        if port_str.is_empty() {
+            return Ok(());
+        }
+        if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid non-numeric URL port");
+        }
+        match port_str.parse::<u16>() {
+            Ok(p) if p > 0 => Ok(()),
+            _ => Err("Invalid or out-of-range URL port"),
+        }
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err("Malformed bracketed IPv6 URL authority");
+        };
+        if ipv6.parse::<Ipv6Addr>().is_err() {
+            return Err("Invalid IPv6 literal inside bracketed URL authority");
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err("Unexpected trailing characters after bracketed IPv6 authority");
+            };
+            validate_port(port_str)?;
+        }
+        return Ok(());
+    }
+
+    if authority.contains(['[', ']']) {
+        return Err("Unexpected bracket in URL authority");
+    }
+
+    if let Some(first_colon) = authority.find(':') {
+        if authority.rfind(':') != Some(first_colon) {
+            return Err("Unbracketed IPv6 or multiple colons in URL authority");
+        }
+        let host = &authority[..first_colon];
+        let port_str = &authority[first_colon + 1..];
+        if host.is_empty() {
+            return Err("Empty host in URL authority");
+        }
+        validate_port(port_str)?;
+    }
+
+    Ok(())
+}
+
 /// Extracts and normalizes a hostname from a raw URL or host string without allocating
 /// when the host is already normalized and lowercase.
 pub fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
@@ -124,6 +193,8 @@ pub fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
             Some((ipv6, after)) if after.is_empty() || after.starts_with(':') => ipv6,
             _ => return Cow::Borrowed(""),
         }
+    } else if host_port.contains(['[', ']']) {
+        return Cow::Borrowed("");
     } else if let Some(first_colon) = host_port.find(':') {
         // Only strip `:port` when there is a single colon; preserve multi-colon unbracketed IPv6
         // or malformed hosts intact so IP/SSRF validation never truncates e.g. `fe80::1` to `fe80`.
@@ -139,6 +210,29 @@ pub fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
     let cleaned = host_only.trim().trim_end_matches('.');
     if cleaned.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Cow::Borrowed("");
+    }
+    // RFC 3490 / UTS #46: normalize IDNA label separators (`。`, `．`, `｡`) to `.` and fold
+    // fullwidth ASCII (`U+FF01..=U+FF5E` -> `0x21..=0x7E`, e.g. `１２７.０.０.１` -> `127.0.0.1`,
+    // `ｌｏｃａｌｈｏｓｔ` -> `localhost`) on the non-ASCII cold path (zero overhead for ASCII).
+    if !cleaned.is_ascii()
+        && cleaned
+            .chars()
+            .any(|ch| is_idna_label_separator(ch) || ('\u{FF01}'..='\u{FF5E}').contains(&ch))
+    {
+        let mut normalized = String::with_capacity(cleaned.len());
+        for ch in cleaned.chars() {
+            if is_idna_label_separator(ch) {
+                normalized.push('.');
+            } else if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+                let ascii = ((ch as u32) - 0xFEE0) as u8 as char;
+                normalized.push(ascii.to_ascii_lowercase());
+            } else {
+                normalized.push(ch.to_ascii_lowercase());
+            }
+        }
+        let trimmed_len = normalized.trim_end_matches('.').len();
+        normalized.truncate(trimmed_len);
+        return Cow::Owned(normalized);
     }
     to_ascii_lowercase_cow(cleaned)
 }
@@ -253,40 +347,112 @@ pub fn host_ends_in_ipv4_number(host: &str) -> bool {
 
 /// Returns `true` if `ip` is a loopback, private (RFC 1918 / ULA), link-local (incl. cloud
 /// metadata `169.254.169.254`), CGNAT (`100.64.0.0/10`), unspecified, broadcast, multicast,
-/// or IPv4-mapped/compatible IPv6 address targeting any of those non-global ranges.
+/// reserved, documentation, benchmarking, IPv4-mapped/compatible/SIIT (`::ffff:0:0/96`), or
+/// IPv6 transition/tunneling prefix (NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4 `2002::/16`,
+/// Teredo `2001::/32`).
+#[inline]
 pub fn is_non_global_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || o[0] == 0
-                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+    singularity_net_mullvad::killswitch::is_non_global_ip(ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_non_global_ip_blocks_ipv6_transition_and_mapped_ssrf() {
+        for raw in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:0001::1",
+            "2001::1",
+            "fec0::1",
+            "100::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_non_global_ip(ip), "expected non-global IP for {raw}");
         }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xFE00) == 0xFC00 // ULA fc00::/7
-                || (segs[0] & 0xFFC0) == 0xFE80 // Link-local fe80::/10
-            {
-                return true;
-            }
-            if segs[0..6] == [0, 0, 0, 0, 0, 0xFFFF] || segs[0..6] == [0, 0, 0, 0, 0, 0] {
-                let mapped = Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xFF) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xFF) as u8,
-                );
-                return is_non_global_ip(IpAddr::V4(mapped));
-            }
-            false
+
+        for raw in [
+            "1.1.1.1",
+            "9.9.9.9",
+            "194.242.2.2",
+            "2606:4700:4700::1111",
+            "2a07:e340::2",
+            "2001:67c:930::1",
+            "::ffff:1.1.1.1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_non_global_ip(ip), "expected global IP for {raw}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_host_idna_fullwidth_dots_and_validate_url_authority() {
+        assert_eq!(
+            normalize_host("https://127\u{3002}0\u{3002}0\u{3002}1/path"),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            normalize_host("https://LOCALHOST\u{FF0E}/"),
+            "localhost"
+        );
+        assert_eq!(
+            normalize_host("https://sub\u{FF61}example\u{3002}com\u{3002}/"),
+            "sub.example.com"
+        );
+        assert_eq!(normalize_host("https://example.com]/path"), "");
+
+        // Valid authorities
+        for good in [
+            "dns.quad9.net",
+            "dns.quad9.net:443",
+            "dns.quad9.net:",
+            "1.1.1.1:8443",
+            "[2606:4700:4700::1111]",
+            "[2606:4700:4700::1111]:443",
+            "[2606:4700:4700::1111]:",
+        ] {
+            assert!(validate_url_authority(good).is_ok(), "expected Ok for {good}");
+        }
+
+        // Invalid authorities
+        for bad in [
+            "",
+            "user@dns.quad9.net",
+            "[dns.quad9.net]",
+            "[1.1.1.1]",
+            "[::1]evil",
+            "[::1]:0",
+            "[::1]:99999",
+            "[::1]:abc",
+            "[::1%25lo]",
+            "dns.quad9.net:0",
+            "dns.quad9.net:99999",
+            "dns.quad9.net:+443",
+            "dns.quad9.net:abc",
+            ":443",
+            "example.com]",
+            "fe80::1",
+        ] {
+            assert!(
+                validate_url_authority(bad).is_err(),
+                "expected Err for {bad}"
+            );
         }
     }
 }

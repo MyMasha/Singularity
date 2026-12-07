@@ -6,18 +6,15 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_STD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
-use sha2::{Sha256, Sha512};
 use std::fmt;
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-type HmacSha1 = Hmac<Sha1>;
-type HmacSha256 = Hmac<Sha256>;
-type HmacSha512 = Hmac<Sha512>;
+/// Upper bound on TOTP clock-skew step window to prevent CPU DoS on untrusted skew inputs.
+const MAX_TOTP_CLOCK_SKEW_STEPS: u64 = 1_000;
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const STEAM_ALPHABET: &[u8; 26] = b"23456789BCDFGHJKMNPQRTVWXY";
@@ -112,7 +109,7 @@ pub fn encode_base32_secret(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut out = String::with_capacity(bytes.len().saturating_mul(8).div_ceil(5));
     let mut bit_buffer: u32 = 0;
     let mut bit_count: u8 = 0;
 
@@ -129,6 +126,7 @@ pub fn encode_base32_secret(bytes: &[u8]) -> String {
         let idx = ((bit_buffer << (5 - bit_count)) & 0x1F) as usize;
         out.push(BASE32_ALPHABET[idx] as char);
     }
+    bit_buffer.zeroize();
     out
 }
 
@@ -136,7 +134,7 @@ pub fn encode_base32_secret(bytes: &[u8]) -> String {
 pub fn decode_base32_secret(secret_b32: &str) -> Result<Vec<u8>, TotpError> {
     let mut bit_buffer: u32 = 0;
     let mut bit_count: u8 = 0;
-    let mut output = Vec::with_capacity((secret_b32.len().saturating_mul(5)) / 8);
+    let mut output = Zeroizing::new(Vec::with_capacity((secret_b32.len().saturating_mul(5)) / 8));
     let mut seen_padding = false;
 
     for ch in secret_b32.chars() {
@@ -148,14 +146,15 @@ pub fn decode_base32_secret(secret_b32: &str) -> Result<Vec<u8>, TotpError> {
             continue;
         }
         if seen_padding {
-            output.zeroize();
+            bit_buffer.zeroize();
             return Err(TotpError::InvalidBase32Char(ch));
         }
-        let val: u32 = match ch.to_ascii_uppercase() {
-            'A'..='Z' => (ch.to_ascii_uppercase() as u32) - ('A' as u32),
-            '2'..='7' => (ch as u32) - ('2' as u32) + 26,
+        let upper = ch.to_ascii_uppercase();
+        let val: u32 = match upper {
+            'A'..='Z' => (upper as u32) - ('A' as u32),
+            '2'..='7' => (upper as u32) - ('2' as u32) + 26,
             _ => {
-                output.zeroize();
+                bit_buffer.zeroize();
                 return Err(TotpError::InvalidBase32Char(ch));
             }
         };
@@ -169,17 +168,25 @@ pub fn decode_base32_secret(secret_b32: &str) -> Result<Vec<u8>, TotpError> {
         }
     }
 
+    bit_buffer.zeroize();
+
     if output.is_empty() {
         return Err(TotpError::EmptySecret);
     }
 
-    Ok(output)
+    Ok(std::mem::take(&mut *output))
 }
 
 #[inline]
 fn dynamic_truncate(digest: &[u8]) -> u32 {
     // Dynamic truncation per RFC 4226 Section 5.3
-    let offset = (digest[digest.len() - 1] & 0x0F) as usize;
+    let Some(&last) = digest.last() else {
+        return 0;
+    };
+    let offset = (last & 0x0F) as usize;
+    if offset + 4 > digest.len() {
+        return 0;
+    }
     ((u32::from(digest[offset]) & 0x7F) << 24)
         | (u32::from(digest[offset + 1]) << 16)
         | (u32::from(digest[offset + 2]) << 8)
@@ -194,22 +201,19 @@ fn compute_hmac_dynamic_truncation(
     let counter_be = counter.to_be_bytes();
     match algorithm {
         TotpAlgorithm::Sha1 => {
-            let mut mac =
-                HmacSha1::new_from_slice(secret_bytes).expect("HMAC accepts any key size");
+            let mut mac = crate::util::hmac_sha1_infallible(secret_bytes);
             mac.update(&counter_be);
             let digest: Zeroizing<[u8; 20]> = Zeroizing::new(mac.finalize().into_bytes().into());
             dynamic_truncate(digest.as_ref())
         }
         TotpAlgorithm::Sha256 => {
-            let mut mac =
-                HmacSha256::new_from_slice(secret_bytes).expect("HMAC accepts any key size");
+            let mut mac = crate::util::hmac_sha256_infallible(secret_bytes);
             mac.update(&counter_be);
             let digest: Zeroizing<[u8; 32]> = Zeroizing::new(mac.finalize().into_bytes().into());
             dynamic_truncate(digest.as_ref())
         }
         TotpAlgorithm::Sha512 => {
-            let mut mac =
-                HmacSha512::new_from_slice(secret_bytes).expect("HMAC accepts any key size");
+            let mut mac = crate::util::hmac_sha512_infallible(secret_bytes);
             mac.update(&counter_be);
             let digest: Zeroizing<[u8; 64]> = Zeroizing::new(mac.finalize().into_bytes().into());
             dynamic_truncate(digest.as_ref())
@@ -376,22 +380,19 @@ pub fn verify_totp_code_with_skew(
     }
     let secret_bytes = Zeroizing::new(decode_base32_secret(secret_base32)?);
     let period = period_sec.max(1);
+    let skew = clock_skew_steps.min(MAX_TOTP_CLOCK_SKEW_STEPS);
     let center = unix_timestamp_sec / period;
-    let start = center.saturating_sub(clock_skew_steps);
-    let end = center.saturating_add(clock_skew_steps);
+    let start = center.saturating_sub(skew);
+    let end = center.saturating_add(skew);
     let candidate_trimmed = candidate_code.trim();
 
-    let mut matched = false;
+    let mut matched = Choice::from(0u8);
     for step in start..=end {
         let bin = compute_hmac_dynamic_truncation(&secret_bytes, step, algorithm);
         let expected = Zeroizing::new(format_numeric_otp(bin, digits));
-        if expected.len() == candidate_trimmed.len()
-            && bool::from(expected.as_bytes().ct_eq(candidate_trimmed.as_bytes()))
-        {
-            matched = true;
-        }
+        matched |= expected.as_bytes().ct_eq(candidate_trimmed.as_bytes());
     }
-    Ok(matched)
+    Ok(bool::from(matched))
 }
 
 #[inline]
@@ -399,9 +400,12 @@ fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'
     crate::util::strip_prefix_ascii_ci(input, prefix)
 }
 
-fn percent_decode_raw(input: &str, plus_as_space: bool) -> Result<String, String> {
+fn percent_decode_zeroizing(
+    input: &str,
+    plus_as_space: bool,
+) -> Result<Zeroizing<String>, String> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -429,15 +433,19 @@ fn percent_decode_raw(input: &str, plus_as_space: bool) -> Result<String, String
             }
         }
     }
-    String::from_utf8(out).map_err(|_| "Invalid UTF-8 in decoded URI".to_string())
+    let decoded = String::from_utf8(std::mem::take(&mut *out))
+        .map_err(|_| "Invalid UTF-8 in decoded URI".to_string())?;
+    Ok(Zeroizing::new(decoded))
 }
 
-fn percent_decode(input: &str) -> Result<String, TotpError> {
-    percent_decode_raw(input, true).map_err(TotpError::InvalidOtpAuthUri)
+fn percent_decode(input: &str) -> Result<Zeroizing<String>, TotpError> {
+    percent_decode_zeroizing(input, true).map_err(TotpError::InvalidOtpAuthUri)
 }
 
 fn percent_decode_path(input: &str) -> Result<String, TotpError> {
-    percent_decode_raw(input, false).map_err(TotpError::InvalidOtpAuthUri)
+    percent_decode_zeroizing(input, false)
+        .map(|mut s| std::mem::take(&mut *s))
+        .map_err(TotpError::InvalidOtpAuthUri)
 }
 
 fn write_percent_encoded(out: &mut String, input: &str) {
@@ -514,24 +522,47 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
         }
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(k_raw)?.to_ascii_lowercase();
-        let val = Zeroizing::new(percent_decode(v_raw)?);
         match key.as_str() {
             "secret" => {
+                // Decode with plus_as_space=false so '+' inside Base32 secret is rejected rather than ignored as whitespace.
+                let val = percent_decode_zeroizing(v_raw, false)
+                    .map_err(TotpError::InvalidOtpAuthUri)?;
                 secret = Some(Zeroizing::new(val.trim().to_ascii_uppercase()));
             }
-            "issuer" if !val.trim().is_empty() => query_issuer = Some(val.trim().to_string()),
-            "algorithm" => algorithm = TotpAlgorithm::from_otpauth_str(&val)?,
-            "digits" => digits = Some(parse_ascii_uint(&val, "digits")?),
+            "issuer" => {
+                let val = percent_decode(v_raw)?;
+                if !val.trim().is_empty() {
+                    query_issuer = Some(val.trim().to_string());
+                }
+            }
+            "algorithm" => {
+                let val = percent_decode(v_raw)?;
+                algorithm = TotpAlgorithm::from_otpauth_str(&val)?;
+            }
+            "digits" => {
+                let val = percent_decode_zeroizing(v_raw, false)
+                    .map_err(TotpError::InvalidOtpAuthUri)?;
+                digits = Some(parse_ascii_uint(&val, "digits")?);
+            }
             "period" => {
+                let val = percent_decode_zeroizing(v_raw, false)
+                    .map_err(TotpError::InvalidOtpAuthUri)?;
                 let p: u64 = parse_ascii_uint(&val, "period")?;
                 if p == 0 {
                     return Err(TotpError::InvalidOtpAuthUri("Period must be > 0".into()));
                 }
                 period_sec = p;
             }
-            "counter" => counter = Some(parse_ascii_uint(&val, "counter")?),
-            "encoder" if val.eq_ignore_ascii_case("steam") => {
-                encoder_steam = true;
+            "counter" => {
+                let val = percent_decode_zeroizing(v_raw, false)
+                    .map_err(TotpError::InvalidOtpAuthUri)?;
+                counter = Some(parse_ascii_uint(&val, "counter")?);
+            }
+            "encoder" => {
+                let val = percent_decode(v_raw)?;
+                if val.eq_ignore_ascii_case("steam") {
+                    encoder_steam = true;
+                }
             }
             _ => {}
         }
@@ -543,20 +574,32 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<OtpAuthConfig, TotpError> {
     // Validate Base32 secret immediately
     let _decoded_secret = Zeroizing::new(decode_base32_secret(&secret_base32)?);
 
-    let kind = if otp_type == "steam" || encoder_steam {
-        OtpKind::Steam
-    } else if otp_type == "totp" {
-        OtpKind::Totp
-    } else if otp_type == "hotp" {
-        let c = counter.ok_or_else(|| {
-            TotpError::InvalidOtpAuthUri("HOTP URI missing required 'counter' parameter".into())
-        })?;
-        OtpKind::Hotp { counter: c }
-    } else {
-        return Err(TotpError::InvalidOtpAuthUri(format!(
-            "Unsupported OTP type '{}'",
-            otp_type
-        )));
+    let kind = match otp_type.as_str() {
+        "steam" => OtpKind::Steam,
+        "totp" => {
+            if encoder_steam {
+                OtpKind::Steam
+            } else {
+                OtpKind::Totp
+            }
+        }
+        "hotp" => {
+            if encoder_steam {
+                return Err(TotpError::InvalidOtpAuthUri(
+                    "encoder=steam is incompatible with otpauth://hotp".into(),
+                ));
+            }
+            let c = counter.ok_or_else(|| {
+                TotpError::InvalidOtpAuthUri("HOTP URI missing required 'counter' parameter".into())
+            })?;
+            OtpKind::Hotp { counter: c }
+        }
+        _ => {
+            return Err(TotpError::InvalidOtpAuthUri(format!(
+                "Unsupported OTP type '{}'",
+                otp_type
+            )));
+        }
     };
 
     let final_digits = match kind {
@@ -609,9 +652,10 @@ pub fn format_otpauth_uri(config: &OtpAuthConfig) -> Result<String, TotpError> {
     }
 
     let mut out = String::with_capacity(
-        64 + config.account_name.len()
-            + config.secret_base32.len()
-            + config.issuer.as_deref().map_or(0, |s| s.len() * 2),
+        64usize
+            .saturating_add(config.account_name.len())
+            .saturating_add(config.secret_base32.len())
+            .saturating_add(config.issuer.as_deref().map_or(0, |s| s.len().saturating_mul(2))),
     );
     out.push_str("otpauth://");
     out.push_str(type_segment);
@@ -914,36 +958,7 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
 }
 
 fn percent_decode_preserve_plus(input: &str) -> Result<Zeroizing<String>, TotpError> {
-    let bytes = input.as_bytes();
-    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
-                return Err(TotpError::InvalidMigrationPayload(
-                    "Invalid or truncated percent escape".into(),
-                ));
-            }
-            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
-                TotpError::InvalidMigrationPayload("Invalid UTF-8 in percent escape".into())
-            })?;
-            let val = u8::from_str_radix(hex_str, 16).map_err(|_| {
-                TotpError::InvalidMigrationPayload(format!("Invalid percent escape %{}", hex_str))
-            })?;
-            out.push(val);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let decoded = String::from_utf8(std::mem::take(&mut *out)).map_err(|_| {
-        TotpError::InvalidMigrationPayload("Invalid UTF-8 in migration data".into())
-    })?;
-    Ok(Zeroizing::new(decoded))
+    percent_decode_zeroizing(input, false).map_err(TotpError::InvalidMigrationPayload)
 }
 
 #[cfg(test)]
@@ -1256,5 +1271,59 @@ mod tests {
             parse_otpauth_migration_uri(&zero_tag_uri),
             Err(TotpError::InvalidMigrationPayload(_))
         ));
+    }
+
+    #[test]
+    fn test_totp_hardening_period_zero_digits_base32_and_skew_dos_bound() {
+        let secret = "JBSWY3DPEHPK3PXP";
+
+        // period_sec = 0 must never divide by zero
+        let (code, rem) = generate_totp_code(secret, 1_700_000_000, 0, 6, TotpAlgorithm::Sha1)
+            .expect("period=0 clamped safely to 1");
+        assert_eq!(code.len(), 6);
+        assert_eq!(rem, 1);
+
+        let (curr, next, rem2) =
+            generate_totp_with_next(secret, 1_700_000_000, 0, 6, TotpAlgorithm::Sha1)
+                .expect("period=0 clamped safely to 1");
+        assert_eq!(curr, code);
+        assert_eq!(next.len(), 6);
+        assert_eq!(rem2, 1);
+
+        // Out-of-range digits must be rejected
+        for bad_digits in [0u32, 4, 5, 9, 10, u32::MAX] {
+            assert_eq!(
+                generate_totp_code(secret, 59, 30, bad_digits, TotpAlgorithm::Sha1),
+                Err(TotpError::InvalidDigits(bad_digits))
+            );
+            assert_eq!(
+                generate_hotp_code(secret, 0, bad_digits, TotpAlgorithm::Sha1),
+                Err(TotpError::InvalidDigits(bad_digits))
+            );
+        }
+
+        // Malformed Base32 inputs must fail cleanly
+        assert_eq!(decode_base32_secret(""), Err(TotpError::EmptySecret));
+        assert_eq!(decode_base32_secret("===="), Err(TotpError::EmptySecret));
+        assert!(matches!(
+            decode_base32_secret("JBSWY=3DP"),
+            Err(TotpError::InvalidBase32Char('3'))
+        ));
+        assert!(matches!(
+            decode_base32_secret("JBSWY189"),
+            Err(TotpError::InvalidBase32Char('1'))
+        ));
+
+        // Huge untrusted clock_skew_steps must be bounded and return promptly without DoS
+        assert!(verify_totp_code_with_skew(
+            secret,
+            &code,
+            1_700_000_000,
+            0,
+            6,
+            TotpAlgorithm::Sha1,
+            u64::MAX
+        )
+        .unwrap());
     }
 }

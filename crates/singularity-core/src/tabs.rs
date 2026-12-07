@@ -3,9 +3,11 @@
 
 use crate::blocker::registrable_suffix;
 use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
+use crate::power::{PowerAdaptationDecision, PowerPolicyReactor};
+use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
 use singularity_chromium_ffi::{CBrowserViewHandle, ChromiumEngineBridge};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
 /// Pure-Rust `u32` bitflags protecting sensitive or active tabs from automatic freezing/discarding.
@@ -139,6 +141,14 @@ pub struct TabSleepDomainPolicy {
     pub fast_sleep_rules: Vec<String>,
 }
 
+/// Classification of a host against [`TabSleepDomainPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DomainSleepClass {
+    Normal,
+    NeverSleep,
+    FastSleep,
+}
+
 impl TabSleepDomainPolicy {
     pub fn new() -> Self {
         Self::default()
@@ -151,11 +161,52 @@ impl TabSleepDomainPolicy {
         }
     }
 
+    pub fn remove_never_sleep_rule(&mut self, rule: &str) -> bool {
+        let r = rule.trim().to_ascii_lowercase();
+        let before = self.never_sleep_rules.len();
+        self.never_sleep_rules.retain(|existing| existing != &r);
+        self.never_sleep_rules.len() != before
+    }
+
     pub fn add_fast_sleep_rule(&mut self, rule: impl Into<String>) {
         let r = rule.into().trim().to_ascii_lowercase();
         if !r.is_empty() && !self.fast_sleep_rules.contains(&r) {
             self.fast_sleep_rules.push(r);
         }
+    }
+
+    pub fn remove_fast_sleep_rule(&mut self, rule: &str) -> bool {
+        let r = rule.trim().to_ascii_lowercase();
+        let before = self.fast_sleep_rules.len();
+        self.fast_sleep_rules.retain(|existing| existing != &r);
+        self.fast_sleep_rules.len() != before
+    }
+
+    /// Classifies `host` in a single pass (normalizing host and eTLD+1 only once).
+    pub fn classify_host(&self, host: &str) -> DomainSleepClass {
+        if self.never_sleep_rules.is_empty() && self.fast_sleep_rules.is_empty() {
+            return DomainSleepClass::Normal;
+        }
+        let norm_host = normalize_host_cow(host);
+        if norm_host.is_empty() {
+            return DomainSleepClass::Normal;
+        }
+        let host_etld = registrable_suffix(&norm_host);
+        if self
+            .never_sleep_rules
+            .iter()
+            .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
+        {
+            return DomainSleepClass::NeverSleep;
+        }
+        if self
+            .fast_sleep_rules
+            .iter()
+            .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
+        {
+            return DomainSleepClass::FastSleep;
+        }
+        DomainSleepClass::Normal
     }
 
     pub fn should_never_sleep(&self, host: &str) -> bool {
@@ -176,34 +227,28 @@ impl TabSleepDomainPolicy {
         if self.fast_sleep_rules.is_empty() {
             return false;
         }
-        let norm_host = normalize_host_cow(host);
-        if norm_host.is_empty() {
-            return false;
-        }
-        let host_etld = registrable_suffix(&norm_host);
-        if !self.never_sleep_rules.is_empty()
-            && self
-                .never_sleep_rules
-                .iter()
-                .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
-        {
-            return false;
-        }
-        self.fast_sleep_rules
-            .iter()
-            .any(|rule| domain_rule_matches(&norm_host, host_etld, rule))
+        self.classify_host(host) == DomainSleepClass::FastSleep
     }
 }
 
 fn domain_rule_matches(norm_host: &str, host_etld: &str, raw_rule: &str) -> bool {
-    let rule = to_ascii_lowercase_cow(raw_rule.trim().trim_end_matches('.'));
+    let trimmed_raw = raw_rule.trim();
+    if let Some(after_star_dot) = trimmed_raw.strip_prefix("*.") {
+        if after_star_dot.trim_end_matches('.').is_empty() {
+            return false;
+        }
+    }
+    let rule = to_ascii_lowercase_cow(trimmed_raw.trim_end_matches('.'));
     if rule.is_empty() {
         return false;
     }
     if rule == "*" {
         return true;
     }
-    if let Some(base) = rule.strip_prefix("*.") {
+    if let Some(base) = rule
+        .strip_prefix("*.")
+        .filter(|b| !b.contains('*') && !b.contains('?'))
+    {
         return host_is_or_subdomain(norm_host, base);
     }
     if rule.contains('*') || rule.contains('?') {
@@ -275,13 +320,19 @@ pub fn snap_split_ratio_with_tolerance(ratio: f32, tolerance: f32) -> f32 {
     } else {
         0.5
     };
-    let tol = tolerance.max(0.0);
+    let tol = if tolerance.is_finite() {
+        tolerance.max(0.0)
+    } else {
+        0.0
+    };
+    let mut best: Option<(f32, f32)> = None;
     for detent in SPLIT_MAGNETIC_DETENTS {
-        if (clamped - detent).abs() <= tol {
-            return detent;
+        let dist = (clamped - detent).abs();
+        if dist <= tol && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((detent, dist));
         }
     }
-    clamped
+    best.map_or(clamped, |(detent, _)| detent)
 }
 
 /// Recursive binary tiling tree supporting arbitrary multi-pane split view layouts.
@@ -317,7 +368,21 @@ impl SplitLayoutTree {
     }
 
     /// Splits an existing leaf `target_tab_id` into `(target_tab_id, new_tab_id)`.
+    /// Rejects duplicate `new_tab_id` values already present anywhere in the tree.
     pub fn split_leaf(
+        &mut self,
+        target_tab_id: u64,
+        new_tab_id: u64,
+        orientation: SplitOrientation,
+        ratio: f32,
+    ) -> bool {
+        if target_tab_id == new_tab_id || self.contains_tab(new_tab_id) {
+            return false;
+        }
+        self.split_leaf_unchecked(target_tab_id, new_tab_id, orientation, ratio)
+    }
+
+    fn split_leaf_unchecked(
         &mut self,
         target_tab_id: u64,
         new_tab_id: u64,
@@ -336,8 +401,8 @@ impl SplitLayoutTree {
             }
             SplitLayoutTree::Leaf(_) => false,
             SplitLayoutTree::Split { first, second, .. } => {
-                first.split_leaf(target_tab_id, new_tab_id, orientation, ratio)
-                    || second.split_leaf(target_tab_id, new_tab_id, orientation, ratio)
+                first.split_leaf_unchecked(target_tab_id, new_tab_id, orientation, ratio)
+                    || second.split_leaf_unchecked(target_tab_id, new_tab_id, orientation, ratio)
             }
         }
     }
@@ -402,6 +467,26 @@ impl SplitLayoutTree {
         }
     }
 
+    /// Returns total number of leaf panes in the split tree.
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            SplitLayoutTree::Leaf(_) => 1,
+            SplitLayoutTree::Split { first, second, .. } => {
+                first.leaf_count().saturating_add(second.leaf_count())
+            }
+        }
+    }
+
+    /// Returns `true` if `tab_id` is currently hosted as a leaf in this split tree.
+    pub fn contains_tab(&self, tab_id: u64) -> bool {
+        match self {
+            SplitLayoutTree::Leaf(id) => *id == tab_id,
+            SplitLayoutTree::Split { first, second, .. } => {
+                first.contains_tab(tab_id) || second.contains_tab(tab_id)
+            }
+        }
+    }
+
     /// Computes exact `(tab_id, x, y, width, height)` rectangles for all leaf panes
     /// within `(x, y, w, h)` separated by `gutter_px`.
     pub fn compute_pane_rects(
@@ -412,8 +497,17 @@ impl SplitLayoutTree {
         h: f32,
         gutter_px: f32,
     ) -> Vec<(u64, f32, f32, f32, f32)> {
-        let mut out = Vec::with_capacity(4);
-        self.compute_rects_recursive(x, y, w.max(0.0), h.max(0.0), gutter_px.max(0.0), &mut out);
+        let safe_x = if x.is_finite() { x } else { 0.0 };
+        let safe_y = if y.is_finite() { y } else { 0.0 };
+        let safe_w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+        let safe_h = if h.is_finite() { h.max(0.0) } else { 0.0 };
+        let safe_gutter = if gutter_px.is_finite() {
+            gutter_px.max(0.0)
+        } else {
+            0.0
+        };
+        let mut out = Vec::with_capacity(self.leaf_count());
+        self.compute_rects_recursive(safe_x, safe_y, safe_w, safe_h, safe_gutter, &mut out);
         out
     }
 
@@ -426,6 +520,13 @@ impl SplitLayoutTree {
         gutter_px: f32,
         out: &mut Vec<(u64, f32, f32, f32, f32)>,
     ) {
+        let clamp_finite = |v: f64| -> f32 {
+            if !v.is_finite() {
+                0.0
+            } else {
+                v.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+            }
+        };
         match self {
             SplitLayoutTree::Leaf(id) => {
                 out.push((*id, x, y, w.max(0.0), h.max(0.0)));
@@ -437,38 +538,28 @@ impl SplitLayoutTree {
                 second,
             } => {
                 let r = if ratio.is_finite() {
-                    ratio.clamp(0.05, 0.95)
+                    f64::from(ratio.clamp(0.05, 0.95))
                 } else {
                     0.5
                 };
                 match orientation {
                     SplitOrientation::Horizontal => {
-                        let usable_w = (w - gutter_px).max(0.0);
+                        let effective_gutter = f64::from(gutter_px.min(w));
+                        let usable_w = (f64::from(w) - effective_gutter).max(0.0);
                         let w1 = usable_w * r;
                         let w2 = (usable_w - w1).max(0.0);
-                        first.compute_rects_recursive(x, y, w1, h, gutter_px, out);
-                        second.compute_rects_recursive(
-                            x + w1 + gutter_px,
-                            y,
-                            w2,
-                            h,
-                            gutter_px,
-                            out,
-                        );
+                        let x2 = clamp_finite(f64::from(x) + w1 + effective_gutter);
+                        first.compute_rects_recursive(x, y, clamp_finite(w1), h, gutter_px, out);
+                        second.compute_rects_recursive(x2, y, clamp_finite(w2), h, gutter_px, out);
                     }
                     SplitOrientation::Vertical => {
-                        let usable_h = (h - gutter_px).max(0.0);
+                        let effective_gutter = f64::from(gutter_px.min(h));
+                        let usable_h = (f64::from(h) - effective_gutter).max(0.0);
                         let h1 = usable_h * r;
                         let h2 = (usable_h - h1).max(0.0);
-                        first.compute_rects_recursive(x, y, w, h1, gutter_px, out);
-                        second.compute_rects_recursive(
-                            x,
-                            y + h1 + gutter_px,
-                            w,
-                            h2,
-                            gutter_px,
-                            out,
-                        );
+                        let y2 = clamp_finite(f64::from(y) + h1 + effective_gutter);
+                        first.compute_rects_recursive(x, y, w, clamp_finite(h1), gutter_px, out);
+                        second.compute_rects_recursive(x, y2, w, clamp_finite(h2), gutter_px, out);
                     }
                 }
             }
@@ -528,7 +619,7 @@ impl TabSuspensionManager {
         bridge: &ChromiumEngineBridge,
     ) -> u64 {
         let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
 
         for t in &mut self.tabs {
             if matches!(t.lifecycle, TabLifecycleState::ActiveForeground) {
@@ -575,15 +666,47 @@ impl TabSuspensionManager {
     }
 
     pub fn add_tab_protection_flag(&mut self, tab_id: u64, flag: TabProtectionFlags) -> bool {
-        let mut current = self.tab_protection_flags(tab_id);
-        current.insert(flag);
-        self.set_tab_protection_flags(tab_id, current)
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
+            return false;
+        };
+        let mut flags = self
+            .protection_flags
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(TabProtectionFlags::NONE);
+        if tab.playing_audio {
+            flags.insert(TabProtectionFlags::AUDIO_ACTIVE);
+        }
+        if tab.pinned {
+            flags.insert(TabProtectionFlags::PINNED);
+        }
+        flags.insert(flag);
+        tab.playing_audio = flags.contains(TabProtectionFlags::AUDIO_ACTIVE);
+        tab.pinned = flags.contains(TabProtectionFlags::PINNED);
+        self.protection_flags.insert(tab_id, flags);
+        true
     }
 
     pub fn remove_tab_protection_flag(&mut self, tab_id: u64, flag: TabProtectionFlags) -> bool {
-        let mut current = self.tab_protection_flags(tab_id);
-        current.remove(flag);
-        self.set_tab_protection_flags(tab_id, current)
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.tab_id == tab_id) else {
+            return false;
+        };
+        let mut flags = self
+            .protection_flags
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(TabProtectionFlags::NONE);
+        if tab.playing_audio {
+            flags.insert(TabProtectionFlags::AUDIO_ACTIVE);
+        }
+        if tab.pinned {
+            flags.insert(TabProtectionFlags::PINNED);
+        }
+        flags.remove(flag);
+        tab.playing_audio = flags.contains(TabProtectionFlags::AUDIO_ACTIVE);
+        tab.pinned = flags.contains(TabProtectionFlags::PINNED);
+        self.protection_flags.insert(tab_id, flags);
+        true
     }
 
     pub fn tab_protection_flags(&self, tab_id: u64) -> TabProtectionFlags {
@@ -619,8 +742,13 @@ impl TabSuspensionManager {
         total_reclaimed_ram_bytes: &mut u64,
         bridge: &ChromiumEngineBridge,
     ) -> bool {
-        let snapshot = serde_json::to_vec(&(&tab.url, &tab.title, tab.scroll_position_y_px))
-            .unwrap_or_default();
+        let safe_scroll = if tab.scroll_position_y_px.is_finite() {
+            tab.scroll_position_y_px.max(0.0)
+        } else {
+            0.0
+        };
+        let snapshot =
+            serde_json::to_vec(&(&tab.url, &tab.title, safe_scroll)).unwrap_or_default();
         if !bridge.freeze_view(handle) {
             return false;
         }
@@ -646,7 +774,11 @@ impl TabSuspensionManager {
                 if let Ok((_url, _title, saved_scroll)) =
                     serde_json::from_slice::<(String, String, f64)>(compressed_snapshot_bytes)
                 {
-                    tab.scroll_position_y_px = saved_scroll;
+                    tab.scroll_position_y_px = if saved_scroll.is_finite() {
+                        saved_scroll.max(0.0)
+                    } else {
+                        0.0
+                    };
                 }
                 if let (Some(b), Some(h)) = (bridge, handle) {
                     let _ = b.resume_view(h);
@@ -709,7 +841,9 @@ impl TabSuspensionManager {
         };
         if matches!(
             tab.lifecycle,
-            TabLifecycleState::ActiveForeground | TabLifecycleState::SuspendedFrozen { .. }
+            TabLifecycleState::ActiveForeground
+                | TabLifecycleState::FrozenZeroCpu { .. }
+                | TabLifecycleState::SuspendedFrozen { .. }
         ) {
             return false;
         }
@@ -755,42 +889,59 @@ impl TabSuspensionManager {
         )
     }
 
+    /// Returns `None` if `tab` is active, protected, or matched by a `never_sleep` rule;
+    /// otherwise returns `Some((effective_freeze_limit, effective_discard_limit))`.
+    fn effective_sleep_limits(&self, tab: &BrowserTab) -> Option<(u64, u64)> {
+        if tab.tab_id == self.active_tab_id || self.flags_for_tab(tab).is_protected() {
+            return None;
+        }
+        if self.domain_policy.never_sleep_rules.is_empty()
+            && self.domain_policy.fast_sleep_rules.is_empty()
+        {
+            return Some((self.freeze_timeout_seconds, self.discard_timeout_seconds));
+        }
+
+        let url_class = if !tab.url.is_empty() {
+            self.domain_policy.classify_host(&tab.url)
+        } else {
+            DomainSleepClass::Normal
+        };
+        if url_class == DomainSleepClass::NeverSleep {
+            return None;
+        }
+        let etld_class = self.domain_policy.classify_host(&tab.first_party_etld);
+        if etld_class == DomainSleepClass::NeverSleep {
+            return None;
+        }
+
+        let fast =
+            url_class == DomainSleepClass::FastSleep || etld_class == DomainSleepClass::FastSleep;
+        if fast {
+            let freeze_limit = (self.freeze_timeout_seconds / 3)
+                .max(10)
+                .min(self.freeze_timeout_seconds);
+            let discard_limit = (self.discard_timeout_seconds / 3)
+                .max(30)
+                .min(self.discard_timeout_seconds);
+            Some((freeze_limit, discard_limit))
+        } else {
+            Some((self.freeze_timeout_seconds, self.discard_timeout_seconds))
+        }
+    }
+
     /// Advances idle timers by `elapsed_sec` and automatically suspends background tabs
     /// exceeding `freeze_timeout_seconds` (honoring `TabProtectionFlags` and `TabSleepDomainPolicy`).
     pub fn tick_idle_and_freeze(&mut self, elapsed_sec: u64, bridge: &ChromiumEngineBridge) -> usize {
         let mut newly_frozen = 0;
-        let has_domain_rules = !self.domain_policy.never_sleep_rules.is_empty()
-            || !self.domain_policy.fast_sleep_rules.is_empty();
 
         for idx in 0..self.tabs.len() {
             let TabLifecycleState::BackgroundWarm { idle_seconds } = self.tabs[idx].lifecycle else {
                 continue;
             };
-            let tab_id = self.tabs[idx].tab_id;
-            if tab_id == self.active_tab_id || self.flags_for_tab(&self.tabs[idx]).is_protected() {
+            let Some((effective_timeout, _)) = self.effective_sleep_limits(&self.tabs[idx]) else {
                 continue;
-            }
-            let effective_timeout = if has_domain_rules {
-                let host = normalize_host_cow(&self.tabs[idx].url);
-                let etld = &self.tabs[idx].first_party_etld;
-                if self.domain_policy.should_never_sleep(&host)
-                    || self.domain_policy.should_never_sleep(etld)
-                {
-                    continue;
-                }
-                if self.domain_policy.should_fast_sleep(&host)
-                    || self.domain_policy.should_fast_sleep(etld)
-                {
-                    (self.freeze_timeout_seconds / 3)
-                        .max(10)
-                        .min(self.freeze_timeout_seconds)
-                } else {
-                    self.freeze_timeout_seconds
-                }
-            } else {
-                self.freeze_timeout_seconds
             };
-
+            let tab_id = self.tabs[idx].tab_id;
             let updated = idle_seconds.saturating_add(elapsed_sec);
             if updated >= effective_timeout {
                 if let Some(handle) = self.tab_view_handle(tab_id) {
@@ -827,7 +978,6 @@ impl TabSuspensionManager {
     ) -> (usize, usize) {
         let mut soft_frozen = 0usize;
         let mut discarded = 0usize;
-        let has_fast_rules = !self.domain_policy.fast_sleep_rules.is_empty();
 
         for idx in 0..self.tabs.len() {
             if matches!(
@@ -836,33 +986,11 @@ impl TabSuspensionManager {
             ) {
                 continue;
             }
-            let tab_id = self.tabs[idx].tab_id;
-            if tab_id == self.active_tab_id || self.is_tab_entry_protected(&self.tabs[idx]) {
+            let Some((freeze_limit, discard_limit)) = self.effective_sleep_limits(&self.tabs[idx])
+            else {
                 continue;
-            }
-            let fast = if has_fast_rules {
-                let host = normalize_host_cow(&self.tabs[idx].url);
-                self.domain_policy.should_fast_sleep(&host)
-                    || self
-                        .domain_policy
-                        .should_fast_sleep(&self.tabs[idx].first_party_etld)
-            } else {
-                false
             };
-            let freeze_limit = if fast {
-                (self.freeze_timeout_seconds / 3)
-                    .max(10)
-                    .min(self.freeze_timeout_seconds)
-            } else {
-                self.freeze_timeout_seconds
-            };
-            let discard_limit = if fast {
-                (self.discard_timeout_seconds / 3)
-                    .max(30)
-                    .min(self.discard_timeout_seconds)
-            } else {
-                self.discard_timeout_seconds
-            };
+            let tab_id = self.tabs[idx].tab_id;
 
             match self.tabs[idx].lifecycle {
                 TabLifecycleState::BackgroundWarm { idle_seconds } => {
@@ -1008,6 +1136,51 @@ impl TabSuspensionManager {
 
     pub fn active_tab_id(&self) -> u64 {
         self.active_tab_id
+    }
+}
+
+impl PowerPolicyReactor for TabSuspensionManager {
+    fn apply_power_decision(&mut self, decision: &PowerAdaptationDecision) {
+        self.set_freeze_timeout_seconds(decision.freeze_timeout_seconds);
+    }
+}
+
+impl SubsystemDiagnostics for TabSuspensionManager {
+    fn subsystem_name(&self) -> &'static str {
+        "tab_suspension_manager"
+    }
+
+    fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+        let mut warm = 0usize;
+        let mut frozen = 0usize;
+        let mut discarded = 0usize;
+        for tab in &self.tabs {
+            match tab.lifecycle {
+                TabLifecycleState::ActiveForeground => {}
+                TabLifecycleState::BackgroundWarm { .. } => warm += 1,
+                TabLifecycleState::FrozenZeroCpu { .. } => frozen += 1,
+                TabLifecycleState::SuspendedFrozen { .. } => discarded += 1,
+            }
+        }
+        let mut metrics = BTreeMap::new();
+        metrics.insert("background_warm_tabs".into(), warm as f64);
+        metrics.insert("soft_frozen_tabs".into(), frozen as f64);
+        metrics.insert("discarded_tabs".into(), discarded as f64);
+        metrics.insert(
+            "freeze_timeout_seconds".into(),
+            self.freeze_timeout_seconds as f64,
+        );
+        metrics.insert(
+            "reclaimed_ram_mb".into(),
+            self.total_reclaimed_ram_bytes as f64 / (1024.0 * 1024.0),
+        );
+        SubsystemHealthSnapshot {
+            subsystem: self.subsystem_name().into(),
+            status: HealthStatus::Healthy,
+            item_count: self.tabs.len(),
+            memory_bytes: None,
+            metrics,
+        }
     }
 }
 
@@ -1217,5 +1390,37 @@ mod tests {
             } => assert_eq!(reclaimed_ram_mb, u32::MAX),
             ref other => panic!("expected SuspendedFrozen, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_snap_nearest_detent_nonfinite_pane_rects_and_wildcard_rule() {
+        // Large tolerance must still pick the NEAREST detent (0.50 -> 0.50, not 1/3)
+        assert!((snap_split_ratio_with_tolerance(0.50, 0.20) - 0.5).abs() < 1e-6);
+        // Non-finite tolerance must not snap wildly
+        assert!((snap_split_ratio_with_tolerance(0.42, f32::INFINITY) - 0.42).abs() < 1e-6);
+        assert!((snap_split_ratio_with_tolerance(0.42, f32::NAN) - 0.42).abs() < 1e-6);
+
+        // Non-finite pane bounds and gutter > width produce finite non-negative rects
+        let tree = SplitLayoutTree::split(
+            SplitOrientation::Horizontal,
+            0.5,
+            SplitLayoutTree::leaf(1),
+            SplitLayoutTree::leaf(2),
+        );
+        assert_eq!(tree.leaf_count(), 2);
+        assert!(tree.contains_tab(2));
+        let rects = tree.compute_pane_rects(f32::NAN, f32::INFINITY, 10.0, 20.0, 50.0);
+        assert_eq!(rects.len(), 2);
+        for (_, rx, ry, rw, rh) in rects {
+            assert!(rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite());
+            assert!(rw >= 0.0 && rh >= 0.0);
+        }
+
+        // Multi-wildcard `*.foo.*.com` rule matches properly and CRUD removal works
+        let mut policy = TabSleepDomainPolicy::new();
+        policy.add_never_sleep_rule("*.meet.*.example");
+        assert!(policy.should_never_sleep("a.meet.us.example"));
+        assert!(policy.remove_never_sleep_rule("*.meet.*.example"));
+        assert!(!policy.should_never_sleep("a.meet.us.example"));
     }
 }

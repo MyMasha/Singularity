@@ -1,7 +1,11 @@
 //! Zero-Copy In-Memory RAM Disk Cache & Partitioned B-Tree Indexed Asset Storage
 //! with Pure-Rust Lossless RLE/LZ-Compact Compression, Quota Configuration, and Age-Based Purging.
 
+use crate::memory_pressure::{
+    AdaptiveMemoryMode, MemoryPressureLevel, MemoryPressureReaction, MemoryPressureReactor,
+};
 use crate::net_util::now_unix_sec;
+use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -53,9 +57,10 @@ pub fn is_compressible_mime(mime_type: &str) -> bool {
 
 /// Pure-Rust lossless RLE + LZ77-compact compressor tuned for HTML/CSS/JS/JSON/SVG cache assets.
 pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + input.len() / 2);
+    let mut out = Vec::with_capacity(8usize.saturating_add(input.len() / 2));
     out.extend_from_slice(&COMPRESSED_MAGIC);
-    out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    let header_len = u32::try_from(input.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&header_len.to_le_bytes());
 
     if input.is_empty() {
         return out;
@@ -88,23 +93,27 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
         // 2. Check LZ77 3-byte hash match (4..=67 bytes within 65535-byte window)
         let mut best_lz_len = 0usize;
         let mut best_lz_dist = 0usize;
-        if pos + 4 <= input.len() {
+        if input.len().saturating_sub(pos) >= 4 {
             let h = hash3(input[pos], input[pos + 1], input[pos + 2], HASH_BITS);
             let prev = hash_table[h];
-            hash_table[h] = pos as u32;
+            if pos < u32::MAX as usize {
+                hash_table[h] = pos as u32;
+            }
 
             if prev != u32::MAX {
                 let prev_pos = prev as usize;
-                let dist = pos - prev_pos;
-                if dist >= 1 && dist <= u16::MAX as usize {
-                    let max_match = (input.len() - pos).min(67);
-                    let mut mlen = 0usize;
-                    while mlen < max_match && input[prev_pos + mlen] == input[pos + mlen] {
-                        mlen += 1;
-                    }
-                    if mlen >= 4 {
-                        best_lz_len = mlen;
-                        best_lz_dist = dist;
+                if prev_pos < pos {
+                    let dist = pos - prev_pos;
+                    if (1..=u16::MAX as usize).contains(&dist) {
+                        let max_match = (input.len() - pos).min(67);
+                        let mut mlen = 0usize;
+                        while mlen < max_match && input[prev_pos + mlen] == input[pos + mlen] {
+                            mlen += 1;
+                        }
+                        if mlen >= 4 {
+                            best_lz_len = mlen;
+                            best_lz_dist = dist;
+                        }
                     }
                 }
             }
@@ -120,7 +129,9 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
             out.push(0xC0 | ((best_lz_len - 4) as u8));
             out.extend_from_slice(&(best_lz_dist as u16).to_le_bytes());
             // Index intermediate positions for better compression density
-            let end_idx = (pos + best_lz_len).min(input.len().saturating_sub(3));
+            let end_idx = (pos + best_lz_len)
+                .min(input.len().saturating_sub(3))
+                .min(u32::MAX as usize);
             for p in (pos + 1)..end_idx {
                 let h = hash3(input[p], input[p + 1], input[p + 2], HASH_BITS);
                 hash_table[h] = p as u32;
@@ -185,7 +196,7 @@ pub fn decompress_lossless(encoded: &[u8]) -> Result<Vec<u8>, String> {
             out.resize(out.len() + rle_len, val);
         } else {
             let lz_len = (tag - 0xC0) as usize + 4;
-            if pos + 2 > encoded.len() {
+            if encoded.len().saturating_sub(pos) < 2 {
                 return Err("Truncated SLZ1 back-reference offset".into());
             }
             let dist = u16::from_le_bytes([encoded[pos], encoded[pos + 1]]) as usize;
@@ -228,6 +239,25 @@ pub fn decompress_lossless(encoded: &[u8]) -> Result<Vec<u8>, String> {
 fn hash3(b0: u8, b1: u8, b2: u8, bits: usize) -> usize {
     let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
     ((v.wrapping_mul(2654435761u32)) >> (32 - bits)) as usize
+}
+
+#[inline]
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0u8; bytes.len() * 2];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    // SAFETY: `HEX` contains exclusively ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+#[inline]
+fn quota_bytes_from_config(config: &CacheQuotaConfig) -> usize {
+    (config.ram_max_mb as usize)
+        .saturating_mul(1024 * 1024)
+        .max(1024)
 }
 
 /// Configurable multi-tier cache quotas for RAM, Disk, Media, V8 Code Cache, and GPU Shaders.
@@ -308,7 +338,7 @@ pub struct BTreeRamAssetCache {
     max_capacity_bytes: usize,
     current_size_bytes: usize,
     access_seq: u64,
-    index: BTreeMap<String, BTreeMap<String, StoredCacheEntry>>,
+    index: BTreeMap<Arc<str>, BTreeMap<Arc<str>, StoredCacheEntry>>,
     lru_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
     hits: u64,
     misses: u64,
@@ -324,7 +354,7 @@ impl Default for BTreeRamAssetCache {
 impl BTreeRamAssetCache {
     pub fn new(max_capacity_bytes: usize) -> Self {
         let quota_config = CacheQuotaConfig {
-            ram_max_mb: (max_capacity_bytes / (1024 * 1024)) as u32,
+            ram_max_mb: u32::try_from(max_capacity_bytes / (1024 * 1024)).unwrap_or(u32::MAX),
             ..Default::default()
         };
         Self {
@@ -340,9 +370,7 @@ impl BTreeRamAssetCache {
     }
 
     pub fn with_quota_config(config: CacheQuotaConfig) -> Self {
-        let max_bytes = (config.ram_max_mb as usize)
-            .saturating_mul(1024 * 1024)
-            .max(1024);
+        let max_bytes = quota_bytes_from_config(&config);
         Self {
             max_capacity_bytes: max_bytes,
             current_size_bytes: 0,
@@ -355,16 +383,28 @@ impl BTreeRamAssetCache {
         }
     }
 
+    pub fn max_capacity_bytes(&self) -> usize {
+        self.max_capacity_bytes
+    }
+
     pub fn quota_config(&self) -> &CacheQuotaConfig {
         &self.quota_config
     }
 
     pub fn set_quota_config(&mut self, config: CacheQuotaConfig) {
-        self.max_capacity_bytes = (config.ram_max_mb as usize)
-            .saturating_mul(1024 * 1024)
-            .max(1024);
+        self.max_capacity_bytes = quota_bytes_from_config(&config);
         self.quota_config = config;
         self.evict_until_within_capacity(0);
+    }
+
+    #[inline]
+    fn next_access_seq(&mut self) -> u64 {
+        loop {
+            self.access_seq = self.access_seq.wrapping_add(1);
+            if !self.lru_order.contains_key(&self.access_seq) {
+                return self.access_seq;
+            }
+        }
     }
 
     /// Inserts an asset into the B-Tree index keyed by `(first_party_etld, url)`,
@@ -429,7 +469,7 @@ impl BTreeRamAssetCache {
         }
 
         let digest = Sha256::digest(&payload);
-        let sha256_hex = format!("{:x}", digest);
+        let sha256_hex = encode_hex_lower(&digest);
         let stored_bytes = compressed_candidate.unwrap_or(payload);
 
         let mut remove_empty_partition = false;
@@ -457,8 +497,7 @@ impl BTreeRamAssetCache {
             expires_at_unix_sec,
         };
 
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let seq = self.access_seq;
+        let seq = self.next_access_seq();
         let stored = StoredCacheEntry {
             asset,
             compressed,
@@ -466,37 +505,97 @@ impl BTreeRamAssetCache {
             stored_at_unix_sec,
             access_seq: seq,
         };
-        if let Some(partition) = self.index.get_mut(first_party_etld) {
-            partition.insert(url.to_string(), stored);
+        let url_arc: Arc<str> = Arc::from(url);
+        let etld_arc = if let Some((existing_etld, _)) = self.index.get_key_value(first_party_etld)
+        {
+            Arc::clone(existing_etld)
+        } else {
+            Arc::from(first_party_etld)
+        };
+        if let Some(partition) = self.index.get_mut(etld_arc.as_ref()) {
+            partition.insert(Arc::clone(&url_arc), stored);
         } else {
             let mut partition = BTreeMap::new();
-            partition.insert(url.to_string(), stored);
-            self.index.insert(first_party_etld.to_string(), partition);
+            partition.insert(Arc::clone(&url_arc), stored);
+            self.index.insert(Arc::clone(&etld_arc), partition);
         }
-        self.lru_order
-            .insert(seq, (Arc::from(first_party_etld), Arc::from(url)));
+        self.lru_order.insert(seq, (etld_arc, url_arc));
         self.current_size_bytes = self.current_size_bytes.saturating_add(entry_size);
         true
     }
 
+    fn evict_lru_one(&mut self) -> Option<usize> {
+        let (_, (etld, url)) = self.lru_order.pop_first()?;
+        let mut reclaimed = 0usize;
+        let mut remove_partition = false;
+        if let Some(partition) = self.index.get_mut(etld.as_ref()) {
+            if let Some(removed) = partition.remove(url.as_ref()) {
+                reclaimed = removed.accounted_bytes();
+                self.current_size_bytes = self.current_size_bytes.saturating_sub(reclaimed);
+            }
+            remove_partition = partition.is_empty();
+        }
+        if remove_partition {
+            self.index.remove(etld.as_ref());
+        }
+        Some(reclaimed)
+    }
+
     fn evict_until_within_capacity(&mut self, incoming_bytes: usize) {
         while self.current_size_bytes.saturating_add(incoming_bytes) > self.max_capacity_bytes {
-            let Some((_, (etld, url))) = self.lru_order.pop_first() else {
+            if self.evict_lru_one().is_none() {
                 break;
-            };
-            let mut remove_partition = false;
-            if let Some(partition) = self.index.get_mut(etld.as_ref()) {
-                if let Some(removed) = partition.remove(url.as_ref()) {
-                    self.current_size_bytes = self
-                        .current_size_bytes
-                        .saturating_sub(removed.accounted_bytes());
-                }
-                remove_partition = partition.is_empty();
-            }
-            if remove_partition {
-                self.index.remove(etld.as_ref());
             }
         }
+    }
+
+    /// Evicts least-recently-used entries until at least `target_bytes` have been reclaimed
+    /// (or the cache is empty). Returns `(reclaimed_bytes, evicted_entries)`.
+    pub fn reclaim_bytes(&mut self, target_bytes: usize) -> (usize, usize) {
+        if target_bytes == 0 || self.is_empty() {
+            return (0, 0);
+        }
+        let mut reclaimed = 0usize;
+        let mut evicted = 0usize;
+        while reclaimed < target_bytes {
+            let Some(bytes) = self.evict_lru_one() else {
+                break;
+            };
+            reclaimed = reclaimed.saturating_add(bytes);
+            evicted = evicted.saturating_add(1);
+        }
+        (reclaimed, evicted)
+    }
+
+    /// Evicts all entries whose `expires_at_unix_sec < now_unix_sec`.
+    pub fn purge_expired(&mut self, now_unix_sec: u64) -> usize {
+        let mut removed_count = 0usize;
+        let lru_order = &mut self.lru_order;
+        let current_size_bytes = &mut self.current_size_bytes;
+        self.index.retain(|_, partition| {
+            partition.retain(|_, entry| {
+                if entry.asset.expires_at_unix_sec < now_unix_sec {
+                    lru_order.remove(&entry.access_seq);
+                    *current_size_bytes =
+                        current_size_bytes.saturating_sub(entry.accounted_bytes());
+                    removed_count += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !partition.is_empty()
+        });
+        removed_count
+    }
+
+    /// Removes all entries from the cache and returns the number of cleared entries.
+    pub fn clear(&mut self) -> usize {
+        let count = self.lru_order.len();
+        self.index.clear();
+        self.lru_order.clear();
+        self.current_size_bytes = 0;
+        count
     }
 
     /// Retrieves a cached asset in O(log N) B-Tree time (transparently decompressing if stored
@@ -516,22 +615,28 @@ impl BTreeRamAssetCache {
                     should_remove = true;
                 } else if let Some(asset) = entry.materialize() {
                     let old_seq = entry.access_seq;
-                    self.access_seq = self.access_seq.wrapping_add(1);
-                    let new_seq = self.access_seq;
-                    entry.access_seq = new_seq;
+                    let mut next_seq = self.access_seq;
+                    loop {
+                        next_seq = next_seq.wrapping_add(1);
+                        if !self.lru_order.contains_key(&next_seq) {
+                            break;
+                        }
+                    }
+                    self.access_seq = next_seq;
+                    entry.access_seq = next_seq;
                     let lru_key = self.lru_order.remove(&old_seq).unwrap_or_else(|| {
                         (
                             Arc::from(entry.asset.partition_etld_plus_one.as_str()),
                             Arc::from(entry.asset.url.as_str()),
                         )
                     });
-                    self.lru_order.insert(new_seq, lru_key);
+                    self.lru_order.insert(next_seq, lru_key);
                     materialized = Some(asset);
                 } else {
                     should_remove = true;
                 }
             } else {
-                self.misses += 1;
+                self.misses = self.misses.saturating_add(1);
                 return None;
             }
 
@@ -547,7 +652,7 @@ impl BTreeRamAssetCache {
                 false
             }
         } else {
-            self.misses += 1;
+            self.misses = self.misses.saturating_add(1);
             return None;
         };
 
@@ -555,15 +660,15 @@ impl BTreeRamAssetCache {
             if partition_empty {
                 self.index.remove(first_party_etld);
             }
-            self.misses += 1;
+            self.misses = self.misses.saturating_add(1);
             return None;
         }
 
         if let Some(asset) = materialized {
-            self.hits += 1;
+            self.hits = self.hits.saturating_add(1);
             Some(asset)
         } else {
-            self.misses += 1;
+            self.misses = self.misses.saturating_add(1);
             None
         }
     }
@@ -634,6 +739,67 @@ impl BTreeRamAssetCache {
 
     pub fn is_empty(&self) -> bool {
         self.lru_order.is_empty()
+    }
+}
+
+impl MemoryPressureReactor for BTreeRamAssetCache {
+    fn on_memory_pressure(
+        &mut self,
+        level: MemoryPressureLevel,
+        mode: AdaptiveMemoryMode,
+    ) -> MemoryPressureReaction {
+        if !mode.should_evict(level) || self.current_size_bytes == 0 {
+            return MemoryPressureReaction::default();
+        }
+        let target = match (level, mode) {
+            (MemoryPressureLevel::Critical, AdaptiveMemoryMode::Maximum) => self.current_size_bytes,
+            (MemoryPressureLevel::Critical, _) => (self.current_size_bytes / 4).saturating_mul(3),
+            (MemoryPressureLevel::Moderate, _) => self.current_size_bytes / 4,
+            (MemoryPressureLevel::Normal, _) => self.current_size_bytes / 10,
+        };
+        let (reclaimed, evicted) = self.reclaim_bytes(target.max(1));
+        MemoryPressureReaction {
+            reclaimed_bytes: reclaimed as u64,
+            evicted_items: evicted,
+        }
+    }
+}
+
+impl SubsystemDiagnostics for BTreeRamAssetCache {
+    fn subsystem_name(&self) -> &'static str {
+        "btree_ram_asset_cache"
+    }
+
+    fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+        let total_lookups = self.hits.saturating_add(self.misses);
+        let hit_ratio = if total_lookups == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total_lookups as f64
+        };
+        let fill_ratio = if self.max_capacity_bytes == 0 {
+            0.0
+        } else {
+            (self.current_size_bytes as f64 / self.max_capacity_bytes as f64).clamp(0.0, 1.0)
+        };
+        let status = if fill_ratio >= 0.95 {
+            HealthStatus::Warning
+        } else {
+            HealthStatus::Healthy
+        };
+        let mut metrics = BTreeMap::new();
+        metrics.insert("hits".into(), self.hits as f64);
+        metrics.insert("misses".into(), self.misses as f64);
+        metrics.insert("hit_ratio".into(), hit_ratio);
+        metrics.insert("fill_ratio".into(), fill_ratio);
+        metrics.insert("partition_count".into(), self.index.len() as f64);
+        SubsystemHealthSnapshot {
+            subsystem: self.subsystem_name().into(),
+            status,
+            item_count: self.len(),
+            memory_bytes: Some(self.current_size_bytes),
+            metrics,
+        }
     }
 }
 
@@ -931,5 +1097,39 @@ mod tests {
         mixed.extend_from_slice(b"Singularity-LZ77-Test-Pattern-");
         let encoded = compress_lossless(&mixed);
         assert_eq!(decompress_lossless(&encoded).unwrap(), mixed);
+    }
+
+    #[test]
+    fn test_zero_capacity_reclaim_purge_expired_and_pressure_reactor() {
+        let mut zero = BTreeRamAssetCache::new(0);
+        assert!(!zero.put("a.test", "https://a.test/x", "text/plain", vec![1], 9999));
+        assert!(zero.is_empty());
+        assert_eq!(zero.reclaim_bytes(1024), (0, 0));
+
+        let mut cache = BTreeRamAssetCache::new(64 * 1024);
+        for i in 0..8u64 {
+            assert!(cache.put(
+                "site.test",
+                &format!("https://site.test/item/{}", i),
+                "application/octet-stream",
+                vec![i as u8; 1024],
+                100 + i * 10,
+            ));
+        }
+        assert_eq!(cache.purge_expired(125), 3); // expires 100, 110, 120
+        assert_eq!(cache.len(), 5);
+
+        let reaction =
+            cache.on_memory_pressure(MemoryPressureLevel::Critical, AdaptiveMemoryMode::Balanced);
+        assert!(reaction.reclaimed_bytes > 0);
+        assert!(reaction.evicted_items >= 3);
+        assert!(cache.len() <= 2);
+
+        let snap = cache.health_snapshot();
+        assert_eq!(snap.subsystem, "btree_ram_asset_cache");
+        assert_eq!(snap.item_count, cache.len());
+        let remaining = cache.len();
+        assert_eq!(cache.clear(), remaining);
+        assert!(cache.is_empty());
     }
 }

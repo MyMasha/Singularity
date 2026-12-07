@@ -542,6 +542,9 @@ impl LexiconPair {
     fn insert_word(&mut self, src: &str, dst: &str) {
         let mut key = String::with_capacity(src.len());
         push_normalized_word(&mut key, src);
+        if key.is_empty() {
+            return;
+        }
         let entry = self.entries.entry(key).or_default();
         entry.word_translation = Some(dst.to_string());
     }
@@ -882,6 +885,215 @@ impl OfflineTranslationEngine {
     }
 }
 
+// ============================================================================
+// Composable TranslationProvider Trait & Provider Chain
+// ============================================================================
+
+/// Pluggable offline translation backend interface enabling custom dictionary engines,
+/// domain-specific glossaries, or local neural NMT models to integrate cleanly without
+/// any network dependency.
+pub trait TranslationProvider: Send + Sync {
+    /// Stable provider identifier (e.g. `"singularity-offline-lexicon"`).
+    fn provider_id(&self) -> &str;
+
+    /// Lists all directly available `(source_lang, target_lang)` pairs.
+    fn supported_pairs(&self) -> Vec<(String, String)>;
+
+    /// Returns `true` if this provider can translate `src -> dst` (directly or via pivot).
+    fn supports_pair(&self, src: &str, dst: &str) -> bool {
+        let s = normalize_lang_cow(src);
+        let d = normalize_lang_cow(dst);
+        if validate_lang_code(&s).is_err() || validate_lang_code(&d).is_err() {
+            return false;
+        }
+        if s == d {
+            return true;
+        }
+        self.supported_pairs().iter().any(|(ps, pd)| {
+            ps.trim().eq_ignore_ascii_case(s.as_ref())
+                && pd.trim().eq_ignore_ascii_case(d.as_ref())
+        })
+    }
+
+    /// Translates a single text or inline-HTML node offline.
+    fn translate_text(
+        &self,
+        src: &str,
+        dst: &str,
+        text: &str,
+    ) -> Result<String, TranslateError>;
+
+    /// Translates a batch of DOM nodes offline. Default implementation delegates per-node;
+    /// providers with reusable scratch buffers or batched inference should override this.
+    fn translate_batch(
+        &self,
+        src: &str,
+        dst: &str,
+        nodes: &[String],
+    ) -> Result<Vec<String>, TranslateError> {
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            out.push(self.translate_text(src, dst, node)?);
+        }
+        Ok(out)
+    }
+}
+
+impl TranslationProvider for OfflineTranslationEngine {
+    fn provider_id(&self) -> &str {
+        "singularity-offline-lexicon"
+    }
+
+    fn supported_pairs(&self) -> Vec<(String, String)> {
+        self.available_pairs()
+    }
+
+    fn supports_pair(&self, src: &str, dst: &str) -> bool {
+        self.resolve_lexicons(src, dst).is_ok()
+    }
+
+    fn translate_text(
+        &self,
+        src: &str,
+        dst: &str,
+        text: &str,
+    ) -> Result<String, TranslateError> {
+        OfflineTranslationEngine::translate_text(self, src, dst, text)
+    }
+
+    fn translate_batch(
+        &self,
+        src: &str,
+        dst: &str,
+        nodes: &[String],
+    ) -> Result<Vec<String>, TranslateError> {
+        OfflineTranslationEngine::translate_batch(self, src, dst, nodes)
+    }
+}
+
+/// Priority-ordered chain of offline [`TranslationProvider`] engines (e.g. a custom local neural
+/// model or glossary provider tried first, falling back cleanly to [`OfflineTranslationEngine`]).
+#[derive(Default)]
+pub struct TranslationProviderChain {
+    providers: Vec<Box<dyn TranslationProvider>>,
+}
+
+impl TranslationProviderChain {
+    pub fn new() -> Self {
+        Self {
+            providers: Vec::new(),
+        }
+    }
+
+    /// Appends a translation provider at the end of the fallback chain.
+    pub fn push_provider<P: TranslationProvider + 'static>(&mut self, provider: P) -> &mut Self {
+        self.providers.push(Box::new(provider));
+        self
+    }
+
+    /// Appends a pre-boxed translation provider at the end of the fallback chain.
+    pub fn push_boxed(&mut self, provider: Box<dyn TranslationProvider>) -> &mut Self {
+        self.providers.push(provider);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    pub fn provider_ids(&self) -> Vec<&str> {
+        self.providers.iter().map(|p| p.provider_id()).collect()
+    }
+}
+
+impl TranslationProvider for TranslationProviderChain {
+    fn provider_id(&self) -> &str {
+        "singularity-provider-chain"
+    }
+
+    fn supported_pairs(&self) -> Vec<(String, String)> {
+        let mut set: BTreeSet<(String, String)> = BTreeSet::new();
+        for provider in &self.providers {
+            for pair in provider.supported_pairs() {
+                set.insert(pair);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn supports_pair(&self, src: &str, dst: &str) -> bool {
+        let s = normalize_lang_cow(src);
+        let d = normalize_lang_cow(dst);
+        if validate_lang_code(&s).is_err() || validate_lang_code(&d).is_err() {
+            return false;
+        }
+        if s == d {
+            return true;
+        }
+        self.providers.iter().any(|p| p.supports_pair(&s, &d))
+    }
+
+    fn translate_text(
+        &self,
+        src: &str,
+        dst: &str,
+        text: &str,
+    ) -> Result<String, TranslateError> {
+        let s = normalize_lang_cow(src);
+        let d = normalize_lang_cow(dst);
+        validate_lang_code(&s)?;
+        validate_lang_code(&d)?;
+        if s == d {
+            return Ok(text.to_string());
+        }
+        let mut last_err: Option<TranslateError> = None;
+        for provider in &self.providers {
+            if provider.supports_pair(&s, &d) {
+                match provider.translate_text(&s, &d, text) {
+                    Ok(res) => return Ok(res),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| TranslateError::UnsupportedLanguagePair {
+            src: s.into_owned(),
+            dst: d.into_owned(),
+        }))
+    }
+
+    fn translate_batch(
+        &self,
+        src: &str,
+        dst: &str,
+        nodes: &[String],
+    ) -> Result<Vec<String>, TranslateError> {
+        let s = normalize_lang_cow(src);
+        let d = normalize_lang_cow(dst);
+        validate_lang_code(&s)?;
+        validate_lang_code(&d)?;
+        if s == d {
+            return Ok(nodes.to_vec());
+        }
+        let mut last_err: Option<TranslateError> = None;
+        for provider in &self.providers {
+            if provider.supports_pair(&s, &d) {
+                match provider.translate_batch(&s, &d, nodes) {
+                    Ok(res) => return Ok(res),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| TranslateError::UnsupportedLanguagePair {
+            src: s.into_owned(),
+            dst: d.into_owned(),
+        }))
+    }
+}
+
 struct TranslateScratch {
     key_buf: String,
     tokens: Vec<TokenSpan>,
@@ -978,6 +1190,14 @@ struct TokenSpan {
     is_word: bool,
 }
 
+#[inline]
+fn starts_with_url_scheme_ci(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+        || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"mailto:"))
+}
+
 fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenSpan>) {
     tokens.clear();
     let mut chars = text.char_indices().peekable();
@@ -985,10 +1205,7 @@ fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenS
     while let Some(&(start, ch)) = chars.peek() {
         // Keep URLs / placeholders / numbers completely verbatim as Literal tokens
         let rest = &text[start..];
-        if rest.starts_with("https://")
-            || rest.starts_with("http://")
-            || rest.starts_with("mailto:")
-        {
+        if starts_with_url_scheme_ci(rest) {
             let mut end = start;
             while let Some(&(idx, c)) = chars.peek() {
                 if c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'') {
@@ -1005,16 +1222,42 @@ fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenS
             continue;
         }
 
-        // Preserve `{0}` / `{{var}}` placeholders verbatim
+        // Preserve `{0}` / `{{var}}` / `{{ var }}` placeholders verbatim
         if ch == '{' {
+            if rest.starts_with("{{") {
+                if let Some(close_rel) = rest[2..].find("}}") {
+                    let inner = &rest[2..2 + close_rel];
+                    if !inner.contains('\n')
+                        && !inner.contains('\r')
+                        && !inner.contains('{')
+                        && inner.len() <= 128
+                    {
+                        let target_end = start + 2 + close_rel + 2;
+                        while let Some(&(idx, _)) = chars.peek() {
+                            if idx >= target_end {
+                                break;
+                            }
+                            chars.next();
+                        }
+                        tokens.push(TokenSpan {
+                            start,
+                            end: target_end,
+                            is_word: false,
+                        });
+                        continue;
+                    }
+                }
+            }
             let mut end = start;
             while let Some(&(idx, c)) = chars.peek() {
                 end = idx + c.len_utf8();
                 chars.next();
                 if c == '}' {
-                    if chars.peek().is_some_and(|&(_, next_c)| next_c == '}') {
-                        let (idx2, c2) = chars.next().unwrap();
-                        end = idx2 + c2.len_utf8();
+                    if let Some(&(idx2, c2)) = chars.peek() {
+                        if c2 == '}' {
+                            chars.next();
+                            end = idx2 + c2.len_utf8();
+                        }
                     }
                     break;
                 }
@@ -1054,6 +1297,14 @@ fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenS
             let mut end = start;
             while let Some(&(idx, c)) = chars.peek() {
                 if c.is_alphabetic() || c == '\'' || c == '’' {
+                    end = idx + c.len_utf8();
+                    chars.next();
+                } else if c == '-'
+                    && text[idx + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next_c| next_c.is_alphabetic())
+                {
                     end = idx + c.len_utf8();
                     chars.next();
                 } else {
@@ -1207,8 +1458,8 @@ fn translate_text_segment_into(
                 }
 
                 if avail >= 2 {
-                    let valid_mask =
-                        entry.phrase_len_mask & (((1u8 << (avail + 1)) - 1) & !0b11u8);
+                    let avail_mask = (((1u16 << (avail + 1)) - 1) & !0b11u16) as u8;
+                    let valid_mask = entry.phrase_len_mask & avail_mask;
                     if valid_mask != 0 {
                         let highest_wc = (7 - valid_mask.leading_zeros()) as usize;
                         // Incremental normalization of words 2..=highest_wc (each normalized once)
@@ -1478,8 +1729,17 @@ fn normalize_host(host: &str) -> String {
         rest
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
-    } else if let Some((_, rest)) = trimmed.split_once("://") {
-        rest
+    } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if valid_scheme {
+            rest
+        } else {
+            trimmed.as_str()
+        }
     } else {
         trimmed.as_str()
     };
@@ -1542,6 +1802,7 @@ fn validate_lang_code(code: &str) -> Result<(), TranslateError> {
             .all(|c| c.is_ascii_lowercase() || c == '-')
         || code.starts_with('-')
         || code.ends_with('-')
+        || code.contains("--")
     {
         return Err(TranslateError::InvalidLanguageCode(code.to_string()));
     }
@@ -2533,6 +2794,71 @@ mod tests {
         assert_eq!(
             prefs.evaluate_page_policy("fr", "https://sub.bank.example/account"),
             PageTranslationAction::NeverTranslateSite
+        );
+    }
+
+    #[test]
+    fn test_utf8_boundaries_case_insensitive_urls_and_custom_translation_provider_chain() {
+        let engine = OfflineTranslationEngine::default();
+        // Multi-byte UTF-8, emojis, nested {{var}}, unclosed '{', uppercase HTTPS URL
+        let tricky = "🔥 <b>Bonjour</b> {{utilisateur}} {non_fermé HTTPS://EXAMPLE.ORG/fr/bonjour 日本語!";
+        let res = engine.translate_text("fr", "en", tricky).expect("translate tricky utf8");
+        assert!(res.contains("<b>Hello</b>"));
+        assert!(res.contains("{{utilisateur}}"));
+        assert!(res.contains("HTTPS://EXAMPLE.ORG/fr/bonjour"));
+        assert!(res.contains("日本語!"));
+
+        // Reject double-hyphen invalid language code
+        assert!(matches!(
+            engine.translate_text("en--us", "fr", "hello"),
+            Err(TranslateError::InvalidLanguageCode(_))
+        ));
+
+        // Custom TranslationProvider plugged ahead of OfflineTranslationEngine in a chain
+        struct CustomGlossaryProvider;
+        impl TranslationProvider for CustomGlossaryProvider {
+            fn provider_id(&self) -> &str {
+                "custom-ja-en-glossary"
+            }
+            fn supported_pairs(&self) -> Vec<(String, String)> {
+                vec![("ja".to_string(), "en".to_string())]
+            }
+            fn translate_text(
+                &self,
+                src: &str,
+                dst: &str,
+                text: &str,
+            ) -> Result<String, TranslateError> {
+                if src == "ja" && dst == "en" {
+                    Ok(text.replace("ブラウザ", "Browser"))
+                } else {
+                    Err(TranslateError::UnsupportedLanguagePair {
+                        src: src.to_string(),
+                        dst: dst.to_string(),
+                    })
+                }
+            }
+        }
+
+        let mut chain = TranslationProviderChain::new();
+        chain
+            .push_provider(CustomGlossaryProvider)
+            .push_provider(OfflineTranslationEngine::default());
+        assert_eq!(
+            chain.provider_ids(),
+            vec!["custom-ja-en-glossary", "singularity-offline-lexicon"]
+        );
+        assert!(chain.supports_pair("ja", "en"));
+        assert!(chain.supports_pair("fr", "de")); // pivot supported by OfflineTranslationEngine
+        assert_eq!(
+            chain.translate_text("ja", "en", "Singularity ブラウザ").unwrap(),
+            "Singularity Browser"
+        );
+        assert_eq!(
+            chain
+                .translate_batch("fr", "en", &["Bonjour le monde!".to_string()])
+                .unwrap(),
+            vec!["Hello world!".to_string()]
         );
     }
 }

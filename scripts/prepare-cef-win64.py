@@ -23,9 +23,11 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 OBS_CEF_URL = "https://cdn-fastly.obsproject.com/downloads/cef_binary_7871_windows_x64.zip"
 OBS_CEF_SHA256 = "54cd191a3f56bb1f05be22b95e1fa8041061b38bd5fe94e0776fb34dd599f341"
@@ -40,6 +42,8 @@ EXPECTED_CEF_MAJOR = 150
 ARCHIVE_JSON_NAME = "cef_binary_150.0.14+obs-7871_windows64_minimal.tar.bz2"
 STAMP_FILENAME = ".singularity-cef-stamp.json"
 STAMP_SCHEMA_VERSION = 3
+MAX_ARCHIVE_ENTRIES = 50_000
+MAX_EXTRACTED_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB defense-in-depth cap
 
 REQUIRED_STAGED_FILES = (
     "archive.json",
@@ -56,8 +60,6 @@ REQUIRED_STAGED_FILES = (
     "locales/en-US.pak",
     "locales/fr.pak",
 )
-
-CRITICAL_ROOT_SUFFIXES = (".dll", ".lib", ".exe", ".dat", ".bin", ".pak", ".json", ".txt")
 
 
 def sha256_file(path: Path) -> str:
@@ -132,6 +134,10 @@ def is_already_staged(cef_dir: Path) -> bool:
 
 
 def download_with_hashes(url: str, dest: Path) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError(f"Refusing non-HTTPS CEF download URL: {url}")
+
     last_err: Exception | None = None
     for attempt in range(1, 4):
         try:
@@ -167,25 +173,74 @@ def download_with_hashes(url: str, dest: Path) -> tuple[str, str, int]:
                         f"Truncated download: received {total} bytes, expected {content_len}"
                     )
             return sha256.hexdigest(), sha1.hexdigest(), total
-        except Exception as exc:
+        except (urllib.error.URLError, OSError, TimeoutError, RuntimeError) as exc:
             last_err = exc
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except OSError:
+                pass
             print(f"[WARN] Download attempt {attempt} failed: {exc}", file=sys.stderr)
             if attempt < 3:
                 time.sleep(5 * attempt)
     raise RuntimeError(f"Failed to download {url} after 3 attempts: {last_err}")
 
 
+def _validate_zip_member_path(filename: str, dest_resolved: Path) -> Path:
+    if not filename or "\x00" in filename or "\\" in filename or filename.startswith("/"):
+        raise RuntimeError(f"Refusing unsafe path in CEF archive: {filename!r}")
+    posix = PurePosixPath(filename)
+    parts = posix.parts
+    if not parts or any(p in ("", "..") or ":" in p for p in parts):
+        raise RuntimeError(f"Refusing Zip Slip or NTFS ADS entry: {filename!r}")
+    target = (dest_resolved / Path(*parts)).resolve()
+    if target != dest_resolved and dest_resolved not in target.parents:
+        raise RuntimeError(f"Refusing Zip Slip entry: {filename!r}")
+    return target
+
+
 def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
     dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > MAX_ARCHIVE_ENTRIES:
+            raise RuntimeError(
+                f"CEF archive contains too many entries ({len(infos)} > {MAX_ARCHIVE_ENTRIES})"
+            )
+
+        validated: list[tuple[zipfile.ZipInfo, Path]] = []
+        declared_total = 0
+        for info in infos:
             mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise RuntimeError(f"Refusing symlink entry in CEF archive: {info.filename}")
-            target = (dest_dir / info.filename).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                raise RuntimeError(f"Refusing Zip Slip entry: {info.filename}")
-        zf.extractall(dest_dir)
+            if mode not in (0, 0o100000, 0o040000):
+                raise RuntimeError(
+                    f"Refusing symlink or special file entry in CEF archive: {info.filename}"
+                )
+            target = _validate_zip_member_path(info.filename, dest_resolved)
+            declared_total += max(0, info.file_size)
+            if declared_total > MAX_EXTRACTED_BYTES:
+                raise RuntimeError(
+                    f"CEF archive declared size exceeds {MAX_EXTRACTED_BYTES} bytes safety cap"
+                )
+            validated.append((info, target))
+
+        extracted_bytes = 0
+        for info, target in validated:
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    extracted_bytes += len(chunk)
+                    if extracted_bytes > MAX_EXTRACTED_BYTES:
+                        raise RuntimeError(
+                            f"CEF archive extraction exceeded {MAX_EXTRACTED_BYTES} bytes safety cap"
+                        )
+                    dst.write(chunk)
 
 
 def find_sdk_root(extract_dir: Path) -> Path:
@@ -198,17 +253,35 @@ def find_sdk_root(extract_dir: Path) -> Path:
     raise RuntimeError(f"Could not locate CEF SDK root inside {extract_dir} (entries: {entries})")
 
 
+def _assert_no_nested_symlinks(root_dir: Path) -> None:
+    for walk_root, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        rp = Path(walk_root)
+        for d in dirnames:
+            dp = rp / d
+            if dp.is_symlink():
+                raise RuntimeError(f"Refusing nested symlinked directory in CEF archive: {dp}")
+        for fn in filenames:
+            fp = rp / fn
+            if fp.is_symlink():
+                raise RuntimeError(f"Refusing nested symlink in CEF archive: {fp}")
+
+
 def copy_tree_flattened(src_dir: Path, dst_dir: Path, *, skip_pdbs: bool = True) -> None:
-    if not src_dir.is_dir():
+    if src_dir.is_symlink() or not src_dir.is_dir():
         raise RuntimeError(f"Missing expected directory in CEF archive: {src_dir}")
     for entry in sorted(src_dir.iterdir()):
+        if entry.is_symlink():
+            raise RuntimeError(f"Refusing symlink in CEF archive directory: {entry}")
         if skip_pdbs and entry.is_file() and entry.suffix.lower() == ".pdb":
             continue
         target = dst_dir / entry.name
         if entry.is_dir():
-            if target.exists():
+            _assert_no_nested_symlinks(entry)
+            if target.is_symlink():
+                target.unlink()
+            elif target.exists():
                 shutil.rmtree(target)
-            shutil.copytree(entry, target)
+            shutil.copytree(entry, target, symlinks=False)
         else:
             shutil.copy2(entry, target)
 
@@ -242,7 +315,30 @@ def print_staged_summary(cef_dir: Path) -> None:
     print(f"[INFO] Root files ({len(files)}): {summary}")
 
 
+def _replace_staged_dir(staging: Path, cef_dir: Path, tmp_path: Path) -> None:
+    backup = tmp_path / "previous-cef"
+    moved_previous = False
+    if cef_dir.is_symlink():
+        cef_dir.unlink()
+    elif cef_dir.exists():
+        shutil.move(str(cef_dir), str(backup))
+        moved_previous = True
+
+    try:
+        shutil.move(str(staging), str(cef_dir))
+    except OSError:
+        if moved_previous and backup.exists() and not cef_dir.exists():
+            try:
+                shutil.move(str(backup), str(cef_dir))
+            except OSError:
+                pass
+        raise
+
+
 def stage_sdk(cef_dir: Path) -> int:
+    if cef_dir == cef_dir.parent:
+        raise RuntimeError(f"Refusing to stage CEF SDK into filesystem root: {cef_dir}")
+
     if is_already_staged(cef_dir):
         print(f"[OK] Reusing cached proprietary-codec CEF 150/7871 SDK at {cef_dir}")
         print_staged_summary(cef_dir)
@@ -279,14 +375,14 @@ def stage_sdk(cef_dir: Path) -> int:
 
         for req_dir in ("cmake", "include", "libcef_dll"):
             src = sdk_root / req_dir
-            if not src.is_dir():
+            if src.is_symlink() or not src.is_dir():
                 raise RuntimeError(f"Missing required CEF SDK directory: {src}")
-            shutil.copytree(src, staging / req_dir)
+            shutil.copytree(src, staging / req_dir, symlinks=False)
 
         shutil.copy2(sdk_root / "CMakeLists.txt", staging / "CMakeLists.txt")
         for opt_file in ("CREDITS.html", "LICENSE.txt", "README.txt"):
             opt_src = sdk_root / opt_file
-            if opt_src.is_file():
+            if not opt_src.is_symlink() and opt_src.is_file():
                 shutil.copy2(opt_src, staging / opt_file)
 
         # Write `archive.json` compatible with `download-cef 2.3.2` (`CefFile`)
@@ -333,27 +429,31 @@ def stage_sdk(cef_dir: Path) -> int:
         if _is_valid_sha256_hex(OBS_CEF_STAGED_TREE_SHA256) and not is_already_staged(staging):
             raise RuntimeError("Internal self-check failed: staged CEF tree verification failed.")
 
-        if cef_dir.is_symlink():
-            cef_dir.unlink()
-        elif cef_dir.is_dir():
-            shutil.rmtree(cef_dir)
-        elif cef_dir.exists():
-            cef_dir.unlink()
-        shutil.move(str(staging), str(cef_dir))
+        _replace_staged_dir(staging, cef_dir, tmp_path)
 
     print_staged_summary(cef_dir)
     return 0
 
 
 def main() -> int:
-    if len(sys.argv) >= 2 and sys.argv[1].strip():
+    if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
+        print("Usage: prepare-cef-win64.py <CEF_PATH>")
+        return 0
+    if len(sys.argv) > 2:
+        print("Usage: prepare-cef-win64.py <CEF_PATH>", file=sys.stderr)
+        return 2
+    if len(sys.argv) == 2 and sys.argv[1].strip():
         target_dir = Path(os.path.abspath(sys.argv[1].strip()))
     elif os.environ.get("CEF_PATH", "").strip():
         target_dir = Path(os.path.abspath(os.environ["CEF_PATH"].strip()))
     else:
         print("Usage: prepare-cef-win64.py <CEF_PATH>", file=sys.stderr)
         return 2
-    return stage_sdk(target_dir)
+    try:
+        return stage_sdk(target_dir)
+    except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

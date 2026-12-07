@@ -44,7 +44,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -163,6 +163,120 @@ fn build_state_snapshot_aad(version: u8, chain_id: &str, xnonce: &[u8; 24]) -> V
     aad
 }
 
+/// Fixed, exhaustively typed storage for all 10 `SyncCollectionKind` CRDT documents,
+/// eliminating runtime map lookup panics and `BTreeMap` traversal overhead.
+struct DocumentTable {
+    bookmarks: CrdtDocument,
+    history: CrdtDocument,
+    open_tabs: CrdtDocument,
+    tab_groups_and_workspaces: CrdtDocument,
+    vault_credentials: CrdtDocument,
+    extensions: CrdtDocument,
+    settings: CrdtDocument,
+    themes_and_boosts: CrdtDocument,
+    keybinds_and_chains: CrdtDocument,
+    zoom_and_site_prefs: CrdtDocument,
+}
+
+impl DocumentTable {
+    fn new() -> Self {
+        Self {
+            bookmarks: CrdtDocument::new(SyncCollectionKind::Bookmarks),
+            history: CrdtDocument::new(SyncCollectionKind::History),
+            open_tabs: CrdtDocument::new(SyncCollectionKind::OpenTabs),
+            tab_groups_and_workspaces: CrdtDocument::new(
+                SyncCollectionKind::TabGroupsAndWorkspaces,
+            ),
+            vault_credentials: CrdtDocument::new(SyncCollectionKind::VaultCredentials),
+            extensions: CrdtDocument::new(SyncCollectionKind::Extensions),
+            settings: CrdtDocument::new(SyncCollectionKind::Settings),
+            themes_and_boosts: CrdtDocument::new(SyncCollectionKind::ThemesAndBoosts),
+            keybinds_and_chains: CrdtDocument::new(SyncCollectionKind::KeybindsAndChains),
+            zoom_and_site_prefs: CrdtDocument::new(SyncCollectionKind::ZoomAndSitePrefs),
+        }
+    }
+
+    fn from_btree_map(
+        mut map: BTreeMap<SyncCollectionKind, CrdtDocument>,
+    ) -> Result<Self, CrdtError> {
+        let mut take_doc = |kind: SyncCollectionKind| -> Result<CrdtDocument, CrdtError> {
+            match map.remove(&kind) {
+                Some(doc) if doc.collection == kind => Ok(doc),
+                Some(doc) => Err(CrdtError::CollectionMismatch {
+                    expected: kind,
+                    actual: doc.collection,
+                }),
+                None => Ok(CrdtDocument::new(kind)),
+            }
+        };
+        Ok(Self {
+            bookmarks: take_doc(SyncCollectionKind::Bookmarks)?,
+            history: take_doc(SyncCollectionKind::History)?,
+            open_tabs: take_doc(SyncCollectionKind::OpenTabs)?,
+            tab_groups_and_workspaces: take_doc(SyncCollectionKind::TabGroupsAndWorkspaces)?,
+            vault_credentials: take_doc(SyncCollectionKind::VaultCredentials)?,
+            extensions: take_doc(SyncCollectionKind::Extensions)?,
+            settings: take_doc(SyncCollectionKind::Settings)?,
+            themes_and_boosts: take_doc(SyncCollectionKind::ThemesAndBoosts)?,
+            keybinds_and_chains: take_doc(SyncCollectionKind::KeybindsAndChains)?,
+            zoom_and_site_prefs: take_doc(SyncCollectionKind::ZoomAndSitePrefs)?,
+        })
+    }
+
+    fn to_btree_map(&self) -> BTreeMap<SyncCollectionKind, CrdtDocument> {
+        let mut map = BTreeMap::new();
+        for kind in SyncCollectionKind::ALL {
+            map.insert(kind, self.get(kind).clone());
+        }
+        map
+    }
+
+    #[inline]
+    fn get(&self, kind: SyncCollectionKind) -> &CrdtDocument {
+        match kind {
+            SyncCollectionKind::Bookmarks => &self.bookmarks,
+            SyncCollectionKind::History => &self.history,
+            SyncCollectionKind::OpenTabs => &self.open_tabs,
+            SyncCollectionKind::TabGroupsAndWorkspaces => &self.tab_groups_and_workspaces,
+            SyncCollectionKind::VaultCredentials => &self.vault_credentials,
+            SyncCollectionKind::Extensions => &self.extensions,
+            SyncCollectionKind::Settings => &self.settings,
+            SyncCollectionKind::ThemesAndBoosts => &self.themes_and_boosts,
+            SyncCollectionKind::KeybindsAndChains => &self.keybinds_and_chains,
+            SyncCollectionKind::ZoomAndSitePrefs => &self.zoom_and_site_prefs,
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, kind: SyncCollectionKind) -> &mut CrdtDocument {
+        match kind {
+            SyncCollectionKind::Bookmarks => &mut self.bookmarks,
+            SyncCollectionKind::History => &mut self.history,
+            SyncCollectionKind::OpenTabs => &mut self.open_tabs,
+            SyncCollectionKind::TabGroupsAndWorkspaces => &mut self.tab_groups_and_workspaces,
+            SyncCollectionKind::VaultCredentials => &mut self.vault_credentials,
+            SyncCollectionKind::Extensions => &mut self.extensions,
+            SyncCollectionKind::Settings => &mut self.settings,
+            SyncCollectionKind::ThemesAndBoosts => &mut self.themes_and_boosts,
+            SyncCollectionKind::KeybindsAndChains => &mut self.keybinds_and_chains,
+            SyncCollectionKind::ZoomAndSitePrefs => &mut self.zoom_and_site_prefs,
+        }
+    }
+}
+
+struct DocumentTableSerializeRef<'a>(&'a DocumentTable);
+
+impl Serialize for DocumentTableSerializeRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(SyncCollectionKind::ALL.len()))?;
+        for kind in SyncCollectionKind::ALL {
+            map.serialize_entry(&kind, self.0.get(kind))?;
+        }
+        map.end()
+    }
+}
+
 /// Unified Zero-Knowledge P2P / E2EE Synchronization Engine for Singularity Browser.
 pub struct SingularitySyncEngine {
     mnemonic: SyncMnemonic,
@@ -172,7 +286,7 @@ pub struct SingularitySyncEngine {
     local_signing_key: SigningKey,
     collection_prefs: SyncCollectionPrefs,
     transport_config: SyncTransportConfig,
-    documents: BTreeMap<SyncCollectionKind, CrdtDocument>,
+    documents: DocumentTable,
     device_registry: DeviceRegistry,
     replay_guard: ReplayGuard,
     send_seq_by_stream: BTreeMap<String, u64>,
@@ -266,10 +380,7 @@ impl SingularitySyncEngine {
             revoked_at_ms: None,
         });
 
-        let mut documents = BTreeMap::new();
-        for kind in SyncCollectionKind::ALL {
-            documents.insert(kind, CrdtDocument::new(kind));
-        }
+        let documents = DocumentTable::new();
 
         Self {
             mnemonic,
@@ -308,7 +419,7 @@ impl SingularitySyncEngine {
             device_registry: self.device_registry.clone(),
             replay_guard: self.replay_guard.clone(),
             send_seq_by_stream: self.send_seq_by_stream.clone(),
-            documents: self.documents.clone(),
+            documents: self.documents.to_btree_map(),
             folder_pushed_clocks: self.folder_pushed_clocks.clone(),
         }
     }
@@ -377,21 +488,7 @@ impl SingularitySyncEngine {
             }
         }
 
-        let mut documents = std::mem::take(&mut state.documents);
-        for kind in SyncCollectionKind::ALL {
-            match documents.get(&kind) {
-                Some(doc) if doc.collection == kind => {}
-                Some(doc) => {
-                    return Err(SyncError::Crdt(CrdtError::CollectionMismatch {
-                        expected: kind,
-                        actual: doc.collection,
-                    }));
-                }
-                None => {
-                    documents.insert(kind, CrdtDocument::new(kind));
-                }
-            }
-        }
+        let documents = DocumentTable::from_btree_map(std::mem::take(&mut state.documents))?;
 
         Ok(Self {
             mnemonic,
@@ -429,7 +526,7 @@ impl SingularitySyncEngine {
             device_registry: &'a DeviceRegistry,
             replay_guard: &'a ReplayGuard,
             send_seq_by_stream: &'a BTreeMap<String, u64>,
-            documents: &'a BTreeMap<SyncCollectionKind, CrdtDocument>,
+            documents: DocumentTableSerializeRef<'a>,
             folder_pushed_clocks: &'a BTreeMap<PathBuf, BTreeMap<SyncCollectionKind, VectorClock>>,
         }
 
@@ -448,7 +545,7 @@ impl SingularitySyncEngine {
             device_registry: &self.device_registry,
             replay_guard: &self.replay_guard,
             send_seq_by_stream: &self.send_seq_by_stream,
-            documents: &self.documents,
+            documents: DocumentTableSerializeRef(&self.documents),
             folder_pushed_clocks: &self.folder_pushed_clocks,
         };
 
@@ -533,7 +630,14 @@ impl SingularitySyncEngine {
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}", hex::encode(rand_suffix)));
 
         {
-            let mut file = File::create(&tmp_path).map_err(TransportError::Io)?;
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts.open(&tmp_path).map_err(TransportError::Io)?;
             let write_res: Result<(), SyncError> = (|| {
                 let mut writer = std::io::BufWriter::new(&mut file);
                 serde_json::to_writer_pretty(&mut writer, &snapshot)
@@ -570,7 +674,7 @@ impl SingularitySyncEngine {
         }
         let file = File::open(path).map_err(TransportError::Io)?;
         let mut bytes =
-            Vec::with_capacity((meta.len() as usize).min(MAX_ENVELOPE_WIRE_BYTES));
+            Vec::with_capacity(meta.len().min(MAX_ENVELOPE_WIRE_BYTES as u64) as usize);
         file.take(MAX_ENVELOPE_WIRE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(TransportError::Io)?;
@@ -595,7 +699,7 @@ impl SingularitySyncEngine {
         now_ms: u64,
         state_path: &Path,
     ) -> Result<Self, SyncError> {
-        if state_path.exists() {
+        if fs::symlink_metadata(state_path).is_ok() {
             Self::load_from_state_snapshot_file(mnemonic, state_path)
         } else {
             let mut engine = Self::from_mnemonic(mnemonic, device_name, platform, now_ms);
@@ -706,9 +810,7 @@ impl SingularitySyncEngine {
 
     /// Returns a read-only reference to the CRDT document for `collection`.
     pub fn document(&self, collection: SyncCollectionKind) -> &CrdtDocument {
-        self.documents
-            .get(&collection)
-            .expect("All 10 SyncCollectionKind documents are pre-initialized")
+        self.documents.get(collection)
     }
 
     /// Records a local CRDT upsert (add or update) for `collection`.
@@ -721,8 +823,7 @@ impl SingularitySyncEngine {
     ) -> CrdtOperation {
         let op = self
             .documents
-            .get_mut(&collection)
-            .expect("All 10 documents initialized")
+            .get_mut(collection)
             .upsert(&self.local_device_id, item_id, value, now_ms);
         let _ = self.persist_state_if_configured();
         op
@@ -737,20 +838,24 @@ impl SingularitySyncEngine {
     ) -> CrdtOperation {
         let op = self
             .documents
-            .get_mut(&collection)
-            .expect("All 10 documents initialized")
+            .get_mut(collection)
             .delete(&self.local_device_id, item_id, now_ms);
         let _ = self.persist_state_if_configured();
         op
     }
 
-    fn next_send_seq(&mut self, stream: &str) -> u64 {
+    fn try_next_send_seq(&mut self, stream: &str) -> Result<u64, SyncError> {
         if let Some(entry) = self.send_seq_by_stream.get_mut(stream) {
-            *entry = entry.saturating_add(1);
-            *entry
+            let next = entry.checked_add(1).ok_or_else(|| {
+                SyncError::Transport(TransportError::MalformedFrame(
+                    "outbound sync sequence counter exhausted".into(),
+                ))
+            })?;
+            *entry = next;
+            Ok(next)
         } else {
             self.send_seq_by_stream.insert(stream.to_string(), 1);
-            1
+            Ok(1)
         }
     }
 
@@ -769,7 +874,7 @@ impl SingularitySyncEngine {
         persist: bool,
     ) -> Result<SealedSyncEnvelope, SyncError> {
         let stream = collection_replay_stream_str(collection);
-        let seq = self.next_send_seq(stream);
+        let seq = self.try_next_send_seq(stream)?;
         let envelope = SealedSyncEnvelope::seal(
             &self.master_keys,
             &self.local_signing_key,
@@ -819,7 +924,7 @@ impl SingularitySyncEngine {
             sender_device_id: self.local_device_id.clone(),
             created_at_ms: now_ms,
         };
-        let seq = self.next_send_seq("send_tab");
+        let seq = self.try_next_send_seq("send_tab")?;
         let envelope = SealedSyncEnvelope::seal(
             &self.master_keys,
             &self.local_signing_key,
@@ -898,10 +1003,7 @@ impl SingularitySyncEngine {
         let outcome = match payload {
             SyncEnvelopePayload::CrdtDelta(delta) => {
                 let collection = delta.collection;
-                let doc = self
-                    .documents
-                    .get_mut(&collection)
-                    .expect("All 10 collections initialized");
+                let doc = self.documents.get_mut(collection);
                 let newly_applied_ops = doc.merge_delta_owned(delta)?;
                 IngestOutcome::DeltaMerged {
                     collection,
@@ -1033,8 +1135,11 @@ impl SingularitySyncEngine {
 
         for path in &paths {
             if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                let chain_prefix =
-                    &self.master_keys.chain_id[..self.master_keys.chain_id.len().min(12)];
+                let chain_prefix = self
+                    .master_keys
+                    .chain_id
+                    .get(..12)
+                    .unwrap_or(self.master_keys.chain_id.as_str());
                 if let Some((device_id, replay_stream, seq)) =
                     parse_canonical_envelope_filename(file_name, chain_prefix)
                 {
@@ -2343,5 +2448,19 @@ mod tests {
             "failed save_state_snapshot_atomic leaked temp files: {leaked_tmps:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sequence_exhaustion_fails_closed_without_repeating_u64_max() {
+        let (mut engine, _, _) =
+            SingularitySyncEngine::create_new_chain("SeqMax", "linux", 1_795_651_200);
+        engine.upsert_item(SyncCollectionKind::Settings, "k", json!(1), 10_000);
+        engine
+            .send_seq_by_stream
+            .insert("crdt:settings".to_string(), u64::MAX);
+        assert!(matches!(
+            engine.seal_collection_delta(SyncCollectionKind::Settings),
+            Err(SyncError::Transport(TransportError::MalformedFrame(_)))
+        ));
     }
 }

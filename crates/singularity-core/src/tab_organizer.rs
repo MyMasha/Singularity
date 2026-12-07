@@ -4,8 +4,12 @@
 use crate::blocker::{extract_etld_plus_one, UBlockNetworkEngine};
 use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use crate::tabs::{wildcard_match, BrowserTab, TabLifecycleState};
+use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+
+/// Hard cap on custom [`AutoGroupRule`] entries to prevent unbounded growth.
+pub const MAX_AUTO_GROUP_RULES: usize = 512;
 
 /// Visual color token assigned to an automatic or user-defined tab group.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,21 +79,37 @@ impl AutoGroupRule {
         if !self.enabled {
             return false;
         }
-        let pat = to_ascii_lowercase_cow(self.pattern.trim());
-        if pat.is_empty() {
-            return false;
-        }
         let url_lower = to_ascii_lowercase_cow(url.trim());
         let host_lower = normalize_host_cow(&url_lower);
+        self.matches_normalized(&url_lower, &host_lower)
+    }
 
-        if pat.contains("://") || pat.contains('/') {
-            glob_matches(&pat, &url_lower)
-        } else if let Some(suffix) = pat.strip_prefix("*.") {
-            host_is_or_subdomain(&host_lower, suffix)
-        } else if pat.contains('*') || pat.contains('?') {
-            glob_matches(&pat, &host_lower) || glob_matches(&pat, &url_lower)
+    fn matches_normalized(&self, url_lower: &str, host_lower: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pat_raw = to_ascii_lowercase_cow(self.pattern.trim());
+        if pat_raw.is_empty() {
+            return false;
+        }
+
+        if pat_raw.contains("://") || pat_raw.contains('/') {
+            glob_matches(&pat_raw, url_lower)
         } else {
-            host_is_or_subdomain(&host_lower, &pat)
+            let pat = pat_raw.trim_end_matches('.');
+            if pat.is_empty() || (pat_raw.starts_with("*.") && pat == "*") {
+                return false;
+            }
+            if let Some(suffix) = pat
+                .strip_prefix("*.")
+                .filter(|s| !s.contains('*') && !s.contains('?'))
+            {
+                host_is_or_subdomain(host_lower, suffix)
+            } else if pat.contains('*') || pat.contains('?') {
+                !host_lower.is_empty() && glob_matches(pat, host_lower)
+            } else {
+                host_is_or_subdomain(host_lower, pat)
+            }
         }
     }
 }
@@ -145,11 +165,29 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
     };
 
     let authority_lower = to_ascii_lowercase_cow(authority_raw);
-    let authority = match (scheme.as_ref(), authority_lower.rsplit_once(':')) {
-        ("http", Some((host, "80"))) | ("https", Some((host, "443"))) => {
-            host.trim_end_matches('.')
+    let (auth_host, auth_port_opt) = if let Some((h, p)) = authority_lower.rsplit_once(':') {
+        if !h.ends_with(']') && h.contains(':') {
+            // Unbracketed IPv6 or malformed multi-colon authority
+            (authority_lower.trim_end_matches('.'), None)
+        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            let trimmed_h = h.trim_end_matches('.');
+            match (scheme.as_ref(), p) {
+                ("http", "80") | ("https", "443") => (trimmed_h, None),
+                _ => (trimmed_h, Some(p)),
+            }
+        } else {
+            (authority_lower.trim_end_matches('.'), None)
         }
-        _ => authority_lower.trim_end_matches('.'),
+    } else {
+        (authority_lower.trim_end_matches('.'), None)
+    };
+    let authority_owned;
+    let authority = match auth_port_opt {
+        Some(port) => {
+            authority_owned = format!("{auth_host}:{port}");
+            authority_owned.as_str()
+        }
+        None => auth_host,
     };
 
     let (path_raw, query_opt) = match path_and_query.split_once('?') {
@@ -207,6 +245,16 @@ pub fn group_tabs_by_domain(tabs: &[BrowserTab]) -> BTreeMap<String, Vec<u64>> {
     grouped
 }
 
+fn make_domain_group(etld: String, tab_ids: Vec<u64>) -> SuggestedTabGroup {
+    SuggestedTabGroup {
+        color: TabGroupColor::from_key(&etld),
+        title: etld.clone(),
+        group_key: etld,
+        tab_ids,
+        matched_rule_id: None,
+    }
+}
+
 /// Suggests automatic tab groups by `eTLD+1` for domains with at least `min_tabs_per_group` tabs.
 pub fn suggest_domain_groups(
     tabs: &[BrowserTab],
@@ -217,13 +265,7 @@ pub fn suggest_domain_groups(
     let mut suggestions: Vec<SuggestedTabGroup> = grouped
         .into_iter()
         .filter(|(_, ids)| ids.len() >= threshold)
-        .map(|(etld, tab_ids)| SuggestedTabGroup {
-            color: TabGroupColor::from_key(&etld),
-            title: etld.clone(),
-            group_key: etld,
-            tab_ids,
-            matched_rule_id: None,
-        })
+        .map(|(etld, tab_ids)| make_domain_group(etld, tab_ids))
         .collect();
 
     suggestions.sort_by(|a, b| {
@@ -231,6 +273,7 @@ pub fn suggest_domain_groups(
             .len()
             .cmp(&a.tab_ids.len())
             .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.group_key.cmp(&b.group_key))
     });
     suggestions
 }
@@ -289,8 +332,17 @@ impl TabOrganizer {
     pub fn add_rule(&mut self, rule: AutoGroupRule) {
         if let Some(pos) = self.rules.iter().position(|r| r.id == rule.id) {
             self.rules[pos] = rule;
-        } else {
+        } else if self.rules.len() < MAX_AUTO_GROUP_RULES {
             self.rules.push(rule);
+        }
+    }
+
+    pub fn set_rule_enabled(&mut self, rule_id: &str, enabled: bool) -> bool {
+        if let Some(rule) = self.rules.iter_mut().find(|r| r.id == rule_id) {
+            rule.enabled = enabled;
+            true
+        } else {
+            false
         }
     }
 
@@ -312,9 +364,19 @@ impl TabOrganizer {
     ) -> Vec<SuggestedTabGroup> {
         let mut rule_buckets: HashMap<&str, (&AutoGroupRule, Vec<u64>)> = HashMap::new();
         let mut unmatched_grouped: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let has_enabled_rules = self.rules.iter().any(|r| r.enabled);
 
         for tab in tabs {
-            if let Some(rule) = self.rules.iter().find(|r| r.matches_url(&tab.url)) {
+            let matched_rule = if has_enabled_rules {
+                let url_lower = to_ascii_lowercase_cow(tab.url.trim());
+                let host_lower = normalize_host_cow(&url_lower);
+                self.rules
+                    .iter()
+                    .find(|r| r.matches_normalized(&url_lower, &host_lower))
+            } else {
+                None
+            };
+            if let Some(rule) = matched_rule {
                 rule_buckets
                     .entry(rule.id.as_str())
                     .or_insert_with(|| (rule, Vec::new()))
@@ -342,13 +404,7 @@ impl TabOrganizer {
         }
         for (etld, tab_ids) in unmatched_grouped {
             if tab_ids.len() >= threshold {
-                results.push(SuggestedTabGroup {
-                    color: TabGroupColor::from_key(&etld),
-                    title: etld.clone(),
-                    group_key: etld,
-                    tab_ids,
-                    matched_rule_id: None,
-                });
+                results.push(make_domain_group(etld, tab_ids));
             }
         }
         results.sort_by(|a, b| {
@@ -357,6 +413,7 @@ impl TabOrganizer {
                 .cmp(&a.matched_rule_id.is_some())
                 .then_with(|| b.tab_ids.len().cmp(&a.tab_ids.len()))
                 .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.group_key.cmp(&b.group_key))
         });
         results
     }
@@ -367,6 +424,27 @@ impl TabOrganizer {
 
     pub fn group_by_domain(&self, tabs: &[BrowserTab]) -> BTreeMap<String, Vec<u64>> {
         group_tabs_by_domain(tabs)
+    }
+}
+
+impl SubsystemDiagnostics for TabOrganizer {
+    fn subsystem_name(&self) -> &'static str {
+        "tab_organizer"
+    }
+
+    fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+        let enabled_rules = self.rules.iter().filter(|r| r.enabled).count();
+        let mut metrics = BTreeMap::new();
+        metrics.insert("total_rules".into(), self.rules.len() as f64);
+        metrics.insert("enabled_rules".into(), enabled_rules as f64);
+        metrics.insert("max_rules".into(), MAX_AUTO_GROUP_RULES as f64);
+        SubsystemHealthSnapshot {
+            subsystem: self.subsystem_name().into(),
+            status: HealthStatus::Healthy,
+            item_count: self.rules.len(),
+            memory_bytes: None,
+            metrics,
+        }
     }
 }
 
@@ -445,5 +523,23 @@ mod tests {
             normalize_url_for_dedup("https://example.com///"),
             normalize_url_for_dedup("https://example.com")
         );
+
+        // Multi-wildcard `*.foo.*.com` matches correctly & deterministic tie-breaking holds
+        let rule = AutoGroupRule::new("r1", "*.svc.*.example", "Services", TabGroupColor::Cyan);
+        assert!(rule.matches_url("https://api.svc.eu.example/v1"));
+
+        let mut org = TabOrganizer::new();
+        org.add_rule(AutoGroupRule::new("b-rule", "b.test", "Same", TabGroupColor::Blue));
+        org.add_rule(AutoGroupRule::new("a-rule", "a.test", "Same", TabGroupColor::Green));
+        let tabs = vec![
+            make_tab(1, "https://b.test/1", "b.test", false),
+            make_tab(2, "https://a.test/1", "a.test", false),
+        ];
+        let groups = org.suggest_groups(&tabs, 1);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].group_key, "rule:a-rule");
+        assert_eq!(groups[1].group_key, "rule:b-rule");
+        assert!(org.set_rule_enabled("a-rule", false));
+        assert_eq!(org.health_snapshot().subsystem, "tab_organizer");
     }
 }

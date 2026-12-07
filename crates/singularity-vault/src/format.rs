@@ -8,9 +8,9 @@ use crate::crypto::{
 };
 use crate::matcher::{extract_etld_plus_one, UriMatchRule, VaultUriEntry};
 use crate::passkey::StoredPasskeyCredential;
-use crate::payment::{mask_card_number, CardBrand};
+use crate::payment::{detect_card_brand, mask_card_number, CardBrand};
 use crate::totp::{OtpKind, TotpAlgorithm};
-use crate::util::{default_totp_digits, default_totp_period};
+use crate::util::{default_totp_digits, default_totp_period, strip_utf8_bom};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -165,7 +165,8 @@ impl EncryptedSingularityVaultEnvelope {
         encrypted_vault_str: &str,
         master_password: &[u8],
     ) -> Result<VaultPlaintextPayload, VaultCryptoError> {
-        let envelope: Self = serde_json::from_str(encrypted_vault_str)
+        let cleaned = strip_utf8_bom(encrypted_vault_str).trim();
+        let envelope: Self = serde_json::from_str(cleaned)
             .map_err(|_| VaultCryptoError::DecryptionFailed)?;
 
         if envelope.magic != SINGULARITY_VAULT_MAGIC_HEADER {
@@ -304,6 +305,42 @@ impl LoginPayload {
     pub fn primary_uri(&self) -> Option<&str> {
         self.uris.first().map(|u| u.uri.as_str())
     }
+
+    /// Merges state from an `existing` login into `self` (the incoming login) when overwriting:
+    /// rotates a changed non-empty password into `password_history`, preserves existing history
+    /// when incoming history is empty, and optionally merges linked `passkey_ids`.
+    /// Returns `true` if the password value changed.
+    pub(crate) fn merge_from_existing_on_overwrite(
+        &mut self,
+        existing: &mut LoginPayload,
+        merge_passkeys: bool,
+        now_unix: u64,
+    ) -> bool {
+        if merge_passkeys {
+            let mut merged = std::mem::take(&mut existing.passkey_ids);
+            for pk_id in std::mem::take(&mut self.passkey_ids) {
+                if !merged.contains(&pk_id) {
+                    merged.push(pk_id);
+                }
+            }
+            self.passkey_ids = merged;
+        }
+
+        let password_changed = existing.password != self.password;
+        if password_changed {
+            if !existing.password.is_empty() {
+                let new_pw = std::mem::take(&mut self.password);
+                self.password_history = std::mem::take(&mut existing.password_history);
+                self.password = std::mem::take(&mut existing.password);
+                self.update_password(new_pw, now_unix);
+            } else if self.password_history.is_empty() && !existing.password_history.is_empty() {
+                self.password_history = std::mem::take(&mut existing.password_history);
+            }
+        } else if self.password_history.is_empty() && !existing.password_history.is_empty() {
+            self.password_history = std::mem::take(&mut existing.password_history);
+        }
+        password_changed
+    }
 }
 
 impl fmt::Debug for LoginPayload {
@@ -338,7 +375,7 @@ impl Drop for LoginPayload {
 }
 
 /// Payment card payload with automatic zeroization and masked debug output.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardPayload {
     pub cardholder_name: String,
     pub number: String,
@@ -388,8 +425,48 @@ impl Drop for CardPayload {
     }
 }
 
+/// Normalizes card `(year, month)` parts: expands 2-digit years (`1..=99` -> `2001..=2099`)
+/// and validates `month` is in `1..=12` (returning `(0, 0)` on invalid month).
+pub(crate) fn normalize_card_expiry_parts(year: u16, month: u8) -> (u16, u8) {
+    if !(1..=12).contains(&month) {
+        return (0, 0);
+    }
+    let full_year = if (1..100).contains(&year) {
+        2000u16.saturating_add(year)
+    } else {
+        year
+    };
+    (full_year, month)
+}
+
+/// Parses card expiry strings in `"YYYY-MM"`, `"YYYY-MM-DD"`, `"MM/YYYY"`, or `"MM/YY"` formats.
+/// Returns `(0, 0)` when malformed or out-of-range.
+pub(crate) fn parse_card_expiry(raw: &str) -> (u16, u8) {
+    let trimmed = raw.trim();
+    if let Some((y, rest)) = trimmed.split_once('-') {
+        let m = rest.split('-').next().unwrap_or(rest);
+        if let (Ok(yv), Ok(mv)) = (y.trim().parse::<u16>(), m.trim().parse::<u8>()) {
+            return normalize_card_expiry_parts(yv, mv);
+        }
+    }
+    if let Some((m, y)) = trimmed.split_once('/') {
+        if let (Ok(mv), Ok(yv)) = (m.trim().parse::<u8>(), y.trim().parse::<u16>()) {
+            return normalize_card_expiry_parts(yv, mv);
+        }
+    }
+    (0, 0)
+}
+
+/// Resolves a `CardBrand` from an explicit brand name, falling back to BIN/IIN prefix detection.
+pub(crate) fn resolve_card_brand(brand_name: &str, card_number: &str) -> CardBrand {
+    match CardBrand::from_name(brand_name) {
+        CardBrand::Unknown => detect_card_brand(card_number),
+        known => known,
+    }
+}
+
 /// Personal identity & address autofill payload with automatic zeroization.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IdentityPayload {
     #[serde(default)]
     pub title: String,
@@ -474,7 +551,7 @@ impl Drop for IdentityPayload {
 }
 
 /// Encrypted free-form secure note payload.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SecureNotePayload {
     pub body: String,
     #[serde(default)]
@@ -497,7 +574,7 @@ impl Drop for SecureNotePayload {
 }
 
 /// SSH private/public keypair payload.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SshKeyPayload {
     pub private_key_pem: String,
     pub public_key_openssh: String,
@@ -535,7 +612,7 @@ impl Drop for SshKeyPayload {
 }
 
 /// API key / token / OAuth client secret payload.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiSecretPayload {
     pub service_name: String,
     #[serde(default)]
@@ -585,7 +662,7 @@ impl Drop for ApiSecretPayload {
 }
 
 /// Software license key payload.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LicensePayload {
     pub product_name: String,
     #[serde(default)]
@@ -626,7 +703,7 @@ impl Drop for LicensePayload {
 }
 
 /// Wi-Fi network credentials payload.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WifiPayload {
     pub ssid: String,
     pub password: String,
@@ -1105,7 +1182,11 @@ impl VaultPlaintextPayloadV2 {
         if normalized.is_empty() {
             return false;
         }
-        if !self.never_save_domains.iter().any(|d| d == &normalized) {
+        if !self
+            .never_save_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&normalized))
+        {
             self.never_save_domains.push(normalized);
             self.bump_revision(now_unix);
             return true;
@@ -1119,9 +1200,15 @@ impl VaultPlaintextPayloadV2 {
             return false;
         }
         let raw_trimmed = domain_or_uri.trim();
+        if raw_trimmed.is_empty() {
+            return false;
+        }
         let normalized = extract_etld_plus_one(raw_trimmed);
         self.never_save_domains.iter().any(|d| {
-            d.eq_ignore_ascii_case(raw_trimmed) || normalized.as_deref() == Some(d.as_str())
+            d.eq_ignore_ascii_case(raw_trimmed)
+                || normalized
+                    .as_deref()
+                    .is_some_and(|n| d.eq_ignore_ascii_case(n))
         })
     }
 }
@@ -1166,8 +1253,9 @@ struct VaultMagicProbe<'a> {
 
 /// Inspects a serialized `.singularity-vault` JSON document to detect V1 vs V2 schema version.
 pub fn detect_vault_schema_version(vault_json: &str) -> Result<VaultSchemaVersion, VaultCryptoError> {
+    let cleaned = strip_utf8_bom(vault_json).trim();
     let probe: VaultMagicProbe<'_> =
-        serde_json::from_str(vault_json).map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        serde_json::from_str(cleaned).map_err(|_| VaultCryptoError::DecryptionFailed)?;
     let magic = probe
         .magic
         .as_deref()
@@ -1278,8 +1366,9 @@ impl EncryptedSingularityVaultEnvelopeV2 {
 
     /// Parses a V2 envelope from JSON.
     pub fn from_json(json: &str) -> Result<Self, VaultCryptoError> {
+        let cleaned = strip_utf8_bom(json).trim();
         let env: Self =
-            serde_json::from_str(json).map_err(|_| VaultCryptoError::DecryptionFailed)?;
+            serde_json::from_str(cleaned).map_err(|_| VaultCryptoError::DecryptionFailed)?;
         if env.magic != SINGULARITY_VAULT_V2_MAGIC_HEADER {
             return Err(VaultCryptoError::UnsupportedVersion(env.magic));
         }
@@ -1794,5 +1883,45 @@ mod tests {
         env.slots.push(dead_pin);
         env.slots.push(live_pin);
         assert!(env.unseal_with_pin_with_pepper(b"654321", &pepper).is_ok());
+    }
+
+    #[test]
+    fn test_card_expiry_helpers_and_bom_vault_envelopes() {
+        assert_eq!(parse_card_expiry("2029-08"), (2029, 8));
+        assert_eq!(parse_card_expiry("2029-08-31"), (2029, 8));
+        assert_eq!(parse_card_expiry("12/29"), (2029, 12));
+        assert_eq!(parse_card_expiry("01/2031"), (2031, 1));
+        assert_eq!(parse_card_expiry("2029-13"), (0, 0));
+        assert_eq!(parse_card_expiry("00/29"), (0, 0));
+        assert_eq!(parse_card_expiry("garbage"), (0, 0));
+        assert_eq!(resolve_card_brand("", "4242424242424242"), CardBrand::Visa);
+        assert_eq!(resolve_card_brand("Mastercard", "4242"), CardBrand::Mastercard);
+
+        // BOM-prefixed V1 and V2 envelopes must detect and unseal cleanly
+        let v1_sealed =
+            EncryptedSingularityVaultEnvelope::seal(&VaultPlaintextPayload::default(), b"pw", fast_kdf())
+                .unwrap();
+        let v1_bom = format!("\u{FEFF}{}", v1_sealed);
+        assert_eq!(detect_vault_schema_version(&v1_bom).unwrap(), VaultSchemaVersion::V1);
+        assert!(EncryptedSingularityVaultEnvelope::unseal(&v1_bom, b"pw").is_ok());
+
+        let (v2_env, _) = EncryptedSingularityVaultEnvelopeV2::seal_with_master_password(
+            &VaultPlaintextPayloadV2::default(),
+            b"pw",
+            fast_kdf(),
+            "vault-bom",
+            1_000,
+        )
+        .unwrap();
+        let v2_bom = format!("\u{FEFF}{}", v2_env.to_json_pretty().unwrap());
+        assert_eq!(detect_vault_schema_version(&v2_bom).unwrap(), VaultSchemaVersion::V2);
+        assert!(EncryptedSingularityVaultEnvelopeV2::from_json(&v2_bom).is_ok());
+
+        // Case-insensitive never_save_domains check
+        let mut p2 = VaultPlaintextPayloadV2::default();
+        p2.never_save_domains.push("Internal.Example".into());
+        assert!(p2.is_never_save_domain("https://sub.internal.example/login"));
+        assert!(!p2.is_never_save_domain("   "));
+        assert!(!p2.add_never_save_domain("https://internal.example", 2_000));
     }
 }

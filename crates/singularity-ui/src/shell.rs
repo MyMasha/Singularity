@@ -100,6 +100,8 @@ pub struct SingularityBrowserShell {
     /// Monotonic clock timestamp immune to wall-clock / NTP jumps.
     vault_last_activity: Instant,
     pub vault_auto_lock_secs: u64,
+    /// Extensible post-settings-sync observers invoked after `sync_runtime_from_settings()`.
+    settings_sync_hooks: Vec<Arc<dyn Fn(&SingularityBrowserShell) + Send + Sync>>,
 }
 
 impl SingularityBrowserShell {
@@ -651,6 +653,7 @@ impl SingularityBrowserShell {
             verified_vault_master: None,
             vault_last_activity: Instant::now(),
             vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
+            settings_sync_hooks: Vec::new(),
         };
         shell.load_persisted_adblock_lists_and_rules();
         shell.sync_runtime_from_settings();
@@ -659,31 +662,61 @@ impl SingularityBrowserShell {
         Ok(shell)
     }
 
+    /// Registers an extensible observer invoked after every `sync_runtime_from_settings()` call.
+    pub fn register_settings_sync_hook(
+        &mut self,
+        hook: Arc<dyn Fn(&SingularityBrowserShell) + Send + Sync>,
+    ) {
+        self.settings_sync_hooks.push(hook);
+    }
+
+    /// Returns a path inside the active roaming profile directory.
+    #[inline]
+    pub fn roaming_file_path(&self, filename: &str) -> std::path::PathBuf {
+        self.roaming.root_dir().join(filename)
+    }
+
+    /// Resolves the active, safely clamped Argon2id KDF parameters from `core.settings`
+    /// (falling back to `DESKTOP_VAULT_KDF`). Single source of truth for shell & IPC server.
+    pub fn effective_vault_kdf_config(&self) -> Argon2idConfig {
+        let settings = &self.core.settings;
+        if let Some(mem) = settings
+            .get("vault.kdf.argon2id_memory_kib")
+            .and_then(|e| e.current_value.as_int())
+        {
+            let iters = settings
+                .get("vault.kdf.argon2id_iterations")
+                .and_then(|e| e.current_value.as_int())
+                .unwrap_or(DESKTOP_VAULT_KDF.iterations as i64);
+            let par = settings
+                .get("vault.kdf.argon2id_parallelism")
+                .and_then(|e| e.current_value.as_int())
+                .unwrap_or(DESKTOP_VAULT_KDF.parallelism as i64);
+            Argon2idConfig {
+                memory_kib: mem.clamp(4_096, 1_048_576) as u32,
+                iterations: iters.clamp(1, 64) as u32,
+                parallelism: par.clamp(1, 16) as u32,
+            }
+        } else {
+            DESKTOP_VAULT_KDF
+        }
+    }
+
+    /// Rebuilds `core.download_manager` with a new target directory while preserving routing rules,
+    /// collision policy, records, and active `InProgress` download states.
+    pub fn rebuild_download_manager_with_dir(&mut self, dir: &str) {
+        apply_download_dir_to_manager(&mut self.core.download_manager, dir);
+    }
+
     /// Enqueues validated positional URLs passed on the CLI (e.g. Linux `.desktop` `%U` or OS
     /// default-browser invocation) so the browser opens and focuses them immediately on launch.
     pub fn enqueue_cli_launch_urls(&mut self, urls: &[String]) {
-        const SETTINGS_PREFIX: &str = "singularity://settings/";
         let mut valid_urls: Vec<String> = Vec::with_capacity(urls.len().min(32));
         for raw in urls.iter().take(32) {
             let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 8192
-                || trimmed.chars().any(|c| c.is_control())
+            if crate::default_browser::is_safe_cli_launch_url(trimmed)
+                && !valid_urls.iter().any(|u| u == trimmed)
             {
-                continue;
-            }
-            let bytes = trimmed.as_bytes();
-            let is_http = (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
-                || (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://"));
-            let is_safe_settings = trimmed.eq_ignore_ascii_case("singularity://settings")
-                || (bytes.len() > SETTINGS_PREFIX.len()
-                    && bytes.len() <= 64
-                    && bytes[..SETTINGS_PREFIX.len()]
-                        .eq_ignore_ascii_case(SETTINGS_PREFIX.as_bytes())
-                    && bytes[SETTINGS_PREFIX.len()..]
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'));
-            if (is_http || is_safe_settings) && !valid_urls.iter().any(|u| u == trimmed) {
                 valid_urls.push(trimmed.to_string());
             }
         }
@@ -739,9 +772,15 @@ impl SingularityBrowserShell {
     /// `auto_open_safe_extensions`) into `core.settings` (`downloads.storage.default_dir_path`,
     /// `downloads.storage.ask_where_to_save`) and updates `core.download_manager`.
     pub fn apply_profile_to_settings(&mut self) {
-        if let Some(ref dir) = self.roaming.profile.download_dir {
-            let trimmed = dir.trim();
-            if !trimmed.is_empty() {
+        match self
+            .roaming
+            .profile
+            .download_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(trimmed) => {
                 let _ = self.core.settings.set(
                     "downloads.storage.default_dir_path",
                     SettingValue::Text(trimmed.to_string()),
@@ -749,6 +788,12 @@ impl SingularityBrowserShell {
                 if self.core.download_manager.active_count() == 0 {
                     apply_download_dir_to_manager(&mut self.core.download_manager, trimmed);
                 }
+            }
+            None => {
+                let _ = self
+                    .core
+                    .settings
+                    .reset_to_default("downloads.storage.default_dir_path");
             }
         }
         let _ = self.core.settings.set(
@@ -810,9 +855,9 @@ impl SingularityBrowserShell {
         let root = self.roaming.root_dir().to_path_buf();
         let lists_dir = root.join("filter_lists");
 
-        // 1. Restore enabled/disabled flags for built-in subscriptions if persisted
+        // 1. Restore enabled/disabled flags for built-in subscriptions if persisted (bounded 256 KiB)
         let state_path = lists_dir.join("subscriptions_state.json");
-        if let Ok(raw) = std::fs::read(&state_path) {
+        if let Some((raw, _)) = read_regular_file_bytes_bounded(&state_path, 256 * 1024) {
             if let Ok(map) = serde_json::from_slice::<std::collections::HashMap<String, bool>>(&raw)
             {
                 for (id, enabled) in map {
@@ -821,7 +866,7 @@ impl SingularityBrowserShell {
             }
         }
 
-        // 2. Load cached filter lists for enabled subscriptions (bounded to 12 MiB per file)
+        // 2. Load cached filter lists for enabled subscriptions (bounded to 12 MiB per regular file)
         let enabled_ids: Vec<String> = self
             .core
             .adblocker
@@ -838,32 +883,65 @@ impl SingularityBrowserShell {
                 continue;
             }
             let file_path = lists_dir.join(format!("{}.txt", id));
-            if let Ok(meta) = std::fs::metadata(&file_path) {
-                if meta.is_file() && meta.len() <= 12 * 1024 * 1024 {
-                    if let Ok(content) = std::fs::read_to_string(&file_path) {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let _ = self.core.adblocker.update_subscription_content(
-                            &id, &content, None, None, mtime,
-                        );
-                    }
+            if let Some((raw, meta)) = read_regular_file_bytes_bounded(&file_path, 12 * 1024 * 1024)
+            {
+                if let Ok(content) = String::from_utf8(raw) {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let _ = self.core.adblocker.update_subscription_content(
+                        &id, &content, None, None, mtime,
+                    );
                 }
             }
         }
 
         // 3. Load user custom adblock & cosmetic rules (bounded to 512 KiB)
         let custom_path = root.join("custom_adblock_rules.txt");
-        if let Ok(meta) = std::fs::metadata(&custom_path) {
-            if meta.is_file() && meta.len() <= 512 * 1024 {
-                if let Ok(content) = std::fs::read_to_string(&custom_path) {
-                    let _ = self.core.adblocker.ingest_filter_list(&content);
-                }
+        if let Some((raw, _)) = read_regular_file_bytes_bounded(&custom_path, 512 * 1024) {
+            if let Ok(content) = String::from_utf8(raw) {
+                let _ = self.core.adblocker.ingest_filter_list(&content);
             }
         }
+    }
+
+    /// Rebuilds `core.adblocker` from scratch while preserving live global/per-site shields
+    /// policies, HTTPS upgrade mode, logger state, and subscription definitions, then re-ingests
+    /// enabled cached filter lists and `custom_adblock_rules.txt` so deleted custom rules or
+    /// disabled filter lists take effect immediately.
+    pub fn rebuild_adblocker_from_disk(&mut self) {
+        let global_policy = self.core.adblocker.global_policy().clone();
+        let https_upgrade_mode = self.core.adblocker.https_upgrade_mode().to_string();
+        let site_policies: Vec<(String, singularity_core::SiteShieldsPolicy)> = self
+            .core
+            .adblocker
+            .site_policies()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let logger_enabled = self.core.adblocker.is_logger_enabled();
+        let prev_subs: Vec<singularity_core::FilterListSubscription> =
+            self.core.adblocker.subscriptions().to_vec();
+
+        let mut fresh = singularity_core::UBlockNetworkEngine::default();
+        fresh.set_global_policy(global_policy);
+        fresh.set_https_upgrade_mode(https_upgrade_mode);
+        for (site, pol) in site_policies {
+            fresh.set_site_policy(&site, pol);
+        }
+        fresh.set_logger_enabled(logger_enabled);
+        for sub in prev_subs {
+            if !fresh.set_subscription_enabled(&sub.id, sub.enabled) {
+                fresh.add_custom_subscription(&sub.id, &sub.name, &sub.source_url);
+                let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
+            }
+        }
+        self.core.adblocker = fresh;
+        self.load_persisted_adblock_lists_and_rules();
+        crate::adblock_cache::sync_from_engine(&self.core.adblocker);
     }
 
     /// Synchronizes live subsystem settings (media EQ boost, tab freezer timeout, vault KDF, auto-lock,
@@ -900,23 +978,12 @@ impl SingularityBrowserShell {
                 self.core.tab_manager.set_freeze_timeout_seconds(timeout as u64);
             }
         }
-        if let Some(mem) = settings
+        if settings
             .get("vault.kdf.argon2id_memory_kib")
             .and_then(|e| e.current_value.as_int())
+            .is_some()
         {
-            let iters = settings
-                .get("vault.kdf.argon2id_iterations")
-                .and_then(|e| e.current_value.as_int())
-                .unwrap_or(DESKTOP_VAULT_KDF.iterations as i64);
-            let par = settings
-                .get("vault.kdf.argon2id_parallelism")
-                .and_then(|e| e.current_value.as_int())
-                .unwrap_or(DESKTOP_VAULT_KDF.parallelism as i64);
-            let cfg = Argon2idConfig {
-                memory_kib: mem.clamp(4_096, 1_048_576) as u32,
-                iterations: iters.clamp(1, 64) as u32,
-                parallelism: par.clamp(1, 16) as u32,
-            };
+            let cfg = self.effective_vault_kdf_config();
             self.vault.set_kdf_config(cfg);
         }
         if let Some(mins) = settings
@@ -990,6 +1057,12 @@ impl SingularityBrowserShell {
             // Coalesce disk write off-lock on the background persistence worker so callers
             // holding `shell_mutex` never stall on synchronous `FlushFileBuffers` I/O.
             self.roaming.schedule_save_profile();
+        }
+        if !self.settings_sync_hooks.is_empty() {
+            let hooks = self.settings_sync_hooks.clone();
+            for hook in hooks {
+                hook(self);
+            }
         }
     }
 
@@ -1123,26 +1196,26 @@ impl SingularityBrowserShell {
 
     pub fn save_collections(&self) -> Result<(), String> {
         self.collections
-            .save_to_path(&self.roaming.root_dir().join("collections.json"))
+            .save_to_path(&self.roaming_file_path("collections.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_notes(&self) -> Result<(), String> {
         self.notes
-            .save_to_path(&self.roaming.root_dir().join("notes.json"))
+            .save_to_path(&self.roaming_file_path("notes.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_reading_list(&self) -> Result<(), String> {
         self.reading_list
-            .save_to_path(&self.roaming.root_dir().join("reading_list.json"))
+            .save_to_path(&self.roaming_file_path("reading_list.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_keybinds(&self) -> Result<(), String> {
         self.sync_keybind_snapshot();
         self.keybinds
-            .save_to_path(&self.roaming.root_dir().join("keybinds.json"))
+            .save_to_path(&self.roaming_file_path("keybinds.json"))
             .map_err(|e| e.to_string())
     }
 
@@ -1151,20 +1224,24 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_search_engines(&self) -> Result<(), String> {
-        let path = self.roaming.root_dir().join("search_engines.json");
+        let path = self.roaming_file_path("search_engines.json");
         let bytes = serde_json::to_vec_pretty(&self.omnibox.search_engines)
             .map_err(|e| format!("Failed to serialize search_engines.json: {e}"))?;
         atomic_write_file(&path, &bytes)
     }
 
     pub fn load_search_engines(&mut self) -> Result<(), String> {
-        let path = self.roaming.root_dir().join("search_engines.json");
-        if !path.is_file() {
+        let path = self.roaming_file_path("search_engines.json");
+        if !path.exists() {
             self.omnibox.search_engines = SearchEngineRegistry::with_builtins();
             return Ok(());
         }
-        let raw = std::fs::read(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let Some((raw, _)) = read_regular_file_bytes_bounded(&path, 2 * 1024 * 1024) else {
+            return Err(format!(
+                "Refusing unreadable, symlinked, or oversized {}",
+                path.display()
+            ));
+        };
         let parsed: SearchEngineRegistry = serde_json::from_slice(&raw)
             .map_err(|e| format!("Failed parsing {}: {e}", path.display()))?;
         if parsed.engines.is_empty() {
@@ -1176,36 +1253,36 @@ impl SingularityBrowserShell {
 
     pub fn save_command_chains(&self) -> Result<(), String> {
         self.command_chains
-            .save_to_path(&self.roaming.root_dir().join("command_chains.json"))
+            .save_to_path(&self.roaming_file_path("command_chains.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_profiles(&self) -> Result<(), String> {
         self.profiles
-            .save_to_path(&self.roaming.root_dir().join("profiles.json"))
+            .save_to_path(&self.roaming_file_path("profiles.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_containers(&self) -> Result<(), String> {
         self.containers
-            .save_to_path(&self.roaming.root_dir().join("containers.json"))
+            .save_to_path(&self.roaming_file_path("containers.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_workspaces(&self) -> Result<(), String> {
         self.workspaces
-            .save_to_path(&self.roaming.root_dir().join("workspaces.json"))
+            .save_to_path(&self.roaming_file_path("workspaces.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_permissions(&self) -> Result<(), String> {
         self.permissions
-            .save_to_path(&self.roaming.root_dir().join("permissions.json"))
+            .save_to_path(&self.roaming_file_path("permissions.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_customization(&self) -> Result<(), String> {
-        let path = self.roaming.root_dir().join("customization.json");
+        let path = self.roaming_file_path("customization.json");
         self.roaming.invalidate_atomic_file_write(&path);
         self.customization
             .save_to_path(&path)
@@ -1215,7 +1292,7 @@ impl SingularityBrowserShell {
     /// Coalesced off-lock persistence for `customization.json` (drained on shutdown).
     pub fn schedule_save_customization(&self) {
         if let Ok(bytes) = serde_json::to_vec(&self.customization) {
-            let path = self.roaming.root_dir().join("customization.json");
+            let path = self.roaming_file_path("customization.json");
             self.roaming.schedule_atomic_file_write(path, bytes, false);
         }
     }
@@ -1226,7 +1303,7 @@ impl SingularityBrowserShell {
 }
 
 fn load_search_engines_or_default(path: &std::path::Path) -> SearchEngineRegistry {
-    if let Ok(raw) = std::fs::read(path) {
+    if let Some((raw, _)) = read_regular_file_bytes_bounded(path, 2 * 1024 * 1024) {
         if let Ok(parsed) = serde_json::from_slice::<SearchEngineRegistry>(&raw) {
             if !parsed.engines.is_empty() {
                 return parsed;
@@ -1381,9 +1458,10 @@ fn global_keybind_snapshot_lock() -> &'static RwLock<CefKeybindSnapshot> {
 /// Refreshes the cross-platform keybind snapshot read by CEF keyboard hooks.
 pub fn update_global_keybind_snapshot(table: &KeymapTable) {
     let snap = CefKeybindSnapshot::from_keymap(table);
-    if let Ok(mut guard) = global_keybind_snapshot_lock().write() {
-        *guard = snap;
-    }
+    let mut guard = global_keybind_snapshot_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = snap;
 }
 
 /// Resolves a single keyboard event against the global keybind snapshot before CEF hardcoded shortcuts.
@@ -1397,9 +1475,9 @@ pub fn resolve_global_cef_keybind(
     let Ok(chord) = KeyChord::new(ctrl, alt, shift, meta, key) else {
         return CefKeybindDecision::FallbackToDefault;
     };
-    let Ok(guard) = global_keybind_snapshot_lock().read() else {
-        return CefKeybindDecision::FallbackToDefault;
-    };
+    let guard = global_keybind_snapshot_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     guard.resolve(&chord)
 }
 
@@ -1485,22 +1563,71 @@ fn normalize_auto_open_extensions(exts: &mut Vec<String>) -> bool {
     }
 }
 
+fn read_regular_file_bytes_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, std::fs::Metadata)> {
+    use std::io::Read;
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() || lmeta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some((buf, fmeta))
+}
+
 fn apply_download_dir_to_manager(manager: &mut singularity_core::DownloadManager, dir: &str) {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
         return;
     }
+    let active_ids: Vec<u64> = manager
+        .records()
+        .iter()
+        .filter(|r| r.state == singularity_core::DownloadState::InProgress)
+        .map(|r| r.id)
+        .collect();
+    let old_base = std::path::PathBuf::from(manager.default_download_dir());
     let max_concurrent = manager.max_concurrent();
     let collision_policy = manager.collision_policy();
     let routing_rules = manager.routing_rules().to_vec();
     let records = manager.export_records();
     let mut rebuilt = singularity_core::DownloadManager::new(trimmed, max_concurrent);
     rebuilt.set_collision_policy(collision_policy);
-    for rule in routing_rules {
+    for mut rule in routing_rules {
+        if let Ok(rel) = std::path::Path::new(&rule.target_dir).strip_prefix(&old_base) {
+            let rel_str = rel.to_string_lossy().into_owned();
+            if !rel_str.is_empty() {
+                rule.target_dir = rel_str;
+            }
+        }
         rebuilt.add_routing_rule(rule);
     }
     if !records.is_empty() {
         rebuilt.import_records(records);
+    }
+    if !active_ids.is_empty() {
+        let now = crate::roaming_store::unix_now();
+        for id in active_ids {
+            let _ = rebuilt.resume(id, now);
+        }
     }
     *manager = rebuilt;
 }
@@ -2082,6 +2209,36 @@ mod tests {
             shell.roaming.startup_handoff.is_some(),
             "private CLI launch URL must arm startup_handoff so private windows open it immediately"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_shell_settings_sync_hook_and_bounded_file_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_shell_hooks_bounded_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shell =
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch isolated shell");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        shell.register_settings_sync_hook(Arc::new(move |_| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        shell.sync_runtime_from_settings();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let small_path = dir.join("small.txt");
+        let big_path = dir.join("big.txt");
+        std::fs::write(&small_path, b"hello").unwrap();
+        std::fs::write(&big_path, vec![b'x'; 256]).unwrap();
+        assert!(read_regular_file_bytes_bounded(&small_path, 64).is_some());
+        assert!(read_regular_file_bytes_bounded(&big_path, 64).is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

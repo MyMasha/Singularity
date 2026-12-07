@@ -3,13 +3,21 @@
 //! workspace crates (`singularity-browser-stores`, `singularity-omnibox`,
 //! `singularity-page-tools`, `singularity-browser-extras`) for maximum compilation
 //! parallelism while preserving 100% API backwards compatibility.
+//!
+//! # Re-exported Subsystems
+//! - **Stores** (`singularity-browser-stores`): [`bookmarks_store`], [`browser_import`],
+//!   [`history_store`], [`profiles`].
+//! - **Omnibox** (`singularity-omnibox`): [`omnibox`].
+//! - **Page Tools** (`singularity-page-tools`): [`internal_pages`], [`page_tools`], [`html_escape`].
+//! - **Browser Extras** (`singularity-browser-extras`): [`appearance`], [`cursor`],
+//!   [`keybinds`], [`pwa`], [`shaders`], [`theme`], [`userscripts`], [`vim`].
 
 pub use singularity_browser_extras::{
     appearance, cursor, keybinds, pwa, shaders, theme, userscripts, vim,
 };
 pub use singularity_browser_stores::{bookmarks_store, browser_import, history_store, profiles};
 pub use singularity_omnibox::omnibox;
-pub use singularity_page_tools::{internal_pages, page_tools};
+pub use singularity_page_tools::{html_escape, internal_pages, page_tools};
 
 pub use bookmarks_store::{BookmarkNode, BookmarkNodeKind, BookmarksStore, SmartFolderRule};
 pub use browser_import::{
@@ -47,3 +55,17 @@ pub use theme::{
 };
 pub use userscripts::{UserScriptMeta, UserScriptRecord, UserscriptManager};
 pub use vim::{LinkHintBadge, VimAction, VimModalEngine, VimMode};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facade_reexports_are_accessible() {
+        assert_eq!(OLED_PURE_BLACK, "#000000");
+        assert!(!INTERNAL_PAGE_REGISTRY.is_empty());
+        assert!(!BLACK_HOLE_LENSING_WGSL_SHADER.is_empty());
+        assert_eq!(html_escape("<script>&\"'"), "&lt;script&gt;&amp;&quot;&#39;");
+        assert_eq!(VimModalEngine::default().mode, VimMode::Normal);
+    }
+}

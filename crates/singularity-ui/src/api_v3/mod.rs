@@ -98,22 +98,20 @@ static CEF_COOKIE_CONTROL_HOOK: OnceLock<std::sync::RwLock<Option<Arc<dyn CefCoo
 /// Registers the live CEF cookie & cache control hook. Called by `windows_loop.rs` on Windows startup.
 pub fn register_cef_cookie_control_hook(hook: Arc<dyn CefCookieControlHook>) {
     let lock = CEF_COOKIE_CONTROL_HOOK.get_or_init(|| std::sync::RwLock::new(None));
-    if let Ok(mut guard) = lock.write() {
-        *guard = Some(hook);
-    }
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(hook);
 }
 
 pub(crate) fn get_cef_cookie_control_hook() -> Option<Arc<dyn CefCookieControlHook>> {
     let lock = CEF_COOKIE_CONTROL_HOOK.get()?;
-    lock.read().ok().and_then(|g| g.clone())
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(test)]
 pub(crate) fn clear_cef_cookie_control_hook() {
     if let Some(lock) = CEF_COOKIE_CONTROL_HOOK.get() {
-        if let Ok(mut guard) = lock.write() {
-            *guard = None;
-        }
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 }
 
@@ -589,17 +587,150 @@ pub(crate) fn is_unsafe_symlink_or_reparse(path: &Path, meta: &std::fs::Metadata
     false
 }
 
-pub(super) use crate::server::{parse_json_body as parse_body, require_post_json as require_post};
+// ============================================================================
+// EXTENSIBLE API V3 ROUTE MODULE & REQUEST CONTEXT ARCHITECTURE
+// ============================================================================
 
-macro_rules! post_body {
-    ($req:expr) => {
-        match crate::api_v3::require_post($req) {
+/// Shared per-request context passed to every [`ApiRouteModule`] handler.
+pub(crate) struct RouteContext<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) req: &'a ParsedHttpRequest,
+    pub(crate) params: &'a HashMap<String, String>,
+    pub(crate) shell_mutex: &'a Arc<Mutex<SingularityBrowserShell>>,
+    pub(crate) cfg: Option<&'a ServerConfig>,
+}
+
+impl<'a> RouteContext<'a> {
+    #[inline]
+    pub(crate) fn new(
+        req: &'a ParsedHttpRequest,
+        params: &'a HashMap<String, String>,
+        shell_mutex: &'a Arc<Mutex<SingularityBrowserShell>>,
+        cfg: Option<&'a ServerConfig>,
+    ) -> Self {
+        Self {
+            path: req.path.as_str(),
+            req,
+            params,
+            shell_mutex,
+            cfg,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_post(&self) -> bool {
+        self.req.method == "POST"
+    }
+
+    #[inline]
+    pub(super) fn lock_shell(&self) -> MutexGuard<'a, SingularityBrowserShell> {
+        lock_shell(self.shell_mutex)
+    }
+
+    #[inline]
+    pub(super) fn require_post(&self) -> Result<(), HttpResponse> {
+        if self.req.method != "POST" {
+            return Err(HttpResponse::json_bytes(
+                "405 Method Not Allowed",
+                b"{\"error\":\"POST method required.\"}",
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn require_get(&self) -> Result<(), HttpResponse> {
+        if !self.req.method.eq_ignore_ascii_case("GET") {
+            return Err(err_json("405 Method Not Allowed", "GET required"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn parse_json_strict(&self) -> Result<serde_json::Value, HttpResponse> {
+        parse_json_body_strict(self.req)
+    }
+
+    #[inline]
+    pub(super) fn post_json(&self) -> Result<serde_json::Value, HttpResponse> {
+        require_post(self.req)
+    }
+
+    #[inline]
+    pub(super) fn param(&self, key: &str) -> &'a str {
+        param_str(self.params, key)
+    }
+
+    #[inline]
+    pub(super) fn param_flag(&self, key: &str) -> bool {
+        param_flag(self.params, key)
+    }
+
+    #[inline]
+    pub(super) fn param_usize_clamped(
+        &self,
+        key: &str,
+        default: usize,
+        min: usize,
+        max: usize,
+    ) -> usize {
+        self.params
+            .get(key)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default)
+            .clamp(min, max)
+    }
+}
+
+/// Extensible domain router trait for API v3 endpoint groups.
+///
+/// To add a new API v3 domain group:
+/// 1. Implement `ApiRouteModule` for a zero-sized unit struct with its owned path `prefixes()`.
+/// 2. Append `&your_module::YourRoutes` to [`API_V3_MODULES`].
+pub(crate) trait ApiRouteModule: Sync {
+    /// Stable human-readable domain identifier for diagnostics & registry introspection.
+    #[allow(dead_code)]
+    fn name(&self) -> &'static str;
+
+    /// Disjoint URL path prefixes owned by this module (O(1) pre-filter before entering match table).
+    fn prefixes(&self) -> &'static [&'static str];
+
+    /// Attempts to handle `ctx.path`; returns `None` if the route is not owned by this module.
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse>;
+}
+
+/// Strict JSON body parser for API v3 endpoints:
+/// - Empty or ASCII-whitespace-only bodies return an empty JSON object `{}`.
+/// - Malformed non-empty JSON payloads fail cleanly with `400 Bad Request` instead of silently
+///   substituting `{}`.
+pub(super) fn parse_json_body_strict(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpResponse> {
+    if req.body.is_empty() || req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(serde_json::Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_slice(&req.body)
+        .map_err(|_| err_json("400 Bad Request", "Invalid JSON request body"))
+}
+
+/// Enforces `POST` on mutating / secret-handling v3 endpoints and strictly parses the JSON body.
+pub(super) fn require_post(req: &ParsedHttpRequest) -> Result<serde_json::Value, HttpResponse> {
+    if req.method != "POST" {
+        return Err(HttpResponse::json_bytes(
+            "405 Method Not Allowed",
+            b"{\"error\":\"POST method required.\"}",
+        ));
+    }
+    parse_json_body_strict(req)
+}
+
+macro_rules! try_resp {
+    ($expr:expr) => {
+        match $expr {
             Ok(v) => v,
             Err(r) => return Some(r),
         }
     };
 }
-pub(super) use post_body;
+pub(super) use try_resp;
 
 #[inline]
 pub(super) fn lock_shell(
@@ -633,24 +764,223 @@ pub(super) fn ju64(body: &serde_json::Value, key: &str, default: u64) -> u64 {
     body.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
 }
 
-pub(super) fn jstr_vec(body: &serde_json::Value, key: &str) -> Vec<String> {
+pub(super) fn jstr_vec_bounded(
+    body: &serde_json::Value,
+    key: &str,
+    max_items: usize,
+    max_item_bytes: usize,
+) -> Vec<String> {
     body.get(key)
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
+                .take(max_items)
+                .filter_map(|x| x.as_str())
+                .filter(|s| s.len() <= max_item_bytes && !has_control_chars(s))
+                .map(String::from)
                 .collect()
         })
         .unwrap_or_default()
 }
 
+pub(super) fn deserialize_json<T: serde::de::DeserializeOwned>(
+    val: serde_json::Value,
+    err_msg: &str,
+) -> Result<T, HttpResponse> {
+    serde_json::from_value(val).map_err(|_| err_json("400 Bad Request", err_msg))
+}
+
+pub(super) fn deserialize_field<T: serde::de::DeserializeOwned>(
+    body: &serde_json::Value,
+    key: &str,
+    err_msg: &str,
+) -> Result<T, HttpResponse> {
+    let raw = body.get(key).cloned().unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(raw).map_err(|_| err_json("400 Bad Request", err_msg))
+}
+
 #[inline]
-pub(super) fn param_str<'a>(params: &'a HashMap<String, String>, key: &str) -> &'a str {
+pub(super) fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+pub(super) fn validate_nonempty_str<'a>(
+    raw: &'a str,
+    field: &str,
+    max_len: usize,
+) -> Result<&'a str, HttpResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || has_control_chars(trimmed) {
+        return Err(err_json(
+            "400 Bad Request",
+            format!("Invalid or missing '{field}'"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn validate_bounded_str<'a>(
+    raw: &'a str,
+    field: &str,
+    max_len: usize,
+    allow_newlines: bool,
+) -> Result<&'a str, HttpResponse> {
+    if raw.len() > max_len {
+        return Err(err_json(
+            "400 Bad Request",
+            format!("Field '{field}' exceeds maximum length ({max_len} bytes)"),
+        ));
+    }
+    let bad_ctrl = if allow_newlines {
+        raw.bytes()
+            .any(|b| (b <= 0x1f && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+    } else {
+        has_control_chars(raw)
+    };
+    if bad_ctrl {
+        return Err(err_json(
+            "400 Bad Request",
+            format!("Field '{field}' contains disallowed control characters"),
+        ));
+    }
+    Ok(raw)
+}
+
+pub(super) fn validate_slug_id<'a>(
+    raw: &'a str,
+    field: &str,
+    max_len: usize,
+    allow_dot: bool,
+) -> Result<&'a str, HttpResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') || (allow_dot && b == b'.')
+        })
+    {
+        return Err(err_json(
+            "400 Bad Request",
+            format!("Invalid or missing '{field}'"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn validate_http_url<'a>(
+    raw: &'a str,
+    max_len: usize,
+    err_msg: &str,
+) -> Result<&'a str, HttpResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || has_control_chars(trimmed)
+        || crate::server::parse_http_url_authority(trimmed).is_err()
+    {
+        return Err(err_json("400 Bad Request", err_msg));
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn j_opt_usize(
+    body: &serde_json::Value,
+    key: &str,
+    default: usize,
+    err_msg: &str,
+) -> Result<usize, HttpResponse> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| err_json("400 Bad Request", err_msg)),
+    }
+}
+
+pub(super) fn j_opt_usize_opt(
+    body: &serde_json::Value,
+    key: &str,
+    err_msg: &str,
+) -> Result<Option<usize>, HttpResponse> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| err_json("400 Bad Request", err_msg)),
+    }
+}
+
+pub(super) fn j_opt_u32(
+    body: &serde_json::Value,
+    key: &str,
+    default: u32,
+    err_msg: &str,
+) -> Result<u32, HttpResponse> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| err_json("400 Bad Request", err_msg)),
+    }
+}
+
+pub(super) fn j_opt_u64(
+    body: &serde_json::Value,
+    key: &str,
+    default: u64,
+    err_msg: &str,
+) -> Result<u64, HttpResponse> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| err_json("400 Bad Request", err_msg)),
+    }
+}
+
+pub(super) fn j_opt_u8_max(
+    body: &serde_json::Value,
+    key: &str,
+    default: u8,
+    max: u8,
+    err_msg: &str,
+) -> Result<u8, HttpResponse> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= u64::from(max) => Ok(n as u8),
+            _ => Err(err_json("400 Bad Request", err_msg)),
+        },
+    }
+}
+
+pub(super) fn j_opt_finite_f64(
+    body: &serde_json::Value,
+    key: &str,
+    err_msg: &str,
+) -> Result<Option<f64>, HttpResponse> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(f) if f.is_finite() => Ok(Some(f)),
+            _ => Err(err_json("400 Bad Request", err_msg)),
+        },
+    }
+}
+
+#[inline]
+fn param_str<'a>(params: &'a HashMap<String, String>, key: &str) -> &'a str {
     params.get(key).map(String::as_str).unwrap_or("")
 }
 
 #[inline]
-pub(super) fn param_flag(params: &HashMap<String, String>, key: &str) -> bool {
+fn param_flag(params: &HashMap<String, String>, key: &str) -> bool {
     params.get(key).is_some_and(|v| v == "1" || v == "true")
 }
 
@@ -662,6 +992,14 @@ pub(super) fn ok_true() -> HttpResponse {
 #[inline]
 pub(super) fn ok_flag(ok: bool) -> HttpResponse {
     HttpResponse::json_ok_flag(ok)
+}
+
+#[inline]
+pub(super) fn ok_or_bad_req<E: std::fmt::Display>(res: Result<(), E>) -> HttpResponse {
+    match res {
+        Ok(()) => ok_true(),
+        Err(e) => err_json("400 Bad Request", e.to_string()),
+    }
 }
 
 pub(super) fn finish_ok_json(res: Result<Vec<u8>, serde_json::Error>) -> HttpResponse {
@@ -679,6 +1017,265 @@ pub(super) fn ok_json<T: serde::Serialize>(val: &T) -> HttpResponse {
 #[inline]
 pub(super) fn err_json(status: &'static str, msg: impl AsRef<str>) -> HttpResponse {
     HttpResponse::json_error(status, msg.as_ref())
+}
+
+fn parse_nonzero_port(p_str: &str) -> Option<u16> {
+    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p_str.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Strictly parses an HTTP(S) URL or origin into its canonical lowercase origin
+/// (`scheme://host[:port]`, default ports `:443`/`:80` omitted, path/query/fragment stripped).
+///
+/// Rejects non-HTTP(S) schemes (`javascript:`, `file:`, `data:`, `blob:`, `about:`), userinfo
+/// (`user@host`), backslashes (`\`), whitespace, control characters, malformed host labels, and
+/// zero/invalid ports.
+///
+/// When `require_secure_or_loopback` is `true`, public `http://` origins are rejected and only
+/// `https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` are accepted.
+pub(super) fn parse_canonical_http_origin(
+    raw: &str,
+    require_secure_or_loopback: bool,
+) -> Option<String> {
+    if raw.is_empty() || raw.len() > 2048 || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+
+    let (host, is_ipv6, port_opt): (String, bool, Option<u16>) = if authority.starts_with('[') {
+        let close_idx = authority.find(']')?;
+        let ipv6_addr = authority[1..close_idx].parse::<std::net::Ipv6Addr>().ok()?;
+        let after = &authority[close_idx + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(parse_nonzero_port(after.strip_prefix(':')?)?)
+        };
+        (ipv6_addr.to_string(), true, port)
+    } else {
+        let mut parts = authority.split(':');
+        let host_raw = parts.next()?;
+        let port_raw = parts.next();
+        if parts.next().is_some()
+            || host_raw.is_empty()
+            || host_raw.len() > 253
+            || host_raw.starts_with('.')
+            || host_raw.ends_with('.')
+            || host_raw.contains("..")
+        {
+            return None;
+        }
+        for label in host_raw.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return None;
+            }
+            let bytes = label.as_bytes();
+            if !bytes[0].is_ascii_alphanumeric()
+                || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                || !bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+        }
+        let port = match port_raw {
+            None => None,
+            Some(p_str) => Some(parse_nonzero_port(p_str)?),
+        };
+        (host_raw.to_ascii_lowercase(), false, port)
+    };
+
+    if require_secure_or_loopback && scheme == "http" {
+        let is_loopback = if is_ipv6 {
+            host == "::1"
+        } else {
+            host == "localhost" || host == "127.0.0.1"
+        };
+        if !is_loopback {
+            return None;
+        }
+    }
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = port_opt.unwrap_or(default_port);
+    let canonical = match (is_ipv6, port == default_port) {
+        (true, true) => format!("{scheme}://[{host}]"),
+        (true, false) => format!("{scheme}://[{host}]:{port}"),
+        (false, true) => format!("{scheme}://{host}"),
+        (false, false) => format!("{scheme}://{host}:{port}"),
+    };
+    Some(canonical)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<(u16, Option<String>, &[u8])> {
+    let mut slice = raw;
+    loop {
+        let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let header_block = std::str::from_utf8(&slice[..sep]).ok()?;
+        let body = &slice[sep + 4..];
+        let mut lines = header_block.split("\r\n");
+        let status_line = lines.next()?;
+        let mut parts = status_line.split_whitespace();
+        let _http_ver = parts.next()?;
+        let code: u16 = parts.next()?.parse().ok()?;
+        if (100..200).contains(&code)
+            || (code == 200
+                && status_line
+                    .to_ascii_lowercase()
+                    .contains("connection established"))
+        {
+            slice = body;
+            continue;
+        }
+        let location = lines.find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("location")
+                .then(|| val.trim().to_string())
+        });
+        return Some((code, location, body));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn run_curl_bounded(
+    mut cmd: std::process::Command,
+    max_total_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn HTTPS downloader: {}", e))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Downloader stdout unavailable".to_string())?;
+
+    let cap = max_total_bytes.saturating_add(1);
+    let mut out = Vec::with_capacity(max_total_bytes.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    let mut exceeded = false;
+
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                let take = n.min(remaining);
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() > max_total_bytes {
+                    exceeded = true;
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Read error while downloading HTTPS response: {}", e));
+            }
+        }
+    }
+
+    drop(stdout);
+    if exceeded {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("HTTPS response exceeds maximum allowed size".into());
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("Downloader wait failed: {}", e))?;
+    if !status.success() {
+        return Err("HTTPS download failed or timed out".into());
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn build_pinned_https_curl_command(
+    url: &str,
+    parsed: &crate::winhttp_client::ParsedHttpUrl,
+    resolved_ips: &[std::net::IpAddr],
+    max_bytes: usize,
+    connect_timeout: &str,
+    max_time: &str,
+    user_agent: &str,
+    accept_header: &str,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("curl");
+    for var in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.args([
+        "--noproxy",
+        "*",
+        "--max-redirs",
+        "0",
+        "-sS",
+        "-i",
+        "-g",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--connect-timeout",
+        connect_timeout,
+        "--max-time",
+        max_time,
+        "-A",
+        user_agent,
+        "-H",
+        accept_header,
+    ]);
+    let bare_host = parsed
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
+        if let Some(ip) = resolved_ips.first() {
+            let ip_str = match ip {
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+                std::net::IpAddr::V6(v6) => format!("[{}]", v6),
+            };
+            cmd.arg("--resolve")
+                .arg(format!("{}:{}:{}", bare_host, parsed.port, ip_str));
+        }
+    }
+    cmd.arg("--").arg(url);
+    cmd
 }
 
 fn extract_display_host(raw_url: &str) -> String {
@@ -1542,24 +2139,50 @@ pub(crate) fn try_handle_v3_route(
     try_handle_v3_route_with_config(req, params, shell_mutex, None)
 }
 
+/// Declarative registry of all API v3 domain route modules.
+///
+/// Adding a new API v3 endpoint group requires only implementing [`ApiRouteModule`] and
+/// appending an entry here — zero changes to the dispatcher loop.
+pub(crate) const API_V3_MODULES: &[&dyn ApiRouteModule] = &[
+    &routes_internal::InternalRoutes,
+    &routes_browsing::BrowsingRoutes,
+    &routes_tools_privacy::ToolsPrivacyRoutes,
+    &routes_vault::VaultRoutes,
+    &routes_downloads_media::DownloadsMediaRoutes,
+    &routes_extensions_perf::ExtensionsPerfRoutes,
+    &routes_workspace_sync::WorkspaceSyncRoutes,
+];
+
+/// Dispatches `ctx` across `modules`, using each module's [`ApiRouteModule::prefixes`] as a fast
+/// pre-filter before entering its match table.
+pub(crate) fn dispatch_v3_route(
+    ctx: &RouteContext<'_>,
+    modules: &[&dyn ApiRouteModule],
+) -> Option<HttpResponse> {
+    for module in modules {
+        let prefixes = module.prefixes();
+        if prefixes.is_empty() || prefixes.iter().any(|p| ctx.path.starts_with(p)) {
+            if let Some(resp) = module.handle(ctx) {
+                return Some(resp);
+            }
+        }
+    }
+    None
+}
+
 /// Dispatches all v3.0 API routes with optional `ServerConfig` so every `/api/vault/*` route
 /// enforces auto-lock synchronization, activity touch, and `vault_op_lock` serialization
 /// matching `server.rs`'s strict lock hierarchy (`vault_op_lock -> shell_mutex -> vault_session_cache`).
 ///
-/// Decomposed into 7 domain-specific sub-dispatchers so LLVM compiles & optimizes each domain
-/// in parallel across codegen units without super-linear monolithic CFG overhead.
+/// Decomposed into 7 domain-specific [`ApiRouteModule`] implementations registered in
+/// [`API_V3_MODULES`] so LLVM compiles & optimizes each domain in parallel across codegen units
+/// while new endpoint groups can be plugged in declaratively.
 pub(crate) fn try_handle_v3_route_with_config(
     req: &ParsedHttpRequest,
     params: &HashMap<String, String>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
     cfg: Option<&ServerConfig>,
 ) -> Option<HttpResponse> {
-    let path = req.path.as_str();
-    routes_internal::handle(path, req, params, shell_mutex, cfg)
-        .or_else(|| routes_browsing::handle(path, req, params, shell_mutex, cfg))
-        .or_else(|| routes_tools_privacy::handle(path, req, params, shell_mutex, cfg))
-        .or_else(|| routes_vault::handle(path, req, params, shell_mutex, cfg))
-        .or_else(|| routes_downloads_media::handle(path, req, params, shell_mutex, cfg))
-        .or_else(|| routes_extensions_perf::handle(path, req, params, shell_mutex, cfg))
-        .or_else(|| routes_workspace_sync::handle(path, req, params, shell_mutex, cfg))
+    let ctx = RouteContext::new(req, params, shell_mutex, cfg);
+    dispatch_v3_route(&ctx, API_V3_MODULES)
 }

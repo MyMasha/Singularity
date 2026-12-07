@@ -86,7 +86,7 @@ pub fn detect_language(text: &str) -> DetectionResult {
             0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => hangul += 1,
             0x4E00..=0x9FFF | 0x3400..=0x4DBF => cjk += 1,
             0x0400..=0x052F => cyrillic += 1,
-            0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => arabic += 1,
+            0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFC => arabic += 1,
             0x0900..=0x097F => devanagari += 1,
             0x0370..=0x03FF | 0x1F00..=0x1FFF => greek += 1,
             _ if ch.is_alphabetic() => latin += 1,
@@ -727,5 +727,24 @@ mod tests {
         // Hindi page containing a stray CJK character must still detect Hindi
         let hi_with_cjk = "यह ब्राउज़र आपकी गोपनीयता की रक्षा करता है और पूरी तरह से ऑफ़लाइन काम करता है। 中文";
         assert_eq!(detect_language(hi_with_cjk).language, "hi");
+    }
+
+    #[test]
+    fn multibyte_utf8_straddling_512_char_sample_window_never_panics() {
+        // 600 multi-byte characters (2-, 3-, and 4-byte UTF-8) exceeding the 512-char window
+        let long_fr = "🔥Événement sécurisé : le navigateur protège votre vie privée! ".repeat(20);
+        let res_fr = detect_language(&long_fr);
+        assert_eq!(res_fr.language, "fr");
+        assert!(res_fr.confidence.is_finite() && (0.0..=1.0).contains(&res_fr.confidence));
+
+        let long_tr = "İstanbul şifre güvenliği çevrimdışı tarayıcı ayarları çok önemli. ".repeat(15);
+        let res_tr = detect_language(&long_tr);
+        assert_eq!(res_tr.language, "tr");
+        assert!(res_tr.confidence.is_finite());
+
+        let emoji_only = "🚀✨🛡️🔥".repeat(200);
+        let res_emoji = detect_language(&emoji_only);
+        assert_eq!(res_emoji.language, "und");
+        assert_eq!(res_emoji.confidence, 0.0);
     }
 }

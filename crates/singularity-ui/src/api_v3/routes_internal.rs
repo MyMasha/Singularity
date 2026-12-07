@@ -1,6 +1,7 @@
 use super::{
-    err_json, jstr, lock_shell, ok_flag, ok_json, ok_true, param_flag, param_str, post_body,
-    require_post,
+    deserialize_field, err_json, has_control_chars, j_opt_usize, jstr, lock_shell, ok_flag,
+    ok_json, ok_or_bad_req, try_resp, validate_nonempty_str, validate_slug_id, ApiRouteModule,
+    RouteContext,
 };
 use crate::crash_guard::{delete_crash_report, list_crash_reports, purge_all_crash_reports};
 use crate::drm_webview::inspect_widevine_status;
@@ -9,14 +10,17 @@ use crate::internal_pages::{
     InternalPageContext, PolicyEntry, ProcessEntry, PwaSummaryEntry, SettingDiffEntry,
     UserscriptSummaryEntry, INTERNAL_PAGE_REGISTRY,
 };
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::roaming_store::is_valid_language;
+use crate::server::HttpResponse;
 use crate::shell::SingularityBrowserShell;
 use rand_core::{OsRng, RngCore};
 use singularity_core::{SystemMemorySnapshot, TabLifecycleState};
 use singularity_settings_registry::schema::SettingCategory;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+const MAX_SETTINGS_IMPORT_BYTES: usize = 512 * 1024;
+const MAX_INTERNAL_SLUG_BYTES: usize = 64;
 
 fn sync_and_save_settings(shell: &mut SingularityBrowserShell) {
     shell.sync_runtime_from_settings();
@@ -25,14 +29,49 @@ fn sync_and_save_settings(shell: &mut SingularityBrowserShell) {
     }
 }
 
-pub(super) fn handle(
-    path: &str,
-    req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    _cfg: Option<&ServerConfig>,
-) -> Option<HttpResponse> {
-    let resp = match path {
+fn sanitize_display_text(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_len)
+        .collect()
+}
+
+fn sanitize_http_display_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 2048
+        && !has_control_chars(trimmed)
+        && crate::server::parse_http_url_authority(trimmed).is_ok()
+    {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub(super) struct InternalRoutes;
+
+impl ApiRouteModule for InternalRoutes {
+    fn name(&self) -> &'static str {
+        "internal"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[
+            "/api/internal/",
+            "/api/flags/",
+            "/api/crashes/",
+            "/api/settings/",
+        ]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle(ctx)
+    }
+}
+
+fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let resp = match ctx.path {
         // ====================================================================
         // DOMAIN 8: INTERNAL PAGES, FLAGS, CRASHES, POLICY, SETTINGS DIFF/JSON
         // ====================================================================
@@ -49,7 +88,7 @@ pub(super) fn handle(
         })),
         "/api/internal/version" => {
             let (settings_count, flags_count, profile_dir) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 (
                     shell.core.settings.len(),
                     shell.flags.len(),
@@ -68,10 +107,13 @@ pub(super) fn handle(
             }))
         }
         "/api/internal/flags" => {
-            let q = param_str(params, "q");
-            let modified_only = param_flag(params, "modified_only");
+            let q = ctx.param("q");
+            if q.len() > 512 || has_control_chars(q) {
+                return Some(err_json("400 Bad Request", "Invalid flag filter query"));
+            }
+            let modified_only = ctx.param_flag("modified_only");
             let (flags_val, total, modified_count, pending_restart, ef, df, sw) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 let flags = shell.flags.list_filtered(q, modified_only);
                 let (ef, df, sw) = shell.flags.compile_chromium_args();
                 (
@@ -93,17 +135,11 @@ pub(super) fn handle(
             }))
         }
         "/api/flags/set" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id");
-            let idx: usize = match body.get("option_index") {
-                None | Some(serde_json::Value::Null) => 0,
-                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                    Some(i) => i,
-                    None => return Some(err_json("400 Bad Request", "Invalid option_index")),
-                },
-            };
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let idx = try_resp!(j_opt_usize(&body, "option_index", 0, "Invalid option_index"));
             let res: Result<(bool, usize), (&'static str, String)> = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 if let Err(e) = shell.policy.can_modify_flag(id, idx, &shell.flags) {
                     let status = if shell.policy.is_flag_locked(id) {
                         "403 Forbidden"
@@ -134,11 +170,9 @@ pub(super) fn handle(
             }
         }
         "/api/flags/reset_all" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
+            try_resp!(ctx.require_post());
             let count = {
-                let mut shell_guard = lock_shell(shell_mutex);
+                let mut shell_guard = ctx.lock_shell();
                 let shell = &mut *shell_guard;
                 let count = shell.flags.reset_all();
                 shell.policy.enforce_on_flags_store(&mut shell.flags);
@@ -148,25 +182,24 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "reset_count": count }))
         }
         "/api/internal/crashes" => {
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_json(&serde_json::json!({ "crashes": list_crash_reports(&root) }))
         }
         "/api/crashes/delete" => {
-            let body = post_body!(req);
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
-            ok_flag(delete_crash_report(&root, jstr(&body, "id")))
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
+            ok_flag(delete_crash_report(&root, id))
         }
         "/api/crashes/purge" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let root = lock_shell(shell_mutex).roaming.root_dir().to_path_buf();
+            try_resp!(ctx.require_post());
+            let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_json(&serde_json::json!({ "ok": true, "removed": purge_all_crash_reports(&root) }))
         }
         "/api/internal/process-manager" => {
             let mem = SystemMemorySnapshot::capture();
             let (tasks, reclaimed_ram_bytes, cache_bytes) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 let (_, _, cache_bytes) = shell.core.asset_cache.stats();
                 let tasks: Vec<_> = shell
                     .core
@@ -205,7 +238,7 @@ pub(super) fn handle(
         }
         "/api/internal/net-internals" => {
             let (dns_cache, preconnect_sessions, mullvad_dns_ip) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 (
                     shell.core.dns_resolver.snapshot_cache_entries(),
                     shell.core.preconnect_pool.snapshot_sessions(),
@@ -219,7 +252,7 @@ pub(super) fn handle(
             }))
         }
         "/api/internal/policy" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "sources": shell.policy.loaded_sources(),
                 "entries": shell.policy.list_policies()
@@ -227,7 +260,7 @@ pub(super) fn handle(
         }
         "/api/internal/histograms" => {
             let items: Vec<_> = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 shell
                     .core
                     .histograms
@@ -240,7 +273,7 @@ pub(super) fn handle(
         }
         "/api/internal/components" => {
             let (cef_profile_dir, filter_lists, threat_signatures, translate_engine) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 (
                     shell.roaming.chromium_profile_dir(),
                     serde_json::to_value(shell.core.adblocker.subscriptions())
@@ -263,40 +296,28 @@ pub(super) fn handle(
             }))
         }
         "/api/settings/diff" => {
-            let rows = lock_shell(shell_mutex)
-                .core
-                .settings
-                .diff_modified_settings();
+            let rows = ctx.lock_shell().core.settings.diff_modified_settings();
             ok_json(&serde_json::json!({ "modified": rows, "count": rows.len() }))
         }
         "/api/settings/reset_key" => {
-            let body = post_body!(req);
-            let key = jstr(&body, "key");
+            let body = try_resp!(ctx.post_json());
+            let key = try_resp!(validate_nonempty_str(jstr(&body, "key"), "key", 128));
             let res = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 shell
                     .core
                     .settings
                     .reset_to_default(key)
                     .map(|_| sync_and_save_settings(&mut shell))
-                    .map_err(|e| e.to_string())
             };
-            match res {
-                Ok(()) => ok_true(),
-                Err(e) => err_json("400 Bad Request", e),
-            }
+            ok_or_bad_req(res)
         }
         "/api/settings/reset_category" => {
-            let body = post_body!(req);
-            let Ok(category) = serde_json::from_value::<SettingCategory>(
-                body.get("category")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-            ) else {
-                return Some(err_json("400 Bad Request", "Unknown settings category"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let category: SettingCategory =
+                try_resp!(deserialize_field(&body, "category", "Unknown settings category"));
             let count = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 let count = shell.core.settings.reset_category(category);
                 sync_and_save_settings(&mut shell);
                 count
@@ -304,8 +325,8 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "reset_count": count }))
         }
         "/api/settings/export_json" => {
-            let modified_only = param_flag(params, "modified_only");
-            let shell = lock_shell(shell_mutex);
+            let modified_only = ctx.param_flag("modified_only");
+            let shell = ctx.lock_shell();
             match shell.core.settings.export_json(modified_only) {
                 Ok(json) => HttpResponse::new(
                     "200 OK",
@@ -316,10 +337,16 @@ pub(super) fn handle(
             }
         }
         "/api/settings/import_json" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw = jstr(&body, "json");
+            if raw.trim().is_empty() || raw.len() > MAX_SETTINGS_IMPORT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing or oversized settings JSON payload",
+                ));
+            }
             let res = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 shell.core.settings.import_json(raw).inspect(|_| {
                     sync_and_save_settings(&mut shell);
                 })
@@ -405,7 +432,7 @@ fn populate_internal_processes(shell: &SingularityBrowserShell, ctx: &mut Intern
             ProcessEntry {
                 pid: u32::try_from(t.tab_id).unwrap_or(u32::MAX),
                 kind: "Tab".to_string(),
-                title: t.title.clone(),
+                title: sanitize_display_text(&t.title, 256),
                 cpu_percent: 0.0,
                 memory_mb: mem_mb,
                 gpu_mb: 0.0,
@@ -453,10 +480,10 @@ fn populate_internal_pwa_apps(shell: &SingularityBrowserShell, ctx: &mut Interna
         .list()
         .into_iter()
         .map(|p| PwaSummaryEntry {
-            id: p.id.clone(),
-            name: p.manifest.display_title().to_string(),
-            start_url: p.manifest.start_url.clone(),
-            scope: p.manifest.scope.clone(),
+            id: sanitize_display_text(&p.id, 128),
+            name: sanitize_display_text(p.manifest.display_title(), 128),
+            start_url: sanitize_http_display_url(&p.manifest.start_url),
+            scope: sanitize_http_display_url(&p.manifest.scope),
             open_in_window: p.open_in_window,
             is_synthetic: p.is_synthetic,
         })
@@ -469,15 +496,17 @@ fn populate_internal_userscripts(shell: &SingularityBrowserShell, ctx: &mut Inte
         .list()
         .into_iter()
         .map(|u| UserscriptSummaryEntry {
-            id: u.id.clone(),
-            name: u.meta.name.clone(),
-            version: u
-                .meta
-                .version
-                .clone()
-                .unwrap_or_else(|| "1.0.0".to_string()),
+            id: sanitize_display_text(&u.id, 128),
+            name: sanitize_display_text(&u.meta.name, 128),
+            version: sanitize_display_text(u.meta.version.as_deref().unwrap_or("1.0.0"), 32),
             enabled: u.enabled,
-            matches: u.meta.matches.clone(),
+            matches: u
+                .meta
+                .matches
+                .iter()
+                .take(64)
+                .map(|m| sanitize_display_text(m, 256))
+                .collect(),
             risk_level: if u.meta.grants.iter().any(|g| g.contains("xmlhttpRequest")) {
                 "Elevated".to_string()
             } else {
@@ -491,10 +520,10 @@ fn populate_internal_crashes_from_disk(ctx: &mut InternalPageContext, roaming_ro
     ctx.crashes = list_crash_reports(roaming_root)
         .into_iter()
         .map(|c| CrashReportEntry {
-            id: c.id,
+            id: sanitize_display_text(&c.id, 128),
             timestamp: c.timestamp_unix.to_string(),
-            process_kind: c.kind,
-            reason: c.summary,
+            process_kind: sanitize_display_text(&c.kind, 64),
+            reason: sanitize_display_text(&c.summary, 512),
             recovered_tabs: 0,
         })
         .collect();
@@ -524,8 +553,12 @@ pub(crate) fn handle_browser_internal_page(
     _api_token: &str,
 ) -> HttpResponse {
     // Resolve and validate the slug BEFORE acquiring `shell_mutex` or performing any disk I/O
-    // so unknown/non-renderable routes return 404 in O(1) with zero lock or filesystem work.
-    let normalized_slug = slug.trim().trim_start_matches('/').to_ascii_lowercase();
+    // so unknown/non-renderable/malformed routes return 404 in O(1) with zero lock or filesystem work.
+    let trimmed_slug = slug.trim().trim_start_matches('/');
+    if trimmed_slug.len() > MAX_INTERNAL_SLUG_BYTES || has_control_chars(trimmed_slug) {
+        return HttpResponse::text("404 Not Found", "Unknown browser:// internal page");
+    }
+    let normalized_slug = trimmed_slug.to_ascii_lowercase();
     let target = if normalized_slug.is_empty() {
         "urls"
     } else {
@@ -544,7 +577,11 @@ pub(crate) fn handle_browser_internal_page(
     let mut cef_profile_dir_opt: Option<PathBuf> = None;
     {
         let shell = lock_shell(shell_mutex);
-        ctx.language = shell.roaming.profile.language.clone();
+        ctx.language = if is_valid_language(&shell.roaming.profile.language) {
+            shell.roaming.profile.language.clone()
+        } else {
+            "en".to_string()
+        };
         match canonical {
             "version" => {
                 ctx.profile_path = shell.roaming.root_dir().to_string_lossy().into_owned();
@@ -588,6 +625,9 @@ pub(crate) fn handle_browser_internal_page(
             HttpResponse::new("200 OK", "text/html; charset=utf-8", html.into_bytes())
                 .with_header("Content-Security-Policy", csp_header)
                 .with_header("X-Frame-Options", "SAMEORIGIN")
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("Referrer-Policy", "no-referrer")
+                .with_header("Cache-Control", "no-store")
         }
         None => HttpResponse::text("404 Not Found", "Unknown browser:// internal page"),
     }

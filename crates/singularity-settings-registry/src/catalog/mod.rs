@@ -10,7 +10,21 @@ mod privacy_security_vault;
 mod roadmap;
 mod ui;
 
-use crate::schema::{hydrate_static_catalog, SettingEntry};
+use crate::schema::{hydrate_static_catalog, SettingEntry, SettingsCatalogProvider};
+
+/// Built-in [`SettingsCatalogProvider`] that supplies Singularity's 2,500+ core browser settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuiltinCatalogProvider;
+
+impl SettingsCatalogProvider for BuiltinCatalogProvider {
+    fn provider_id(&self) -> &str {
+        "singularity.builtin"
+    }
+
+    fn register_entries(&self, out: &mut Vec<SettingEntry>) {
+        out.extend(build_full_settings_catalog());
+    }
+}
 
 /// Builds the complete catalog of 2,500+ wired-up settings across all 9 categories.
 pub fn build_full_settings_catalog() -> Vec<SettingEntry> {

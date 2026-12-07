@@ -9,24 +9,116 @@ pub mod schema;
 pub mod search;
 pub mod storage;
 
+/// Shared crate-internal zero-allocation ASCII case-insensitive string utilities.
+pub(crate) mod ascii_util {
+    use std::borrow::Cow;
+
+    #[inline]
+    pub(crate) fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+        let sb = s.as_bytes();
+        let pb = prefix.as_bytes();
+        sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+    }
+
+    #[inline]
+    pub(crate) fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+        let sb = s.as_bytes();
+        let xb = suffix.as_bytes();
+        sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
+    }
+
+    #[inline]
+    pub(crate) fn eq_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        hb.len() == nb.len()
+            && hb
+                .iter()
+                .zip(nb.iter())
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+    }
+
+    #[inline]
+    pub(crate) fn starts_with_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        hb.len() >= nb.len()
+            && hb
+                .iter()
+                .zip(nb.iter())
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+    }
+
+    #[inline]
+    pub(crate) fn find_ascii_lower(haystack: &str, needle_lower: &str) -> Option<usize> {
+        let nb = needle_lower.as_bytes();
+        if nb.is_empty() {
+            return Some(0);
+        }
+        let hb = haystack.as_bytes();
+        let nlen = nb.len();
+        if nlen > hb.len() {
+            return None;
+        }
+        let first = nb[0];
+        if first.is_ascii_uppercase() {
+            return None;
+        }
+        let first_upper = first.to_ascii_uppercase();
+        let limit = hb.len() - nlen;
+        let mut i = 0;
+        while i <= limit {
+            let b = hb[i];
+            if (b == first || b == first_upper)
+                && hb[i + 1..i + nlen]
+                    .iter()
+                    .zip(&nb[1..])
+                    .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn contains_ascii_lower(haystack: &str, needle_lower: &str) -> bool {
+        find_ascii_lower(haystack, needle_lower).is_some()
+    }
+}
+
+pub use catalog::BuiltinCatalogProvider;
 pub use flags::{ExperimentFlag, FlagOrigin, FlagsStore};
 pub use policy::{ManagedPolicyEntry, PolicyEngine, PolicyEnforcement, PolicySource};
 pub use schema::{
-    HotReloadEvent, SettingCategory, SettingDescriptor, SettingDiffRow, SettingEntry, SettingValue,
+    is_valid_setting_key, FnCatalogProvider, HotReloadEvent, SettingCategory, SettingDescriptor,
+    SettingDiffRow, SettingEntry, SettingValidator, SettingValue, SettingsCatalogProvider,
     TargetSubsystem, ValueConstraint,
 };
-pub use search::{FuzzyMatch, VirtualizedViewport};
+pub use search::{FuzzyMatch, SettingsQuery, VirtualizedViewport};
 
 use crate::catalog::build_full_settings_catalog;
 use crate::policy::{coerce_value_for_target, json_value_to_setting_value};
-use crate::search::{compute_virtualized_viewport_indexed, SearchIndex};
+use crate::search::{
+    compute_virtualized_query_indexed, compute_virtualized_viewport_indexed, SearchIndex,
+};
 use crate::storage::{
     export_sqlite_transaction_sql, export_sqlite_transaction_sql_by_indices, export_toml_borrowed,
     export_toml_by_indices, TomlSettingsSnapshot,
 };
 use serde::Serialize;
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
@@ -34,6 +126,10 @@ use thiserror::Error;
 pub enum RegistryError {
     #[error("Setting key not found: {0}")]
     KeyNotFound(String),
+    #[error("Duplicate setting key registered: {0}")]
+    DuplicateKey(String),
+    #[error("Invalid setting key format: '{0}'")]
+    InvalidKey(String),
     #[error("Setting '{key}' is locked by a mandatory enterprise policy")]
     PolicyLocked { key: String },
     #[error("Type mismatch for setting '{key}': expected matching variant for {expected:?}, got {actual:?}")]
@@ -44,6 +140,14 @@ pub enum RegistryError {
     },
     #[error("Constraint validation failed for setting '{key}' with value {value:?}")]
     ConstraintViolation { key: String, value: SettingValue },
+    #[error("Custom validator '{validator}' rejected setting '{key}': {reason}")]
+    ValidationRejected {
+        key: String,
+        validator: String,
+        reason: String,
+    },
+    #[error("Atomic batch validation failed ({} error(s)): {}", errors.len(), errors.join("; "))]
+    BatchValidationFailed { errors: Vec<String> },
     #[error("TOML serialization error: {0}")]
     TomlSerError(#[from] toml::ser::Error),
     #[error("TOML deserialization error: {0}")]
@@ -62,21 +166,32 @@ fn is_security_critical_import_key(key: &str) -> bool {
         "mullvad.api.",
         "mullvad.wireguard.",
         "mullvad.account.",
+        "mullvad.tuning.",
+        "mullvad.quantum_resistant.",
         "extensions.developer_mode.",
         "extensions.security.",
         "extensions.permissions.",
         "extensions.store.",
+        "extensions.isolation.",
+        "pwa.isolation.",
         "network.proxy.",
         "network.tls.",
         "network.dns.",
         "sync.transport.",
+        "sync.engine.",
+        "sync.types.",
         "downloads.security.",
         "downloads.storage.",
+        "downloads.integrity.",
+        "downloads.routing.",
         "permissions.default.",
         "pdf.security.",
         "vault.crypto.",
         "vault.storage.",
         "vault.autofill.",
+        "vault.guard.",
+        "vault.lock.",
+        "vault.passkey.",
         "userscripts.storage.",
         "userscripts.engine.",
         "userscripts.updates.",
@@ -87,6 +202,11 @@ fn is_security_critical_import_key(key: &str) -> bool {
             "translate.engine.backend_mode"
                 | "translate.engine.custom_endpoint_url"
                 | "vault.alias.api_endpoint"
+                | "ui.boosts.allow_custom_js"
+                | "ui.custom_css.stylesheet_dir_path"
+                | "capture.storage.auto_save_dir_path"
+                | "pwa.capabilities.file_handling_api_enabled"
+                | "pwa.capabilities.launch_on_os_login_allowed"
         )
 }
 
@@ -98,6 +218,103 @@ struct JsonSettingsSnapshotRef<'a> {
     overrides: BTreeMap<&'a str, &'a SettingValue>,
 }
 
+#[derive(Serialize)]
+struct JsonSettingsDiffExport {
+    version: &'static str,
+    modified_count: usize,
+    requires_restart: bool,
+    pending_restart_keys: Vec<String>,
+    changes: Vec<SettingDiffRow>,
+}
+
+/// Diagnostic report returned by [`SettingsRegistry::import_toml_with_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TomlImportReport {
+    pub applied: usize,
+    pub corrupted_keys: Vec<String>,
+    pub skipped_keys: Vec<String>,
+}
+
+/// Fluent builder for assembling a [`SettingsRegistry`] with custom [`SettingsCatalogProvider`]s,
+/// [`SettingValidator`]s, and hot-reload hooks.
+pub struct SettingsRegistryBuilder {
+    include_builtin: bool,
+    extra_entries: Vec<SettingEntry>,
+    validators: Vec<Arc<dyn SettingValidator>>,
+    hot_reload_hooks: Vec<HotReloadCallback>,
+}
+
+impl Default for SettingsRegistryBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsRegistryBuilder {
+    /// Creates a builder pre-configured with Singularity's built-in 2,500+ settings catalog.
+    pub fn new() -> Self {
+        Self {
+            include_builtin: true,
+            extra_entries: Vec::new(),
+            validators: Vec::new(),
+            hot_reload_hooks: Vec::new(),
+        }
+    }
+
+    /// Creates an empty builder without the built-in catalog (useful for isolated domains or tests).
+    pub fn empty() -> Self {
+        Self {
+            include_builtin: false,
+            extra_entries: Vec::new(),
+            validators: Vec::new(),
+            hot_reload_hooks: Vec::new(),
+        }
+    }
+
+    /// Appends all settings supplied by `provider` to the registry being built.
+    pub fn with_provider(mut self, provider: &dyn SettingsCatalogProvider) -> Self {
+        provider.register_entries(&mut self.extra_entries);
+        self
+    }
+
+    /// Appends raw [`SettingEntry`] items to the registry being built.
+    pub fn with_entries(mut self, entries: impl IntoIterator<Item = SettingEntry>) -> Self {
+        self.extra_entries.extend(entries);
+        self
+    }
+
+    /// Registers a pluggable [`SettingValidator`] rule on the registry being built.
+    pub fn with_validator(mut self, validator: Arc<dyn SettingValidator>) -> Self {
+        self.validators.push(validator);
+        self
+    }
+
+    /// Registers a live hot-reload hook on the registry being built.
+    pub fn with_hot_reload_hook(mut self, hook: HotReloadCallback) -> Self {
+        self.hot_reload_hooks.push(hook);
+        self
+    }
+
+    /// Validates all registered entries and builds the [`SettingsRegistry`].
+    pub fn build(self) -> Result<SettingsRegistry, RegistryError> {
+        let mut registry = if self.include_builtin {
+            SettingsRegistry::new()
+        } else {
+            SettingsRegistry::empty()
+        };
+        for validator in self.validators {
+            registry.register_validator(validator);
+        }
+        if !self.extra_entries.is_empty() {
+            registry.register_entries(self.extra_entries)?;
+        }
+        for hook in self.hot_reload_hooks {
+            registry.register_hot_reload_hook(hook);
+        }
+        Ok(registry)
+    }
+}
+
 /// High-performance, indexed configuration registry holding 2,500+ granular browser settings.
 pub struct SettingsRegistry {
     entries: Vec<SettingEntry>,
@@ -106,6 +323,7 @@ pub struct SettingsRegistry {
     modified_indices: BTreeSet<usize>,
     search_index: OnceLock<SearchIndex>,
     hot_reload_hooks: Vec<HotReloadCallback>,
+    custom_validators: Vec<Arc<dyn SettingValidator>>,
     pending_restart_keys: BTreeSet<String>,
     mandatory_locked_keys: BTreeSet<String>,
     recommended_applied_values: HashMap<String, SettingValue>,
@@ -138,10 +356,32 @@ impl SettingsRegistry {
             modified_indices,
             search_index: OnceLock::new(),
             hot_reload_hooks: Vec::new(),
+            custom_validators: Vec::new(),
             pending_restart_keys: BTreeSet::new(),
             mandatory_locked_keys: BTreeSet::new(),
             recommended_applied_values: HashMap::new(),
         }
+    }
+
+    /// Creates an empty [`SettingsRegistry`] with no built-in settings (useful with [`Self::register_provider`]).
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            key_to_index: HashMap::new(),
+            category_indices: std::array::from_fn(|_| Vec::new()),
+            modified_indices: BTreeSet::new(),
+            search_index: OnceLock::new(),
+            hot_reload_hooks: Vec::new(),
+            custom_validators: Vec::new(),
+            pending_restart_keys: BTreeSet::new(),
+            mandatory_locked_keys: BTreeSet::new(),
+            recommended_applied_values: HashMap::new(),
+        }
+    }
+
+    /// Returns a [`SettingsRegistryBuilder`] pre-loaded with the built-in catalog.
+    pub fn builder() -> SettingsRegistryBuilder {
+        SettingsRegistryBuilder::new()
     }
 
     /// Total number of registered settings (guaranteed >= 2,400).
@@ -153,6 +393,11 @@ impl SettingsRegistry {
         self.entries.is_empty()
     }
 
+    /// Returns the number of settings currently differing from their factory default in O(1) time.
+    pub fn modified_count(&self) -> usize {
+        self.modified_indices.len()
+    }
+
     /// Returns a slice of all registered settings.
     pub fn all_entries(&self) -> &[SettingEntry] {
         &self.entries
@@ -162,6 +407,69 @@ impl SettingsRegistry {
     pub fn get(&self, key: &str) -> Option<&SettingEntry> {
         let &idx = self.key_to_index.get(key)?;
         self.entries.get(idx)
+    }
+
+    /// Atomically registers all settings supplied by an extensible [`SettingsCatalogProvider`].
+    ///
+    /// Validates every entry's key format, uniqueness, and default/current values before mutating
+    /// the registry, normalizes sequential IDs, and invalidates the lazy search index.
+    pub fn register_provider(
+        &mut self,
+        provider: &dyn SettingsCatalogProvider,
+    ) -> Result<usize, RegistryError> {
+        let mut incoming = Vec::new();
+        provider.register_entries(&mut incoming);
+        self.register_entries(incoming)
+    }
+
+    /// Atomically registers a batch of [`SettingEntry`] descriptors into the registry.
+    pub fn register_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = SettingEntry>,
+    ) -> Result<usize, RegistryError> {
+        let incoming: Vec<SettingEntry> = entries.into_iter().collect();
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 1: Validate every entry before mutating any internal index or Vec.
+        let mut batch_keys = HashSet::with_capacity(incoming.len());
+        for entry in &incoming {
+            if !is_valid_setting_key(&entry.key) {
+                return Err(RegistryError::InvalidKey(entry.key.clone()));
+            }
+            if self.key_to_index.contains_key(&entry.key) || !batch_keys.insert(entry.key.as_str())
+            {
+                return Err(RegistryError::DuplicateKey(entry.key.clone()));
+            }
+            self.validate_entry_value(entry, &entry.default_value)?;
+            if entry.current_value != entry.default_value {
+                self.validate_entry_value(entry, &entry.current_value)?;
+            }
+        }
+
+        // Phase 2: Commit entries and update O(1) lookup tables.
+        let added = incoming.len();
+        self.entries.reserve(added);
+        self.key_to_index.reserve(added);
+        for mut entry in incoming {
+            let idx = self.entries.len();
+            entry.id = idx + 1;
+            self.key_to_index.insert(entry.key.clone(), idx);
+            self.category_indices[entry.category.index()].push(idx);
+            if entry.is_modified() {
+                self.modified_indices.insert(idx);
+            }
+            self.entries.push(entry);
+        }
+        // Invalidate lazy SearchIndex so the next search includes newly registered settings.
+        self.search_index = OnceLock::new();
+        Ok(added)
+    }
+
+    /// Registers a pluggable [`SettingValidator`] evaluated on all subsequent setting mutations.
+    pub fn register_validator(&mut self, validator: Arc<dyn SettingValidator>) {
+        self.custom_validators.push(validator);
     }
 
     /// Returns the number of settings registered in a specific category in O(1) time.
@@ -207,39 +515,64 @@ impl SettingsRegistry {
         self.mandatory_locked_keys.iter().cloned().collect()
     }
 
-    fn set_internal(
-        &mut self,
+    fn validate_entry_value(
+        &self,
+        entry: &SettingEntry,
+        candidate: &SettingValue,
+    ) -> Result<(), RegistryError> {
+        if !entry.default_value.matches_type(candidate) {
+            return Err(RegistryError::TypeMismatch {
+                key: entry.key.clone(),
+                expected: entry.default_value.clone(),
+                actual: candidate.clone(),
+            });
+        }
+        if !entry.validate_value(candidate) {
+            return Err(RegistryError::ConstraintViolation {
+                key: entry.key.clone(),
+                value: candidate.clone(),
+            });
+        }
+        for validator in &self.custom_validators {
+            if validator.applies_to(entry) {
+                if let Err(reason) = validator.validate(entry, candidate) {
+                    return Err(RegistryError::ValidationRejected {
+                        key: entry.key.clone(),
+                        validator: validator.name().to_string(),
+                        reason,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-flight validation for a candidate `(key, value)` mutation without altering registry state.
+    pub fn validate_value_for_key(
+        &self,
         key: &str,
-        new_value: SettingValue,
-        bypass_policy_lock: bool,
-    ) -> Result<HotReloadEvent, RegistryError> {
+        candidate: &SettingValue,
+    ) -> Result<(), RegistryError> {
         let &idx = self
             .key_to_index
             .get(key)
             .ok_or_else(|| RegistryError::KeyNotFound(key.to_string()))?;
 
-        if !bypass_policy_lock && self.mandatory_locked_keys.contains(key) {
+        if self.mandatory_locked_keys.contains(key) {
             return Err(RegistryError::PolicyLocked {
                 key: key.to_string(),
             });
         }
 
+        self.validate_entry_value(&self.entries[idx], candidate)
+    }
+
+    fn commit_validated_index(
+        &mut self,
+        idx: usize,
+        new_value: SettingValue,
+    ) -> (HotReloadEvent, bool) {
         let entry = &mut self.entries[idx];
-        if !entry.default_value.matches_type(&new_value) {
-            return Err(RegistryError::TypeMismatch {
-                key: key.to_string(),
-                expected: entry.default_value.clone(),
-                actual: new_value,
-            });
-        }
-
-        if !entry.validate_value(&new_value) {
-            return Err(RegistryError::ConstraintViolation {
-                key: key.to_string(),
-                value: new_value,
-            });
-        }
-
         let hot_reloadable = entry.hot_reloadable;
         let old_value = std::mem::replace(&mut entry.current_value, new_value.clone());
         let is_modified_now = entry.is_modified();
@@ -260,20 +593,46 @@ impl SettingsRegistry {
             self.modified_indices.remove(&idx);
         }
 
+        if !hot_reloadable && changed {
+            self.pending_restart_keys.insert(event.key.clone());
+        }
+
+        (event, hot_reloadable)
+    }
+
+    fn set_internal(
+        &mut self,
+        key: &str,
+        new_value: SettingValue,
+        bypass_policy_lock: bool,
+    ) -> Result<HotReloadEvent, RegistryError> {
+        let &idx = self
+            .key_to_index
+            .get(key)
+            .ok_or_else(|| RegistryError::KeyNotFound(key.to_string()))?;
+
+        if !bypass_policy_lock && self.mandatory_locked_keys.contains(key) {
+            return Err(RegistryError::PolicyLocked {
+                key: key.to_string(),
+            });
+        }
+
+        self.validate_entry_value(&self.entries[idx], &new_value)?;
+        let (event, hot_reloadable) = self.commit_validated_index(idx, new_value);
+
         if hot_reloadable {
             for hook in &self.hot_reload_hooks {
                 hook(&event);
             }
-        } else if changed {
-            self.pending_restart_keys.insert(event.key.clone());
         }
 
         Ok(event)
     }
 
     /// Mutates a setting value after verifying policy locks, type safety, range/enum constraints,
-    /// and security rules. Fires live hot-reload hooks only when `entry.hot_reloadable == true`;
-    /// otherwise records the setting as requiring a restart without invoking hot-reload hooks.
+    /// security rules, and any custom [`SettingValidator`]s. Fires live hot-reload hooks only when
+    /// `entry.hot_reloadable == true`; otherwise records the setting as requiring a restart without
+    /// invoking hot-reload hooks.
     pub fn set(&mut self, key: &str, new_value: SettingValue) -> Result<HotReloadEvent, RegistryError> {
         let evt = self.set_internal(key, new_value, false)?;
         // User explicitly set this setting; clear any prior recommended-policy baseline marker.
@@ -286,6 +645,94 @@ impl SettingsRegistry {
         self.set(key, new_value)
     }
 
+    /// Atomically validates and applies a batch of `(key, SettingValue)` updates.
+    ///
+    /// - Validates every update against key existence, mandatory policy locks, type safety,
+    ///   built-in constraints/security checks, and all registered custom [`SettingValidator`]s
+    ///   BEFORE mutating any setting or invoking any hot-reload hook.
+    /// - If any item fails validation, zero registry state is changed and an error is returned
+    ///   (preserving the exact [`RegistryError`] variant when a single item fails, or returning
+    ///   [`RegistryError::BatchValidationFailed`] with all diagnostics when multiple items fail).
+    /// - Commits all updates before firing hot-reload hooks so listeners never observe a half-applied batch.
+    pub fn apply_batch_validated<K, I>(
+        &mut self,
+        updates: I,
+    ) -> Result<Vec<HotReloadEvent>, RegistryError>
+    where
+        K: AsRef<str>,
+        I: IntoIterator<Item = (K, SettingValue)>,
+    {
+        let items: Vec<(K, SettingValue)> = updates.into_iter().collect();
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Phase 1: Validate all updates without mutating any state (every duplicate item is validated).
+        let mut resolved: Vec<(usize, SettingValue)> = Vec::with_capacity(items.len());
+        let mut resolved_pos: HashMap<usize, usize> = HashMap::with_capacity(items.len());
+        let mut first_error: Option<RegistryError> = None;
+        let mut error_messages: Vec<String> = Vec::new();
+
+        for (key, value) in items {
+            let key_str = key.as_ref();
+            match self.validate_value_for_key(key_str, &value) {
+                Ok(()) => {
+                    if let Some(&idx) = self.key_to_index.get(key_str) {
+                        if let Some(&pos) = resolved_pos.get(&idx) {
+                            resolved[pos].1 = value;
+                        } else {
+                            resolved_pos.insert(idx, resolved.len());
+                            resolved.push((idx, value));
+                        }
+                    }
+                }
+                Err(err) => {
+                    error_messages.push(err.to_string());
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_error {
+            return if error_messages.len() == 1 {
+                Err(err)
+            } else {
+                Err(RegistryError::BatchValidationFailed {
+                    errors: error_messages,
+                })
+            };
+        }
+
+        // Phase 2: Commit all validated net-changing mutations atomically before invoking hooks.
+        let mut events = Vec::with_capacity(resolved.len());
+        let mut hot_indices = Vec::new();
+        for (idx, value) in resolved {
+            if self.entries[idx].current_value == value {
+                continue;
+            }
+            let (event, hot_reloadable) = self.commit_validated_index(idx, value);
+            self.recommended_applied_values.remove(&event.key);
+            if hot_reloadable {
+                hot_indices.push(events.len());
+            }
+            events.push(event);
+        }
+
+        // Phase 3: Fire hot-reload hooks now that the entire batch is committed.
+        if !self.hot_reload_hooks.is_empty() {
+            for event_idx in hot_indices {
+                let evt = &events[event_idx];
+                for hook in &self.hot_reload_hooks {
+                    hook(evt);
+                }
+            }
+        }
+
+        Ok(events)
+    }
+
     /// Applies all valid policies from a [`PolicyEngine`] onto this registry.
     ///
     /// - `Mandatory` policies override the current value and lock the key against user mutation/reset.
@@ -294,6 +741,7 @@ impl SettingsRegistry {
     /// - Invalid or security-violating policy values are rejected without weakening validation.
     pub fn apply_policy_engine(&mut self, policy: &PolicyEngine) -> usize {
         self.mandatory_locked_keys.clear();
+        let mut active_recommended_keys = HashSet::new();
         let mut applied = 0usize;
 
         for policy_entry in policy.iter_policies() {
@@ -315,6 +763,7 @@ impl SettingsRegistry {
                     }
                 }
                 PolicyEnforcement::Recommended => {
+                    active_recommended_keys.insert(policy_entry.key.as_str());
                     let can_apply_recommended = {
                         let setting = &self.entries[idx];
                         !setting.is_modified()
@@ -333,6 +782,10 @@ impl SettingsRegistry {
                 }
             }
         }
+
+        // Prune stale recommended baselines for policies no longer present in `policy`.
+        self.recommended_applied_values
+            .retain(|k, _| active_recommended_keys.contains(k.as_str()));
 
         applied
     }
@@ -385,6 +838,7 @@ impl SettingsRegistry {
         let mut hot_reload_events = Vec::new();
         let entries = &mut self.entries;
         let mandatory_locked = &self.mandatory_locked_keys;
+        let custom_validators = &self.custom_validators;
         let recommended_applied = &mut self.recommended_applied_values;
         let pending_restart = &mut self.pending_restart_keys;
 
@@ -397,6 +851,12 @@ impl SettingsRegistry {
                 return false;
             }
             if mandatory_locked.contains(&entry.key) {
+                return true;
+            }
+            if custom_validators
+                .iter()
+                .any(|v| v.applies_to(entry) && v.validate(entry, &entry.default_value).is_err())
+            {
                 return true;
             }
             reset_count += 1;
@@ -452,6 +912,21 @@ impl SettingsRegistry {
             }
         }
         out
+    }
+
+    /// Executes a structured [`SettingsQuery`] against the registry with optional category,
+    /// subsystem, fuzzy search, modified-only, and policy-locked-only filters.
+    pub fn query<'a>(&'a self, query: SettingsQuery<'_>) -> VirtualizedViewport<'a> {
+        compute_virtualized_query_indexed(
+            &self.entries,
+            &self.search_index,
+            query
+                .category
+                .map(|cat| self.category_indices[cat.index()].as_slice()),
+            Some(&self.modified_indices),
+            &self.mandatory_locked_keys,
+            query,
+        )
     }
 
     /// Performs a virtualized fuzzy search across all 2,500+ settings for 200Hz+ UI rendering.
@@ -510,9 +985,14 @@ impl SettingsRegistry {
         }
     }
 
+    /// Exports only settings whose current value differs from their factory default as TOML.
+    pub fn export_changed_toml(&self) -> Result<String, RegistryError> {
+        self.export_toml(true)
+    }
+
     /// Imports and applies all valid non-security-critical setting overrides from a TOML document,
-    /// skipping obsolete, policy-locked, security-critical, or invalid keys without aborting the
-    /// remaining user settings.
+    /// skipping obsolete, policy-locked, security-critical, corrupted, or invalid keys without
+    /// aborting the remaining user settings.
     pub fn import_toml(&mut self, toml_str: &str) -> Result<usize, RegistryError> {
         self.import_toml_with_policy(toml_str, false)
     }
@@ -525,23 +1005,47 @@ impl SettingsRegistry {
         toml_str: &str,
         allow_security_critical: bool,
     ) -> Result<usize, RegistryError> {
+        self.import_toml_with_report(toml_str, allow_security_critical)
+            .map(|report| report.applied)
+    }
+
+    /// Imports valid setting overrides from a TOML snapshot with per-entry corruption isolation
+    /// and scalar coercion, returning a detailed [`TomlImportReport`].
+    pub fn import_toml_with_report(
+        &mut self,
+        toml_str: &str,
+        allow_security_critical: bool,
+    ) -> Result<TomlImportReport, RegistryError> {
         if toml_str.len() > MAX_IMPORT_SNAPSHOT_BYTES {
             return Err(RegistryError::ConstraintViolation {
                 key: "<import_toml>".to_string(),
                 value: SettingValue::Int(toml_str.len() as i64),
             });
         }
-        let snap = TomlSettingsSnapshot::from_toml_str(toml_str)?;
-        let mut applied = 0;
+        let (snap, corrupted_keys) = TomlSettingsSnapshot::from_toml_str_resilient(toml_str)?;
+        let mut applied = 0usize;
+        let mut skipped_keys = Vec::new();
         for (k, v) in snap.overrides {
             if !allow_security_critical && is_security_critical_import_key(&k) {
+                skipped_keys.push(k);
                 continue;
             }
-            if self.set(&k, v).is_ok() {
+            let Some(&idx) = self.key_to_index.get(&k) else {
+                skipped_keys.push(k);
+                continue;
+            };
+            let coerced = coerce_value_for_target(&self.entries[idx].default_value, &v);
+            if self.set(&k, coerced).is_ok() {
                 applied += 1;
+            } else {
+                skipped_keys.push(k);
             }
         }
-        Ok(applied)
+        Ok(TomlImportReport {
+            applied,
+            corrupted_keys,
+            skipped_keys,
+        })
     }
 
     /// Exports modified or all settings to a pretty-printed JSON snapshot document.
@@ -565,6 +1069,26 @@ impl SettingsRegistry {
         };
         serde_json::to_string_pretty(&snapshot)
             .map_err(|e| format!("Failed to serialize settings JSON: {}", e))
+    }
+
+    /// Exports only settings whose current value differs from their factory default as JSON.
+    pub fn export_changed_json(&self) -> Result<String, String> {
+        self.export_json(true)
+    }
+
+    /// Exports a rich changed-from-default JSON diff report containing both `default_value` and
+    /// `current_value`, category/subsystem metadata, policy lock status, and restart state.
+    pub fn export_diff_json(&self) -> Result<String, String> {
+        let changes = self.diff_modified_settings();
+        let report = JsonSettingsDiffExport {
+            version: "1.0.0",
+            modified_count: changes.len(),
+            requires_restart: self.requires_restart(),
+            pending_restart_keys: self.pending_restart_keys(),
+            changes,
+        };
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("Failed to serialize settings diff JSON: {}", e))
     }
 
     /// Imports and applies all valid non-security-critical setting overrides from a JSON snapshot
@@ -596,8 +1120,15 @@ impl SettingsRegistry {
             return Err("Settings JSON root must be an object".to_string());
         };
 
-        let map_obj = match obj.get("overrides").and_then(JsonValue::as_object) {
-            Some(overrides_map) => overrides_map,
+        let map_obj = match obj.get("overrides") {
+            Some(overrides_val) => match overrides_val.as_object() {
+                Some(overrides_map) => overrides_map,
+                None => {
+                    return Err(
+                        "Settings JSON field 'overrides' must be a JSON object".to_string()
+                    );
+                }
+            },
             None => obj,
         };
 
@@ -1639,5 +2170,200 @@ value = "right"
                 }
             }
         }
+    }
+
+    struct EvenBoostValidator;
+    impl SettingValidator for EvenBoostValidator {
+        fn name(&self) -> &str {
+            "even_volume_boost"
+        }
+
+        fn applies_to(&self, entry: &SettingEntry) -> bool {
+            entry.key == "media.audio.volume_boost_percent"
+        }
+
+        fn validate(&self, _entry: &SettingEntry, candidate: &SettingValue) -> Result<(), String> {
+            match candidate {
+                SettingValue::Float(v) if (*v as i64) % 2 == 0 => Ok(()),
+                _ => Err("volume boost must be an even percentage".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn test_future_proof_provider_validator_builder_query_batch_and_diff_export() {
+        let custom_provider = FnCatalogProvider::new("plugin.ai_sidebar", |out| {
+            out.push(SettingEntry {
+                id: 0,
+                key: "plugin.ai_sidebar.enabled".into(),
+                category: SettingCategory::ExtensionsPwaEcosystem,
+                subsystem: TargetSubsystem::ExtensionRuntime,
+                title: "Enable AI Sidebar Plugin".into(),
+                description: "Activates the local AI companion sidebar panel.".into(),
+                default_value: SettingValue::Bool(false),
+                current_value: SettingValue::Bool(false),
+                constraint: ValueConstraint::Unconstrained,
+                chromium_switch: None,
+                hot_reloadable: true,
+            });
+            out.push(SettingEntry {
+                id: 0,
+                key: "plugin.ai_sidebar.max_tokens".into(),
+                category: SettingCategory::ExtensionsPwaEcosystem,
+                subsystem: TargetSubsystem::ExtensionRuntime,
+                title: "AI Sidebar Context Token Limit".into(),
+                description: "Maximum context window tokens for local inference.".into(),
+                default_value: SettingValue::Int(4096),
+                current_value: SettingValue::Int(4096),
+                constraint: ValueConstraint::IntRange {
+                    min: 512,
+                    max: 32768,
+                },
+                chromium_switch: None,
+                hot_reloadable: true,
+            });
+        });
+
+        let hook_count = Arc::new(AtomicUsize::new(0));
+        let hook_clone = Arc::clone(&hook_count);
+
+        let mut registry = SettingsRegistry::builder()
+            .with_provider(&custom_provider)
+            .with_validator(Arc::new(EvenBoostValidator))
+            .with_hot_reload_hook(Arc::new(move |_| {
+                hook_clone.fetch_add(1, Ordering::SeqCst);
+            }))
+            .build()
+            .expect("build registry with provider and validator");
+
+        assert!(registry.get("plugin.ai_sidebar.enabled").is_some());
+        assert!(registry.get("plugin.ai_sidebar.max_tokens").is_some());
+
+        // Duplicate registration must fail atomically without polluting registry
+        let before_len = registry.len();
+        assert!(matches!(
+            registry.register_provider(&custom_provider),
+            Err(RegistryError::DuplicateKey(_))
+        ));
+        assert_eq!(registry.len(), before_len);
+
+        // Newly registered provider settings are immediately searchable via SettingsQuery
+        let q_vp = registry.query(
+            SettingsQuery::new()
+                .category(SettingCategory::ExtensionsPwaEcosystem)
+                .subsystem(TargetSubsystem::ExtensionRuntime)
+                .search("ai_sidebar"),
+        );
+        assert_eq!(q_vp.total_matching_items, 2);
+
+        // Custom SettingValidator rejects odd volume boost and accepts even
+        assert!(matches!(
+            registry.set("media.audio.volume_boost_percent", SettingValue::Float(151.0)),
+            Err(RegistryError::ValidationRejected { .. })
+        ));
+        assert_eq!(hook_count.load(Ordering::SeqCst), 0);
+
+        // Atomic batch update: one invalid item aborts the entire batch with zero side effects
+        let batch_err = registry
+            .apply_batch_validated([
+                ("plugin.ai_sidebar.enabled", SettingValue::Bool(true)),
+                ("plugin.ai_sidebar.max_tokens", SettingValue::Int(8192)),
+                ("media.audio.volume_boost_percent", SettingValue::Float(151.0)),
+            ])
+            .expect_err("batch with invalid validator item must fail atomically");
+        assert!(matches!(batch_err, RegistryError::ValidationRejected { .. }));
+        assert_eq!(
+            registry.get("plugin.ai_sidebar.enabled").unwrap().current_value,
+            SettingValue::Bool(false)
+        );
+        assert_eq!(registry.modified_count(), 0);
+        assert_eq!(hook_count.load(Ordering::SeqCst), 0);
+
+        // Multi-error batch returns BatchValidationFailed with all diagnostics
+        let multi_err = registry
+            .apply_batch_validated([
+                ("nonexistent.key", SettingValue::Bool(true)),
+                ("plugin.ai_sidebar.max_tokens", SettingValue::Int(999_999)),
+            ])
+            .expect_err("multi-error batch must fail");
+        match multi_err {
+            RegistryError::BatchValidationFailed { errors } => assert_eq!(errors.len(), 2),
+            other => panic!("Expected BatchValidationFailed, got {other:?}"),
+        }
+
+        // Valid atomic batch commits all items and fires hooks
+        let events = registry
+            .apply_batch_validated([
+                ("plugin.ai_sidebar.enabled", SettingValue::Bool(true)),
+                ("plugin.ai_sidebar.max_tokens", SettingValue::Int(8192)),
+                ("media.audio.volume_boost_percent", SettingValue::Float(200.0)),
+            ])
+            .expect("valid batch must commit atomically");
+        assert_eq!(events.len(), 3);
+        assert_eq!(registry.modified_count(), 3);
+        assert_eq!(hook_count.load(Ordering::SeqCst), 3);
+
+        // Changed-from-default diff JSON & TOML export helpers
+        let diff_json = registry.export_diff_json().expect("export diff json");
+        assert!(diff_json.contains("\"modified_count\": 3"));
+        assert!(diff_json.contains("\"plugin.ai_sidebar.enabled\""));
+        assert!(diff_json.contains("\"default_value\""));
+        assert!(diff_json.contains("\"current_value\""));
+
+        let changed_toml = registry.export_changed_toml().expect("export changed toml");
+        assert!(changed_toml.contains("plugin.ai_sidebar.max_tokens"));
+        let changed_json = registry.export_changed_json().expect("export changed json");
+        assert!(changed_json.contains("\"modified_only\": true"));
+
+        // Resilient TOML import with report recovers valid overrides despite a corrupted entry
+        let mut fresh = SettingsRegistry::builder()
+            .with_provider(&custom_provider)
+            .build()
+            .expect("fresh registry");
+        let partially_corrupt_toml = r#"
+version = "1.0.0"
+
+[overrides."plugin.ai_sidebar.enabled"]
+type = "Bool"
+value = true
+
+[overrides."broken.entry"]
+type = "InvalidType"
+value = 123
+
+[overrides]
+"media.audio.volume_boost_percent" = 220
+"#;
+        let report = fresh
+            .import_toml_with_report(partially_corrupt_toml, false)
+            .expect("resilient import");
+        assert_eq!(report.applied, 2);
+        assert_eq!(report.corrupted_keys, vec!["broken.entry".to_string()]);
+        assert_eq!(
+            fresh.get("media.audio.volume_boost_percent").unwrap().current_value,
+            SettingValue::Float(220.0)
+        );
+    }
+
+    #[test]
+    fn test_apply_policy_engine_prunes_stale_recommended_baselines() {
+        let mut registry = SettingsRegistry::new();
+        let mut pol1 = PolicyEngine::new();
+        pol1.load_json_str(
+            r#"{"ui.sidebar.position": {"value": "right", "enforcement": "Recommended"}}"#,
+            PolicySource::LinuxManagedJson,
+            PolicyEnforcement::Recommended,
+            "user",
+        )
+        .unwrap();
+        assert_eq!(registry.apply_policy_engine(&pol1), 1);
+        assert!(registry
+            .recommended_applied_values
+            .contains_key("ui.sidebar.position"));
+
+        // Policy reloaded without ui.sidebar.position -> stale recommended baseline must be pruned
+        let empty_pol = PolicyEngine::new();
+        assert_eq!(registry.apply_policy_engine(&empty_pol), 0);
+        assert!(registry.recommended_applied_values.is_empty());
     }
 }

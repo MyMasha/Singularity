@@ -295,8 +295,8 @@ pub(super) fn capture_window_non_black_pixels(
         if GetWindowRect(hwnd, &mut rc) == 0 {
             return (false, 0, 0, 0, 0, 0);
         }
-        let w = (rc.right - rc.left).clamp(0, 4096);
-        let h = (rc.bottom - rc.top).clamp(0, 4096);
+        let w = rc.right.saturating_sub(rc.left).clamp(0, 4096);
+        let h = rc.bottom.saturating_sub(rc.top).clamp(0, 4096);
         if w <= 0 || h <= 0 {
             return (false, w, h, 0, 0, 0);
         }
@@ -465,7 +465,9 @@ pub(super) fn choose_unique_download_path(
             return (p, numbered);
         }
     }
-    (candidate, safe_base)
+    let fallback_name = format!("{} ({}_{}){}", stem, unix_now(), std::process::id(), ext);
+    let fallback_path = downloads_dir.join(&fallback_name);
+    (fallback_path, fallback_name)
 }
 
 fn resolve_system_explorer_exe() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -2009,17 +2011,53 @@ impl NativeToastOverlay {
         } else {
             1.0
         };
-        let w = (Self::LOGICAL_WIDTH * scale).round() as i32;
-        let h = (Self::LOGICAL_HEIGHT * scale).round() as i32;
-        let margin = (Self::LOGICAL_MARGIN * scale).round() as i32;
+        let w = (Self::LOGICAL_WIDTH * scale).round().clamp(120.0, 2048.0) as i32;
+        let h = (Self::LOGICAL_HEIGHT * scale).round().clamp(24.0, 512.0) as i32;
+        let margin = (Self::LOGICAL_MARGIN * scale).round().clamp(4.0, 128.0) as i32;
 
-        let mut anchor_rc = WinRect {
+        let mut work_rc: Option<WinRect> = None;
+        let hmon = unsafe {
+            MonitorFromWindow(
+                if has_owner {
+                    owner_ptr
+                } else {
+                    core::ptr::null_mut()
+                },
+                if has_owner {
+                    MONITOR_DEFAULTTONEAREST
+                } else {
+                    MONITOR_DEFAULTTOPRIMARY
+                },
+            )
+        };
+        if !hmon.is_null() {
+            let mut mi = ToastMonitorInfo {
+                cb_size: core::mem::size_of::<ToastMonitorInfo>() as u32,
+                rc_monitor: WinRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rc_work: WinRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dw_flags: 0,
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) != 0 } {
+                work_rc = Some(mi.rc_work);
+            }
+        }
+
+        let mut anchor_rc = work_rc.unwrap_or(WinRect {
             left: 0,
             top: 0,
             right: 1280,
             bottom: 720,
-        };
-        let mut got_rect = false;
+        });
         if has_owner {
             let mut wr = WinRect {
                 left: 0,
@@ -2028,53 +2066,33 @@ impl NativeToastOverlay {
                 bottom: 0,
             };
             if unsafe { GetWindowRect(owner_ptr, &mut wr) != 0 }
-                && (wr.right - wr.left) >= w
-                && (wr.bottom - wr.top) >= h
+                && wr.right.saturating_sub(wr.left) >= w
+                && wr.bottom.saturating_sub(wr.top) >= h
             {
                 anchor_rc = wr;
-                got_rect = true;
-            }
-        }
-        if !got_rect {
-            let hmon = unsafe {
-                MonitorFromWindow(
-                    if has_owner {
-                        owner_ptr
-                    } else {
-                        core::ptr::null_mut()
-                    },
-                    if has_owner {
-                        MONITOR_DEFAULTTONEAREST
-                    } else {
-                        MONITOR_DEFAULTTOPRIMARY
-                    },
-                )
-            };
-            if !hmon.is_null() {
-                let mut mi = ToastMonitorInfo {
-                    cb_size: core::mem::size_of::<ToastMonitorInfo>() as u32,
-                    rc_monitor: WinRect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    },
-                    rc_work: WinRect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    },
-                    dw_flags: 0,
-                };
-                if unsafe { GetMonitorInfoW(hmon, &mut mi) != 0 } {
-                    anchor_rc = mi.rc_work;
-                }
             }
         }
 
-        let x = anchor_rc.right - w - margin + slide_offset_x;
-        let y = anchor_rc.bottom - h - margin;
+        let mut base_x = anchor_rc.right.saturating_sub(w).saturating_sub(margin);
+        let mut base_y = anchor_rc.bottom.saturating_sub(h).saturating_sub(margin);
+        if let Some(work) = work_rc {
+            let min_x = work.left.saturating_add(margin);
+            let max_x = work
+                .right
+                .saturating_sub(w)
+                .saturating_sub(margin)
+                .max(min_x);
+            let min_y = work.top.saturating_add(margin);
+            let max_y = work
+                .bottom
+                .saturating_sub(h)
+                .saturating_sub(margin)
+                .max(min_y);
+            base_x = base_x.clamp(min_x, max_x);
+            base_y = base_y.clamp(min_y, max_y);
+        }
+        let x = base_x.saturating_add(slide_offset_x);
+        let y = base_y;
         (x, y, w, h, scale)
     }
 
@@ -2089,7 +2107,7 @@ impl NativeToastOverlay {
         progress: f64,
         master_alpha: u8,
     ) {
-        if self.hwnd.is_null() || w <= 0 || h <= 0 {
+        if self.hwnd.is_null() || w <= 0 || h <= 0 || w > 4096 || h > 4096 {
             return;
         }
         #[link(name = "user32")]
@@ -2264,7 +2282,9 @@ impl NativeToastOverlay {
             let hf = h as f32;
             let half_w = wf * 0.5;
             let half_h = hf * 0.5;
-            let radius = (12.0 * scale as f32).clamp(8.0, half_h - 1.0);
+            let max_r = (half_h - 1.0).max(1.0);
+            let min_r = 8.0f32.min(max_r);
+            let radius = (12.0 * scale as f32).clamp(min_r, max_r);
             let bar_h = (3.0 * scale as f32).round().max(3.0);
             let bar_y_start = hf - bar_h;
             let fill_x_end = (progress as f32).clamp(0.0, 1.0) * wf;
@@ -2523,9 +2543,9 @@ pub(super) fn is_cursor_clicking_top_bar(window: &Window) -> bool {
     let bar_h = ((APPLE_BAR_LOGICAL_HEIGHT * scale).round() as i32).max(1);
     let (cx, cy) = get_win32_cursor_pos();
     cx >= inner_pos.x
-        && cx <= inner_pos.x + size.width as i32
+        && cx <= inner_pos.x.saturating_add(size.width.min(i32::MAX as u32) as i32)
         && cy >= inner_pos.y
-        && cy < inner_pos.y + bar_h
+        && cy < inner_pos.y.saturating_add(bar_h)
 }
 
 /// Detects whether screen point `(px, py)` lands on another visible in-process Singularity window.
@@ -2568,7 +2588,11 @@ pub(super) fn find_peer_in_process_window(
                 && IsIconic(ptr) == 0
                 && GetWindowRect(ptr, &mut r) != 0
         };
-        if ok && px >= r.left - 8 && px <= r.right + 8 && py >= r.top - 28 && py <= r.bottom + 8
+        if ok
+            && px >= r.left.saturating_sub(8)
+            && px <= r.right.saturating_add(8)
+            && py >= r.top.saturating_sub(28)
+            && py <= r.bottom.saturating_add(8)
         {
             return Some(wid);
         }

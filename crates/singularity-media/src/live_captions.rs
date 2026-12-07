@@ -76,17 +76,25 @@ impl Default for LiveCaptionsConfig {
 impl LiveCaptionsConfig {
     /// Returns a clamped copy with safe UI bounds.
     pub fn sanitized(mut self) -> Self {
-        if self.language.trim().is_empty() {
+        let trimmed_lang = self.language.trim();
+        if trimmed_lang.is_empty() {
             self.language = "auto".into();
+        } else if trimmed_lang.len() != self.language.len() {
+            self.language = trimmed_lang.to_string();
         }
         self.font_size_px = self.font_size_px.clamp(12, 72);
         self.bg_opacity_pct = self.bg_opacity_pct.min(100);
         self.max_lines = self.max_lines.clamp(1, 8);
-        if let Some(ref lang) = self.translate_target_lang {
-            if lang.trim().is_empty() {
-                self.translate_target_lang = None;
+        self.translate_target_lang = self.translate_target_lang.and_then(|lang| {
+            let t = lang.trim();
+            if t.is_empty() {
+                None
+            } else if t.len() == lang.len() {
+                Some(lang)
+            } else {
+                Some(t.to_string())
             }
-        }
+        });
         self
     }
 }
@@ -198,7 +206,12 @@ impl VoiceActivityDetector {
                 sum_sq += s * s;
             }
         }
-        (sum_sq / (pcm_mono.len() as f64)).sqrt() as f32
+        let rms = (sum_sq / (pcm_mono.len() as f64)).sqrt() as f32;
+        if rms.is_finite() {
+            rms
+        } else {
+            0.0
+        }
     }
 
     /// Evaluates one 16 kHz mono float32 PCM frame and updates speech/hangover state.
@@ -271,9 +284,22 @@ const MAX_DOWNSAMPLED_MONO_FRAMES: usize = (VAD_SAMPLE_RATE_HZ as usize) * 600; 
 
 #[inline]
 fn stereo_frame_to_mono(frame: [f32; 2]) -> f32 {
-    let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
-    let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
-    0.5 * (l + r)
+    let l = if frame[0].is_finite() {
+        frame[0] as f64
+    } else {
+        0.0
+    };
+    let r = if frame[1].is_finite() {
+        frame[1] as f64
+    } else {
+        0.0
+    };
+    let mono = (0.5 * (l + r)) as f32;
+    if mono.is_finite() {
+        mono
+    } else {
+        0.0
+    }
 }
 
 /// Mixes interleaved stereo PCM at `src_sample_rate_hz` down to 16 kHz mono float32 PCM
@@ -324,19 +350,32 @@ pub fn downsample_interleaved_stereo_to_16khz_mono(
     for i in 0..out_len {
         let src_pos = (i as f64) * ratio;
         let idx = src_pos as usize;
-        let frac = (src_pos - idx as f64) as f32;
+        let frac = src_pos - (idx as f64);
         let idx0 = idx.min(last_idx);
         let idx1 = (idx + 1).min(last_idx);
-        let s0 = stereo_frame_to_mono(chunks[idx0]);
+        let s0 = stereo_frame_to_mono(chunks[idx0]) as f64;
         let s1 = if idx1 == idx0 {
             s0
         } else {
-            stereo_frame_to_mono(chunks[idx1])
+            stereo_frame_to_mono(chunks[idx1]) as f64
         };
-        out.push(s0 + (s1 - s0) * frac);
+        let interpolated = (s0 + (s1 - s0) * frac) as f32;
+        out.push(if interpolated.is_finite() {
+            interpolated
+        } else {
+            0.0
+        });
     }
     out
 }
+
+static EMPTY_CAPTION_SEGMENT: CaptionSegment = CaptionSegment {
+    index: 0,
+    start_ms: 0,
+    end_ms: 0,
+    text: String::new(),
+    translated_text: None,
+};
 
 /// Real-time Live Captions engine combining [`LiveCaptionsConfig`], [`VoiceActivityDetector`],
 /// a bounded circular buffer of [`CaptionSegment`] entries, and `.srt`/`.txt` exporters.
@@ -406,7 +445,7 @@ impl LiveCaptionsEngine {
             text: text_owned,
             translated_text: translated_clean,
         });
-        self.segments.back().expect("just pushed")
+        self.segments.back().unwrap_or(&EMPTY_CAPTION_SEGMENT)
     }
 
     /// Returns all currently buffered segments in chronological order.
@@ -480,16 +519,24 @@ where
     let mut out = String::with_capacity(lower.saturating_mul(64));
     let mut cue_num: u64 = 1;
     for seg in iter {
-        let body = seg.display_text().trim();
-        if body.is_empty() {
+        let mut lines = seg
+            .display_text()
+            .lines()
+            .map(|l| l.trim_end_matches('\r').trim_end())
+            .filter(|l| !l.trim().is_empty());
+        let Some(first_line) = lines.next() else {
             continue;
-        }
+        };
         let _ = writeln!(out, "{}", cue_num);
         write_srt_timestamp(&mut out, seg.start_ms);
         out.push_str(" --> ");
         write_srt_timestamp(&mut out, seg.end_ms);
         out.push('\n');
-        out.push_str(body);
+        out.push_str(first_line.trim_start());
+        for line in lines {
+            out.push('\n');
+            out.push_str(line);
+        }
         out.push_str("\n\n");
         cue_num += 1;
     }
@@ -600,5 +647,33 @@ mod tests {
         assert_eq!(up.len(), 128);
         let pass = downsample_interleaved_stereo_to_16khz_mono(&stereo, 16_000);
         assert_eq!(pass.len(), 64);
+    }
+
+    #[test]
+    fn test_downsample_extreme_f32_max_odd_buffers_and_srt_blank_lines_unicode() {
+        // f32::MAX stereo pair and rational resampling must never overflow to Inf/NaN
+        let extreme = vec![f32::MAX, f32::MAX, -f32::MAX, -f32::MAX, f32::NAN, f32::INFINITY, 0.5];
+        for sr in [16_000u32, 44_100, 48_000] {
+            let mono = downsample_interleaved_stereo_to_16khz_mono(&extreme, sr);
+            for &s in &mono {
+                assert!(s.is_finite(), "Non-finite downsampled sample at {sr} Hz: {s}");
+            }
+        }
+
+        // Single odd sample returns empty cleanly without panic
+        assert!(downsample_interleaved_stereo_to_16khz_mono(&[0.5], 48_000).is_empty());
+
+        // VAD handles NaN/Inf and empty slices cleanly
+        let mut vad = VoiceActivityDetector::default();
+        let d = vad.process_frame(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        assert!(d.rms.is_finite() && d.db_fs.is_finite());
+
+        // SRT export strips blank internal lines and preserves multibyte UTF-8 text
+        let mut engine = LiveCaptionsEngine::new(LiveCaptionsConfig::default(), 4);
+        let seg = engine.push_segment(100, 900, "  日本語テスト\r\n\r\n🔥 Deuxième ligne  ", None);
+        assert_eq!(seg.index, 1);
+        let srt = engine.export_srt();
+        assert!(srt.contains("日本語テスト\n🔥 Deuxième ligne\n\n"));
+        assert!(!srt.contains('\r'));
     }
 }

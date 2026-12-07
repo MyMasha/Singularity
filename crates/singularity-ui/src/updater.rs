@@ -297,11 +297,23 @@ where
 {
     use core::ffi::c_void;
     use std::io::Write;
-    use std::net::ToSocketAddrs;
+    use std::net::{IpAddr, ToSocketAddrs};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
 
     type HInternet = *mut c_void;
+    type WinHttpStatusCallback = unsafe extern "system" fn(
+        h_internet: HInternet,
+        dw_context: usize,
+        dw_internet_status: u32,
+        lpv_status_information: *const c_void,
+        dw_status_information_length: u32,
+    );
     const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
     const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
     const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
@@ -313,6 +325,11 @@ where
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_LOCATION: u32 = 33;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_CALLBACK_STATUS_NAME_RESOLVED: u32 = 0x0000_0002;
+    const WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER: u32 = 0x0000_0004;
+    const WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER: u32 = 0x0000_0008;
+    const WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: u32 = 0x0000_0800;
+    const WINHTTP_INVALID_STATUS_CALLBACK: usize = usize::MAX;
 
     #[link(name = "winhttp")]
     extern "system" {
@@ -350,6 +367,18 @@ where
             dw_option: u32,
             lp_buffer: *const c_void,
             dw_buffer_length: u32,
+        ) -> i32;
+        fn WinHttpSetStatusCallback(
+            h_internet: HInternet,
+            lpfn_internet_callback: Option<WinHttpStatusCallback>,
+            dw_notification_flags: u32,
+            dw_reserved: usize,
+        ) -> usize;
+        fn WinHttpQueryOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
         ) -> i32;
         fn WinHttpSendRequest(
             h_request: HInternet,
@@ -389,6 +418,140 @@ where
                 unsafe {
                     let _ = WinHttpCloseHandle(self.0);
                 }
+            }
+        }
+    }
+
+    struct UpdaterIpGuardContext {
+        blocked: AtomicBool,
+        handle_closed: AtomicBool,
+        raw_ctx_released: AtomicBool,
+        blocked_reason: Mutex<Option<String>>,
+    }
+
+    struct UpdaterRequestHandleGuard {
+        handle: HInternet,
+        ctx: Arc<UpdaterIpGuardContext>,
+        raw_ctx: usize,
+    }
+
+    impl Drop for UpdaterRequestHandleGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && !self.ctx.handle_closed.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    let _ = WinHttpSetStatusCallback(self.handle, None, 0, 0);
+                    let _ = WinHttpCloseHandle(self.handle);
+                }
+                if !self.ctx.raw_ctx_released.swap(true, Ordering::AcqRel) {
+                    unsafe {
+                        drop(Arc::from_raw(self.raw_ctx as *const UpdaterIpGuardContext));
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn parse_updater_status_ip_wstr(ptr: *const c_void, info_len: u32) -> Option<IpAddr> {
+        if ptr.is_null() || info_len == 0 {
+            return None;
+        }
+        let wptr = ptr as *const u16;
+        let max_units = (info_len as usize).min(256);
+        let mut buf = [0u16; 256];
+        let mut len = 0usize;
+        while len < max_units {
+            let ch = core::ptr::read_unaligned(wptr.add(len));
+            if ch == 0 {
+                break;
+            }
+            buf[len] = ch;
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf[..len]);
+        crate::winhttp_client::parse_winhttp_callback_ip_str(&text)
+    }
+
+    unsafe extern "system" fn updater_ip_guard_callback(
+        h_internet: HInternet,
+        dw_context: usize,
+        dw_internet_status: u32,
+        lpv_status_information: *const c_void,
+        dw_status_information_length: u32,
+    ) {
+        if dw_context == 0 {
+            return;
+        }
+        let ctx_ptr = dw_context as *const UpdaterIpGuardContext;
+        if dw_internet_status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+            let should_release = {
+                let ctx = &*ctx_ptr;
+                !ctx.raw_ctx_released.swap(true, Ordering::AcqRel)
+            };
+            if should_release {
+                drop(Arc::from_raw(ctx_ptr));
+            }
+            return;
+        }
+        let ctx = &*ctx_ptr;
+        if ctx.blocked.load(Ordering::Acquire) {
+            return;
+        }
+        let reject_reason: Option<String> = match dw_internet_status {
+            WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER
+            | WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => {
+                match parse_updater_status_ip_wstr(
+                    lpv_status_information,
+                    dw_status_information_length,
+                ) {
+                    Some(ip) => {
+                        let norm = crate::winhttp_client::normalize_ip_addr(ip);
+                        if !crate::winhttp_client::is_public_routable_ip(norm) {
+                            Some(format!(
+                                "Update download DNS rebinding / SSRF blocked before send: peer IP {} is not public",
+                                norm
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some(
+                        "Update download DNS rebinding / SSRF blocked before send: unparseable peer IP"
+                            .to_string(),
+                    ),
+                }
+            }
+            WINHTTP_CALLBACK_STATUS_NAME_RESOLVED => {
+                if let Some(ip) = parse_updater_status_ip_wstr(
+                    lpv_status_information,
+                    dw_status_information_length,
+                ) {
+                    let norm = crate::winhttp_client::normalize_ip_addr(ip);
+                    if !crate::winhttp_client::is_public_routable_ip(norm) {
+                        Some(format!(
+                            "Update download DNS rebinding / SSRF blocked on resolution: IP {} is not public",
+                            norm
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = reject_reason {
+            ctx.blocked.store(true, Ordering::Release);
+            if let Ok(mut slot) = ctx.blocked_reason.try_lock() {
+                if slot.is_none() {
+                    *slot = Some(reason);
+                }
+            }
+            if !h_internet.is_null() && !ctx.handle_closed.swap(true, Ordering::AcqRel) {
+                let _ = WinHttpCloseHandle(h_internet);
             }
         }
     }
@@ -573,7 +736,47 @@ where
         if h_request.is_null() {
             return Err("WinHttpOpenRequest failed".into());
         }
-        let _req_guard = HandleGuard(h_request);
+        let guard_ctx = Arc::new(UpdaterIpGuardContext {
+            blocked: AtomicBool::new(false),
+            handle_closed: AtomicBool::new(false),
+            raw_ctx_released: AtomicBool::new(false),
+            blocked_reason: Mutex::new(None),
+        });
+        let raw_ctx = Arc::into_raw(Arc::clone(&guard_ctx)) as usize;
+        let ctx_set_ok = unsafe {
+            WinHttpSetOption(
+                h_request,
+                WINHTTP_OPTION_CONTEXT_VALUE,
+                &raw_ctx as *const usize as *const c_void,
+                core::mem::size_of::<usize>() as u32,
+            ) != 0
+        };
+        if !ctx_set_ok {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_request);
+                drop(Arc::from_raw(raw_ctx as *const UpdaterIpGuardContext));
+            }
+            return Err("WinHttpSetOption(CONTEXT_VALUE) failed".into());
+        }
+        let cb_flags = WINHTTP_CALLBACK_STATUS_NAME_RESOLVED
+            | WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER
+            | WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER
+            | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+        let prev_cb = unsafe {
+            WinHttpSetStatusCallback(h_request, Some(updater_ip_guard_callback), cb_flags, 0)
+        };
+        if prev_cb == WINHTTP_INVALID_STATUS_CALLBACK {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_request);
+                drop(Arc::from_raw(raw_ctx as *const UpdaterIpGuardContext));
+            }
+            return Err("WinHttpSetStatusCallback failed".into());
+        }
+        let _req_guard = UpdaterRequestHandleGuard {
+            handle: h_request,
+            ctx: Arc::clone(&guard_ctx),
+            raw_ctx,
+        };
 
         unsafe {
             let no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -606,14 +809,73 @@ where
                 core::ptr::null(),
                 0,
                 0,
-                0,
+                raw_ctx,
             )
         } == 0
         {
+            if guard_ctx.blocked.load(Ordering::Acquire) {
+                let reason = guard_ctx
+                    .blocked_reason
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Update download blocked by WinHTTP IP guard".to_string());
+                return Err(reason);
+            }
             return Err("WinHttpSendRequest failed".into());
         }
         if unsafe { WinHttpReceiveResponse(h_request, core::ptr::null_mut()) } == 0 {
+            if guard_ctx.blocked.load(Ordering::Acquire) {
+                let reason = guard_ctx
+                    .blocked_reason
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Update download blocked by WinHTTP IP guard".to_string());
+                return Err(reason);
+            }
             return Err("WinHttpReceiveResponse failed".into());
+        }
+
+        // Defense in depth: verify the actual connected peer IP after TLS handshake via
+        // `WINHTTP_OPTION_CONNECTION_INFO` to block DNS rebinding to non-public networks.
+        let mut conn_info = crate::winhttp_client::Win32WinHttpConnectionInfo {
+            cb_size: core::mem::size_of::<crate::winhttp_client::Win32WinHttpConnectionInfo>()
+                as u32,
+            local_address: crate::winhttp_client::Win32SockAddrStorage {
+                ss_family: 0,
+                data: [0u8; 126],
+            },
+            remote_address: crate::winhttp_client::Win32SockAddrStorage {
+                ss_family: 0,
+                data: [0u8; 126],
+            },
+        };
+        let mut conn_info_len =
+            core::mem::size_of::<crate::winhttp_client::Win32WinHttpConnectionInfo>() as u32;
+        if unsafe {
+            WinHttpQueryOption(
+                h_request,
+                crate::winhttp_client::WINHTTP_OPTION_CONNECTION_INFO,
+                &mut conn_info as *mut crate::winhttp_client::Win32WinHttpConnectionInfo
+                    as *mut c_void,
+                &mut conn_info_len,
+            )
+        } == 0
+        {
+            return Err(
+                "Refused update download: WinHttpQueryOption(WINHTTP_OPTION_CONNECTION_INFO) failed."
+                    .into(),
+            );
+        }
+        let remote_addr = conn_info.remote_address;
+        let peer_ip = crate::winhttp_client::parse_win32_sockaddr_storage_ip(&remote_addr)
+            .ok_or_else(|| "Refused update download: unsupported remote address family.".to_string())?;
+        if !crate::winhttp_client::is_public_routable_ip(peer_ip) {
+            return Err(format!(
+                "Refused update download connected to non-public peer IP {}.",
+                peer_ip
+            ));
         }
 
         let mut status_u32: u32 = 0;
@@ -776,7 +1038,11 @@ fn curl_get_allowed_https_bytes(
             .map_err(|e| format!("Failed spawning curl: {}", e))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "header = \"User-Agent: {}\"", user_agent);
+            let clean_ua: String = user_agent
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\' | '\0'))
+                .collect();
+            let _ = writeln!(stdin, "header = \"User-Agent: {}\"", clean_ua);
             if accept_json {
                 let _ = writeln!(stdin, "header = \"Accept: application/vnd.github+json\"");
             }
@@ -1038,16 +1304,51 @@ pub fn prepare_private_updates_dir() -> Result<PathBuf, String> {
     prepare_private_updates_dir_at(&base)
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn prepare_private_updates_dir_at(roaming_root: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(roaming_root)
-        .map_err(|e| format!("Failed creating roaming directory: {}", e))?;
+    match std::fs::symlink_metadata(roaming_root) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("Refused unsafe roaming directory (symlink or non-directory).".into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(roaming_root)
+                .map_err(|e| format!("Failed creating roaming directory: {}", e))?;
+        }
+        Err(e) => return Err(format!("Failed inspecting roaming directory: {}", e)),
+    }
+
     let updates_dir = roaming_root.join("updates");
-    std::fs::create_dir_all(&updates_dir)
-        .map_err(|e| format!("Failed creating private updates directory: {}", e))?;
+    match std::fs::symlink_metadata(&updates_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err("Refused unsafe updates directory (symlink or non-directory).".into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&updates_dir)
+                .map_err(|e| format!("Failed creating private updates directory: {}", e))?;
+        }
+        Err(e) => return Err(format!("Failed inspecting updates directory: {}", e)),
+    }
 
     let meta = std::fs::symlink_metadata(&updates_dir)
         .map_err(|e| format!("Failed inspecting updates directory: {}", e))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return Err("Refused unsafe updates directory (symlink or non-directory).".into());
     }
 
@@ -1073,7 +1374,7 @@ fn cleanup_stale_update_artifacts(updates_dir: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
             continue;
         }
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -1478,8 +1779,9 @@ pub fn verify_sha256sums_release_binding(
 }
 
 /// Parses a `SHA256SUMS.txt` manifest and extracts the 32-byte digest for `asset_name`,
-/// skipping malformed or single-token lines safely.
+/// skipping malformed or single-token lines safely and failing closed on conflicting duplicates.
 pub fn parse_sha256sums_for_asset(manifest: &str, asset_name: &str) -> Option<[u8; 32]> {
+    let mut matched: Option<[u8; 32]> = None;
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1492,15 +1794,24 @@ pub fn parse_sha256sums_for_asset(manifest: &str, asset_name: &str) -> Option<[u
         let Some(file_tok) = parts.next() else {
             continue;
         };
+        if parts.next().is_some() {
+            continue;
+        }
         let file = file_tok.trim_start_matches('*');
         if file == asset_name && hash_hex.len() == 64 {
             let mut arr = [0u8; 32];
             if hex::decode_to_slice(hash_hex, &mut arr).is_ok() {
-                return Some(arr);
+                if let Some(prev) = matched {
+                    if !bool::from(prev.ct_eq(&arr)) {
+                        return None;
+                    }
+                } else {
+                    matched = Some(arr);
+                }
             }
         }
     }
-    None
+    matched
 }
 
 /// Computes and verifies the SHA-256 digest of `file_path` in constant time against `SHA256SUMS.txt`
@@ -1518,7 +1829,7 @@ pub fn verify_downloaded_binary_sha256(
     })?;
     let meta = std::fs::symlink_metadata(file_path)
         .map_err(|e| format!("Failed inspecting downloaded binary: {}", e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err("Refused unsafe update artifact (symlink or non-regular file).".into());
     }
     let mut file = std::fs::File::open(file_path)
@@ -1555,7 +1866,7 @@ pub fn has_local_cef_runtime() -> bool {
     };
     let is_regular = |name: &str| {
         std::fs::symlink_metadata(dir.join(name))
-            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .map(|m| !is_symlink_or_reparse(&m) && m.is_file())
             .unwrap_or(false)
     };
     is_regular("libcef.dll") && is_regular("icudtl.dat") && is_regular("resources.pak")
@@ -1587,7 +1898,7 @@ pub fn configure_local_cef_dll_directory() {
         if let Some(dir) = exe.parent() {
             let libcef = dir.join("libcef.dll");
             let is_regular = std::fs::symlink_metadata(&libcef)
-                .map(|m| !m.file_type().is_symlink() && m.is_file())
+                .map(|m| !is_symlink_or_reparse(&m) && m.is_file())
                 .unwrap_or(false);
             if is_regular {
                 let wide: Vec<u16> = libcef.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1663,8 +1974,18 @@ fn download_and_run_verified_setup_installer(
         return Err("Update metadata URL failed strict GitHub host allowlist.".into());
     }
 
+    struct SetupTmpGuard(Option<PathBuf>);
+    impl Drop for SetupTmpGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
     let updates_dir = prepare_private_updates_dir()?;
     let setup_tmp = allocate_exclusive_update_file(&updates_dir, "Singularity-setup", ".exe")?;
+    let mut setup_tmp_guard = SetupTmpGuard(Some(setup_tmp.clone()));
 
     let opt_token = resolve_github_token();
     let ua = format!("Singularity-Updater/{}", CURRENT_VERSION);
@@ -1691,14 +2012,7 @@ fn download_and_run_verified_setup_installer(
     let rel = match opt_token.as_deref() {
         Some(tok) => fetch_api(Some(tok)).or_else(|_| fetch_api(None)),
         None => fetch_api(None),
-    };
-    let rel = match rel {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&setup_tmp);
-            return Err(e);
-        }
-    };
+    }?;
 
     let latest_tag_raw = rel
         .get("tag_name")
@@ -1714,7 +2028,6 @@ fn download_and_run_verified_setup_installer(
     // Anti-downgrade guard: explicitly validate SemVer before downloading & executing
     // (rejects malformed/non-SemVer tags even when `allow_same_version` is true).
     if !is_allowed_update_semver(&latest_tag_raw, CURRENT_VERSION, allow_same_version) {
-        let _ = std::fs::remove_file(&setup_tmp);
         return Err(format!(
             "Refused non-newer, malformed, or downgrade release version '{}' (current v{}).",
             latest_tag_raw, CURRENT_VERSION
@@ -1743,13 +2056,11 @@ fn download_and_run_verified_setup_installer(
     };
 
     let Some((setup_url, setup_api_size)) = find_asset_info("Singularity-setup.exe") else {
-        let _ = std::fs::remove_file(&setup_tmp);
         return Err(
             "Release asset 'Singularity-setup.exe' is unavailable or failed host allowlist.".into(),
         );
     };
     let Some((sums_url, _)) = find_asset_info("SHA256SUMS.txt") else {
-        let _ = std::fs::remove_file(&setup_tmp);
         return Err(
             "Release asset 'SHA256SUMS.txt' is unavailable or failed host allowlist.".into(),
         );
@@ -1757,7 +2068,6 @@ fn download_and_run_verified_setup_installer(
     let sig_url = find_asset_info("SHA256SUMS.txt.sig").map(|(u, _)| u);
 
     if signing_pubkey.is_some() && sig_url.is_none() {
-        let _ = std::fs::remove_file(&setup_tmp);
         return Err("Missing SHA256SUMS.txt.sig Ed25519 signature asset. Update aborted.".into());
     }
 
@@ -1782,7 +2092,7 @@ fn download_and_run_verified_setup_installer(
     let mut last_report = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_millis(200))
         .unwrap_or(dl_started);
-    let dl_setup = winhttp_download_allowed_https_to_file_with_progress(
+    winhttp_download_allowed_https_to_file_with_progress(
         &setup_url,
         &setup_tmp,
         &ua,
@@ -1816,72 +2126,48 @@ fn download_and_run_verified_setup_installer(
                 });
             }
         },
-    );
-    let sums_bytes = if dl_setup.is_ok() {
-        update_progress_state(|st| {
-            st.phase = "verifying".into();
-            st.percent = 99;
-            st.speed_bps = 0;
-            st.message = "Verifying Ed25519 signature and SHA-256 checksum...".into();
-        });
+    )
+    .map_err(|e| format!("Failed downloading Singularity-setup.exe: {}", e))?;
+
+    if !setup_tmp.exists() {
+        return Err("Downloaded Singularity-setup.exe missing before verification.".into());
+    }
+
+    update_progress_state(|st| {
+        st.phase = "verifying".into();
+        st.percent = 99;
+        st.speed_bps = 0;
+        st.message = "Verifying Ed25519 signature and SHA-256 checksum...".into();
+    });
+    let sums_bytes =
         winhttp_get_allowed_https_bytes(&sums_url, &ua, &[], 10_000, 25_000, 512 * 1024)
-    } else {
-        Err("Skipped sums".into())
-    };
-    let sums_bytes = match sums_bytes {
-        Ok(b) if dl_setup.is_ok() && setup_tmp.exists() => b,
-        _ => {
-            let _ = std::fs::remove_file(&setup_tmp);
-            return Err(
-                "Failed downloading Singularity-setup.exe or SHA256SUMS.txt from GitHub Releases."
-                    .into(),
-            );
-        }
-    };
-    let sums_content = String::from_utf8_lossy(&sums_bytes);
+            .map_err(|e| format!("Failed downloading SHA256SUMS.txt: {}", e))?;
+    let sums_content = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8. Update aborted.".to_string())?;
 
     if let Some(ref pk_hex) = signing_pubkey {
         let Some(s_url) = sig_url else {
-            let _ = std::fs::remove_file(&setup_tmp);
             return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
         };
         let sig_bytes =
-            match winhttp_get_allowed_https_bytes(&s_url, &ua, &[], 8_000, 15_000, 64 * 1024) {
-                Ok(b) => b,
-                Err(_) => {
-                    let _ = std::fs::remove_file(&setup_tmp);
-                    return Err("Failed downloading SHA256SUMS.txt.sig. Update aborted.".into());
-                }
-            };
-        let sig_str = std::str::from_utf8(&sig_bytes).map_err(|_| {
-            let _ = std::fs::remove_file(&setup_tmp);
-            "Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".to_string()
-        })?;
-        if let Err(err) = verify_sha256sums_ed25519(&sums_bytes, sig_str, pk_hex) {
-            let _ = std::fs::remove_file(&setup_tmp);
-            return Err(err);
-        }
+            winhttp_get_allowed_https_bytes(&s_url, &ua, &[], 8_000, 15_000, 64 * 1024)
+                .map_err(|e| format!("Failed downloading SHA256SUMS.txt.sig: {}", e))?;
+        let sig_str = std::str::from_utf8(&sig_bytes)
+            .map_err(|_| "Invalid UTF-8 in SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".to_string())?;
+        verify_sha256sums_ed25519(&sums_bytes, sig_str, pk_hex)?;
     }
 
     let require_signed_header = signing_pubkey.is_some()
         && is_newer_semver(&latest_tag_raw, SIGNED_RELEASE_HEADER_MIN_EXCLUSIVE_VERSION);
-    if let Err(err) = verify_sha256sums_release_binding(
-        &sums_content,
+    verify_sha256sums_release_binding(
+        sums_content,
         &latest_tag_raw,
         CURRENT_VERSION,
         allow_same_version,
         require_signed_header,
-    ) {
-        let _ = std::fs::remove_file(&setup_tmp);
-        return Err(err);
-    }
+    )?;
 
-    if let Err(err) =
-        verify_downloaded_binary_sha256(&setup_tmp, &sums_content, "Singularity-setup.exe")
-    {
-        let _ = std::fs::remove_file(&setup_tmp);
-        return Err(err);
-    }
+    verify_downloaded_binary_sha256(&setup_tmp, sums_content, "Singularity-setup.exe")?;
 
     update_progress_state(|st| {
         st.phase = "installing".into();
@@ -1906,12 +2192,7 @@ fn download_and_run_verified_setup_installer(
 
     // Final immediate SHA-256 re-verification right before spawn inside our user-private
     // `updates/` directory (zero sleep window!).
-    if let Err(err) =
-        verify_downloaded_binary_sha256(&setup_tmp, &sums_content, "Singularity-setup.exe")
-    {
-        let _ = std::fs::remove_file(&setup_tmp);
-        return Err(err);
-    }
+    verify_downloaded_binary_sha256(&setup_tmp, sums_content, "Singularity-setup.exe")?;
 
     // Launch the verified native Win32 installer silently so it atomically installs/updates
     // `singularity.exe`, `libcef.dll`, and all Pure Chromium CEF runtime files, then relaunches.
@@ -1925,10 +2206,8 @@ fn download_and_run_verified_setup_installer(
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&setup_tmp);
-            format!("Failed launching verified installer: {}", e)
-        })?;
+        .map_err(|e| format!("Failed launching verified installer: {}", e))?;
+    setup_tmp_guard.0 = None;
     std::process::exit(0);
 }
 
@@ -2162,32 +2441,26 @@ fn execute_self_update_inner() -> Result<String, String> {
             return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
         }
 
-        let curl_download =
-            |url: &str, out_path: &Path, timeout_secs: &str, max_bytes: u64| -> bool {
-                curl_download_allowed_https(url, out_path, timeout_secs, max_bytes).is_ok()
-            };
-
-        if !curl_download(&bin_url, new_exe.path(), "180", 350 * 1024 * 1024)
-            || !curl_download(&sums_url, sums_file.path(), "30", 512 * 1024)
-        {
-            return Err(
-                "Failed downloading update binary or SHA256SUMS.txt from GitHub Releases.".into(),
-            );
-        }
+        curl_download_allowed_https(&bin_url, new_exe.path(), "180", 350 * 1024 * 1024)
+            .map_err(|e| format!("Failed downloading update binary: {}", e))?;
+        curl_download_allowed_https(&sums_url, sums_file.path(), "30", 512 * 1024)
+            .map_err(|e| format!("Failed downloading SHA256SUMS.txt: {}", e))?;
 
         let sums_bytes = std::fs::read(sums_file.path())
             .map_err(|e| format!("Failed reading SHA256SUMS.txt: {}", e))?;
-        let sums_content = String::from_utf8_lossy(&sums_bytes).into_owned();
+        let sums_content = std::str::from_utf8(&sums_bytes)
+            .map_err(|_| "SHA256SUMS.txt is not valid UTF-8. Update aborted.".to_string())?
+            .to_string();
         sums_file.remove_now();
 
         if let Some(ref pk_hex) = signing_pubkey {
             let Some(s_url) = sig_url else {
                 return Err("Missing SHA256SUMS.txt.sig Ed25519 signature. Update aborted.".into());
             };
-            if !curl_download(&s_url, sig_file.path(), "30", 64 * 1024) {
-                return Err("Failed downloading SHA256SUMS.txt.sig. Update aborted.".into());
-            }
-            let sig_str = std::fs::read_to_string(sig_file.path()).unwrap_or_default();
+            curl_download_allowed_https(&s_url, sig_file.path(), "30", 64 * 1024)
+                .map_err(|e| format!("Failed downloading SHA256SUMS.txt.sig: {}", e))?;
+            let sig_str = std::fs::read_to_string(sig_file.path())
+                .map_err(|e| format!("Failed reading SHA256SUMS.txt.sig: {}", e))?;
             sig_file.remove_now();
             verify_sha256sums_ed25519(&sums_bytes, &sig_str, pk_hex)?;
         } else {
@@ -2237,11 +2510,12 @@ fn execute_self_update_inner() -> Result<String, String> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(staged_target.path()) {
-                    let mut perms = meta.permissions();
-                    perms.set_mode(0o755);
-                    let _ = std::fs::set_permissions(staged_target.path(), perms);
-                }
+                let mut perms = std::fs::metadata(staged_target.path())
+                    .map_err(|e| format!("Failed reading staged binary metadata: {}", e))?
+                    .permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(staged_target.path(), perms)
+                    .map_err(|e| format!("Failed setting executable permissions: {}", e))?;
             }
             std::fs::rename(staged_target.path(), &current_exe)
                 .map_err(|e| format!("Failed replacing binary: {}", e))?;
@@ -2266,27 +2540,30 @@ pub fn collect_uninstall_targets(
     let exe_path = install_dir.join("singularity.exe");
     let exe_meta = std::fs::symlink_metadata(&exe_path)
         .map_err(|_| "Uninstall aborted: install directory does not contain singularity.exe.".to_string())?;
-    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
+    if is_symlink_or_reparse(&exe_meta) || !exe_meta.is_file() {
         return Err("Uninstall aborted: singularity.exe is not a regular file.".into());
     }
 
-    let has_cef_runtime = install_dir.join("libcef.dll").is_file()
-        || install_dir.join("resources.pak").is_file();
+    let is_regular_non_reparse = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|m| !is_symlink_or_reparse(&m) && m.is_file())
+            .unwrap_or(false)
+    };
+    let has_cef_runtime = is_regular_non_reparse(&install_dir.join("libcef.dll"))
+        || is_regular_non_reparse(&install_dir.join("resources.pak"));
 
     let mut files = Vec::new();
     for &exact_name in UNINSTALL_ALLOWED_EXACT_FILES {
         let candidate = install_dir.join(exact_name);
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-            if !meta.file_type().is_symlink() && meta.is_file() {
-                files.push(candidate);
-            }
+        if is_regular_non_reparse(&candidate) {
+            files.push(candidate);
         }
     }
 
     let locales_target = if has_cef_runtime {
         let loc = install_dir.join("locales");
         match std::fs::symlink_metadata(&loc) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Some(loc),
+            Ok(meta) if !is_symlink_or_reparse(&meta) && meta.is_dir() => Some(loc),
             _ => None,
         }
     } else {
@@ -2306,7 +2583,7 @@ pub fn execute_uninstall() -> Result<(), String> {
 // Strict exact-name allowlist cleanup — zero wildcards, waits for the uninstaller PID to exit,
 // verifies `singularity.exe` presence first, and removes `locales` only if `libcef.dll` or
 // `resources.pak` existed.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 const PS_CLEANUP_SCRIPT: &str = r#"
 if ($env:SINGULARITY_UNINSTALL_PID) {
     Wait-Process -Id ([int]$env:SINGULARITY_UNINSTALL_PID) -Timeout 30 -ErrorAction SilentlyContinue
@@ -2444,7 +2721,12 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
                     .join("Singularity.lnk"),
             );
             if purge {
-                let _ = std::fs::remove_dir_all(Path::new(&appdata).join(".singularity"));
+                let roaming_dir = Path::new(&appdata).join(".singularity");
+                if let Ok(meta) = std::fs::symlink_metadata(&roaming_dir) {
+                    if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+                        let _ = std::fs::remove_dir_all(&roaming_dir);
+                    }
+                }
             }
         }
 

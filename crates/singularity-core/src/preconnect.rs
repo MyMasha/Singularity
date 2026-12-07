@@ -2,12 +2,28 @@
 //! and Omnibox High-Confidence Predictions, guarded by Speculation Policy Gate.
 
 use crate::blocker::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
-use crate::net_util::to_ascii_lowercase_cow;
+use crate::memory_pressure::{
+    AdaptiveMemoryMode, MemoryPressureLevel, MemoryPressureReaction, MemoryPressureReactor,
+};
+use crate::net_util::{normalize_host_cow, starts_with_ascii_ci, to_ascii_lowercase_cow};
+use crate::power::{PowerAdaptationDecision, PowerPolicyReactor};
+use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Hard cap on warm speculative sessions to prevent unbounded memory growth.
 pub const MAX_WARM_SESSIONS: usize = 128;
+
+#[inline]
+fn is_valid_origin_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '@')
+        })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum HoverIntentSignal {
@@ -113,7 +129,21 @@ impl SpeculationPolicyGate {
         blocker: &UBlockNetworkEngine,
     ) -> SpeculationDecision {
         let host = target_host.trim();
-        if host.is_empty() || host.len() > 253 {
+        let url_trimmed = target_url.trim();
+        if !is_valid_origin_host(host)
+            || url_trimmed.is_empty()
+            || url_trimmed.chars().any(|c| c.is_control())
+            || !(starts_with_ascii_ci(url_trimmed, "https://")
+                || starts_with_ascii_ci(url_trimmed, "http://"))
+        {
+            return SpeculationDecision::DeniedInvalidOrigin;
+        }
+        let norm_url_host = normalize_host_cow(url_trimmed);
+        let norm_target_host = normalize_host_cow(host);
+        if norm_url_host.is_empty()
+            || norm_target_host.is_empty()
+            || norm_url_host.as_ref() != norm_target_host.as_ref()
+        {
             return SpeculationDecision::DeniedInvalidOrigin;
         }
         if self.preload_level == PreloadLevel::Disabled {
@@ -134,7 +164,7 @@ impl SpeculationPolicyGate {
 
         let shield_decision = blocker.evaluate_request(
             target_url,
-            host,
+            norm_url_host.as_ref(),
             first_party_host,
             NetworkResourceType::MainFrameDocument,
         );
@@ -165,6 +195,12 @@ impl SpeculationPolicyGate {
     }
 }
 
+impl PowerPolicyReactor for SpeculationPolicyGate {
+    fn apply_power_decision(&mut self, decision: &PowerAdaptationDecision) {
+        self.energy_saver_active = decision.disable_speculative_preload;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreConnectedSession {
     pub origin_host: String,
@@ -179,6 +215,8 @@ pub struct PreConnectedSession {
 pub struct SpeculativePreConnectPool {
     hover_dwell_threshold_ms: u32,
     preload_level: PreloadLevel,
+    max_warm_sessions: usize,
+    energy_saver_suspended: bool,
     warm_sessions: HashMap<String, PreConnectedSession>,
     insertion_order: VecDeque<String>,
 }
@@ -191,12 +229,23 @@ impl Default for SpeculativePreConnectPool {
 
 impl SpeculativePreConnectPool {
     pub fn new(hover_dwell_threshold_ms: u32) -> Self {
+        Self::with_max_sessions(hover_dwell_threshold_ms, MAX_WARM_SESSIONS)
+    }
+
+    /// Creates a pre-connect pool bounded to at most `max_warm_sessions` entries (`0` disables caching).
+    pub fn with_max_sessions(hover_dwell_threshold_ms: u32, max_warm_sessions: usize) -> Self {
         Self {
             hover_dwell_threshold_ms,
             preload_level: PreloadLevel::Standard,
+            max_warm_sessions: max_warm_sessions.min(MAX_WARM_SESSIONS),
+            energy_saver_suspended: false,
             warm_sessions: HashMap::new(),
             insertion_order: VecDeque::new(),
         }
+    }
+
+    pub fn max_warm_sessions(&self) -> usize {
+        self.max_warm_sessions
     }
 
     pub fn set_preload_level(&mut self, level: PreloadLevel) {
@@ -217,10 +266,17 @@ impl SpeculativePreConnectPool {
         target_origin_host: &str,
         signal: HoverIntentSignal,
     ) -> Option<PreConnectedSession> {
+        if self.energy_saver_suspended || self.max_warm_sessions == 0 {
+            return None;
+        }
         let effective_dwell = match self.preload_level {
             PreloadLevel::Disabled => return None,
             PreloadLevel::Standard => self.hover_dwell_threshold_ms,
-            PreloadLevel::Extended => (self.hover_dwell_threshold_ms / 2).max(15),
+            PreloadLevel::Extended => {
+                (self.hover_dwell_threshold_ms / 2)
+                    .max(15)
+                    .min(self.hover_dwell_threshold_ms)
+            }
         };
         let omnibox_threshold = match self.preload_level {
             PreloadLevel::Extended => 0.65,
@@ -236,7 +292,7 @@ impl SpeculativePreConnectPool {
             } => {
                 velocity_px_per_sec.is_finite()
                     && dwell_ms >= effective_dwell
-                    && velocity_px_per_sec < 450.0
+                    && velocity_px_per_sec.abs() < 450.0
             }
             HoverIntentSignal::OmniboxHighConfidence { match_score } => {
                 match_score.is_finite() && match_score >= omnibox_threshold
@@ -247,27 +303,26 @@ impl SpeculativePreConnectPool {
         }
 
         let host_trimmed = target_origin_host.trim();
-        if host_trimmed.is_empty()
-            || host_trimmed.len() > 253
-            || host_trimmed
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-        {
+        if !is_valid_origin_host(host_trimmed) {
             return None;
         }
-        let host = host_trimmed.to_ascii_lowercase();
-
-        if !self.warm_sessions.contains_key(&host) {
-            while self.warm_sessions.len() >= MAX_WARM_SESSIONS {
-                if let Some(oldest) = self.insertion_order.pop_front() {
-                    self.warm_sessions.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            self.insertion_order.push_back(host.clone());
+        let host_cow = to_ascii_lowercase_cow(host_trimmed);
+        if let Some(existing) = self.warm_sessions.get_mut(host_cow.as_ref()) {
+            existing.tls13_zero_rtt_ticket_ready = true;
+            existing.h3_quic_stream_warm = true;
+            return Some(existing.clone());
         }
 
+        while self.warm_sessions.len() >= self.max_warm_sessions {
+            if let Some(oldest) = self.insertion_order.pop_front() {
+                self.warm_sessions.remove(&oldest);
+            } else {
+                self.warm_sessions.clear();
+                break;
+            }
+        }
+
+        let host = host_cow.into_owned();
         let session = PreConnectedSession {
             origin_host: host.clone(),
             dns_resolved_ip: String::new(),
@@ -276,17 +331,24 @@ impl SpeculativePreConnectPool {
             estimated_rtt_saved_ms: 115,
         };
 
+        self.insertion_order.push_back(host.clone());
         self.warm_sessions.insert(host, session.clone());
         Some(session)
     }
 
     pub fn get_warm_session(&self, origin_host: &str) -> Option<&PreConnectedSession> {
-        let trimmed = origin_host.trim();
-        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.warm_sessions.get(&trimmed.to_ascii_lowercase())
-        } else {
-            self.warm_sessions.get(trimmed)
+        let host = to_ascii_lowercase_cow(origin_host.trim());
+        self.warm_sessions.get(host.as_ref())
+    }
+
+    /// Removes a specific origin from the warm pre-connect pool.
+    pub fn remove_session(&mut self, origin_host: &str) -> Option<PreConnectedSession> {
+        let host = to_ascii_lowercase_cow(origin_host.trim());
+        let removed = self.warm_sessions.remove(host.as_ref())?;
+        if let Some(pos) = self.insertion_order.iter().position(|h| h == host.as_ref()) {
+            self.insertion_order.remove(pos);
         }
+        Some(removed)
     }
 
     pub fn warm_session_count(&self) -> usize {
@@ -306,6 +368,72 @@ impl SpeculativePreConnectPool {
         self.warm_sessions.clear();
         self.insertion_order.clear();
         n
+    }
+}
+
+impl PowerPolicyReactor for SpeculativePreConnectPool {
+    fn apply_power_decision(&mut self, decision: &PowerAdaptationDecision) {
+        self.energy_saver_suspended = decision.disable_speculative_preload;
+        if decision.disable_speculative_preload {
+            self.clear_sessions();
+        }
+    }
+}
+
+impl MemoryPressureReactor for SpeculativePreConnectPool {
+    fn on_memory_pressure(
+        &mut self,
+        level: MemoryPressureLevel,
+        mode: AdaptiveMemoryMode,
+    ) -> MemoryPressureReaction {
+        if !mode.should_evict(level) || self.warm_sessions.is_empty() {
+            return MemoryPressureReaction::default();
+        }
+        let to_evict = match level {
+            MemoryPressureLevel::Critical => self.warm_sessions.len(),
+            MemoryPressureLevel::Moderate => (self.warm_sessions.len() / 2).max(1),
+            MemoryPressureLevel::Normal => (self.warm_sessions.len() / 4).max(1),
+        };
+        let mut evicted = 0usize;
+        while evicted < to_evict {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if self.warm_sessions.remove(&oldest).is_some() {
+                evicted += 1;
+            }
+        }
+        MemoryPressureReaction {
+            reclaimed_bytes: (evicted * std::mem::size_of::<PreConnectedSession>()) as u64,
+            evicted_items: evicted,
+        }
+    }
+}
+
+impl SubsystemDiagnostics for SpeculativePreConnectPool {
+    fn subsystem_name(&self) -> &'static str {
+        "speculative_preconnect_pool"
+    }
+
+    fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+        let mut metrics = BTreeMap::new();
+        metrics.insert("warm_sessions".into(), self.warm_sessions.len() as f64);
+        metrics.insert("max_warm_sessions".into(), self.max_warm_sessions as f64);
+        metrics.insert(
+            "energy_saver_suspended".into(),
+            if self.energy_saver_suspended { 1.0 } else { 0.0 },
+        );
+        SubsystemHealthSnapshot {
+            subsystem: self.subsystem_name().into(),
+            status: HealthStatus::Healthy,
+            item_count: self.warm_sessions.len(),
+            memory_bytes: Some(
+                self.warm_sessions
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PreConnectedSession>()),
+            ),
+            metrics,
+        }
     }
 }
 
@@ -441,9 +569,57 @@ mod tests {
             .evaluate_link_intent("github.com", HoverIntentSignal::MouseDownImmediate)
             .is_some());
         assert_eq!(pool.warm_session_count(), 1);
-        // Control chars / embedded whitespace rejected
+        // Control chars / embedded whitespace / URL delimiters rejected
         assert!(pool
             .evaluate_link_intent("bad\r\nhost.test", HoverIntentSignal::MouseDownImmediate)
             .is_none());
+        assert!(pool
+            .evaluate_link_intent("evil.test/path", HoverIntentSignal::MouseDownImmediate)
+            .is_none());
+
+        // Extreme negative cursor velocity must not trigger preconnect
+        assert!(pool
+            .evaluate_link_intent(
+                "fast.test",
+                HoverIntentSignal::MouseOver {
+                    dwell_ms: 100,
+                    velocity_px_per_sec: -900.0
+                }
+            )
+            .is_none());
+
+        // Capacity 0 pool safely drops all intents
+        let mut zero_pool = SpeculativePreConnectPool::with_max_sessions(45, 0);
+        assert!(zero_pool
+            .evaluate_link_intent("example.org", HoverIntentSignal::MouseDownImmediate)
+            .is_none());
+        assert_eq!(zero_pool.warm_session_count(), 0);
+
+        // SpeculationPolicyGate rejects control chars and host delimiters
+        let blocker = UBlockNetworkEngine::default();
+        let gate = SpeculationPolicyGate::default();
+        assert_eq!(
+            gate.evaluate_speculation(
+                SpeculationPurpose::Prefetch,
+                "https://evil.test/",
+                "evil.test\r\nX-Hdr: 1",
+                "example.org",
+                &blocker,
+            ),
+            SpeculationDecision::DeniedInvalidOrigin
+        );
+
+        // remove_session + MemoryPressureReactor + SubsystemDiagnostics
+        assert!(pool.remove_session("GITHUB.COM").is_some());
+        assert_eq!(pool.warm_session_count(), 0);
+        assert!(pool
+            .evaluate_link_intent("a.test", HoverIntentSignal::MouseDownImmediate)
+            .is_some());
+        let react = pool.on_memory_pressure(
+            MemoryPressureLevel::Critical,
+            AdaptiveMemoryMode::Balanced,
+        );
+        assert_eq!(react.evicted_items, 1);
+        assert_eq!(pool.health_snapshot().subsystem, "speculative_preconnect_pool");
     }
 }

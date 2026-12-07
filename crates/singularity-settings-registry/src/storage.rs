@@ -9,7 +9,21 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TomlSettingsSnapshot {
     pub version: String,
+    #[serde(default)]
     pub overrides: BTreeMap<String, SettingValue>,
+}
+
+fn toml_value_to_setting_value(raw: &toml::Value) -> Option<SettingValue> {
+    match raw {
+        toml::Value::Boolean(b) => Some(SettingValue::Bool(*b)),
+        toml::Value::Integer(i) => Some(SettingValue::Int(*i)),
+        toml::Value::Float(f) if f.is_finite() => Some(SettingValue::Float(*f)),
+        toml::Value::String(s) => Some(SettingValue::Text(s.clone())),
+        toml::Value::Table(_) => raw.clone().try_into::<SettingValue>().ok().filter(|v| {
+            !matches!(v, SettingValue::Float(f) if !f.is_finite())
+        }),
+        _ => None,
+    }
 }
 
 impl TomlSettingsSnapshot {
@@ -32,6 +46,48 @@ impl TomlSettingsSnapshot {
 
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(raw)
+    }
+
+    /// Parses a TOML settings snapshot while isolating per-key corruption inside `[overrides]`.
+    ///
+    /// - Returns `Err(toml::de::Error)` on broken TOML syntax or non-snapshot documents.
+    /// - Recovers all valid tagged or plain-scalar overrides even if one or more individual
+    ///   entries in `[overrides]` are malformed, returning `(snapshot, corrupted_keys)`.
+    pub fn from_toml_str_resilient(raw: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        let root: toml::Value = toml::from_str(raw)?;
+        let Some(table) = root.as_table() else {
+            return Self::from_toml_str(raw).map(|snap| (snap, Vec::new()));
+        };
+        if !table.contains_key("version") && !table.contains_key("overrides") {
+            return Self::from_toml_str(raw).map(|snap| (snap, Vec::new()));
+        }
+
+        let version = table
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("1.0.0")
+            .to_string();
+
+        let mut overrides = BTreeMap::new();
+        let mut corrupted_keys = Vec::new();
+
+        if let Some(overrides_val) = table.get("overrides") {
+            let Some(overrides_table) = overrides_val.as_table() else {
+                return Self::from_toml_str(raw).map(|snap| (snap, Vec::new()));
+            };
+            for (key, val) in overrides_table {
+                match toml_value_to_setting_value(val) {
+                    Some(parsed) => {
+                        overrides.insert(key.clone(), parsed);
+                    }
+                    None => {
+                        corrupted_keys.push(key.clone());
+                    }
+                }
+            }
+        }
+
+        Ok((Self { version, overrides }, corrupted_keys))
     }
 }
 
@@ -136,12 +192,20 @@ fn format_sqlite_transaction_sql(mut selected: Vec<&SettingEntry>) -> String {
     let mut raw_json_buf: Vec<u8> = Vec::with_capacity(128);
     for entry in selected {
         raw_json_buf.clear();
-        let raw_json = if serde_json::to_writer(&mut raw_json_buf, &entry.current_value).is_ok() {
+        let fallback_zero = SettingValue::Float(0.0);
+        let (value_to_serialize, is_modified_val) = match &entry.current_value {
+            SettingValue::Float(v) if !v.is_finite() => match &entry.default_value {
+                SettingValue::Float(dv) if !dv.is_finite() => (&fallback_zero, false),
+                other => (other, false),
+            },
+            other => (other, entry.is_modified()),
+        };
+        let raw_json = if serde_json::to_writer(&mut raw_json_buf, value_to_serialize).is_ok() {
             std::str::from_utf8(&raw_json_buf).unwrap_or("\"\"")
         } else {
             "\"\""
         };
-        let modified_flag = if entry.is_modified() { '1' } else { '0' };
+        let modified_flag = if is_modified_val { '1' } else { '0' };
         sql.push_str(
             "INSERT INTO singularity_settings (key, category, subsystem, value_json, is_modified) VALUES ('",
         );
@@ -225,5 +289,55 @@ mod tests {
         assert!(!sql_v1.contains("INSERT OR REPLACE"));
         assert!(sql_v1.contains("ON CONFLICT(key) DO UPDATE"));
         assert_eq!(sql_v1, sql_v2, "SQLite export must be invariant to numeric catalog ID shifts");
+    }
+
+    #[test]
+    fn test_toml_resilient_recovery_and_sqlite_non_finite_float_guard() {
+        let corrupted_toml = r#"
+version = "1.0.0"
+
+[overrides."ui.sidebar.position"]
+type = "Text"
+value = "right"
+
+[overrides."broken.variant"]
+type = "DoesNotExist"
+value = 42
+
+[overrides."broken.nan"]
+type = "Float"
+value = nan
+
+[overrides]
+"downloads.parallel.max_segments_per_file" = 12
+"#;
+        let (snap, corrupted) =
+            TomlSettingsSnapshot::from_toml_str_resilient(corrupted_toml).expect("recover snapshot");
+        assert_eq!(snap.version, "1.0.0");
+        assert_eq!(snap.overrides.len(), 2);
+        assert_eq!(
+            snap.overrides.get("ui.sidebar.position"),
+            Some(&SettingValue::Text("right".into()))
+        );
+        assert_eq!(
+            snap.overrides.get("downloads.parallel.max_segments_per_file"),
+            Some(&SettingValue::Int(12))
+        );
+        assert!(corrupted.contains(&"broken.variant".to_string()));
+        assert!(corrupted.contains(&"broken.nan".to_string()));
+
+        // Broken TOML syntax still fails cleanly
+        assert!(TomlSettingsSnapshot::from_toml_str_resilient("not valid [ toml").is_err());
+
+        // Non-finite float directly on SettingEntry must not emit `value:null` in SQLite export
+        let bad_float_entry = make_entry(
+            1,
+            "media.audio.volume_boost_percent",
+            SettingValue::Float(100.0),
+            SettingValue::Float(f64::NAN),
+        );
+        let sql = export_sqlite_transaction_sql(&[bad_float_entry], false);
+        assert!(!sql.contains("\"value\":null"));
+        assert!(sql.contains("100.0"));
     }
 }

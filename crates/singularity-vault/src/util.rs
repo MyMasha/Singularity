@@ -84,3 +84,82 @@ pub(crate) fn generate_random_hex_id(prefix: &str) -> String {
     }
     out
 }
+
+macro_rules! define_hmac_infallible {
+    ($fn_name:ident, $hash_ty:ty, $digest_trait:path, $doc:literal) => {
+        #[doc = $doc]
+        pub(crate) fn $fn_name(key: &[u8]) -> hmac::Hmac<$hash_ty> {
+            use $digest_trait as _;
+            use hmac::{
+                digest::{Key, KeyInit},
+                Hmac,
+            };
+            use zeroize::Zeroize;
+
+            let mut key_block = Key::<Hmac<$hash_ty>>::default();
+            if key.len() > key_block.len() {
+                let mut digest = <$hash_ty>::digest(key);
+                let n = digest.len().min(key_block.len());
+                key_block[..n].copy_from_slice(&digest[..n]);
+                digest.as_mut_slice().zeroize();
+            } else {
+                key_block[..key.len()].copy_from_slice(key);
+            }
+            let mac = Hmac::<$hash_ty>::new(&key_block);
+            key_block.as_mut_slice().zeroize();
+            mac
+        }
+    };
+}
+
+define_hmac_infallible!(
+    hmac_sha1_infallible,
+    sha1::Sha1,
+    sha1::Digest,
+    "Infallibly initializes HMAC-SHA1 for any key length (RFC 2104 §2), zeroizing temporary key buffers."
+);
+define_hmac_infallible!(
+    hmac_sha256_infallible,
+    sha2::Sha256,
+    sha2::Digest,
+    "Infallibly initializes HMAC-SHA256 for any key length (RFC 2104 §2), zeroizing temporary key buffers."
+);
+define_hmac_infallible!(
+    hmac_sha512_infallible,
+    sha2::Sha512,
+    sha2::Digest,
+    "Infallibly initializes HMAC-SHA512 for any key length (RFC 2104 §2), zeroizing temporary key buffers."
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmac::{Hmac, Mac};
+
+    #[test]
+    fn test_infallible_hmac_parity_across_all_key_lengths() {
+        let msg = b"singularity-vault-hmac-parity-message";
+        for key_len in [0usize, 1, 20, 32, 63, 64, 65, 127, 128, 129, 256] {
+            let key: Vec<u8> = (0..key_len).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+
+            let mut m1 = hmac_sha1_infallible(&key);
+            m1.update(msg);
+            let mut r1 = Hmac::<sha1::Sha1>::new_from_slice(&key).unwrap();
+            r1.update(msg);
+            assert_eq!(m1.finalize().into_bytes(), r1.finalize().into_bytes());
+
+            let mut m256 = hmac_sha256_infallible(&key);
+            m256.update(msg);
+            let mut r256 = Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+            r256.update(msg);
+            assert_eq!(m256.finalize().into_bytes(), r256.finalize().into_bytes());
+
+            let mut m512 = hmac_sha512_infallible(&key);
+            m512.update(msg);
+            let mut r512 = Hmac::<sha2::Sha512>::new_from_slice(&key).unwrap();
+            r512.update(msg);
+            assert_eq!(m512.finalize().into_bytes(), r512.finalize().into_bytes());
+        }
+    }
+}
+

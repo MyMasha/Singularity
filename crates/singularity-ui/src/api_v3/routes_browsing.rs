@@ -1,9 +1,12 @@
 use super::{
-    build_omnibox_response_and_recent_links, err_json, filter_safe_bookmark_tree_nodes,
-    host_matches_domain, jbool, jstr, jstr_opt, jstr_or, jstr_vec, lock_shell,
-    normalize_history_domain, ok_json, ok_true, param_str, post_body, require_post,
-    sync_roaming_bookmarks_from_store, RecentLinkDto,
+    build_omnibox_response_and_recent_links, deserialize_json, err_json,
+    filter_safe_bookmark_tree_nodes, has_control_chars, host_matches_domain, j_opt_usize,
+    j_opt_usize_opt, jbool, jstr, jstr_opt, jstr_or, jstr_vec_bounded, lock_shell,
+    normalize_history_domain, ok_json, ok_true, sync_roaming_bookmarks_from_store, try_resp,
+    validate_bounded_str, validate_nonempty_str, ApiRouteModule, RecentLinkDto, RouteContext,
 };
+#[cfg(not(target_os = "windows"))]
+use super::{build_pinned_https_curl_command, parse_curl_http_response, run_curl_bounded};
 use crate::bookmarks_store::{
     parse_netscape_html_tree_with_stats, BookmarkNodeKind, BookmarkNodeUpdate, NewBookmarkNode,
     ROOT_BOOKMARK_BAR, ROOT_OTHER_BOOKMARKS,
@@ -11,39 +14,60 @@ use crate::bookmarks_store::{
 use crate::history_store::{HistoryQueryParams, VisitTransitionType};
 use crate::omnibox::{generate_qr_svg, SearchEngineEntry};
 use crate::roaming_store::unix_now;
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::server::HttpResponse;
 use crate::shell::SingularityBrowserShell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub(super) fn handle(
-    path: &str,
-    req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    _cfg: Option<&ServerConfig>,
-) -> Option<HttpResponse> {
-    let resp = match path {
+const MAX_NETSCAPE_IMPORT_HTML_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HISTORY_DELETE_IDS: usize = 10_000;
+const MAX_BOOKMARK_ALL_TABS: usize = 500;
+
+pub(super) struct BrowsingRoutes;
+
+impl ApiRouteModule for BrowsingRoutes {
+    fn name(&self) -> &'static str {
+        "browsing"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[
+            "/api/omnibox/",
+            "/api/ntp/",
+            "/api/search_engines/",
+            "/api/history/",
+            "/api/bookmarks/",
+        ]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle(ctx)
+    }
+}
+
+fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let resp = match ctx.path {
         // ====================================================================
         // DOMAIN 2: OMNIBOX, SEARCH ENGINES, QR CODE & HISTORY
         // ====================================================================
         "/api/omnibox/suggest" => {
-            let q = param_str(params, "q");
-            let max_results = params
-                .get("limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(10)
-                .clamp(1, 30);
-            let exclude_tabs = params
+            let q = ctx.param("q");
+            if q.len() > 2048 || has_control_chars(q) {
+                return Some(err_json("400 Bad Request", "Invalid omnibox query"));
+            }
+            let max_results = ctx.param_usize_clamped("limit", 10, 1, 30);
+            let exclude_tabs = ctx
+                .params
                 .get("exclude_tabs")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                || params
+                || ctx
+                    .params
                     .get("mode")
                     .is_some_and(|v| v.eq_ignore_ascii_case("ntp"));
             let include_recent = q.trim().is_empty() || exclude_tabs;
             let (result, recent_links) = build_omnibox_response_and_recent_links(
-                shell_mutex,
+                ctx.shell_mutex,
                 q,
                 max_results,
                 exclude_tabs,
@@ -64,15 +88,18 @@ pub(super) fn handle(
                 ok_json(&result)
             }
         }
-        "/api/omnibox/remote_suggest" => handle_remote_suggest(param_str(params, "q"), shell_mutex),
+        "/api/omnibox/remote_suggest" => {
+            handle_remote_suggest(ctx.param("q"), ctx.shell_mutex)
+        }
         "/api/ntp/recent" => {
-            let max_results = params
-                .get("limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(8)
-                .clamp(1, 30);
-            let (result, recent_links) =
-                build_omnibox_response_and_recent_links(shell_mutex, "", max_results, true, true);
+            let max_results = ctx.param_usize_clamped("limit", 8, 1, 30);
+            let (result, recent_links) = build_omnibox_response_and_recent_links(
+                ctx.shell_mutex,
+                "",
+                max_results,
+                true,
+                true,
+            );
             #[derive(serde::Serialize)]
             struct NtpRecentResp<'a, I: serde::Serialize> {
                 ok: bool,
@@ -86,14 +113,14 @@ pub(super) fn handle(
             })
         }
         "/api/omnibox/qr" => {
-            let data = param_str(params, "data");
+            let data = ctx.param("data");
             if data.is_empty() || data.len() > 2048 {
                 return Some(err_json("400 Bad Request", "QR data must be 1..=2048 bytes"));
             }
             ok_json(&serde_json::json!({ "ok": true, "svg": generate_qr_svg(data) }))
         }
         "/api/search_engines/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "engines": shell.omnibox.search_engines.engines,
                 "default_normal": shell.omnibox.search_engines.default_engine(false),
@@ -101,10 +128,9 @@ pub(super) fn handle(
             }))
         }
         "/api/search_engines/upsert" => {
-            let body = post_body!(req);
-            let Ok(mut entry) = serde_json::from_value::<SearchEngineEntry>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid SearchEngineEntry JSON"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let mut entry: SearchEngineEntry =
+                try_resp!(deserialize_json(body, "Invalid SearchEngineEntry JSON"));
             entry.id = entry.id.trim().to_string();
             entry.name = entry.name.trim().to_string();
             entry.keyword = entry.keyword.trim().to_ascii_lowercase();
@@ -156,7 +182,7 @@ pub(super) fn handle(
                     entry.suggest_url_template = Some(st.to_string());
                 }
             }
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let res = if shell.omnibox.search_engines.get_engine(&entry.id).is_some() {
                 shell.omnibox.search_engines.update_engine(entry)
             } else {
@@ -176,9 +202,9 @@ pub(super) fn handle(
             }
         }
         "/api/search_engines/delete" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id").trim();
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 64));
+            let mut shell = ctx.lock_shell();
             match shell.omnibox.search_engines.remove_engine(id) {
                 Ok(_) => {
                     let _ = shell.save_search_engines();
@@ -188,10 +214,10 @@ pub(super) fn handle(
             }
         }
         "/api/search_engines/set_default" => {
-            let body = post_body!(req);
-            let raw_id = jstr(&body, "id").trim();
+            let body = try_resp!(ctx.post_json());
+            let raw_id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 64));
             let is_private = jbool(&body, "private", false);
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let resolved_id = if shell.omnibox.search_engines.get_engine(raw_id).is_none()
                 && raw_id.eq_ignore_ascii_case("ddg")
                 && shell.omnibox.search_engines.get_engine("duckduckgo").is_some()
@@ -224,48 +250,67 @@ pub(super) fn handle(
             }
         }
         "/api/history/query" => {
+            let q_raw = ctx.param("q");
+            if q_raw.len() > 2048 || has_control_chars(q_raw) {
+                return Some(err_json("400 Bad Request", "Invalid history query"));
+            }
+            let domain_opt = ctx.params.get("domain");
+            if let Some(d) = domain_opt {
+                if d.len() > 255 || has_control_chars(d) {
+                    return Some(err_json("400 Bad Request", "Invalid history domain filter"));
+                }
+            }
             let qp = HistoryQueryParams {
-                query: params.get("q").cloned().unwrap_or_default(),
-                offset: params.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0),
-                limit: params
-                    .get("limit")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(50)
-                    .clamp(1, 200),
-                since_unix: params.get("since").and_then(|v| v.parse().ok()),
-                until_unix: params.get("until").and_then(|v| v.parse().ok()),
-                domain: params.get("domain").cloned(),
+                query: q_raw.to_string(),
+                offset: ctx.params.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0),
+                limit: ctx.param_usize_clamped("limit", 50, 1, 200),
+                since_unix: ctx.params.get("since").and_then(|v| v.parse().ok()),
+                until_unix: ctx.params.get("until").and_then(|v| v.parse().ok()),
+                domain: domain_opt.cloned(),
                 ..Default::default()
             };
-            let page = lock_shell(shell_mutex).history_store.query(&qp);
+            let page = ctx.lock_shell().history_store.query(&qp);
             ok_json(&page)
         }
         "/api/history/journeys" => {
-            let max = params
-                .get("limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(20)
-                .clamp(1, 200);
-            let journeys = lock_shell(shell_mutex)
-                .history_store
-                .build_history_journeys(max);
+            let max = ctx.param_usize_clamped("limit", 20, 1, 200);
+            let journeys = ctx.lock_shell().history_store.build_history_journeys(max);
             ok_json(&serde_json::json!({ "journeys": journeys }))
         }
         "/api/history/stats" => {
-            let days = params.get("days").and_then(|v| v.parse().ok()).unwrap_or(30);
-            let stats = lock_shell(shell_mutex)
-                .history_store
-                .compute_visit_stats(days);
+            let days = ctx
+                .params
+                .get("days")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(30)
+                .clamp(1, 3650);
+            let stats = ctx.lock_shell().history_store.compute_visit_stats(days);
             ok_json(&stats)
         }
         "/api/history/record" => {
-            let body = post_body!(req);
-            let url = jstr(&body, "url");
-            let title = jstr_or(&body, "title", url);
+            let body = try_resp!(ctx.post_json());
+            let url = jstr(&body, "url").trim();
+            if url.is_empty()
+                || url.len() > 4096
+                || has_control_chars(url)
+                || crate::server::parse_http_url_authority(url).is_err()
+            {
+                return Some(err_json("400 Bad Request", "Invalid URL or excluded domain"));
+            }
+            let title_raw = jstr_or(&body, "title", url);
+            let title: &str = if title_raw.len() > 1024 {
+                let mut end = 1024;
+                while end > 0 && !title_raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &title_raw[..end]
+            } else {
+                title_raw
+            };
             let typed = jbool(&body, "typed", false);
             let source = jstr_or(&body, "source", "link");
             let visit_opt = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 if shell.private_browsing_active {
                     return Some(ok_json(&serde_json::json!({
                         "ok": true,
@@ -310,21 +355,23 @@ pub(super) fn handle(
             }
         }
         "/api/history/delete" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let mut shell = ctx.lock_shell();
             let prof_before = shell.roaming.profile.history.len();
             let removed = if let Some(dom) = jstr_opt(&body, "domain") {
+                if dom.len() > 512 || has_control_chars(dom) {
+                    return Some(err_json("400 Bad Request", "Invalid history domain"));
+                }
                 let norm = normalize_history_domain(dom);
                 if norm.is_empty() {
-                    0
-                } else {
-                    let n = shell.history_store.delete_domain(&norm);
-                    shell.roaming.profile.history.retain(|h| {
-                        let host = normalize_history_domain(&h.url);
-                        !host_matches_domain(&host, &norm)
-                    });
-                    n
+                    return Some(err_json("400 Bad Request", "Invalid history domain"));
                 }
+                let n = shell.history_store.delete_domain(&norm);
+                shell.roaming.profile.history.retain(|h| {
+                    let host = normalize_history_domain(&h.url);
+                    !host_matches_domain(&host, &norm)
+                });
+                n
             } else if let (Some(s), Some(u)) = (
                 body.get("since_unix").and_then(|v| v.as_u64()),
                 body.get("until_unix").and_then(|v| v.as_u64()),
@@ -338,7 +385,11 @@ pub(super) fn handle(
                     .retain(|h| h.visited_unix < lo || h.visited_unix > hi);
                 n
             } else if let Some(ids) = body.get("visit_ids").and_then(|v| v.as_array()) {
-                let list: Vec<u64> = ids.iter().filter_map(|x| x.as_u64()).collect();
+                let list: Vec<u64> = ids
+                    .iter()
+                    .take(MAX_HISTORY_DELETE_IDS)
+                    .filter_map(|x| x.as_u64())
+                    .collect();
                 let n = shell.history_store.delete_visits(&list);
                 if n > 0 {
                     let remaining_urls: HashSet<String> = shell
@@ -355,7 +406,10 @@ pub(super) fn handle(
                 }
                 n
             } else {
-                0
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing delete selector ('domain', 'since_unix'+'until_unix', or 'visit_ids')",
+                ));
             };
             let _ = shell.save_history_store();
             if shell.roaming.profile.history.len() < prof_before {
@@ -364,7 +418,7 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/history/delete_range" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let Some(minutes) = body.get("minutes").and_then(|v| v.as_u64()) else {
                 return Some(err_json(
                     "400 Bad Request",
@@ -379,7 +433,7 @@ pub(super) fn handle(
             }
             let cutoff = unix_now().saturating_sub(minutes.saturating_mul(60));
             let removed = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 let removed = shell.history_store.delete_since(cutoff);
                 let _ = shell.save_history_store();
                 let prof_before = shell.roaming.profile.history.len();
@@ -401,7 +455,7 @@ pub(super) fn handle(
             }))
         }
         "/api/history/delete_batch" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let Some(arr) = body.get("urls").and_then(|v| v.as_array()) else {
                 return Some(err_json("400 Bad Request", "Missing 'urls' array."));
             };
@@ -414,7 +468,7 @@ pub(super) fn handle(
                 .collect();
             let requested = urls.len();
             let removed = {
-                let mut shell = lock_shell(shell_mutex);
+                let mut shell = ctx.lock_shell();
                 let removed = shell.history_store.delete_by_urls(&urls);
                 let _ = shell.save_history_store();
                 if !urls.is_empty() {
@@ -438,15 +492,24 @@ pub(super) fn handle(
             }))
         }
         "/api/history/export" => {
-            let fmt = params.get("format").map(String::as_str).unwrap_or("json");
-            let shell = lock_shell(shell_mutex);
+            let fmt = ctx
+                .params
+                .get("format")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("json");
+            let shell = ctx.lock_shell();
             if fmt.eq_ignore_ascii_case("csv") {
                 HttpResponse::new(
                     "200 OK",
                     "text/csv; charset=utf-8",
                     shell.history_store.export_csv().into_bytes(),
                 )
-            } else {
+                .with_header(
+                    "Content-Disposition",
+                    "attachment; filename=\"singularity-history.csv\"",
+                )
+            } else if fmt.eq_ignore_ascii_case("json") {
                 match shell.history_store.export_json() {
                     Ok(j) => HttpResponse::new(
                         "200 OK",
@@ -455,6 +518,8 @@ pub(super) fn handle(
                     ),
                     Err(e) => err_json("500 Internal Server Error", e.to_string()),
                 }
+            } else {
+                err_json("400 Bad Request", "Unsupported export format (expected 'json' or 'csv')")
             }
         }
 
@@ -462,11 +527,16 @@ pub(super) fn handle(
         // DOMAIN 3: BOOKMARKS TREE, COLLECTIONS, NOTES, READING LIST, READER & PAGE TOOLS
         // ====================================================================
         "/api/bookmarks/tree" => {
-            let parent = params
-                .get("parent_id")
-                .map(String::as_str)
-                .unwrap_or(ROOT_BOOKMARK_BAR);
-            let shell = lock_shell(shell_mutex);
+            let raw_parent = ctx.param("parent_id").trim();
+            if raw_parent.len() > 128 || has_control_chars(raw_parent) {
+                return Some(err_json("400 Bad Request", "Invalid parent_id"));
+            }
+            let parent = if raw_parent.is_empty() {
+                ROOT_BOOKMARK_BAR
+            } else {
+                raw_parent
+            };
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "parent_id": parent,
                 "node": shell.bookmarks_store.get_node(parent),
@@ -477,7 +547,7 @@ pub(super) fn handle(
             }))
         }
         "/api/bookmarks/create" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let kind = if jbool(&body, "is_folder", false) {
                 BookmarkNodeKind::Folder
             } else {
@@ -489,12 +559,20 @@ pub(super) fn handle(
             };
             let parent_id = jstr_opt(&body, "parent_id")
                 .or_else(|| jstr_opt(&body, "folder_id"))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(ROOT_BOOKMARK_BAR)
-                .to_string();
-            let raw_title = jstr(&body, "title").trim();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ROOT_BOOKMARK_BAR);
+            try_resp!(validate_bounded_str(parent_id, "parent_id", 128, false));
+            let raw_title =
+                try_resp!(validate_bounded_str(jstr(&body, "title").trim(), "title", 512, false));
             let mut url = jstr(&body, "url").trim().to_string();
             if kind == BookmarkNodeKind::Url {
+                if url.len() > 4096 || has_control_chars(&url) {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid bookmark URL: exceeds max length or contains control characters",
+                    ));
+                }
                 let has_http_scheme = (url.len() >= 7
                     && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
                     || (url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://"));
@@ -516,26 +594,48 @@ pub(super) fn handle(
             } else {
                 raw_title.to_string()
             };
-            let position: Option<usize> = match body.get("position") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                    Some(p) => Some(p),
-                    None => return Some(err_json("400 Bad Request", "Invalid bookmark position")),
-                },
+            let position = try_resp!(j_opt_usize_opt(
+                &body,
+                "position",
+                "Invalid bookmark position"
+            ));
+            let nickname = jstr_opt(&body, "nickname")
+                .map(|s| validate_bounded_str(s, "nickname", 64, false))
+                .transpose();
+            let nickname = try_resp!(nickname).map(String::from);
+            let description = jstr_opt(&body, "description")
+                .map(|s| validate_bounded_str(s, "description", 2048, true))
+                .transpose();
+            let description = try_resp!(description).map(String::from);
+            let custom_icon = match jstr_opt(&body, "custom_icon")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_icon) => {
+                    let s = try_resp!(validate_bounded_str(raw_icon, "custom_icon", 256, false));
+                    if s.contains(':') && crate::server::parse_http_url_authority(s).is_err() {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Invalid custom_icon: dangerous or unsupported URL scheme",
+                        ));
+                    }
+                    Some(s.to_string())
+                }
+                None => None,
             };
             let input = NewBookmarkNode {
-                parent_id,
+                parent_id: parent_id.to_string(),
                 position,
                 kind,
                 title: display_title,
                 url: (kind == BookmarkNodeKind::Url).then_some(url),
-                nickname: jstr_opt(&body, "nickname").map(String::from),
-                description: jstr_opt(&body, "description").map(String::from),
-                tags: jstr_vec(&body, "tags"),
+                nickname,
+                description,
+                tags: jstr_vec_bounded(&body, "tags", 64, 64),
                 icon_only: jbool(&body, "icon_only", false),
-                custom_icon: jstr_opt(&body, "custom_icon").map(String::from),
+                custom_icon,
             };
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             match shell.bookmarks_store.add_node(input, unix_now()) {
                 Ok(node_id) => {
                     let _ = shell.save_bookmarks_store();
@@ -555,18 +655,24 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/search" => {
-            let shell = lock_shell(shell_mutex);
-            ok_json(&serde_json::json!({ "items": shell.bookmarks_store.search(param_str(params, "q")) }))
+            let q = ctx.param("q");
+            if q.len() > 512 || has_control_chars(q) {
+                return Some(err_json("400 Bad Request", "Invalid bookmark search query"));
+            }
+            let shell = ctx.lock_shell();
+            ok_json(&serde_json::json!({ "items": shell.bookmarks_store.search(q) }))
         }
         "/api/bookmarks/update" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id").to_string();
-            let Ok(mut update) = serde_json::from_value::<BookmarkNodeUpdate>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid bookmark update payload"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128)).to_string();
+            let mut update: BookmarkNodeUpdate =
+                try_resp!(deserialize_json(body, "Invalid bookmark update payload"));
             if let Some(Some(ref raw_url)) = update.url {
                 let trimmed_url = raw_url.trim();
-                if crate::server::parse_http_url_authority(trimmed_url).is_err() {
+                if trimmed_url.len() > 4096
+                    || has_control_chars(trimmed_url)
+                    || crate::server::parse_http_url_authority(trimmed_url).is_err()
+                {
                     return Some(err_json(
                         "400 Bad Request",
                         "Invalid bookmark URL: only http:// and https:// URLs are allowed",
@@ -574,7 +680,7 @@ pub(super) fn handle(
                 }
                 update.url = Some(Some(trimmed_url.to_string()));
             }
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let old_url = shell
                 .bookmarks_store
                 .get_node(&id)
@@ -610,17 +716,16 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/move" => {
-            let body = post_body!(req);
-            let id = jstr(&body, "id");
-            let new_parent = jstr_or(&body, "parent_id", ROOT_BOOKMARK_BAR);
-            let pos: usize = match body.get("position") {
-                None | Some(serde_json::Value::Null) => 0,
-                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                    Some(p) => p,
-                    None => return Some(err_json("400 Bad Request", "Invalid bookmark position")),
-                },
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let new_parent = jstr_or(&body, "parent_id", ROOT_BOOKMARK_BAR).trim();
+            let new_parent = if new_parent.is_empty() {
+                ROOT_BOOKMARK_BAR
+            } else {
+                try_resp!(validate_bounded_str(new_parent, "parent_id", 128, false))
             };
-            let mut shell = lock_shell(shell_mutex);
+            let pos = try_resp!(j_opt_usize(&body, "position", 0, "Invalid bookmark position"));
+            let mut shell = ctx.lock_shell();
             match shell
                 .bookmarks_store
                 .move_node(id, new_parent, pos, unix_now())
@@ -638,11 +743,9 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/undo" | "/api/bookmarks/redo" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let mut shell = lock_shell(shell_mutex);
-            let ok = if path == "/api/bookmarks/undo" {
+            try_resp!(ctx.require_post());
+            let mut shell = ctx.lock_shell();
+            let ok = if ctx.path == "/api/bookmarks/undo" {
                 shell.bookmarks_store.undo()
             } else {
                 shell.bookmarks_store.redo()
@@ -659,16 +762,14 @@ pub(super) fn handle(
             }))
         }
         "/api/bookmarks/duplicates" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "groups": shell.bookmarks_store.find_duplicate_groups()
             }))
         }
         "/api/bookmarks/merge_duplicates" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let mut shell = lock_shell(shell_mutex);
+            try_resp!(ctx.require_post());
+            let mut shell = ctx.lock_shell();
             let merged = shell.bookmarks_store.merge_duplicates(unix_now());
             if merged > 0 {
                 let _ = shell.save_bookmarks_store();
@@ -683,28 +784,37 @@ pub(super) fn handle(
             }))
         }
         "/api/bookmarks/bookmark_all_tabs" => {
-            let body = post_body!(req);
-            let folder_name = jstr_or(&body, "folder_name", "Saved Session");
+            let body = try_resp!(ctx.post_json());
+            let raw_folder = jstr_or(&body, "folder_name", "Saved Session").trim();
+            let folder_name = if raw_folder.is_empty() {
+                "Saved Session"
+            } else {
+                try_resp!(validate_bounded_str(raw_folder, "folder_name", 256, false))
+            };
             let live_tabs: Vec<(String, String)> = body
                 .get("tabs")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
+                        .take(MAX_BOOKMARK_ALL_TABS)
                         .filter_map(|item| {
                             let raw_url = jstr_opt(item, "url")?.trim();
-                            if crate::server::parse_http_url_authority(raw_url).is_err() {
+                            if raw_url.len() > 4096
+                                || has_control_chars(raw_url)
+                                || crate::server::parse_http_url_authority(raw_url).is_err()
+                            {
                                 return None;
                             }
                             let title = jstr_opt(item, "title")
                                 .map(str::trim)
-                                .filter(|s| !s.is_empty())
+                                .filter(|s| !s.is_empty() && s.len() <= 512)
                                 .unwrap_or(raw_url);
                             Some((title.to_string(), raw_url.to_string()))
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let tabs: Vec<(String, String)> = if !live_tabs.is_empty() {
                 live_tabs
             } else {
@@ -781,7 +891,7 @@ pub(super) fn handle(
             }
         }
         "/api/bookmarks/export_netscape" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             HttpResponse::new(
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -796,10 +906,22 @@ pub(super) fn handle(
             )
         }
         "/api/bookmarks/import_netscape" => {
-            let body = post_body!(req);
-            let explicit_parent = jstr_opt(&body, "parent_id").filter(|s| !s.trim().is_empty());
+            let body = try_resp!(ctx.post_json());
+            let explicit_parent = jstr_opt(&body, "parent_id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = explicit_parent {
+                try_resp!(validate_bounded_str(p, "parent_id", 128, false));
+            }
+            let html = jstr(&body, "html");
+            if html.trim().is_empty() || html.len() > MAX_NETSCAPE_IMPORT_HTML_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing or oversized Netscape bookmarks HTML payload",
+                ));
+            }
             let (parsed_trees, parser_rejected) =
-                match parse_netscape_html_tree_with_stats(jstr(&body, "html")) {
+                match parse_netscape_html_tree_with_stats(html) {
                     Ok(res) => res,
                     Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
                 };
@@ -825,7 +947,7 @@ pub(super) fn handle(
                 }
             }
             let now = unix_now();
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let mut total_imported = 0usize;
             if has_toolbar_folder {
                 if !bar_nodes.is_empty() {
@@ -1156,77 +1278,6 @@ pub(crate) fn parse_remote_search_suggestions(body: &[u8]) -> Vec<String> {
     out
 }
 
-#[cfg(not(target_os = "windows"))]
-fn parse_curl_suggest_http_response(raw: &[u8]) -> Option<(u16, &[u8])> {
-    let mut slice = raw;
-    loop {
-        let sep = slice.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let header_block = std::str::from_utf8(&slice[..sep]).ok()?;
-        let body = &slice[sep + 4..];
-        let status_line = header_block.split("\r\n").next()?;
-        let mut parts = status_line.split_whitespace();
-        let _http_ver = parts.next()?;
-        let code: u16 = parts.next()?.parse().ok()?;
-        if (100..200).contains(&code)
-            || (code == 200
-                && status_line
-                    .to_ascii_lowercase()
-                    .contains("connection established"))
-        {
-            slice = body;
-            continue;
-        }
-        return Some((code, body));
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn run_curl_bounded_bytes(mut cmd: std::process::Command, max_total_bytes: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-
-    let cap = max_total_bytes.saturating_add(1);
-    let mut out = Vec::with_capacity(max_total_bytes.min(16 * 1024));
-    let mut chunk = [0u8; 8 * 1024];
-    let mut exceeded = false;
-
-    loop {
-        match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = cap.saturating_sub(out.len());
-                let take = n.min(remaining);
-                out.extend_from_slice(&chunk[..take]);
-                if out.len() > max_total_bytes {
-                    exceeded = true;
-                    break;
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                drop(stdout);
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-
-    drop(stdout);
-    if exceeded {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    child.wait().ok()?.success().then_some(out)
-}
-
 fn fetch_remote_suggestions_https_bounded(
     url: &str,
     parsed: &crate::winhttp_client::ParsedHttpUrl,
@@ -1262,61 +1313,18 @@ fn fetch_remote_suggestions_https_bounded(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let mut cmd = std::process::Command::new("curl");
-        for var in [
-            "http_proxy",
-            "https_proxy",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "all_proxy",
-            "ALL_PROXY",
-            "no_proxy",
-            "NO_PROXY",
-        ] {
-            cmd.env_remove(var);
-        }
-        cmd.args([
-            "--noproxy",
-            "*",
-            "--max-redirs",
-            "0",
-            "-sS",
-            "-i",
-            "-g",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-filesize",
-            &REMOTE_SUGGEST_MAX_BYTES.to_string(),
-            "--connect-timeout",
+        let cmd = build_pinned_https_curl_command(
+            url,
+            parsed,
+            &resolved_ips,
+            REMOTE_SUGGEST_MAX_BYTES,
             "0.6",
-            "--max-time",
             "0.6",
-            "-A",
             REMOTE_SUGGEST_UA,
-            "-H",
             "Accept: application/json, text/plain;q=0.5",
-        ]);
-        let bare_host = parsed
-            .host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.');
-        if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
-            if let Some(ip) = resolved_ips.first() {
-                let ip_str = match ip {
-                    std::net::IpAddr::V4(v4) => v4.to_string(),
-                    std::net::IpAddr::V6(v6) => format!("[{}]", v6),
-                };
-                cmd.arg("--resolve")
-                    .arg(format!("{}:{}:{}", bare_host, parsed.port, ip_str));
-            }
-        }
-        cmd.arg("--").arg(url);
-
-        let raw = run_curl_bounded_bytes(cmd, REMOTE_SUGGEST_MAX_BYTES + 8 * 1024)?;
-        let (code, body_slice) = parse_curl_suggest_http_response(&raw)?;
+        );
+        let raw = run_curl_bounded(cmd, REMOTE_SUGGEST_MAX_BYTES + 8 * 1024).ok()?;
+        let (code, _, body_slice) = parse_curl_http_response(&raw)?;
         if code != 200 || body_slice.len() > REMOTE_SUGGEST_MAX_BYTES {
             return None;
         }

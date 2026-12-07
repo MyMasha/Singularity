@@ -495,7 +495,7 @@ impl HistoryStore {
     }
 
     pub fn visit_count(&self) -> usize {
-        self.visits.len() - self.visits_head
+        self.visits.len().saturating_sub(self.visits_head)
     }
 
     pub fn get_url_record(&self, url_id: u64) -> Option<&HistoryUrlRecord> {
@@ -901,7 +901,7 @@ impl HistoryStore {
                         let s_sq = term.score_with_buf(sq, &mut hay_buf).map(|s| s + 20);
                         let best = s_title.max(s_url).max(s_sq);
                         match best {
-                            Some(sc) => total_score += sc,
+                            Some(sc) => total_score = total_score.saturating_add(sc),
                             None => {
                                 all_ok = false;
                                 break;
@@ -920,7 +920,7 @@ impl HistoryStore {
                                 .map(|s| s + 25);
                             let s_url = term.score_with_buf(&url_rec.url, &mut hay_buf);
                             match s_title.max(s_url) {
-                                Some(sc) => sum += sc,
+                                Some(sc) => sum = sum.saturating_add(sc),
                                 None => return None,
                             }
                         }
@@ -1148,10 +1148,10 @@ impl HistoryStore {
         let mut ranked_clusters: Vec<(u64, usize, Vec<usize>)> =
             Vec::with_capacity(cluster_map.len());
         for (_, indices) in cluster_map {
-            if indices.is_empty() {
+            let Some(&last_idx) = indices.last() else {
                 continue;
-            }
-            let end_unix = sorted_visits[*indices.last().unwrap()].visit_time_unix;
+            };
+            let end_unix = sorted_visits[last_idx].visit_time_unix;
             let count = indices.len();
             ranked_clusters.push((end_unix, count, indices));
         }
@@ -1515,9 +1515,10 @@ impl HistoryStore {
             hourly_distribution[hour] += 1;
 
             let epoch_day = (v.visit_time_unix / 86_400) as i64;
-            if !daily_flat.is_empty() {
-                let idx = (epoch_day - min_day) as usize;
-                let day_entry = &mut daily_flat[idx];
+            if let Some(day_entry) = usize::try_from(epoch_day.saturating_sub(min_day))
+                .ok()
+                .and_then(|idx| daily_flat.get_mut(idx))
+            {
                 day_entry.0 += 1;
                 day_entry.1 = day_entry.1.saturating_add(v.dwell_time_ms);
             } else {

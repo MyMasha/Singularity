@@ -133,7 +133,12 @@ pub fn is_public_suffix(host: &str) -> bool {
 fn is_ipv4_host(host: &str) -> bool {
     let mut count = 0usize;
     for part in host.split('.') {
-        if count >= 4 || part.parse::<u8>().is_err() {
+        if count >= 4
+            || part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+            || part.parse::<u8>().is_err()
+        {
             return false;
         }
         count += 1;
@@ -142,7 +147,9 @@ fn is_ipv4_host(host: &str) -> bool {
 }
 
 fn is_ipv6_host(host: &str) -> bool {
-    host.starts_with('[') && host.ends_with(']') && host.contains(':')
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
 /// Borrowed URI representation avoiding heap allocations on normalized ASCII URLs.
@@ -216,6 +223,20 @@ pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
         Cow::Borrowed(raw_path)
     };
 
+    // Reject whitespace or control characters anywhere inside authority (e.g. `https:// github.com/login`)
+    if authority_raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    // Reject non-hierarchical opaque URI schemes containing '@' (e.g. `mailto:user@github.com`,
+    // `javascript:foo@github.com`) so they can never spoof a bare HTTPS domain.
+    if scheme.is_none() && authority_raw.contains('@') {
+        return None;
+    }
+
     // Strip optional userinfo@
     let host_port = authority_raw
         .rsplit_once('@')
@@ -229,7 +250,7 @@ pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
         let close_idx = rest.find(']')?;
         let v6 = &rest[..close_idx];
         let after_bracket = &rest[close_idx + 1..];
-        if v6.is_empty() || !v6.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')) {
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         let port = if let Some(p_str) = after_bracket.strip_prefix(':') {
@@ -253,7 +274,9 @@ pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
         (host_port, None)
     };
 
-    let host_trimmed = host_raw.trim().trim_end_matches('.');
+    // Strip at most ONE trailing DNS root dot so `github.com.` normalizes to `github.com`
+    // while malformed multi-dot hosts (`github.com..`, `github.com...`) fail validation below.
+    let host_trimmed = host_raw.strip_suffix('.').unwrap_or(host_raw);
     let host: Cow<'_, str> = if host_trimmed
         .bytes()
         .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
@@ -267,6 +290,7 @@ pub(crate) fn parse_uri_ref(input: &str) -> Option<ParsedUriRef<'_>> {
     if host.is_empty()
         || (!is_ip
             && (host.starts_with('.')
+                || host.ends_with('.')
                 || host.contains("..")
                 || !host
                     .chars()
@@ -389,8 +413,15 @@ pub fn extract_etld_plus_one(input: &str) -> Option<String> {
     Some(parsed.etld_plus_one().into_owned())
 }
 
+const MAX_MATCH_TEXT_BYTES: usize = 16_384;
+const MAX_MATCH_PATTERN_BYTES: usize = 2_048;
+
 /// Linear-time DP glob matcher (`*` matches 0+ chars, `?` matches 1 char, all else literal).
 fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.len() > MAX_MATCH_PATTERN_BYTES || text.len() > MAX_MATCH_TEXT_BYTES {
+        return false;
+    }
+
     fn dp_run<T: Copy>(
         pat: impl Iterator<Item = T>,
         text: &[T],
@@ -402,17 +433,28 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     ) -> bool {
         let n = text.len();
         dp[0] = true;
+        let mut prev_star = false;
         for pat_ch in pat {
             if is_star(pat_ch) {
+                if prev_star {
+                    continue;
+                }
+                prev_star = true;
                 for j in 1..=n {
                     dp[j] = dp[j] || dp[j - 1];
                 }
             } else {
+                prev_star = false;
                 next.fill(false);
+                let mut any_reachable = false;
                 for j in 1..=n {
-                    if is_q(pat_ch) || eq_ci(pat_ch, text[j - 1]) {
-                        next[j] = dp[j - 1];
+                    if dp[j - 1] && (is_q(pat_ch) || eq_ci(pat_ch, text[j - 1])) {
+                        next[j] = true;
+                        any_reachable = true;
                     }
+                }
+                if !any_reachable {
+                    return false;
                 }
                 dp.copy_from_slice(next);
             }
@@ -464,209 +506,22 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     )
 }
 
-const MAX_REGEX_STEPS: usize = 10_000;
 const MAX_REGEX_GROUP_DEPTH: usize = 16;
+const MAX_REGEX_NFA_STATES: usize = 512;
 
-fn is_escaped_at(s: &str, byte_idx: usize) -> bool {
-    let bytes = s.as_bytes();
-    let mut backslashes = 0usize;
-    let mut pos = byte_idx;
-    while pos > 0 && bytes[pos - 1] == b'\\' {
-        backslashes += 1;
-        pos -= 1;
-    }
-    backslashes % 2 == 1
+#[derive(Clone)]
+enum MatcherAtom {
+    Any,
+    Literal(char),
+    Class(Vec<(char, char)>, bool),
 }
 
-fn find_unescaped_char(s: &str, target: char) -> Option<usize> {
-    for (idx, ch) in s.char_indices() {
-        if ch == target && !is_escaped_at(s, idx) {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-fn split_unescaped_pipe(group: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    for (idx, ch) in group.char_indices() {
-        if ch == '|' && !is_escaped_at(group, idx) {
-            parts.push(&group[start..idx]);
-            start = idx + 1;
-        }
-    }
-    parts.push(&group[start..]);
-    parts
-}
-
-/// Bounded regex subset matcher supporting `^`, `$`, `.`, `.*`, `.+`, `?`, `\*`, `\.`,
-/// character classes `[a-z0-9]`, and top-level alternation `(a|b)`.
-fn simple_regex_match(pattern: &str, text: &str) -> bool {
-    let mut remaining_steps = MAX_REGEX_STEPS;
-    simple_regex_match_budgeted(pattern, text, &mut remaining_steps, 0)
-}
-
-fn simple_regex_match_budgeted(
-    pattern: &str,
-    text: &str,
-    remaining_steps: &mut usize,
-    depth: usize,
-) -> bool {
-    if *remaining_steps == 0 || depth > MAX_REGEX_GROUP_DEPTH {
-        return false;
-    }
-    *remaining_steps -= 1;
-
-    let anchored_start = pattern.starts_with('^');
-    let anchored_end = pattern.ends_with('$') && !is_escaped_at(pattern, pattern.len() - 1);
-    let core = pattern.strip_prefix('^').unwrap_or(pattern);
-    let core = if anchored_end {
-        core.strip_suffix('$').unwrap_or(core)
-    } else {
-        core
-    };
-
-    // Expand simple top-level or single parenthesized alternation `(a|b)` into branches,
-    // ignoring escaped literal parentheses `\(` and `\)`.
-    if let Some(open_idx) = find_unescaped_char(core, '(') {
-        let before = &core[..open_idx];
-        let rest = &core[open_idx + 1..];
-        if let Some(close_rel) = find_unescaped_char(rest, ')') {
-            let group = &rest[..close_rel];
-            let after = &rest[close_rel + 1..];
-            if find_unescaped_char(group, '(').is_none() {
-                for alt in split_unescaped_pipe(group) {
-                    if *remaining_steps == 0 {
-                        return false;
-                    }
-                    let expanded = format!(
-                        "{}{}{}{}{}",
-                        if anchored_start { "^" } else { "" },
-                        before,
-                        alt,
-                        after,
-                        if anchored_end { "$" } else { "" }
-                    );
-                    if simple_regex_match_budgeted(&expanded, text, remaining_steps, depth + 1) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    enum Atom {
-        Any,
-        Literal(char),
-        Class(Vec<(char, char)>, bool), // inclusive (start, end) ranges, negated
-    }
-
-    #[derive(Clone)]
-    enum Quant {
-        One,
-        ZeroOrMore,
-        OneOrMore,
-        ZeroOrOne,
-    }
-
-    let chars: Vec<char> = core.chars().collect();
-    let mut tokens: Vec<(Atom, Quant)> = Vec::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if *remaining_steps == 0 {
-            return false;
-        }
-        *remaining_steps -= 1;
-
-        let atom = if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 1;
-            let escaped = chars[i];
-            match escaped {
-                'd' => Atom::Class(vec![('0', '9')], false),
-                'w' => Atom::Class(
-                    vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
-                    false,
-                ),
-                c => Atom::Literal(c),
-            }
-        } else if chars[i] == '.' {
-            Atom::Any
-        } else if chars[i] == '[' {
-            i += 1;
-            let negated = if i < chars.len() && chars[i] == '^' {
-                i += 1;
-                true
-            } else {
-                false
-            };
-            let mut ranges: Vec<(char, char)> = Vec::new();
-            while i < chars.len() && chars[i] != ']' {
-                if *remaining_steps == 0 {
-                    return false;
-                }
-                *remaining_steps -= 1;
-                let ch_start = if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 1;
-                    chars[i]
-                } else {
-                    chars[i]
-                };
-                if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
-                    i += 2;
-                    let ch_end = if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 1;
-                        chars[i]
-                    } else {
-                        chars[i]
-                    };
-                    if ch_start <= ch_end {
-                        ranges.push((ch_start, ch_end));
-                    }
-                    i += 1;
-                } else {
-                    ranges.push((ch_start, ch_start));
-                    i += 1;
-                }
-            }
-            if i >= chars.len() || chars[i] != ']' {
-                return false;
-            }
-            Atom::Class(ranges, negated)
-        } else {
-            Atom::Literal(chars[i])
-        };
-        i += 1;
-
-        let quant = if i < chars.len() {
-            match chars[i] {
-                '*' => {
-                    i += 1;
-                    Quant::ZeroOrMore
-                }
-                '+' => {
-                    i += 1;
-                    Quant::OneOrMore
-                }
-                '?' => {
-                    i += 1;
-                    Quant::ZeroOrOne
-                }
-                _ => Quant::One,
-            }
-        } else {
-            Quant::One
-        };
-        tokens.push((atom, quant));
-    }
-
-    let atom_matches = |atom: &Atom, c: char| -> bool {
-        match atom {
-            Atom::Any => true,
-            Atom::Literal(lc) => lc.eq_ignore_ascii_case(&c),
-            Atom::Class(ranges, neg) => {
+impl MatcherAtom {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Literal(lc) => lc.eq_ignore_ascii_case(&c),
+            Self::Class(ranges, neg) => {
                 let hit = if c.is_ascii_alphabetic() {
                     let lo = c.to_ascii_lowercase();
                     let hi = c.to_ascii_uppercase();
@@ -679,75 +534,412 @@ fn simple_regex_match_budgeted(
                 if *neg { !hit } else { hit }
             }
         }
+    }
+}
+
+enum MatcherAst {
+    Empty,
+    StartAnchor,
+    EndAnchor,
+    Atom(MatcherAtom),
+    Seq(Vec<MatcherAst>),
+    Alt(Vec<MatcherAst>),
+    ZeroOrOne(Box<MatcherAst>),
+    ZeroOrMore(Box<MatcherAst>),
+    OneOrMore(Box<MatcherAst>),
+}
+
+enum MatcherNfaState {
+    Match,
+    Nop(usize),
+    StartAnchor(usize),
+    EndAnchor(usize),
+    Atom { atom: MatcherAtom, next: usize },
+    Split(usize, usize),
+}
+
+struct MatcherRegexParser {
+    chars: Vec<char>,
+    pos: usize,
+    depth: usize,
+}
+
+impl MatcherRegexParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn parse_expr(&mut self) -> Option<MatcherAst> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            branches.pop()
+        } else {
+            Some(MatcherAst::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Option<MatcherAst> {
+        let mut items = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == '|' || ch == ')' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let quantified = self.parse_quantifier(atom)?;
+            items.push(quantified);
+        }
+        match items.len() {
+            0 => Some(MatcherAst::Empty),
+            1 => items.pop(),
+            _ => Some(MatcherAst::Seq(items)),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Option<MatcherAst> {
+        let ch = self.next_char()?;
+        match ch {
+            '^' => Some(MatcherAst::StartAnchor),
+            '$' => Some(MatcherAst::EndAnchor),
+            '.' => Some(MatcherAst::Atom(MatcherAtom::Any)),
+            '(' => {
+                if self.depth >= MAX_REGEX_GROUP_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    // Support non-capturing groups `(?:...)`; fail closed on lookarounds/unknown
+                    if self.next_char() != Some(':') {
+                        return None;
+                    }
+                }
+                let inner = self.parse_expr()?;
+                if self.next_char() != Some(')') {
+                    return None;
+                }
+                self.depth -= 1;
+                Some(inner)
+            }
+            '[' => self.parse_char_class(),
+            '\\' => {
+                let esc = self.next_char()?;
+                let atom = match esc {
+                    'd' => MatcherAtom::Class(vec![('0', '9')], false),
+                    'w' => MatcherAtom::Class(
+                        vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
+                        false,
+                    ),
+                    c if !c.is_ascii_alphanumeric() => MatcherAtom::Literal(c),
+                    _ => return None,
+                };
+                Some(MatcherAst::Atom(atom))
+            }
+            '*' | '+' | '?' | ')' => None,
+            other => Some(MatcherAst::Atom(MatcherAtom::Literal(other))),
+        }
+    }
+
+    fn parse_char_class(&mut self) -> Option<MatcherAst> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges: Vec<(char, char)> = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == ']' && !ranges.is_empty() {
+                self.pos += 1;
+                return Some(MatcherAst::Atom(MatcherAtom::Class(ranges, negated)));
+            }
+            if ch == '\\' && self.pos + 1 < self.chars.len() {
+                let esc = self.chars[self.pos + 1];
+                let is_range_start = self.pos + 3 < self.chars.len()
+                    && self.chars[self.pos + 2] == '-'
+                    && self.chars[self.pos + 3] != ']';
+                if !is_range_start && esc == 'd' {
+                    ranges.push(('0', '9'));
+                    self.pos += 2;
+                    continue;
+                }
+                if !is_range_start && esc == 'w' {
+                    ranges.extend_from_slice(&[
+                        ('a', 'z'),
+                        ('A', 'Z'),
+                        ('0', '9'),
+                        ('_', '_'),
+                    ]);
+                    self.pos += 2;
+                    continue;
+                }
+            }
+            let ch_start = if self.peek() == Some('\\') {
+                self.pos += 1;
+                let esc = self.next_char()?;
+                if esc.is_ascii_alphanumeric() {
+                    return None;
+                }
+                esc
+            } else {
+                self.next_char()?
+            };
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                self.pos += 1;
+                let ch_end = if self.peek() == Some('\\') {
+                    self.pos += 1;
+                    let esc = self.next_char()?;
+                    if esc.is_ascii_alphanumeric() {
+                        return None;
+                    }
+                    esc
+                } else {
+                    self.next_char()?
+                };
+                if ch_start > ch_end {
+                    return None;
+                }
+                ranges.push((ch_start, ch_end));
+            } else {
+                ranges.push((ch_start, ch_start));
+            }
+        }
+        None
+    }
+
+    fn parse_quantifier(&mut self, atom: MatcherAst) -> Option<MatcherAst> {
+        let is_anchor = matches!(atom, MatcherAst::StartAnchor | MatcherAst::EndAnchor);
+        match self.peek() {
+            Some(q @ ('*' | '+' | '?')) => {
+                if is_anchor {
+                    return None;
+                }
+                self.pos += 1;
+                // Accept optional lazy modifier (`*?`, `+?`, `??`)
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                }
+                let boxed = Box::new(atom);
+                Some(match q {
+                    '*' => MatcherAst::ZeroOrMore(boxed),
+                    '+' => MatcherAst::OneOrMore(boxed),
+                    _ => MatcherAst::ZeroOrOne(boxed),
+                })
+            }
+            _ => Some(atom),
+        }
+    }
+}
+
+fn compile_matcher_ast(
+    ast: &MatcherAst,
+    states: &mut Vec<MatcherNfaState>,
+    next_target: usize,
+) -> Option<usize> {
+    if states.len() >= MAX_REGEX_NFA_STATES {
+        return None;
+    }
+    match ast {
+        MatcherAst::Empty => Some(next_target),
+        MatcherAst::StartAnchor => {
+            let idx = states.len();
+            states.push(MatcherNfaState::StartAnchor(next_target));
+            Some(idx)
+        }
+        MatcherAst::EndAnchor => {
+            let idx = states.len();
+            states.push(MatcherNfaState::EndAnchor(next_target));
+            Some(idx)
+        }
+        MatcherAst::Atom(atom) => {
+            let idx = states.len();
+            states.push(MatcherNfaState::Atom {
+                atom: atom.clone(),
+                next: next_target,
+            });
+            Some(idx)
+        }
+        MatcherAst::Seq(items) => {
+            let mut cur_next = next_target;
+            for item in items.iter().rev() {
+                cur_next = compile_matcher_ast(item, states, cur_next)?;
+            }
+            Some(cur_next)
+        }
+        MatcherAst::Alt(branches) => {
+            let mut entries = Vec::with_capacity(branches.len());
+            for branch in branches {
+                entries.push(compile_matcher_ast(branch, states, next_target)?);
+            }
+            let mut acc = entries.pop()?;
+            while let Some(prev) = entries.pop() {
+                if states.len() >= MAX_REGEX_NFA_STATES {
+                    return None;
+                }
+                let split_idx = states.len();
+                states.push(MatcherNfaState::Split(prev, acc));
+                acc = split_idx;
+            }
+            Some(acc)
+        }
+        MatcherAst::ZeroOrOne(inner) => {
+            let inner_entry = compile_matcher_ast(inner, states, next_target)?;
+            if states.len() >= MAX_REGEX_NFA_STATES {
+                return None;
+            }
+            let split_idx = states.len();
+            states.push(MatcherNfaState::Split(inner_entry, next_target));
+            Some(split_idx)
+        }
+        MatcherAst::ZeroOrMore(inner) => {
+            let split_idx = states.len();
+            states.push(MatcherNfaState::Nop(0));
+            let inner_entry = compile_matcher_ast(inner, states, split_idx)?;
+            states[split_idx] = MatcherNfaState::Split(inner_entry, next_target);
+            Some(split_idx)
+        }
+        MatcherAst::OneOrMore(inner) => {
+            let split_idx = states.len();
+            states.push(MatcherNfaState::Nop(0));
+            let inner_entry = compile_matcher_ast(inner, states, split_idx)?;
+            states[split_idx] = MatcherNfaState::Split(inner_entry, next_target);
+            Some(inner_entry)
+        }
+    }
+}
+
+/// Bounded linear-time Thompson NFA regex matcher supporting `^`, `$`, `.`, `.*`, `.+`, `?`,
+/// escapes (`\.`, `\*`, `\d`, `\w`), character classes `[a-z0-9]`, nested groups `(...)`/`(?:...)`,
+/// alternation `|`, and group quantifiers `(group)*` / `(group)+` / `(group)?`.
+/// Fails closed (`false`) on malformed/unsupported syntax or state budget exhaustion.
+fn simple_regex_match(pattern: &str, text: &str) -> bool {
+    if pattern.len() > MAX_MATCH_PATTERN_BYTES || text.len() > MAX_MATCH_TEXT_BYTES {
+        return false;
+    }
+    let mut parser = MatcherRegexParser {
+        chars: pattern.chars().collect(),
+        pos: 0,
+        depth: 0,
+    };
+    let Some(ast) = parser.parse_expr() else {
+        return false;
+    };
+    if parser.pos != parser.chars.len() {
+        return false;
+    }
+
+    let mut states = Vec::with_capacity(64);
+    states.push(MatcherNfaState::Match);
+    let Some(start_state) = compile_matcher_ast(&ast, &mut states, 0) else {
+        return false;
     };
 
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
+    let num_states = states.len();
+    let mut current = vec![false; num_states];
+    let mut next = vec![false; num_states];
+    let mut stack = Vec::with_capacity(num_states);
 
-    let mut reachable = if anchored_start {
-        let mut r = vec![false; n + 1];
-        r[0] = true;
-        r
-    } else {
-        vec![true; n + 1]
+    let add_epsilon_closure = |seed: usize,
+                               pos: usize,
+                               end_len: usize,
+                               states: &[MatcherNfaState],
+                               active: &mut [bool],
+                               stack: &mut Vec<usize>| {
+        if !active[seed] {
+            active[seed] = true;
+            stack.push(seed);
+        }
+        while let Some(s) = stack.pop() {
+            match states[s] {
+                MatcherNfaState::Nop(target) => {
+                    if !active[target] {
+                        active[target] = true;
+                        stack.push(target);
+                    }
+                }
+                MatcherNfaState::StartAnchor(target) if pos == 0 => {
+                    if !active[target] {
+                        active[target] = true;
+                        stack.push(target);
+                    }
+                }
+                MatcherNfaState::EndAnchor(target) if pos == end_len => {
+                    if !active[target] {
+                        active[target] = true;
+                        stack.push(target);
+                    }
+                }
+                MatcherNfaState::Split(a, b) => {
+                    if !active[a] {
+                        active[a] = true;
+                        stack.push(a);
+                    }
+                    if !active[b] {
+                        active[b] = true;
+                        stack.push(b);
+                    }
+                }
+                _ => {}
+            }
+        }
     };
 
-    let mut next = vec![false; n + 1];
-    let token_step_cost = 1 + (n / 32);
-    for (atom, quant) in &tokens {
-        if *remaining_steps < token_step_cost {
-            *remaining_steps = 0;
-            return false;
+    // Unanchored substring matching: seed `start_state` at every input position `0..=n`
+    // (`StartAnchor` naturally restricts anchored patterns to `pos == 0`).
+    for pos in 0..=n {
+        add_epsilon_closure(start_state, pos, n, &states, &mut current, &mut stack);
+        if current[0] {
+            return true;
         }
-        *remaining_steps -= token_step_cost;
-
+        if pos == n {
+            break;
+        }
+        let ch = t[pos];
         next.fill(false);
-        match quant {
-            Quant::One => {
-                for pos in 0..n {
-                    if reachable[pos] && atom_matches(atom, t[pos]) {
-                        next[pos + 1] = true;
-                    }
-                }
+        for (idx, &is_active) in current.iter().enumerate() {
+            if !is_active {
+                continue;
             }
-            Quant::ZeroOrOne => {
-                for pos in 0..=n {
-                    if reachable[pos] {
-                        next[pos] = true;
-                        if pos < n && atom_matches(atom, t[pos]) {
-                            next[pos + 1] = true;
-                        }
-                    }
-                }
-            }
-            Quant::ZeroOrMore => {
-                for pos in 0..=n {
-                    if reachable[pos] {
-                        next[pos] = true;
-                    }
-                }
-                for pos in 0..n {
-                    if next[pos] && atom_matches(atom, t[pos]) {
-                        next[pos + 1] = true;
-                    }
-                }
-            }
-            Quant::OneOrMore => {
-                for pos in 0..n {
-                    if (reachable[pos] || next[pos]) && atom_matches(atom, t[pos]) {
-                        next[pos + 1] = true;
-                    }
+            if let MatcherNfaState::Atom { ref atom, next: target } = states[idx] {
+                if atom.matches(ch) {
+                    add_epsilon_closure(target, pos + 1, n, &states, &mut next, &mut stack);
                 }
             }
         }
-        std::mem::swap(&mut reachable, &mut next);
+        std::mem::swap(&mut current, &mut next);
     }
 
-    if anchored_end {
-        reachable[n]
-    } else {
-        reachable.iter().any(|&b| b)
+    current[0]
+}
+
+fn contains_non_ipv6_bracket(pattern: &str) -> bool {
+    let mut rest = pattern;
+    while let Some(open) = rest.find('[') {
+        let before = &rest[..open];
+        let after_open = &rest[open + 1..];
+        if before.ends_with("://") {
+            if let Some(close) = after_open.find(']') {
+                let candidate = &after_open[..close];
+                if candidate.parse::<std::net::Ipv6Addr>().is_ok() {
+                    rest = &after_open[close + 1..];
+                    continue;
+                }
+            }
+        }
+        return true;
     }
+    false
 }
 
 fn is_regex_like(pattern: &str) -> bool {
@@ -756,7 +948,7 @@ fn is_regex_like(pattern: &str) -> bool {
         || pattern.contains("\\.")
         || pattern.contains(".*")
         || pattern.contains(".+")
-        || pattern.contains('[')
+        || contains_non_ipv6_bracket(pattern)
         || pattern.contains('(')
         || pattern.contains("\\d")
         || pattern.contains("\\w")
@@ -804,7 +996,7 @@ fn matches_uri_rule_with_parsed_target(
     };
 
     match rule {
-        UriMatchRule::Never | UriMatchRule::GlobRegex => unreachable!(),
+        UriMatchRule::Never | UriMatchRule::GlobRegex => false,
         UriMatchRule::BaseDomain => {
             if !is_web_scheme_compatible_ref(&stored, target) {
                 return false;
@@ -947,6 +1139,14 @@ fn evaluate_login_item_for_uri<'a>(
     })
 }
 
+fn sort_uri_match_results(results: &mut [UriMatchResult<'_>]) {
+    results.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| cmp_ignore_case(&a.item.name, &b.item.name))
+    });
+}
+
 /// Matches all active (non-trashed) `Login` items against `target_uri` across all their URIs,
 /// sorted by match specificity descending (with favorites boosted).
 pub fn match_items_for_uri<'a>(
@@ -967,11 +1167,7 @@ pub fn match_items_for_uri<'a>(
         }
     }
 
-    results.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| cmp_ignore_case(&a.item.name, &b.item.name))
-    });
+    sort_uri_match_results(&mut results);
     results
 }
 
@@ -1151,7 +1347,7 @@ pub fn decode_punycode_label(label: &str) -> Option<String> {
         return None;
     }
     for ch in basic_part.chars() {
-        if !ch.is_ascii() {
+        if !ch.is_ascii() || ch.is_ascii_control() {
             return None;
         }
         output.push(ch.to_ascii_lowercase());
@@ -1497,6 +1693,43 @@ fn prepare_candidate_phishing(
     })
 }
 
+#[inline]
+fn max_typo_distance_for_label_len(label_chars: usize) -> usize {
+    if label_chars >= 6 {
+        2
+    } else if label_chars >= 4 {
+        1
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn combine_typo_distances(full_dist: usize, label_dist: usize) -> usize {
+    if label_dist == 0 {
+        // Exact brand label on a different TLD (e.g. paypal.cm or github.evil):
+        // never let label_dist == 0 mask TLD spoofing.
+        full_dist.min(1)
+    } else {
+        full_dist.min(label_dist)
+    }
+}
+
+fn finalize_phishing_assessment(
+    ctx: CandidatePhishingContext<'_>,
+    cand_skeleton: String,
+) -> PhishingAssessment {
+    let capped_score = ctx.risk_score.min(100);
+    PhishingAssessment {
+        candidate_host: ctx.parsed.host.into_owned(),
+        decoded_unicode_host: ctx.decoded_unicode_host,
+        normalized_skeleton: cand_skeleton,
+        is_suspicious: !ctx.risks.is_empty(),
+        risk_score: capped_score,
+        risks: ctx.risks,
+    }
+}
+
 /// Zero-copy iterator variant of [`assess_phishing_risk`] avoiding `Vec<String>` cloning at callers.
 pub(crate) fn assess_phishing_risk_refs<'a>(
     candidate_uri: &str,
@@ -1539,13 +1772,7 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
                 // Check Levenshtein typosquatting on the registrable label (before TLD) and full eTLD+1
                 let known_label = known_etld_str.split('.').next().unwrap_or(known_etld_str);
                 let known_label_chars = char_len(known_label);
-                let max_typo_dist = if known_label_chars >= 6 {
-                    2
-                } else if known_label_chars >= 4 {
-                    1
-                } else {
-                    0
-                };
+                let max_typo_dist = max_typo_distance_for_label_len(known_label_chars);
                 if max_typo_dist > 0 {
                     let known_etld_chars = char_len(known_etld_str);
                     let full_dist = if cand_etld_chars.abs_diff(known_etld_chars) > max_typo_dist {
@@ -1560,13 +1787,7 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
                         levenshtein_bounded(cand_label, known_label, max_typo_dist)
                             .unwrap_or(usize::MAX)
                     };
-                    let best_dist = if label_dist == 0 {
-                        // Exact brand label on a different TLD (e.g. paypal.cm or github.evil):
-                        // never let label_dist == 0 mask TLD spoofing.
-                        full_dist.min(1)
-                    } else {
-                        full_dist.min(label_dist)
-                    };
+                    let best_dist = combine_typo_distances(full_dist, label_dist);
                     if best_dist > 0 && best_dist <= max_typo_dist {
                         ctx.risks.push(PhishingRiskKind::Typosquatting {
                             legitimate_domain: known_etld_str.to_owned(),
@@ -1582,15 +1803,7 @@ pub(crate) fn assess_phishing_risk_refs<'a>(
         seen_known.insert(known_etld);
     }
 
-    let capped_score = ctx.risk_score.min(100);
-    PhishingAssessment {
-        candidate_host: ctx.parsed.host.into_owned(),
-        decoded_unicode_host: ctx.decoded_unicode_host,
-        normalized_skeleton: cand_skeleton,
-        is_suspicious: !ctx.risks.is_empty(),
-        risk_score: capped_score,
-        risks: ctx.risks,
-    }
+    finalize_phishing_assessment(ctx, cand_skeleton)
 }
 
 // --- Cached Non-Secret Vault Domain & Anti-Phishing Index ---
@@ -1681,13 +1894,7 @@ impl VaultDomainIndex {
             let label_ascii = label.is_ascii();
             let etld_char_len = char_len(&etld_plus_one);
             let label_char_len = char_len(label);
-            let max_typo_dist: u8 = if label_char_len >= 6 {
-                2
-            } else if label_char_len >= 4 {
-                1
-            } else {
-                0
-            };
+            let max_typo_dist = max_typo_distance_for_label_len(label_char_len) as u8;
             let etld_mask = if etld_ascii {
                 ascii_char_mask(&etld_plus_one)
             } else {
@@ -1860,11 +2067,7 @@ impl VaultDomainIndex {
             j += 1;
         }
 
-        results.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| cmp_ignore_case(&a.item.name, &b.item.name))
-        });
+        sort_uri_match_results(&mut results);
         results
     }
 
@@ -1958,13 +2161,7 @@ impl VaultDomainIndex {
                     levenshtein_bounded(cand_label, known.label(), max_typo_dist)
                         .unwrap_or(usize::MAX)
                 };
-                let best_dist = if label_dist == 0 {
-                    // Exact brand label on a different TLD (e.g. paypal.cm or github.evil):
-                    // never let label_dist == 0 mask TLD spoofing.
-                    full_dist.min(1)
-                } else {
-                    full_dist.min(label_dist)
-                };
+                let best_dist = combine_typo_distances(full_dist, label_dist);
                 if best_dist > 0 && best_dist <= max_typo_dist {
                     matched.push((
                         idx,
@@ -2027,15 +2224,7 @@ impl VaultDomainIndex {
             }
         }
 
-        let capped_score = ctx.risk_score.min(100);
-        PhishingAssessment {
-            candidate_host: ctx.parsed.host.into_owned(),
-            decoded_unicode_host: ctx.decoded_unicode_host,
-            normalized_skeleton: cand_skeleton,
-            is_suspicious: !ctx.risks.is_empty(),
-            risk_score: capped_score,
-            risks: ctx.risks,
-        }
+        finalize_phishing_assessment(ctx, cand_skeleton)
     }
 }
 
@@ -2347,7 +2536,7 @@ pub fn fuzzy_search_items<'a>(
             total_score = total_score.saturating_add(best_tok_score);
             if let Some((label, bit)) = best_field {
                 let mask_bit = 1u16 << bit;
-                if (matched_mask & mask_bit) == 0 {
+                if (matched_mask & mask_bit) == 0 && matched_count < matched_order.len() {
                     matched_mask |= mask_bit;
                     matched_order[matched_count] = label;
                     matched_count += 1;
@@ -3088,5 +3277,71 @@ mod tests {
         assert_eq!(decode_punycode_label("xn--paypal-"), None);
         let huge = format!("xn--{}", "a".repeat(300));
         assert_eq!(decode_punycode_label(&huge), None);
+    }
+
+    #[test]
+    fn test_matcher_psl_sorted_opaque_scheme_ip_and_regex_edge_cases() {
+        // MULTI_LABEL_PUBLIC_SUFFIXES must stay strictly sorted for binary_search
+        assert!(
+            MULTI_LABEL_PUBLIC_SUFFIXES
+                .windows(2)
+                .all(|w| w[0] < w[1]),
+            "MULTI_LABEL_PUBLIC_SUFFIXES must be strictly ascending"
+        );
+
+        // Non-hierarchical opaque schemes with '@' must never spoof a bare HTTPS domain
+        assert!(parse_uri_components("mailto:alice@github.com").is_none());
+        assert!(parse_uri_components("javascript:foo@github.com").is_none());
+        assert!(!matches_uri_rule(
+            "mailto:alice@github.com",
+            UriMatchRule::BaseDomain,
+            "https://github.com/login"
+        ));
+
+        // Signed/octal IPv4 octets and malformed bracketed IPv6 must be rejected
+        assert!(parse_uri_components("https://1.2.3.+4/login").is_none());
+        assert!(!is_ipv4_host("010.0.0.1"));
+        assert!(parse_uri_components("https://[:::1:::]/login").is_none());
+        assert!(parse_uri_components("https://[2001:db8::1]:8443/app").is_some());
+
+        // Optional regex group `(www\.)?`, `(` inside `[...]`, `[\w.-]+`, and reversed class range
+        assert!(matches_uri_rule(
+            r"^https://(www\.)?example\.com/[\w.-]+$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/user_1.profile-2"
+        ));
+        assert!(matches_uri_rule(
+            r"^https://(www\.)?example\.com/[\w.-]+$",
+            UriMatchRule::GlobRegex,
+            "https://www.example.com/user_1"
+        ));
+        assert!(!matches_uri_rule(
+            r"^https://(www\.)?example\.com$",
+            UriMatchRule::GlobRegex,
+            "https://wwwexample.com"
+        ));
+        assert!(matches_uri_rule(
+            r"^https://example\.com/[(a|b)]+$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/(a|b)"
+        ));
+        assert!(!matches_uri_rule(
+            r"^https://example\.com/[^z-a]+$",
+            UriMatchRule::GlobRegex,
+            "https://example.com/abc"
+        ));
+
+        // Oversized text/pattern must fail closed without huge allocation
+        let huge_text = format!("https://example.com/{}", "a".repeat(MAX_MATCH_TEXT_BYTES + 1));
+        assert!(!matches_uri_rule(
+            "https://example.com/*",
+            UriMatchRule::GlobRegex,
+            &huge_text
+        ));
+        assert!(!matches_uri_rule(
+            "^https://example\\.com/.*$",
+            UriMatchRule::GlobRegex,
+            &huge_text
+        ));
     }
 }

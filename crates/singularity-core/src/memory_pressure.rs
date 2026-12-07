@@ -22,6 +22,33 @@ pub enum MemoryPressureLevel {
     Critical,
 }
 
+/// Outcome reported by a subsystem after reacting to a [`MemoryPressureLevel`] event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MemoryPressureReaction {
+    pub reclaimed_bytes: u64,
+    pub evicted_items: usize,
+}
+
+impl MemoryPressureReaction {
+    #[inline]
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            reclaimed_bytes: self.reclaimed_bytes.saturating_add(other.reclaimed_bytes),
+            evicted_items: self.evicted_items.saturating_add(other.evicted_items),
+        }
+    }
+}
+
+/// Extensible contract for subsystems that shed caches or reclaim memory in response
+/// to host [`MemoryPressureLevel`] transitions.
+pub trait MemoryPressureReactor {
+    fn on_memory_pressure(
+        &mut self,
+        level: MemoryPressureLevel,
+        mode: AdaptiveMemoryMode,
+    ) -> MemoryPressureReaction;
+}
+
 /// User-selectable memory conservation aggressiveness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AdaptiveMemoryMode {
@@ -145,12 +172,15 @@ impl SystemMemorySnapshot {
         let total_bytes = total_kb.saturating_mul(1024);
         let available_bytes = avail_kb.saturating_mul(1024);
 
+        let swap_total_bytes = swap_total_kb.saturating_mul(1024);
+        let swap_free_bytes = swap_free_kb.min(swap_total_kb).saturating_mul(1024);
+
         Some(Self {
             total_bytes,
             available_bytes,
             used_bytes: total_bytes.saturating_sub(available_bytes),
-            swap_total_bytes: swap_total_kb.saturating_mul(1024),
-            swap_free_bytes: swap_free_kb.saturating_mul(1024),
+            swap_total_bytes,
+            swap_free_bytes,
         })
     }
 
@@ -166,6 +196,16 @@ impl SystemMemorySnapshot {
             return 1.0;
         }
         (self.available_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn swap_used_ratio(&self) -> f64 {
+        if self.swap_total_bytes == 0 {
+            return 0.0;
+        }
+        let swap_used = self
+            .swap_total_bytes
+            .saturating_sub(self.swap_free_bytes.min(self.swap_total_bytes));
+        (swap_used as f64 / self.swap_total_bytes as f64).clamp(0.0, 1.0)
     }
 
     pub fn pressure_level(&self) -> MemoryPressureLevel {
@@ -238,6 +278,22 @@ pub struct TabEvictionCandidate {
     pub visit_frequency: u32,
 }
 
+/// Extensible eviction scoring and victim selection contract for background tab management.
+pub trait EvictionPolicy {
+    fn score_candidate(
+        &self,
+        candidate: &TabEvictionCandidate,
+        pressure: MemoryPressureLevel,
+    ) -> Option<f64>;
+
+    fn select_victims(
+        &self,
+        candidates: &[TabEvictionCandidate],
+        target_reclaim_bytes: u64,
+        pressure: MemoryPressureLevel,
+    ) -> Vec<u64>;
+}
+
 /// Multi-factor eviction scorer ranking background tabs by RAM footprint, idle age,
 /// domain sleep hints, visit frequency, and memory pressure while honoring protections.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -297,11 +353,25 @@ impl TabEvictionScorer {
         } else {
             1.0
         };
-        let freq_divisor = (1.0
-            + (candidate.visit_frequency as f64).ln_1p() * self.frequency_penalty)
+        let rss_w = if self.rss_weight.is_finite() {
+            self.rss_weight.max(0.0)
+        } else {
+            0.0
+        };
+        let idle_w = if self.idle_weight.is_finite() {
+            self.idle_weight.max(0.0)
+        } else {
+            0.0
+        };
+        let freq_penalty = if self.frequency_penalty.is_finite() {
+            self.frequency_penalty.max(0.0)
+        } else {
+            0.0
+        };
+        let freq_divisor = (1.0 + (candidate.visit_frequency as f64).ln_1p() * freq_penalty)
             .max(0.01);
 
-        let raw = (rss_mb * self.rss_weight + idle_min * self.idle_weight)
+        let raw = (rss_mb * rss_w + idle_min * idle_w)
             * pressure_mult
             * mode_mult
             * fast_bonus
@@ -334,10 +404,12 @@ impl TabEvictionScorer {
         candidates: &[TabEvictionCandidate],
         pressure: MemoryPressureLevel,
     ) -> Vec<(u64, f64)> {
-        self.rank_eviction_candidates(candidates, pressure)
-            .into_iter()
-            .map(|(tab_id, score, _rss)| (tab_id, score))
-            .collect()
+        let mut ranked: Vec<(u64, f64)> = candidates
+            .iter()
+            .filter_map(|c| self.score_candidate(c, pressure).map(|s| (c.tab_id, s)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
     }
 
     /// Selects the minimal set of highest-priority eviction victims needed to reclaim
@@ -363,6 +435,25 @@ impl TabEvictionScorer {
             }
         }
         selected
+    }
+}
+
+impl EvictionPolicy for TabEvictionScorer {
+    fn score_candidate(
+        &self,
+        candidate: &TabEvictionCandidate,
+        pressure: MemoryPressureLevel,
+    ) -> Option<f64> {
+        TabEvictionScorer::score_candidate(self, candidate, pressure)
+    }
+
+    fn select_victims(
+        &self,
+        candidates: &[TabEvictionCandidate],
+        target_reclaim_bytes: u64,
+        pressure: MemoryPressureLevel,
+    ) -> Vec<u64> {
+        self.select_tabs_to_reclaim(candidates, target_reclaim_bytes, pressure)
     }
 }
 
@@ -550,5 +641,23 @@ Cached:         1500000 kB
         let victims = scorer.rank_eviction_victims(&cands, MemoryPressureLevel::Critical);
         assert_eq!(victims.len(), 2);
         assert!(victims.iter().all(|(_, s)| s.is_finite() && *s >= 0.0));
+        // With rss_weight = NaN (sanitized to 0.0), idle_weight = 1.0 still ranks tab 2 (idle=200s) above tab 1 (idle=100s)
+        assert_eq!(victims[0].0, 2);
+        assert!(victims[0].1 > victims[1].1);
+
+        // SwapFree exceeding SwapTotal in /proc/meminfo is clamped cleanly
+        let bad_swap = "\
+MemTotal:       8000000 kB
+MemAvailable:   4000000 kB
+SwapTotal:      1000000 kB
+SwapFree:       9999999 kB
+";
+        let swap_snap = SystemMemorySnapshot::parse_proc_meminfo(bad_swap).unwrap();
+        assert_eq!(swap_snap.swap_free_bytes, swap_snap.swap_total_bytes);
+        assert_eq!(swap_snap.swap_used_ratio(), 0.0);
+
+        // EvictionPolicy trait parity
+        let policy: &dyn EvictionPolicy = &scorer;
+        assert!(policy.select_victims(&[], 1024, MemoryPressureLevel::Critical).is_empty());
     }
 }

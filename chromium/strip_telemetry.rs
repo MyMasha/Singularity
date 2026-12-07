@@ -4,10 +4,15 @@
 //! RLZ tracking, SafeBrowsing background pings, and Crashpad upload hooks inside
 //! a Chromium source checkout before compiling `libchromiumcontent`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sinkhole hostname used to neutralize hardcoded Google telemetry endpoints.
+pub const NEUTERED_TELEMETRY_HOST: &str = "0.0.0.0.invalid";
 
 /// Represents a deterministic C++ source transformation applied to the Chromium tree.
 #[derive(Debug, Clone)]
@@ -29,11 +34,14 @@ pub const TELEMETRY_DOMAINS_BLACKLIST: &[&str] = &[
     "clients2.googleusercontent.com",
     "update.googleapis.com",
     "safebrowsing.googleapis.com",
+    "safebrowsingohttpgateway.googleapis.com",
     "sb-ssl.google.com",
     "clientservices.googleapis.com",
+    "clientmetrics-pa.googleapis.com",
     "optimizationguide-pa.googleapis.com",
     "content-autofill.googleapis.com",
     "crashreports.google.com",
+    "crash2.googleapis.com",
     "www.google-analytics.com",
     "ssl.google-analytics.com",
     "apis.google.com",
@@ -166,12 +174,87 @@ pub const CHROMIUM_SOURCE_PATCHES: &[SourcePatch] = &[
     },
 ];
 
+/// Execution options for [`apply_chromium_telemetry_strip_with_options`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StripTelemetryOptions {
+    /// When `true`, scans and computes all patches and URL neutralizations without writing to disk.
+    pub dry_run: bool,
+}
+
 /// Summary report returned after running the telemetry stripper over a Chromium source root.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StripTelemetryReport {
     pub files_scanned: usize,
     pub patches_applied: usize,
     pub urls_neutered: usize,
+}
+
+impl StripTelemetryReport {
+    /// Returns `true` when no patches or telemetry URL neutralizations were needed.
+    pub fn is_clean(&self) -> bool {
+        self.patches_applied == 0 && self.urls_neutered == 0
+    }
+}
+
+impl fmt::Display for StripTelemetryReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "scanned {} file(s), applied {} patch(es), neutered {} telemetry URL(s)",
+            self.files_scanned, self.patches_applied, self.urls_neutered
+        )
+    }
+}
+
+/// Detailed diagnostic report returned by [`apply_chromium_telemetry_strip_with_options`] and
+/// [`dry_run_chromium_telemetry_strip`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StripTelemetryDetailedReport {
+    pub summary: StripTelemetryReport,
+    pub dry_run: bool,
+    pub applied_patches: Vec<String>,
+    pub modified_files: Vec<PathBuf>,
+    pub skipped_symlinks: usize,
+    pub skipped_oversized: usize,
+    pub skipped_non_utf8: usize,
+}
+
+impl fmt::Display for StripTelemetryDetailedReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = if self.dry_run { "DRY-RUN" } else { "APPLIED" };
+        writeln!(f, "[{mode}] {}", self.summary)?;
+        if self.skipped_symlinks > 0 || self.skipped_oversized > 0 || self.skipped_non_utf8 > 0 {
+            writeln!(
+                f,
+                "  skipped: {} symlink(s), {} oversized file(s), {} non-UTF-8 file(s)",
+                self.skipped_symlinks, self.skipped_oversized, self.skipped_non_utf8
+            )?;
+        }
+        if !self.applied_patches.is_empty() {
+            writeln!(f, "  patches ({}):", self.applied_patches.len())?;
+            for desc in &self.applied_patches {
+                writeln!(f, "    - {desc}")?;
+            }
+        }
+        if !self.modified_files.is_empty() {
+            let verb = if self.dry_run {
+                "would modify"
+            } else {
+                "modified"
+            };
+            writeln!(f, "  {verb} {} file(s):", self.modified_files.len())?;
+            for rel in &self.modified_files {
+                writeln!(f, "    - {}", rel.display())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SafePathReject {
+    Traversal,
+    Symlink,
 }
 
 fn is_scannable_source_file(path: &Path) -> bool {
@@ -183,14 +266,125 @@ fn is_scannable_source_file(path: &Path) -> bool {
         .any(|&allowed| ext.eq_ignore_ascii_case(allowed))
 }
 
+/// Resolves a strictly relative subpath inside `canon_root`, rejecting path traversal (`..`, root,
+/// prefix, `.`) lexically before any filesystem access, and rejecting any intermediate or leaf
+/// symlinks before canonicalization.
+fn resolve_safe_subpath(
+    canon_root: &Path,
+    relative: &str,
+) -> Result<Option<(PathBuf, fs::Metadata)>, SafePathReject> {
+    if relative.is_empty() {
+        return Err(SafePathReject::Traversal);
+    }
+
+    let rel_path = Path::new(relative);
+    if rel_path.is_absolute() {
+        return Err(SafePathReject::Traversal);
+    }
+
+    // 1. Validate every component lexically first so malformed/traversal paths never touch the FS.
+    let mut parts = Vec::new();
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                return Err(SafePathReject::Traversal);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(SafePathReject::Traversal);
+    }
+
+    // 2. Walk downward checking symlink_metadata at every intermediate and leaf segment.
+    let mut current = canon_root.to_path_buf();
+    let mut last_meta: Option<fs::Metadata> = None;
+    for part in parts {
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(None),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(SafePathReject::Symlink);
+        }
+        last_meta = Some(meta);
+    }
+
+    let Some(meta) = last_meta else {
+        return Err(SafePathReject::Traversal);
+    };
+
+    let Ok(canonical) = fs::canonicalize(&current) else {
+        return Ok(None);
+    };
+    if !canonical.starts_with(canon_root) {
+        return Err(SafePathReject::Traversal);
+    }
+
+    Ok(Some((canonical, meta)))
+}
+
+/// Atomically writes `bytes` to `path` via a unique sibling temp file + rename so an interrupted
+/// strip run never leaves a partially written Chromium source file.
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("strip_telemetry");
+    let tmp = path.with_file_name(format!(".{stem}.singularity-tmp.{}.{seq}", std::process::id()));
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        if let Err(err) = file.write_all(bytes) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Some(perms) = existing_perms {
+            if let Err(err) = file.set_permissions(perms) {
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn record_modified_path(report: &mut StripTelemetryDetailedReport, canon_root: &Path, path: &Path) {
+    let display_path = path
+        .strip_prefix(canon_root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf());
+    report.modified_files.push(display_path);
+}
+
 fn scrub_file_telemetry_domains(
     path: &Path,
     file_len: u64,
     canon_root: &Path,
+    options: StripTelemetryOptions,
     visited: &mut HashSet<PathBuf>,
-    report: &mut StripTelemetryReport,
+    report: &mut StripTelemetryDetailedReport,
 ) -> io::Result<()> {
-    if file_len > MAX_SCANNABLE_FILE_BYTES || !is_scannable_source_file(path) {
+    if !is_scannable_source_file(path) {
+        return Ok(());
+    }
+    if file_len > MAX_SCANNABLE_FILE_BYTES {
+        report.skipped_oversized = report.skipped_oversized.saturating_add(1);
         return Ok(());
     }
     let Ok(canonical) = fs::canonicalize(path) else {
@@ -203,128 +397,245 @@ fn scrub_file_telemetry_domains(
         return Ok(());
     }
 
-    let Ok(content) = fs::read_to_string(&canonical) else {
-        // Skip non-UTF-8 binary files gracefully
-        return Ok(());
+    let content = match fs::read_to_string(&canonical) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            // Skip non-UTF-8 binary files gracefully
+            report.skipped_non_utf8 = report.skipped_non_utf8.saturating_add(1);
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    report.files_scanned += 1;
+    report.summary.files_scanned = report.summary.files_scanned.saturating_add(1);
 
     if let Some((scrubbed, count)) = scrub_source_buffer_if_matched(&content) {
-        report.urls_neutered += count;
-        fs::write(&canonical, scrubbed)?;
+        report.summary.urls_neutered = report.summary.urls_neutered.saturating_add(count);
+        if !options.dry_run {
+            atomic_write_bytes(&canonical, scrubbed.as_bytes())?;
+        }
+        record_modified_path(report, canon_root, &canonical);
     }
     Ok(())
 }
 
+/// Iteratively traverses `start_dir` (immune to stack overflow and mount/symlink cycles) and
+/// scrubs telemetry domains from every scannable regular file inside `canon_root`.
 fn walk_dir_scrub(
-    dir: &Path,
+    start_dir: &Path,
     canon_root: &Path,
-    visited: &mut HashSet<PathBuf>,
-    report: &mut StripTelemetryReport,
+    options: StripTelemetryOptions,
+    visited_files: &mut HashSet<PathBuf>,
+    visited_dirs: &mut HashSet<PathBuf>,
+    report: &mut StripTelemetryDetailedReport,
 ) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(_) => return Ok(()),
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    let Ok(canon_dir) = fs::canonicalize(dir) else {
-        return Ok(());
-    };
-    if !canon_dir.starts_with(canon_root) {
-        return Ok(());
-    }
+    let mut stack = vec![start_dir.to_path_buf()];
 
-    for entry in fs::read_dir(&canon_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let entry_meta = fs::symlink_metadata(&path)?;
-        if entry_meta.file_type().is_symlink() {
+    while let Some(dir) = stack.pop() {
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
             continue;
         }
-        if entry_meta.is_dir() {
-            let skip = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| matches!(name, ".git" | "out" | "target" | "node_modules"));
-            if !skip {
-                walk_dir_scrub(&path, canon_root, visited, report)?;
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canon_dir.starts_with(canon_root) || !visited_dirs.insert(canon_dir.clone()) {
+            continue;
+        }
+
+        let entries = match fs::read_dir(&canon_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let entry_meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if entry_meta.file_type().is_symlink() {
+                report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+                continue;
             }
-        } else if entry_meta.is_file() {
-            scrub_file_telemetry_domains(&path, entry_meta.len(), canon_root, visited, report)?;
+            if entry_meta.is_dir() {
+                let skip = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| matches!(name, ".git" | "out" | "target" | "node_modules"));
+                if !skip {
+                    stack.push(path);
+                }
+            } else if entry_meta.is_file() {
+                scrub_file_telemetry_domains(
+                    &path,
+                    entry_meta.len(),
+                    canon_root,
+                    options,
+                    visited_files,
+                    report,
+                )?;
+            }
         }
     }
     Ok(())
 }
 
 /// Applies all targeted C++ source patches AND recursively scrubs telemetry domains across
-/// all known Chromium telemetry target subtrees under `chromium_src_root`.
-pub fn apply_chromium_telemetry_strip(chromium_src_root: &Path) -> io::Result<StripTelemetryReport> {
+/// all known Chromium telemetry target subtrees under `chromium_src_root`, honoring `options`
+/// (including `dry_run`) and returning a detailed diagnostic report.
+pub fn apply_chromium_telemetry_strip_with_options(
+    chromium_src_root: &Path,
+    options: StripTelemetryOptions,
+) -> io::Result<StripTelemetryDetailedReport> {
     let canon_root = fs::canonicalize(chromium_src_root)?;
-    let mut report = StripTelemetryReport::default();
-    let mut visited: HashSet<PathBuf> = HashSet::new();
+    if !canon_root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Chromium source root is not a directory: {}",
+                canon_root.display()
+            ),
+        ));
+    }
 
-    // 1. Apply deterministic C++ behavior patches and scrub domains in patched files
+    let mut report = StripTelemetryDetailedReport {
+        dry_run: options.dry_run,
+        ..Default::default()
+    };
+    let mut visited_files: HashSet<PathBuf> = HashSet::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+
+    // 1. Group C++ behavior patches by relative path so multi-patch files (e.g. WebGL) are read,
+    //    patched, scrubbed, and written at most once (guaranteeing dry-run count parity).
+    let mut grouped_patches: BTreeMap<&'static str, Vec<&'static SourcePatch>> = BTreeMap::new();
     for patch in CHROMIUM_SOURCE_PATCHES {
-        let full_path: PathBuf = chromium_src_root.join(patch.relative_path);
-        let Ok(meta) = fs::symlink_metadata(&full_path) else {
-            continue;
+        grouped_patches
+            .entry(patch.relative_path)
+            .or_default()
+            .push(patch);
+    }
+
+    for (relative_path, patches) in grouped_patches {
+        let resolved = match resolve_safe_subpath(&canon_root, relative_path) {
+            Ok(Some(res)) => res,
+            Ok(None) => continue,
+            Err(SafePathReject::Symlink) => {
+                report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            Err(SafePathReject::Traversal) => continue,
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        let (canon_path, meta) = resolved;
+        if !meta.is_file() {
             continue;
         }
-        let Ok(canon_path) = fs::canonicalize(&full_path) else {
-            continue;
-        };
-        if !canon_path.starts_with(&canon_root) {
+        if meta.len() > MAX_SCANNABLE_FILE_BYTES {
+            report.skipped_oversized = report.skipped_oversized.saturating_add(1);
             continue;
         }
-        if visited.insert(canon_path.clone()) {
-            report.files_scanned += 1;
+        if !visited_files.insert(canon_path.clone()) {
+            continue;
         }
 
-        let content = fs::read_to_string(&canon_path)?;
+        let content = match fs::read_to_string(&canon_path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                report.skipped_non_utf8 = report.skipped_non_utf8.saturating_add(1);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        report.summary.files_scanned = report.summary.files_scanned.saturating_add(1);
+
         let mut modified = std::borrow::Cow::Borrowed(content.as_str());
         let mut changed = false;
 
-        if modified.contains(patch.target_pattern) && !modified.contains(patch.replacement) {
-            modified =
-                std::borrow::Cow::Owned(modified.replacen(patch.target_pattern, patch.replacement, 1));
-            report.patches_applied += 1;
-            changed = true;
+        for patch in patches {
+            if modified.contains(patch.target_pattern) && !modified.contains(patch.replacement) {
+                modified = std::borrow::Cow::Owned(modified.replacen(
+                    patch.target_pattern,
+                    patch.replacement,
+                    1,
+                ));
+                report.summary.patches_applied = report.summary.patches_applied.saturating_add(1);
+                report.applied_patches.push(patch.description.to_string());
+                changed = true;
+            }
         }
 
         if let Some((scrubbed, count)) = scrub_source_buffer_if_matched(&modified) {
             modified = std::borrow::Cow::Owned(scrubbed);
-            report.urls_neutered += count;
+            report.summary.urls_neutered = report.summary.urls_neutered.saturating_add(count);
             changed = true;
         }
 
         if changed {
-            fs::write(&canon_path, modified.as_bytes())?;
+            if !options.dry_run {
+                atomic_write_bytes(&canon_path, modified.as_bytes())?;
+            }
+            record_modified_path(&mut report, &canon_root, &canon_path);
         }
     }
 
-    // 2. Recursively scrub all known Chromium telemetry target subtrees beyond the hardcoded patches
+    // 2. Iteratively scrub all known Chromium telemetry target subtrees beyond the hardcoded patches
     for &subdir in TELEMETRY_SCAN_SUBDIRS {
-        let target_dir = chromium_src_root.join(subdir);
-        let Ok(meta) = fs::symlink_metadata(&target_dir) else {
-            continue;
+        let resolved = match resolve_safe_subpath(&canon_root, subdir) {
+            Ok(Some(res)) => res,
+            Ok(None) => continue,
+            Err(SafePathReject::Symlink) => {
+                report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            Err(SafePathReject::Traversal) => continue,
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        let (canon_dir, meta) = resolved;
+        if !meta.is_dir() {
             continue;
         }
-        let Ok(canon_dir) = fs::canonicalize(&target_dir) else {
-            continue;
-        };
-        if !canon_dir.starts_with(&canon_root) {
-            continue;
-        }
-        walk_dir_scrub(&canon_dir, &canon_root, &mut visited, &mut report)?;
+        walk_dir_scrub(
+            &canon_dir,
+            &canon_root,
+            options,
+            &mut visited_files,
+            &mut visited_dirs,
+            &mut report,
+        )?;
     }
 
     Ok(report)
+}
+
+/// Runs a non-mutating dry-run of the telemetry stripper over `chromium_src_root` and returns a
+/// detailed report of every patch and URL neutralization that would be applied.
+pub fn dry_run_chromium_telemetry_strip(
+    chromium_src_root: &Path,
+) -> io::Result<StripTelemetryDetailedReport> {
+    apply_chromium_telemetry_strip_with_options(
+        chromium_src_root,
+        StripTelemetryOptions { dry_run: true },
+    )
+}
+
+/// Applies all targeted C++ source patches AND recursively scrubs telemetry domains across
+/// all known Chromium telemetry target subtrees under `chromium_src_root`.
+pub fn apply_chromium_telemetry_strip(chromium_src_root: &Path) -> io::Result<StripTelemetryReport> {
+    apply_chromium_telemetry_strip_with_options(
+        chromium_src_root,
+        StripTelemetryOptions { dry_run: false },
+    )
+    .map(|detailed| detailed.summary)
 }
 
 const TELEMETRY_DOMAIN_ANCHOR: &[u8] = b".google";
@@ -341,11 +652,14 @@ const TELEMETRY_DOMAIN_PARTS: &[(&[u8], &[u8])] = &[
     (b"clients2", b"usercontent.com"),
     (b"update", b"apis.com"),
     (b"safebrowsing", b"apis.com"),
+    (b"safebrowsingohttpgateway", b"apis.com"),
     (b"sb-ssl", b".com"),
     (b"clientservices", b"apis.com"),
+    (b"clientmetrics-pa", b"apis.com"),
     (b"optimizationguide-pa", b"apis.com"),
     (b"content-autofill", b"apis.com"),
     (b"crashreports", b".com"),
+    (b"crash2", b"apis.com"),
     (b"www", b"-analytics.com"),
     (b"ssl", b"-analytics.com"),
     (b"apis", b".com"),
@@ -354,8 +668,13 @@ const TELEMETRY_DOMAIN_PARTS: &[(&[u8], &[u8])] = &[
     (b"pagead2", b"syndication.com"),
 ];
 
-/// Scrubs telemetry endpoints in a single pass anchored on `b".google"` (present in 20/20
-/// blacklisted domains), returning `None` with zero heap allocation on clean files.
+#[inline]
+fn is_hostname_label_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Scrubs telemetry endpoints in a single pass anchored on `b".google"` (present in every
+/// blacklisted domain), returning `None` with zero heap allocation on clean files.
 fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
     let hay = source.as_bytes();
     let anchor_len = TELEMETRY_DOMAIN_ANCHOR.len();
@@ -393,11 +712,17 @@ fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
             if start < cursor {
                 continue;
             }
-            let end = after_anchor + suffix.len();
+            let Some(end) = after_anchor.checked_add(suffix.len()) else {
+                continue;
+            };
             if end > hay.len() {
                 continue;
             }
-            if hay[start..dot_pos].eq_ignore_ascii_case(prefix)
+            let valid_left = start == 0 || !is_hostname_label_byte(hay[start - 1]);
+            let valid_right = end == hay.len() || !is_hostname_label_byte(hay[end]);
+            if valid_left
+                && valid_right
+                && hay[start..dot_pos].eq_ignore_ascii_case(prefix)
                 && hay[after_anchor..end].eq_ignore_ascii_case(suffix)
             {
                 matched_span = Some((start, end));
@@ -408,10 +733,10 @@ fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
         if let Some((start, end)) = matched_span {
             let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
             buf.push_str(&source[cursor..start]);
-            buf.push_str("0.0.0.0.invalid");
+            buf.push_str(NEUTERED_TELEMETRY_HOST);
             cursor = end;
             scan_pos = end;
-            total_replaced += 1;
+            total_replaced = total_replaced.saturating_add(1);
         } else {
             scan_pos = dot_pos + 1;
         }
@@ -436,65 +761,72 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn test_canvas2d_and_webrtc_patches_are_valid_cpp_and_recursive_strip_scans_beyond_8_files() {
+    fn unique_temp_root(label: &str) -> PathBuf {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "singularity_strip_telemetry_test_{}_{}",
+            "singularity_strip_telemetry_{label}_{}_{nonce}_{seq}",
             std::process::id(),
-            nonce
         ));
         let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn test_canvas2d_and_webrtc_patches_are_valid_cpp_and_recursive_strip_scans_beyond_8_files() {
+        let root = unique_temp_root("test");
 
         // 1. Canvas2D source file
         let canvas_path = root.join(
             "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc",
         );
-        fs::create_dir_all(canvas_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(canvas_path.parent().expect("canvas parent")).expect("mkdir canvas");
         fs::write(
             &canvas_path,
             "ImageData* BaseRenderingContext2D::getImageDataInternal() {\n  ImageData* image_data = MakeImageData();\n  return image_data;\n}\n",
         )
-        .unwrap();
+        .expect("write canvas");
 
         // 2. WebRTC source file
         let webrtc_path = root.join(
             "third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc",
         );
-        fs::create_dir_all(webrtc_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(webrtc_path.parent().expect("webrtc parent")).expect("mkdir webrtc");
         fs::write(
             &webrtc_path,
             "void ParseConfiguration(RTCConfiguration* configuration) {\n  configuration->type = webrtc::PeerConnectionInterface::kAll;\n}\n",
         )
-        .unwrap();
+        .expect("write webrtc");
 
         // 3. Additional nested telemetry files OUTSIDE the 8 hardcoded patch paths
         let sb_path = root.join("components/safe_browsing/core/db/v4_urls.cc");
-        fs::create_dir_all(sb_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(sb_path.parent().expect("sb parent")).expect("mkdir sb");
         fs::write(
             &sb_path,
             "const char kSb[] = \"https://safebrowsing.googleapis.com/v4\";\n",
         )
-        .unwrap();
+        .expect("write sb");
 
         let gaia_path = root.join("google_apis/gaia/telemetry_ping.cc");
-        fs::create_dir_all(gaia_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(gaia_path.parent().expect("gaia parent")).expect("mkdir gaia");
         fs::write(
             &gaia_path,
             "const char kClients[] = \"https://clients4.google.com/chrome-sync\";\nconst char kOpt[] = \"https://optimizationguide-pa.googleapis.com/v1\";\n",
         )
-        .unwrap();
+        .expect("write gaia");
 
         let report = apply_chromium_telemetry_strip(&root).expect("strip telemetry");
         assert_eq!(report.files_scanned, 4);
         assert_eq!(report.patches_applied, 2);
         assert_eq!(report.urls_neutered, 3);
+        assert!(!report.is_clean());
 
         // Verify Canvas2D patch injects real C++ noise loop (balanced braces, executable statements)
-        let canvas_after = fs::read_to_string(&canvas_path).unwrap();
+        let canvas_after = fs::read_to_string(&canvas_path).expect("read canvas");
         assert!(canvas_after.contains("image_data->data()->Data()"));
         assert!(canvas_after.contains("^= 0x01U;"));
         assert_eq!(
@@ -503,7 +835,7 @@ mod tests {
         );
 
         // Verify WebRTC patch produces valid C++ statement with kRelay and no dangling comment bug
-        let webrtc_after = fs::read_to_string(&webrtc_path).unwrap();
+        let webrtc_after = fs::read_to_string(&webrtc_path).expect("read webrtc");
         assert!(webrtc_after.contains("configuration->type = webrtc::PeerConnectionInterface::kRelay;"));
         assert!(!webrtc_after.contains("setIceTransportPolicy(\"relay\"); // overridden:"));
         assert_eq!(
@@ -512,11 +844,11 @@ mod tests {
         );
 
         // Verify nested files outside the 8 hardcoded paths were recursively scrubbed
-        let sb_after = fs::read_to_string(&sb_path).unwrap();
+        let sb_after = fs::read_to_string(&sb_path).expect("read sb");
         assert!(!sb_after.contains("safebrowsing.googleapis.com"));
-        assert!(sb_after.contains("0.0.0.0.invalid"));
+        assert!(sb_after.contains(NEUTERED_TELEMETRY_HOST));
 
-        let gaia_after = fs::read_to_string(&gaia_path).unwrap();
+        let gaia_after = fs::read_to_string(&gaia_path).expect("read gaia");
         assert!(!gaia_after.contains("clients4.google.com"));
         assert!(!gaia_after.contains("optimizationguide-pa.googleapis.com"));
 
@@ -524,52 +856,44 @@ mod tests {
         let report2 = apply_chromium_telemetry_strip(&root).expect("strip telemetry 2nd pass");
         assert_eq!(report2.patches_applied, 0);
         assert_eq!(report2.urls_neutered, 0);
+        assert!(report2.is_clean());
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn test_canvas2d_nullsafe_csprng_webgl_vendor_and_case_insensitive_scrub() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "singularity_strip_telemetry_sec_{}_{}",
-            std::process::id(),
-            nonce
-        ));
-        let _ = fs::remove_dir_all(&root);
+        let root = unique_temp_root("sec");
 
         let canvas_path = root.join(
             "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc",
         );
-        fs::create_dir_all(canvas_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(canvas_path.parent().expect("canvas parent")).expect("mkdir canvas");
         fs::write(
             &canvas_path,
             "ImageData* BaseRenderingContext2D::getImageDataInternal() {\n  return image_data;\n}\n",
         )
-        .unwrap();
+        .expect("write canvas");
 
         let webgl_path = root.join(
             "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
         );
-        fs::create_dir_all(webgl_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(webgl_path.parent().expect("webgl parent")).expect("mkdir webgl");
         fs::write(
             &webgl_path,
             "switch (pname) {\n  case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:\n    return v;\n  case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:\n    return r;\n}\n",
         )
-        .unwrap();
+        .expect("write webgl");
 
         let report = apply_chromium_telemetry_strip(&root).expect("strip telemetry");
         assert_eq!(report.files_scanned, 2);
         assert_eq!(report.patches_applied, 3);
 
-        let canvas_after = fs::read_to_string(&canvas_path).unwrap();
+        let canvas_after = fs::read_to_string(&canvas_path).expect("read canvas");
         assert!(canvas_after.contains("base::RandUint64()"));
         assert!(canvas_after.contains("if (const StringImpl* impl = origin_str.Impl())"));
 
-        let webgl_after = fs::read_to_string(&webgl_path).unwrap();
+        let webgl_after = fs::read_to_string(&webgl_path).expect("read webgl");
         assert!(webgl_after.contains("[SINGULARITY_VENDOR]"));
         assert!(webgl_after.contains("Google Inc. (Generic)"));
         assert!(webgl_after.contains("ANGLE (Generic, Vulkan 1.3.0)"));
@@ -600,8 +924,8 @@ mod tests {
             assert!(domain.contains(".google"), "domain '{}' missing .google", domain);
             let reconstructed = format!(
                 "{}.google{}",
-                std::str::from_utf8(prefix).unwrap(),
-                std::str::from_utf8(suffix).unwrap()
+                std::str::from_utf8(prefix).expect("ascii prefix"),
+                std::str::from_utf8(suffix).expect("ascii suffix")
             );
             assert_eq!(reconstructed, domain);
         }
@@ -623,13 +947,146 @@ mod tests {
             let (out, count) = scrub_source_buffer_if_matched(&mixed)
                 .unwrap_or_else(|| panic!("expected match for '{}'", mixed));
             assert_eq!(count, 1);
-            assert_eq!(out, "0.0.0.0.invalid");
+            assert_eq!(out, NEUTERED_TELEMETRY_HOST);
         }
 
-        // 4. Back-to-back domains without separators and adjacent multi-byte UTF-8
-        let packed = "ééClients2.GoogleUserContent.ComUPDATE.GOOGLEAPIS.COMéé";
+        // 4. Multiple mixed-case domains with non-hostname separator and adjacent multi-byte UTF-8
+        let packed = "ééClients2.GoogleUserContent.Com,UPDATE.GOOGLEAPIS.COMéé";
         let (scrubbed, count) = scrub_source_buffer_if_matched(packed).expect("packed match");
         assert_eq!(count, 2);
-        assert_eq!(scrubbed, "éé0.0.0.0.invalid0.0.0.0.invalidéé");
+        assert_eq!(scrubbed, "éé0.0.0.0.invalid,0.0.0.0.invalidéé");
+    }
+
+    #[test]
+    fn test_dry_run_parity_non_mutation_and_reporting_display() {
+        let root = unique_temp_root("dryrun");
+
+        let webgl_path = root.join(
+            "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc",
+        );
+        let webgl_original = concat!(
+            "const char* kPing = \"https://clientmetrics-pa.googleapis.com/v1\";\n",
+            "switch (pname) {\n",
+            "  case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:\n    return v;\n",
+            "  case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:\n    return r;\n",
+            "}\n",
+        );
+        fs::create_dir_all(webgl_path.parent().expect("webgl parent")).expect("mkdir webgl");
+        fs::write(&webgl_path, webgl_original).expect("write webgl");
+
+        // Non-UTF-8 binary file inside scanned subtree must be skipped gracefully
+        let bin_path = root.join("components/metrics/raw_blob.cc");
+        fs::create_dir_all(bin_path.parent().expect("bin parent")).expect("mkdir bin");
+        fs::write(&bin_path, [0xFFu8, 0xFE, 0x00, 0x80]).expect("write bin");
+
+        // Dry run computes exact counts without touching disk
+        let dry = dry_run_chromium_telemetry_strip(&root).expect("dry run");
+        assert!(dry.dry_run);
+        assert_eq!(dry.summary.files_scanned, 1);
+        assert_eq!(dry.summary.patches_applied, 2);
+        assert_eq!(dry.summary.urls_neutered, 1);
+        assert_eq!(dry.skipped_non_utf8, 1);
+        assert_eq!(dry.applied_patches.len(), 2);
+        assert_eq!(dry.modified_files.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&webgl_path).expect("read webgl after dry run"),
+            webgl_original
+        );
+
+        let dry_display = dry.to_string();
+        assert!(dry_display.contains("[DRY-RUN]"));
+        assert!(dry_display.contains("would modify 1 file(s)"));
+        assert!(dry_display.contains("1 non-UTF-8 file(s)"));
+
+        // Real run matches dry-run summary identically and mutates disk
+        let applied = apply_chromium_telemetry_strip_with_options(
+            &root,
+            StripTelemetryOptions { dry_run: false },
+        )
+        .expect("real run");
+        assert!(!applied.dry_run);
+        assert_eq!(applied.summary, dry.summary);
+        assert_eq!(applied.modified_files, dry.modified_files);
+        assert!(applied.to_string().contains("[APPLIED]"));
+        assert!(applied.to_string().contains("modified 1 file(s)"));
+
+        let webgl_after = fs::read_to_string(&webgl_path).expect("read webgl after apply");
+        assert!(!webgl_after.contains("clientmetrics-pa.googleapis.com"));
+        assert!(webgl_after.contains(NEUTERED_TELEMETRY_HOST));
+
+        // Second pass is strictly clean and idempotent
+        let second = apply_chromium_telemetry_strip_with_options(
+            &root,
+            StripTelemetryOptions { dry_run: false },
+        )
+        .expect("second pass");
+        assert!(second.summary.is_clean());
+        assert!(second.modified_files.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_path_traversal_non_directory_root_and_symlink_rejection() {
+        let root = unique_temp_root("traversal");
+        fs::create_dir_all(&root).expect("mkdir root");
+
+        // 1. Non-directory root must return InvalidInput error
+        let file_as_root = root.join("not_a_dir.txt");
+        fs::write(&file_as_root, "hello").expect("write file_as_root");
+        let err = apply_chromium_telemetry_strip(&file_as_root)
+            .expect_err("file root must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. resolve_safe_subpath rejects traversal, absolute, and dot components
+        let canon_root = fs::canonicalize(&root).expect("canon root");
+        for bad_path in [
+            "../etc/passwd",
+            "components/../../outside",
+            "/etc/passwd",
+            "./components/metrics",
+            "",
+        ] {
+            assert_eq!(
+                resolve_safe_subpath(&canon_root, bad_path).err(),
+                Some(SafePathReject::Traversal),
+                "expected traversal rejection for '{bad_path}'"
+            );
+        }
+
+        // 3. Symlinked intermediate directory pointing outside root is rejected and untouched
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = unique_temp_root("outside");
+            fs::create_dir_all(&outside).expect("mkdir outside");
+            let secret_file = outside.join("metrics_service.cc");
+            let secret_original =
+                "void MetricsService::Start() {\n  const char* u = \"https://update.googleapis.com\";\n}\n";
+            fs::write(&secret_file, secret_original).expect("write outside secret");
+
+            let components_dir = root.join("components");
+            fs::create_dir_all(&components_dir).expect("mkdir components");
+            symlink(&outside, components_dir.join("metrics")).expect("create symlink");
+
+            let detailed = apply_chromium_telemetry_strip_with_options(
+                &root,
+                StripTelemetryOptions { dry_run: false },
+            )
+            .expect("strip with symlink");
+            assert_eq!(detailed.summary.files_scanned, 0);
+            assert_eq!(detailed.summary.patches_applied, 0);
+            assert_eq!(detailed.summary.urls_neutered, 0);
+            assert!(detailed.skipped_symlinks >= 1);
+            assert_eq!(
+                fs::read_to_string(&secret_file).expect("read outside secret"),
+                secret_original,
+                "symlink target outside root must never be modified"
+            );
+
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

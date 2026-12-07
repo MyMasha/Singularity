@@ -14,7 +14,7 @@ pub mod engine;
 pub use detect::{detect_language, DetectedScript, DetectionResult, SUPPORTED_LANGUAGES};
 pub use engine::{
     LocalTranslationTable, OfflineLanguagePack, OfflineTranslationEngine, PageTranslationAction,
-    TranslateError, TranslationPrefs,
+    TranslateError, TranslationPrefs, TranslationProvider, TranslationProviderChain,
 };
 
 #[cfg(test)]

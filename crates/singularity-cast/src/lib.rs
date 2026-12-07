@@ -244,6 +244,13 @@ impl OptInCastController {
     /// Explicitly opens a short-lived user-initiated discovery session (SSDP + mDNS).
     /// Binds a single ephemeral non-blocking UDP socket (`0.0.0.0:0`) with no persistent listener.
     pub fn begin_user_discovery_session(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, CastError> {
+        let probes = vec![
+            build_ssdp_msearch_request(SSDP_ST_MEDIA_RENDERER, 2),
+            build_ssdp_msearch_request(SSDP_ST_DIAL, 2),
+            build_mdns_ptr_query(MDNS_SERVICE_CHROMECAST)?,
+            build_mdns_ptr_query(MDNS_SERVICE_AIRPLAY)?,
+        ];
+
         if self.discovery.is_none() {
             let socket = UdpSocket::bind("0.0.0.0:0")
                 .map_err(|e| CastError::SocketIo(e.to_string()))?;
@@ -254,13 +261,6 @@ impl OptInCastController {
                 queries_emitted: 0,
             });
         }
-
-        let probes = vec![
-            build_ssdp_msearch_request(SSDP_ST_MEDIA_RENDERER, 2),
-            build_ssdp_msearch_request(SSDP_ST_DIAL, 2),
-            build_mdns_ptr_query(MDNS_SERVICE_CHROMECAST)?,
-            build_mdns_ptr_query(MDNS_SERVICE_AIRPLAY)?,
-        ];
 
         if let Some(handle) = self.discovery.as_mut() {
             handle.queries_emitted = handle.queries_emitted.saturating_add(probes.len() as u32);
@@ -618,6 +618,26 @@ fn any_hint_contains_ascii_ci(hints: [Option<&str>; 3], needles: &[&str]) -> boo
     false
 }
 
+const MAX_LAN_METADATA_BYTES: usize = 256;
+
+fn sanitize_lan_text(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes && !trimmed.chars().any(|c| c.is_control()) {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(max_bytes));
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Parses an SSDP `HTTP/1.1 200 OK` or `NOTIFY * HTTP/1.1` UPnP/DIAL response into a `CastDevice`.
 pub fn parse_ssdp_response(
     raw: &[u8],
@@ -732,24 +752,29 @@ pub fn parse_ssdp_response(
     };
 
     let id = usn
-        .map(|u| u.split("::").next().unwrap_or(u).trim())
+        .map(|u| sanitize_lan_text(u.split("::").next().unwrap_or(u), MAX_LAN_METADATA_BYTES))
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .unwrap_or_else(|| format!("ssdp-{ip_addr}-{port}"));
 
     let friendly_name = friendly_hdr
-        .map(str::to_string)
+        .map(|s| sanitize_lan_text(s, MAX_LAN_METADATA_BYTES))
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            server.map(|s| {
-                s.split_whitespace()
-                    .last()
-                    .unwrap_or("UPnP Receiver")
-                    .to_string()
-            })
+            server
+                .map(|s| {
+                    sanitize_lan_text(
+                        s.split_whitespace().last().unwrap_or("UPnP Receiver"),
+                        MAX_LAN_METADATA_BYTES,
+                    )
+                })
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| format!("{protocol:?} ({ip_addr})"));
 
-    let model_name = model_hdr.or(server).map(str::to_string);
+    let model_name = model_hdr
+        .or(server)
+        .map(|s| sanitize_lan_text(s, MAX_LAN_METADATA_BYTES))
+        .filter(|s| !s.is_empty());
 
     Ok(CastDevice {
         id,
@@ -759,7 +784,9 @@ pub fn parse_ssdp_response(
         port,
         model_name,
         location_url: validated_location,
-        service_type: st.map(str::to_string),
+        service_type: st
+            .map(|s| sanitize_lan_text(s, MAX_LAN_METADATA_BYTES))
+            .filter(|s| !s.is_empty()),
         discovered_at_ms: now_ms,
     })
 }
@@ -966,11 +993,10 @@ pub fn parse_mdns_response(
                 push_host_ip(&mut host_ips, &rr_name_buf, ip);
             }
             DNS_TYPE_AAAA if rdlength == 16 => {
-                rr_name_buf.make_ascii_lowercase();
-                let octets: [u8; 16] = raw[offset..rdata_end]
-                    .try_into()
-                    .expect("rdlength == 16");
-                push_host_ip(&mut host_ips, &rr_name_buf, IpAddr::V6(Ipv6Addr::from(octets)));
+                if let Ok(octets) = <[u8; 16]>::try_from(&raw[offset..rdata_end]) {
+                    rr_name_buf.make_ascii_lowercase();
+                    push_host_ip(&mut host_ips, &rr_name_buf, IpAddr::V6(Ipv6Addr::from(octets)));
+                }
             }
             _ => {}
         }
@@ -1023,26 +1049,25 @@ pub fn parse_mdns_response(
         let txt = txt_map.get(&instance_key);
         let id = txt
             .and_then(|m| m.id.as_ref().or(m.deviceid.as_ref()))
+            .map(|s| sanitize_lan_text(s, MAX_LAN_METADATA_BYTES))
             .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("mdns-{instance_key}"));
+            .unwrap_or_else(|| sanitize_lan_text(&format!("mdns-{instance_key}"), MAX_LAN_METADATA_BYTES));
 
         let friendly_name = txt
             .and_then(|m| m.fn_name.as_ref())
+            .map(|s| sanitize_lan_text(s, MAX_LAN_METADATA_BYTES))
             .filter(|s| !s.is_empty())
-            .cloned()
             .unwrap_or_else(|| {
-                instance_raw
-                    .split('.')
-                    .next()
-                    .unwrap_or(&instance_raw)
-                    .to_string()
+                sanitize_lan_text(
+                    instance_raw.split('.').next().unwrap_or(&instance_raw),
+                    MAX_LAN_METADATA_BYTES,
+                )
             });
 
         let model_name = txt
             .and_then(|m| m.md.as_ref().or(m.model.as_ref()))
-            .filter(|s| !s.is_empty())
-            .cloned();
+            .map(|s| sanitize_lan_text(s, MAX_LAN_METADATA_BYTES))
+            .filter(|s| !s.is_empty());
 
         devices.push(CastDevice {
             id,
@@ -1052,7 +1077,7 @@ pub fn parse_mdns_response(
             port,
             model_name,
             location_url: None,
-            service_type: Some(service_type),
+            service_type: Some(sanitize_lan_text(&service_type, MAX_LAN_METADATA_BYTES)),
             discovered_at_ms: now_ms,
         });
     }
@@ -1451,13 +1476,19 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
     } else {
         authority
     };
-    if host.contains('%') || host.starts_with('.') || host.contains("..") {
+    if !host.is_ascii() || host.contains('%') || host.starts_with('.') || host.contains("..") {
         return Err(err());
     }
     let host_clean = host.trim_end_matches('.');
     if host_clean.is_empty()
         || host_clean.eq_ignore_ascii_case("localhost")
         || ends_with_ignore_ascii_case(host_clean, ".localhost")
+        || host_clean.eq_ignore_ascii_case("local")
+        || ends_with_ignore_ascii_case(host_clean, ".local")
+        || host_clean.eq_ignore_ascii_case("metadata.goog")
+        || ends_with_ignore_ascii_case(host_clean, ".metadata.goog")
+        || host_clean.eq_ignore_ascii_case("metadata.google.internal")
+        || ends_with_ignore_ascii_case(host_clean, ".internal")
     {
         return Err(err());
     }
@@ -1600,7 +1631,8 @@ fn build_protocol_wire_command(
                     .to_string(),
             ),
             CastPlaybackCommand::Seek(pos) => {
-                let secs = pos.max(0.0).floor() as u64;
+                let safe_pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+                let secs = safe_pos.floor() as u64;
                 let h = secs / 3600;
                 let m = (secs % 3600) / 60;
                 let s = secs % 60;
@@ -1614,7 +1646,12 @@ fn build_protocol_wire_command(
                 )
             }
             CastPlaybackCommand::SetVolume(vol) => {
-                let pct = (vol.clamp(0.0, 1.0) * 100.0).round() as u8;
+                let safe_vol = if vol.is_finite() {
+                    vol.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pct = (safe_vol * 100.0).round() as u8;
                 (
                     "RenderingControl#SetVolume",
                     format!(
@@ -1636,15 +1673,30 @@ fn build_protocol_wire_command(
                 url,
                 start_position_sec,
                 ..
-            } => (
-                "POST /play",
-                format!("Content-Location: {url}\nStart-Position: {start_position_sec}\n"),
-            ),
+            } => {
+                let safe_start = if start_position_sec.is_finite() {
+                    start_position_sec.max(0.0)
+                } else {
+                    0.0
+                };
+                (
+                    "POST /play",
+                    format!("Content-Location: {url}\nStart-Position: {safe_start}\n"),
+                )
+            }
             CastPlaybackCommand::Play => ("POST /rate?value=1.0", String::new()),
             CastPlaybackCommand::Pause => ("POST /rate?value=0.0", String::new()),
-            CastPlaybackCommand::Seek(pos) => ("POST /scrub", format!("position={pos:.3}")),
+            CastPlaybackCommand::Seek(pos) => {
+                let safe_pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+                ("POST /scrub", format!("position={safe_pos:.3}"))
+            }
             CastPlaybackCommand::SetVolume(vol) => {
-                ("POST /volume", format!("volume={:.3}", vol.clamp(0.0, 1.0)))
+                let safe_vol = if vol.is_finite() {
+                    vol.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ("POST /volume", format!("volume={safe_vol:.3}"))
             }
             CastPlaybackCommand::Stop => ("POST /stop", String::new()),
         },
@@ -2271,5 +2323,54 @@ mod tests {
             extract_ip_and_port_from_http_url("http://[fc00::1]:1400/desc.xml"),
             Some(("fc00::1".parse().unwrap(), 1400))
         );
+    }
+
+    #[test]
+    fn test_mdns_aaaa_ipv6_sanitized_lan_metadata_and_cloud_metadata_url_block() {
+        // 1. mDNS AAAA IPv6 ULA receiver without .expect()
+        let instance = "LivingRoom-IPv6._googlecast._tcp.local";
+        let host = "living-v6.local";
+        let ipv6: Ipv6Addr = "fd12:3456:789a::42".parse().unwrap();
+
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0x8400u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&3u16.to_be_bytes());
+
+        let ptr_rdata = encode_dns_labels(instance);
+        push_rr(&mut pkt, MDNS_SERVICE_CHROMECAST, DNS_TYPE_PTR, &ptr_rdata);
+
+        let mut srv_rdata = Vec::new();
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&8009u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&encode_dns_labels(host));
+        push_rr(&mut pkt, instance, DNS_TYPE_SRV, &srv_rdata);
+
+        let mut txt_rdata = Vec::new();
+        for kv in ["id=v6-cast-1", "fn=OLED\x1b[31mTV\x00Name"] {
+            txt_rdata.push(kv.len() as u8);
+            txt_rdata.extend_from_slice(kv.as_bytes());
+        }
+        push_rr(&mut pkt, instance, DNS_TYPE_TXT, &txt_rdata);
+        push_rr(&mut pkt, host, DNS_TYPE_AAAA, &ipv6.octets());
+
+        let devices = parse_mdns_response(&pkt, IpAddr::V6(ipv6), 1234).expect("parse AAAA mDNS");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].ip_addr, IpAddr::V6(ipv6));
+        assert!(!devices[0].friendly_name.chars().any(|c| c.is_control()));
+
+        let exc = mullvad_lan_exception_for_device(&devices[0]).expect("ULA /128 exception");
+        assert_eq!(exc.single_host_cidr, "fd12:3456:789a::42/128");
+        assert!(!exc.allow_multicast);
+
+        // 2. Cloud metadata hostname blocked in validate_media_url
+        assert!(matches!(
+            validate_media_url("http://metadata.google.internal/computeMetadata/v1/"),
+            Err(CastError::InvalidMediaUrl(_))
+        ));
     }
 }

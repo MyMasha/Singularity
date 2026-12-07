@@ -56,11 +56,13 @@ pub(super) fn domain_in_set(domain_no_leading_dot: &str, set: &HashSet<&'static 
 }
 
 pub(super) fn matches_domain_or_sub(domain_no_leading_dot: &str, suffix: &str) -> bool {
-    domain_no_leading_dot == suffix
-        || (domain_no_leading_dot.len() > suffix.len()
-            && domain_no_leading_dot.ends_with(suffix)
-            && domain_no_leading_dot.as_bytes()[domain_no_leading_dot.len() - suffix.len() - 1]
-                == b'.')
+    !suffix.is_empty()
+        && (domain_no_leading_dot == suffix
+            || (domain_no_leading_dot.len() > suffix.len()
+                && domain_no_leading_dot.ends_with(suffix)
+                && domain_no_leading_dot.as_bytes()
+                    [domain_no_leading_dot.len() - suffix.len() - 1]
+                    == b'.'))
 }
 
 pub(super) fn is_google_or_youtube_domain(d: &str) -> bool {
@@ -433,7 +435,9 @@ pub(super) fn is_protected_session_or_functional_cookie_norm(d: &str, n: &str) -
         "_hj", "_ga", "_gid", "_gcl_", "_gac_", "_fb", "cto_", "pbjs_", "_pbjs_", "__utm",
         "_vwo_", "_vis_opt_", "ajs_", "amcv",
     ];
-    if UNPROTECTED_AD_PREFIXES.iter().any(|p| n.starts_with(p)) {
+    if UNPROTECTED_AD_PREFIXES.iter().any(|p| n.starts_with(p))
+        || (n.starts_with("mp_") && n.ends_with("_mixpanel"))
+    {
         return false;
     }
     const PROTECTED_SUBSTRS: &[&str] = &[
@@ -460,22 +464,75 @@ pub fn classify_tracker_or_malicious_cookie(
     cookie_name: &str,
     cookie_value: &str,
 ) -> Option<CookieThreatKind> {
-    // 1. Malicious / XSS-injected / cookie-bombing payloads (checked even before name allowlist
-    //    except for pure auth tokens — an oversized >8 KiB or `<script>` payload is never valid).
+    // 1. Malicious / XSS-injected / CRLF-smuggled / cookie-bombing payloads (checked even before
+    //    name allowlist — an oversized >8 KiB, CR/LF/NUL, or `<script>` payload is never valid).
     const INJECTION_NEEDLES: &[&[u8]] = &[
         b"<script",
         b"</script",
+        b"%3cscript",
+        b"%3c/script",
         b"javascript:",
+        b"javascript%3a",
         b"vbscript:",
         b"onerror=",
         b"onload=",
         b"document.cookie",
     ];
+    let name_bytes = cookie_name.as_bytes();
     let val_bytes = cookie_value.as_bytes();
-    if val_bytes.len() > 8192
-        || INJECTION_NEEDLES
+    let has_injection_needle = |raw: &[u8]| -> bool {
+        if INJECTION_NEEDLES
             .iter()
-            .any(|needle| contains_ascii_ignore_case(val_bytes, needle))
+            .any(|needle| contains_ascii_ignore_case(raw, needle))
+        {
+            return true;
+        }
+        if !raw.contains(&b'%') {
+            return false;
+        }
+        // Bounded 2-pass ASCII percent-decoding catches single- and double-encoded XSS payloads
+        // such as `%253Cscript%253E` without allocating for ordinary cookies.
+        let decode_once = |src: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(src.len().min(8192));
+            let mut i = 0usize;
+            while i < src.len() && out.len() < 8192 {
+                if src[i] == b'%' && i + 2 < src.len() {
+                    let hi = (src[i + 1] as char).to_digit(16);
+                    let lo = (src[i + 2] as char).to_digit(16);
+                    if let (Some(h), Some(l)) = (hi, lo) {
+                        out.push(((h << 4) | l) as u8);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(src[i]);
+                i += 1;
+            }
+            out
+        };
+        let pass1 = decode_once(raw);
+        if INJECTION_NEEDLES
+            .iter()
+            .any(|needle| contains_ascii_ignore_case(&pass1, needle))
+        {
+            return true;
+        }
+        if pass1.contains(&b'%') {
+            let pass2 = decode_once(&pass1);
+            if INJECTION_NEEDLES
+                .iter()
+                .any(|needle| contains_ascii_ignore_case(&pass2, needle))
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if name_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0))
+        || val_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0))
+        || val_bytes.len() > 8192
+        || has_injection_needle(name_bytes)
+        || has_injection_needle(val_bytes)
     {
         return Some(CookieThreatKind::Malicious);
     }
@@ -580,7 +637,9 @@ pub fn classify_tracker_or_malicious_cookie(
         .into_iter()
         .collect()
     });
-    if domain_in_set(&d, ad_dom_set) {
+    if domain_in_set(&d, ad_dom_set)
+        || (d.starts_with("adservice.google.") && is_google_or_youtube_domain(&d))
+    {
         return Some(CookieThreatKind::Advertising);
     }
 
@@ -643,12 +702,14 @@ pub fn classify_tracker_or_malicious_cookie(
         return Some(CookieThreatKind::Tracker);
     }
 
-    // 4. Hard protection for all first-party auth tokens, sessions, consent, security & functional cookies.
-    if is_protected_session_or_functional_cookie_norm(&d, &n) {
+    // 4. Preserve ALL first-party TikTok & Google Accounts cookies unconditionally.
+    if is_tiktok_domain(&d) || is_google_accounts_domain_norm(&d) {
         return None;
     }
 
-    // 5. Unambiguous first-party-injected advertising cookies (Meta Pixel, Google Ads, Criteo, Prebid, etc.).
+    // 5. Unambiguous first-party-injected advertising cookies (Meta Pixel, Google Ads, Criteo,
+    //    Pinterest `_pin_unauth`, Prebid, etc.) — checked before generic auth substring rules so
+    //    explicit ad pixels containing substrings like `auth` are still scrubbed.
     static AD_COOKIE_NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     let ad_names = AD_COOKIE_NAMES.get_or_init(|| {
         [
@@ -697,7 +758,8 @@ pub fn classify_tracker_or_malicious_cookie(
         return Some(CookieThreatKind::Advertising);
     }
 
-    // 6. Unambiguous analytics / session-replay / behavioral tracker cookies.
+    // 6. Unambiguous analytics / session-replay / behavioral tracker cookies (including
+    //    Mixpanel `mp_*_mixpanel` cookies whose project token may contain `auth`/`token`).
     static TRACKER_COOKIE_NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     let trk_names = TRACKER_COOKIE_NAMES.get_or_init(|| {
         [
@@ -764,6 +826,44 @@ pub fn classify_tracker_or_malicious_cookie(
         return Some(CookieThreatKind::Tracker);
     }
 
+    // 7. Hard protection for all remaining first-party auth tokens, sessions, consent, security & functional cookies.
+    if is_protected_session_or_functional_cookie_norm(&d, &n) {
+        return None;
+    }
+
     None
+}
+
+#[cfg(test)]
+mod cookie_edge_tests {
+    use super::*;
+
+    #[test]
+    fn test_cookie_crlf_encoded_xss_mixpanel_and_regional_adservice() {
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("example.com", "SID\r\nEvil", "ok"),
+            Some(CookieThreatKind::Malicious)
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("example.com", "prefs", "a\0b"),
+            Some(CookieThreatKind::Malicious)
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("example.com", "prefs", "%3Cscript%3Ealert(1)"),
+            Some(CookieThreatKind::Malicious)
+        );
+        // Mixpanel cookies whose project token contains "auth" or "sess" must still be flagged as Tracker
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("example.com", "mp_auth99sess_mixpanel", "v"),
+            Some(CookieThreatKind::Tracker)
+        );
+        // Regional adservice.google.* domains must be flagged as Advertising
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("adservice.google.de", "__Secure-ad", "1"),
+            Some(CookieThreatKind::Advertising)
+        );
+        // Empty suffix guard
+        assert!(!matches_domain_or_sub("example.com", ""));
+    }
 }
 

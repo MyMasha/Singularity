@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// WireGuard protocol `REJECT_AFTER_MESSAGES` limit (2^64 - 2^13 - 1) to prevent nonce wrap.
 const REJECT_AFTER_MESSAGES: u64 = u64::MAX - 8192;
@@ -31,7 +31,7 @@ struct ReplayWindow {
 
 impl ReplayWindow {
     fn check(&self, counter: u64) -> bool {
-        if counter == 0 {
+        if counter == 0 || counter >= REJECT_AFTER_MESSAGES {
             return false;
         }
         if !self.initialized {
@@ -127,14 +127,14 @@ impl LocalWireGuardKeypair {
                     .into(),
             );
         }
-        let mut shared_secret = dh.to_bytes();
+        let shared_secret = Zeroizing::new(dh.to_bytes());
 
         let derive_dir = |label: &[u8]| -> [u8; 32] {
             let mut hasher = Sha256::new();
             hasher.update(b"WireGuard v1 -- Singularity Directional Transport KDF:");
             hasher.update(label);
             hasher.update(ephemeral_salt);
-            hasher.update(shared_secret);
+            hasher.update(&*shared_secret);
             if let Some(psk) = pq_psk {
                 hasher.update(b":PQ-PSK-MLKEM1024:");
                 hasher.update(psk);
@@ -144,7 +144,6 @@ impl LocalWireGuardKeypair {
 
         let i2r = derive_dir(b"I2R");
         let r2i = derive_dir(b"R2I");
-        shared_secret.zeroize();
         Ok((i2r, r2i))
     }
 }
@@ -161,6 +160,7 @@ pub struct UserspaceWireGuardTunnel {
     daita_enabled: bool,
     daita_block_size: usize,
     quantum_resistant_active: bool,
+    handshake_valid: bool,
 }
 
 impl fmt::Debug for UserspaceWireGuardTunnel {
@@ -173,6 +173,7 @@ impl fmt::Debug for UserspaceWireGuardTunnel {
             .field("daita_enabled", &self.daita_enabled)
             .field("daita_block_size", &self.daita_block_size)
             .field("quantum_resistant_active", &self.quantum_resistant_active)
+            .field("handshake_valid", &self.handshake_valid)
             .finish()
     }
 }
@@ -197,6 +198,28 @@ impl UserspaceWireGuardTunnel {
             daita_enabled,
             daita_block_size,
             quantum_resistant_active,
+            handshake_valid: true,
+        }
+    }
+
+    /// Constructs a permanently fail-closed tunnel when infallible callers supply an invalid
+    /// low-order X25519 peer public key (zero panic, zero weak-key packet encryption).
+    fn poisoned_fail_closed(
+        daita_enabled: bool,
+        daita_block_size: usize,
+        quantum_resistant_active: bool,
+    ) -> Self {
+        Self {
+            tx_key: [0u8; 32],
+            rx_key: [0u8; 32],
+            local_index: 0,
+            remote_index: 0,
+            tx_counter: AtomicU64::new(1),
+            replay_window: Mutex::new(ReplayWindow::default()),
+            daita_enabled,
+            daita_block_size,
+            quantum_resistant_active,
+            handshake_valid: false,
         }
     }
 
@@ -208,8 +231,8 @@ impl UserspaceWireGuardTunnel {
         daita_enabled: bool,
         daita_block_size: usize,
     ) -> Result<Self, String> {
-        let mut ephemeral_salt = [0u8; 32];
-        OsRng.fill_bytes(&mut ephemeral_salt);
+        let mut ephemeral_salt = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(ephemeral_salt.as_mut());
         let (tx_key, rx_key) = local_keys.derive_directional_transport_keys(
             peer_public_bytes,
             &ephemeral_salt,
@@ -241,7 +264,9 @@ impl UserspaceWireGuardTunnel {
             daita_enabled,
             daita_block_size,
         )
-        .expect("WireGuard peer public key must be a valid contributory X25519 point")
+        .unwrap_or_else(|_| {
+            Self::poisoned_fail_closed(daita_enabled, daita_block_size, pq_psk.is_some())
+        })
     }
 
     /// Fallible constructor for a matching `(initiator, responder)` tunnel pair with inverse
@@ -253,8 +278,8 @@ impl UserspaceWireGuardTunnel {
         daita_enabled: bool,
         daita_block_size: usize,
     ) -> Result<(Self, Self), String> {
-        let mut ephemeral_salt = [0u8; 32];
-        OsRng.fill_bytes(&mut ephemeral_salt);
+        let mut ephemeral_salt = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(ephemeral_salt.as_mut());
         let (i2r, r2i) = initiator_keys.derive_directional_transport_keys(
             &responder_keys.public_key_bytes(),
             &ephemeral_salt,
@@ -288,7 +313,13 @@ impl UserspaceWireGuardTunnel {
             daita_enabled,
             daita_block_size,
         )
-        .expect("WireGuard paired keypairs must be valid contributory X25519 points")
+        .unwrap_or_else(|_| {
+            let pq = pq_psk.is_some();
+            (
+                Self::poisoned_fail_closed(daita_enabled, daita_block_size, pq),
+                Self::poisoned_fail_closed(daita_enabled, daita_block_size, pq),
+            )
+        })
     }
 
     pub fn local_index(&self) -> u32 {
@@ -313,6 +344,11 @@ impl UserspaceWireGuardTunnel {
 
     /// Encapsulates and encrypts an outbound IP/HTTP3 packet into a WireGuard Type-4 Transport Packet.
     pub fn encapsulate_packet(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        if !self.handshake_valid {
+            return Err(
+                "WireGuard tunnel unavailable: invalid non-contributory X25519 handshake".into(),
+            );
+        }
         let body_cap = if self.daita_enabled {
             if self.daita_block_size > daita::DAITA_MAX_FRAME_SIZE {
                 return Err(daita::DaitaError::FrameSizeExceedsU16 {
@@ -387,6 +423,11 @@ impl UserspaceWireGuardTunnel {
     /// `receiver_index` validation and 64-packet sliding-window replay protection (window updated
     /// only after AEAD verification).
     pub fn decapsulate_packet(&self, wg_packet: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if !self.handshake_valid {
+            return Err(
+                "WireGuard tunnel unavailable: invalid non-contributory X25519 handshake".into(),
+            );
+        }
         if wg_packet.len() < 32 || wg_packet[0] != 4 || wg_packet[1..4] != [0, 0, 0] {
             return Err("Invalid WireGuard Type-4 transport packet header".into());
         }
@@ -512,19 +553,23 @@ pub mod daita {
         })?;
 
         let start = out.len();
+        let end = start
+            .checked_add(block_size)
+            .ok_or(DaitaError::MalformedFrame)?;
+        let pad_start = start
+            .checked_add(3)
+            .and_then(|v| v.checked_add(payload.len()))
+            .ok_or(DaitaError::MalformedFrame)?;
         out.reserve(block_size);
         out.push(DAITA_MAGIC_DATA_FRAME);
         let len_be = payload_len_u16.to_be_bytes();
         out.push(len_be[0]);
         out.push(len_be[1]);
         out.extend_from_slice(payload);
-        out.resize(start + block_size, 0);
+        out.resize(end, 0);
 
         // Deterministic non-zero padding fill so plaintext entropy before AEAD encryption is uniform
-        for (idx, b) in out[start + 3 + payload.len()..start + block_size]
-            .iter_mut()
-            .enumerate()
-        {
+        for (idx, b) in out[pad_start..end].iter_mut().enumerate() {
             *b = ((idx as u8).wrapping_mul(73)).wrapping_add(0x5A);
         }
 
@@ -563,10 +608,11 @@ pub mod daita {
             DAITA_MAGIC_COVER_DUMMY => Ok(None),
             DAITA_MAGIC_DATA_FRAME => {
                 let len = u16::from_be_bytes([frame[1], frame[2]]) as usize;
-                if 3 + len > frame.len() {
+                let end = len.saturating_add(3);
+                if end > frame.len() {
                     return Err(DaitaError::MalformedFrame);
                 }
-                Ok(Some(frame[3..3 + len].to_vec()))
+                Ok(Some(frame[3..end].to_vec()))
             }
             _ => Err(DaitaError::MalformedFrame),
         }
@@ -581,8 +627,9 @@ pub mod daita {
     pub(crate) fn unpad_daita_frame_in_place(frame: &mut Vec<u8>) -> Result<bool, DaitaError> {
         if frame.len() >= 3 && frame[0] == DAITA_MAGIC_DATA_FRAME {
             let len = u16::from_be_bytes([frame[1], frame[2]]) as usize;
-            if 3 + len <= frame.len() {
-                frame.copy_within(3..3 + len, 0);
+            let end = len.saturating_add(3);
+            if end <= frame.len() {
+                frame.copy_within(3..end, 0);
                 frame[len..].zeroize();
                 frame.truncate(len);
                 return Ok(true);
@@ -862,5 +909,24 @@ mod tests {
         assert!(bad_daita.encapsulate_packet(b"hello").is_err());
         // Counter must not have been consumed on rejected frame size
         assert_eq!(bad_daita.packets_transmitted(), 0);
+    }
+
+    #[test]
+    fn regression_infallible_new_with_low_order_point_fails_closed_without_panic() {
+        let local = LocalWireGuardKeypair::generate();
+        let zero_point = [0u8; 32];
+        let poisoned = UserspaceWireGuardTunnel::new(&local, &zero_point, None, true, 1360);
+        assert!(poisoned.encapsulate_packet(b"secret").is_err());
+        assert_eq!(poisoned.packets_transmitted(), 0);
+        assert!(poisoned.decapsulate_packet(&[0u8; 64]).is_err());
+
+        // RX ReplayWindow must reject counters >= REJECT_AFTER_MESSAGES per WireGuard spec
+        let mut win = ReplayWindow::default();
+        assert!(!win.check(0));
+        assert!(!win.check(REJECT_AFTER_MESSAGES));
+        assert!(!win.check(u64::MAX));
+        assert!(win.check(REJECT_AFTER_MESSAGES - 1));
+        win.record(REJECT_AFTER_MESSAGES - 1);
+        assert!(!win.check(REJECT_AFTER_MESSAGES - 1));
     }
 }

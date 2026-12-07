@@ -3,7 +3,10 @@
 //! decoding, multi-script Cyrillic/Greek/Latin confusable detection, and Levenshtein distance.
 
 use crate::blocker::{extract_etld_plus_one, registrable_suffix, DomainHierarchy};
-use crate::net_util::{normalize_host, normalize_host_cow, strip_url_scheme};
+use crate::net_util::{
+    is_idna_label_separator, normalize_host, normalize_host_cow, strip_url_scheme,
+    to_ascii_lowercase_cow,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -69,6 +72,9 @@ impl ThreatVerdict {
     }
 }
 
+/// Upper bound on Bloom filter size (256 Mbits = 32 MiB) to prevent OOM on adversarial inputs.
+const MAX_BLOOM_BITS: usize = 1usize << 28;
+
 /// Pure-Rust Bloom filter using 5 independent bit positions derived from a SHA-256 digest.
 #[derive(Debug, Clone)]
 pub struct LocalBloomFilter {
@@ -80,9 +86,10 @@ pub struct LocalBloomFilter {
 impl LocalBloomFilter {
     pub fn with_bit_count(bit_count: usize) -> Self {
         let clamped_bits = bit_count
-            .max(1024)
+            .clamp(1024, MAX_BLOOM_BITS)
             .checked_next_power_of_two()
-            .unwrap_or(1usize << (usize::BITS - 1));
+            .unwrap_or(MAX_BLOOM_BITS)
+            .min(MAX_BLOOM_BITS);
         let words = clamped_bits / 64;
         Self {
             bits: vec![0u64; words],
@@ -95,7 +102,7 @@ impl LocalBloomFilter {
         for pos in self.positions(digest) {
             self.bits[pos / 64] |= 1u64 << (pos % 64);
         }
-        self.item_count += 1;
+        self.item_count = self.item_count.saturating_add(1);
     }
 
     pub fn might_contain_hash(&self, digest: &[u8; 32]) -> bool {
@@ -110,10 +117,21 @@ impl LocalBloomFilter {
 
     #[inline]
     fn positions(&self, digest: &[u8; 32]) -> [usize; 5] {
-        let h1 = u64::from_le_bytes(digest[0..8].try_into().unwrap());
-        let h2 = u64::from_le_bytes(digest[8..16].try_into().unwrap());
-        let h3 = u64::from_le_bytes(digest[16..24].try_into().unwrap());
-        let h4 = u64::from_le_bytes(digest[24..32].try_into().unwrap());
+        let h1 = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let h2 = u64::from_le_bytes([
+            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+            digest[15],
+        ]);
+        let h3 = u64::from_le_bytes([
+            digest[16], digest[17], digest[18], digest[19], digest[20], digest[21], digest[22],
+            digest[23],
+        ]);
+        let h4 = u64::from_le_bytes([
+            digest[24], digest[25], digest[26], digest[27], digest[28], digest[29], digest[30],
+            digest[31],
+        ]);
         let h5 = h1.wrapping_add(h2.rotate_left(17)) ^ h3.rotate_right(11);
         let mask = (self.bit_count - 1) as u64;
         [
@@ -328,8 +346,10 @@ impl ThreatGuard {
             let new_total = base_count.saturating_add(added);
             let target_bits = new_total
                 .saturating_mul(10)
+                .min(MAX_BLOOM_BITS)
                 .checked_next_power_of_two()
-                .unwrap_or(1usize << (usize::BITS - 1));
+                .unwrap_or(MAX_BLOOM_BITS)
+                .min(MAX_BLOOM_BITS);
             let mut rebuilt = LocalBloomFilter::with_bit_count(target_bits);
             for slot in self.prefix_table.values() {
                 slot.for_each_hash(|hash| rebuilt.insert_hash(hash));
@@ -409,9 +429,16 @@ impl ThreatGuard {
         }
 
         // 1. Session exception check
+        let bracketed_ipv6_host = host
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(|v6| format!("[{}]", v6));
         if !self.session_exceptions.is_empty()
             && (self.session_exceptions.contains(canonical_url.as_ref())
-                || self.session_exceptions.contains(host.as_ref()))
+                || self.session_exceptions.contains(host.as_ref())
+                || bracketed_ipv6_host
+                    .as_deref()
+                    .is_some_and(|b| self.session_exceptions.contains(b)))
         {
             return ThreatVerdict::Safe;
         }
@@ -420,6 +447,13 @@ impl ThreatGuard {
         if self.bloom.item_count() > 0 {
             if let Some(rec) = self.lookup_indicator(canonical_url.as_ref()) {
                 return record_to_verdict(rec);
+            }
+            if let Some(ref bracketed_v6) = bracketed_ipv6_host {
+                if bracketed_v6.as_str() != canonical_url.as_ref() {
+                    if let Some(rec) = self.lookup_indicator(bracketed_v6.as_str()) {
+                        return record_to_verdict(rec);
+                    }
+                }
             }
             let host_hierarchy = DomainHierarchy::from_host(&host);
             for &candidate_host in host_hierarchy.as_slice() {
@@ -432,8 +466,15 @@ impl ThreatGuard {
             }
         }
 
-        // 3. IDN / Punycode multi-script homograph check
-        if let Some(verdict) = self.check_idn_homograph(&host) {
+        // 3. IDN / Punycode / fullwidth multi-script homograph check (inspect raw un-folded host
+        //    so fullwidth ASCII lookalikes like `ａｐｐｌｅ.com` are not silently erased before IDN check)
+        let raw_idn_host = extract_raw_host_for_idn(raw_url);
+        let idn_target = if !raw_idn_host.is_empty() {
+            raw_idn_host
+        } else {
+            host.as_ref()
+        };
+        if let Some(verdict) = self.check_idn_homograph(idn_target) {
             return verdict;
         }
 
@@ -468,12 +509,13 @@ impl ThreatGuard {
         let decoded_host = decode_idn_hostname(raw_host);
         let mut has_non_ascii = false;
         let mut mixed_scripts = false;
-        let mut all_scripts: Vec<String> = Vec::with_capacity(3);
+        let mut all_scripts: Vec<String> = Vec::with_capacity(4);
 
         for label in decoded_host.split('.') {
             let mut has_latin = false;
             let mut has_cyrillic = false;
             let mut has_greek = false;
+            let mut has_armenian = false;
 
             for ch in label.chars() {
                 if !ch.is_ascii() {
@@ -483,6 +525,7 @@ impl ThreatGuard {
                     CharScript::Latin => has_latin = true,
                     CharScript::Cyrillic => has_cyrillic = true,
                     CharScript::Greek => has_greek = true,
+                    CharScript::Armenian => has_armenian = true,
                     CharScript::Neutral => {}
                 }
             }
@@ -496,8 +539,14 @@ impl ThreatGuard {
             if has_greek && !all_scripts.iter().any(|s| s == "Greek") {
                 all_scripts.push("Greek".into());
             }
+            if has_armenian && !all_scripts.iter().any(|s| s == "Armenian") {
+                all_scripts.push("Armenian".into());
+            }
 
-            let script_count = (has_latin as u8) + (has_cyrillic as u8) + (has_greek as u8);
+            let script_count = (has_latin as u8)
+                + (has_cyrillic as u8)
+                + (has_greek as u8)
+                + (has_armenian as u8);
             if script_count >= 2 {
                 mixed_scripts = true;
             }
@@ -620,26 +669,91 @@ fn canonicalize_lowered(lower: &str) -> Cow<'_, str> {
         .map(|(_, h)| h)
         .unwrap_or(authority);
 
-    // Strip trailing dot on host and default HTTP/HTTPS ports (:80 / :443)
+    // Strip trailing dot on host, normalize IDNA dots, and fold fullwidth ASCII (UTS #46).
+    fn normalize_idna_and_fullwidth(h: &str) -> Cow<'_, str> {
+        let trimmed = h.trim().trim_end_matches('.');
+        if !trimmed.is_ascii()
+            && trimmed
+                .chars()
+                .any(|ch| is_idna_label_separator(ch) || ('\u{FF01}'..='\u{FF5E}').contains(&ch))
+        {
+            let mut s = String::with_capacity(trimmed.len());
+            for ch in trimmed.chars() {
+                if is_idna_label_separator(ch) {
+                    s.push('.');
+                } else if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+                    let ascii = ((ch as u32) - 0xFEE0) as u8 as char;
+                    s.push(ascii.to_ascii_lowercase());
+                } else {
+                    s.push(ch);
+                }
+            }
+            let len = s.trim_end_matches('.').len();
+            s.truncate(len);
+            Cow::Owned(s)
+        } else {
+            Cow::Borrowed(trimmed)
+        }
+    }
+
+    // Strips empty or default HTTP/HTTPS ports (:80 / :443, including leading-zero forms like :0443/:0080).
+    fn canonicalize_port(port: &str) -> Option<String> {
+        if port.is_empty() {
+            return None;
+        }
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(num) = port.parse::<u16>() {
+                if num == 80 || num == 443 {
+                    return None;
+                }
+                return Some(num.to_string());
+            }
+        }
+        Some(port.to_string())
+    }
+
     let clean_authority: Cow<'_, str> = if let Some(rest) = host_port.strip_prefix('[') {
         match rest.split_once(']') {
-            Some((ipv6, after_bracket)) => match after_bracket.strip_prefix(':') {
-                None | Some("") | Some("80") | Some("443") => Cow::Owned(format!("[{}]", ipv6)),
-                Some(p) => Cow::Owned(format!("[{}]:{}", ipv6, p)),
-            },
+            Some((ipv6_raw, after_bracket)) => {
+                if ipv6_raw.is_empty() {
+                    return Cow::Borrowed("");
+                }
+                let canon_v6 = ipv6_raw
+                    .parse::<std::net::Ipv6Addr>()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|_| ipv6_raw.to_string());
+                if after_bracket.is_empty() {
+                    Cow::Owned(format!("[{}]", canon_v6))
+                } else if let Some(port) = after_bracket.strip_prefix(':') {
+                    match canonicalize_port(port) {
+                        None => Cow::Owned(format!("[{}]", canon_v6)),
+                        Some(p) => Cow::Owned(format!("[{}]:{}", canon_v6, p)),
+                    }
+                } else {
+                    return Cow::Borrowed("");
+                }
+            }
             None => return Cow::Borrowed(""),
         }
-    } else if let Some((h, port)) = host_port.rsplit_once(':') {
-        let clean_h = h.trim().trim_end_matches('.');
-        if clean_h.is_empty() {
-            return Cow::Borrowed("");
-        }
-        match port {
-            "" | "80" | "443" => Cow::Borrowed(clean_h),
-            p => Cow::Owned(format!("{}:{}", clean_h, p)),
+    } else if host_port.contains(['[', ']']) {
+        return Cow::Borrowed("");
+    } else if let Some(first_colon) = host_port.find(':') {
+        if host_port.rfind(':') == Some(first_colon) {
+            let clean_h = normalize_idna_and_fullwidth(&host_port[..first_colon]);
+            if clean_h.is_empty() {
+                return Cow::Borrowed("");
+            }
+            let port = &host_port[first_colon + 1..];
+            match canonicalize_port(port) {
+                None => clean_h,
+                Some(p) => Cow::Owned(format!("{}:{}", clean_h, p)),
+            }
+        } else {
+            // Preserve unbracketed multi-colon IPv6 intact rather than truncating at the last colon
+            normalize_idna_and_fullwidth(host_port)
         }
     } else {
-        Cow::Borrowed(host_port.trim().trim_end_matches('.'))
+        normalize_idna_and_fullwidth(host_port)
     };
 
     if clean_authority.is_empty() {
@@ -673,6 +787,48 @@ fn canonicalize_threat_indicator(raw: &str) -> Cow<'_, str> {
         return Cow::Owned(canonicalize_lowered(&trimmed.to_ascii_lowercase()).into_owned());
     }
     canonicalize_lowered(trimmed)
+}
+
+/// Extracts the raw host slice from a URL without folding fullwidth ASCII characters,
+/// preserving non-ASCII homoglyph codepoints for [`ThreatGuard::check_idn_homograph`].
+fn extract_raw_host_for_idn(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let after_scheme = strip_url_scheme(trimmed);
+    let authority = match after_scheme.find(['/', '\\', '?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host_only = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, after)) if after.is_empty() || after.starts_with(':') => ipv6,
+            _ => return "",
+        }
+    } else if host_port.contains(['[', ']']) {
+        return "";
+    } else if let Some(first_colon) = host_port.find(':') {
+        if host_port.rfind(':') == Some(first_colon) {
+            &host_port[..first_colon]
+        } else {
+            host_port
+        }
+    } else {
+        host_port
+    };
+    let cleaned = host_only
+        .trim()
+        .trim_end_matches(|c| c == '.' || is_idna_label_separator(c));
+    if cleaned.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        ""
+    } else {
+        cleaned
+    }
 }
 
 #[inline]
@@ -854,7 +1010,7 @@ pub fn decode_idn_hostname(hostname: &str) -> String {
             && label.len() <= MAX_DNS_LABEL_BYTES
             && label.as_bytes()[..4].eq_ignore_ascii_case(b"xn--")
         {
-            let lower_encoded = label[4..].to_ascii_lowercase();
+            let lower_encoded = to_ascii_lowercase_cow(&label[4..]);
             if let Some(decoded) = decode_punycode_label(&lower_encoded) {
                 out.push_str(&decoded);
                 continue;
@@ -961,24 +1117,51 @@ enum CharScript {
     Latin,
     Cyrillic,
     Greek,
+    Armenian,
     Neutral,
 }
 
 fn classify_script(ch: char) -> CharScript {
     let cp = ch as u32;
     match cp {
-        0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x024F => CharScript::Latin,
+        0x0041..=0x005A
+        | 0x0061..=0x007A
+        | 0x00C0..=0x024F
+        | 0xFF21..=0xFF3A
+        | 0xFF41..=0xFF5A => CharScript::Latin,
         0x0400..=0x052F => CharScript::Cyrillic,
         0x0370..=0x03FF | 0x1F00..=0x1FFF => CharScript::Greek,
+        0x0530..=0x058F => CharScript::Armenian,
         _ => CharScript::Neutral,
     }
 }
 
-/// Maps Cyrillic, Greek, and common diacritic confusables to an ASCII Latin skeleton.
+/// Maps Cyrillic, Greek, fullwidth Latin, Armenian, and common diacritic confusables
+/// to an ASCII Latin skeleton, stripping NFD combining diacritics and zero-width format chars.
 pub fn confusable_ascii_skeleton(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        // Strip Unicode combining diacritical marks (NFD) and zero-width / format ignorable chars
+        if matches!(
+            ch,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{00AD}'
+        ) {
+            continue;
+        }
         let mapped = match ch {
+            // Fullwidth ASCII letters & digits (U+FF10..=U+FF19, U+FF21..=U+FF3A, U+FF41..=U+FF5A)
+            '\u{FF10}'..='\u{FF19}' => ((ch as u32 - 0xFEE0) as u8) as char,
+            '\u{FF21}'..='\u{FF3A}' => (((ch as u32 - 0xFEE0) as u8) as char).to_ascii_lowercase(),
+            '\u{FF41}'..='\u{FF5A}' => ((ch as u32 - 0xFEE0) as u8) as char,
             // Cyrillic lookalikes
             'а' | 'А' => 'a',
             'в' | 'В' => 'b',
@@ -986,13 +1169,13 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
             'ԁ' | 'Ԁ' => 'd',
             'е' | 'Е' => 'e',
             'ɡ' => 'g',
-            'һ' | 'Һ' | 'н' | 'Н' => 'h',
-            'і' | 'І' | 'ї' | 'Ї' => 'i',
+            'һ' | 'Һ' | 'н' | 'Н' | 'հ' => 'h',
+            'і' | 'І' | 'ї' | 'Ї' | 'ɩ' => 'i',
             'ј' | 'Ј' => 'j',
             'к' | 'К' | 'қ' => 'k',
             'ӏ' | 'Ӏ' => 'l',
             'м' | 'М' => 'm',
-            'о' | 'О' => 'o',
+            'о' | 'О' | 'օ' => 'o',
             'р' | 'Р' => 'p',
             'ԛ' | 'Ԛ' => 'q',
             'ѕ' | 'Ѕ' => 's',
@@ -1001,6 +1184,9 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
             'ѵ' | 'Ѵ' => 'v',
             'ԝ' | 'Ԝ' => 'w',
             'х' | 'Х' => 'x',
+            // Armenian lookalikes
+            'ո' => 'n',
+            'ս' => 'u',
             // Greek lookalikes
             'α' | 'Α' => 'a',
             'β' | 'Β' => 'b',
@@ -1016,14 +1202,28 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
             'τ' | 'Τ' => 't',
             'υ' | 'Υ' => 'u',
             'χ' | 'Χ' => 'x',
-            // Latin diacritics
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' | 'ı' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-            'ç' | 'Ç' => 'c',
-            'ñ' | 'Ñ' => 'n',
+            // Latin diacritics (Latin-1 Supplement + Latin Extended-A)
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã'
+            | 'Å' | 'Ā' | 'Ă' | 'Ą' => 'a',
+            'ć' | 'č' | 'ç' | 'Ć' | 'Č' | 'Ç' => 'c',
+            'ď' | 'đ' | 'Ď' | 'Đ' => 'd',
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' | 'É' | 'È' | 'Ê' | 'Ë' | 'Ē' | 'Ę' | 'Ě' => {
+                'e'
+            }
+            'ğ' | 'Ğ' => 'g',
+            'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ī' | 'Í' | 'Ì' | 'Î' | 'Ï' | 'Ī' => 'i',
+            'ł' | 'Ł' => 'l',
+            'ñ' | 'ń' | 'ň' | 'Ñ' | 'Ń' | 'Ň' => 'n',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ő' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø'
+            | 'Ō' | 'Ő' => 'o',
+            'ŕ' | 'ř' | 'Ŕ' | 'Ř' => 'r',
+            'ś' | 'š' | 'ş' | 'Ś' | 'Š' | 'Ş' => 's',
+            'ť' | 'Ť' => 't',
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ū' | 'Ů' | 'Ű' => {
+                'u'
+            }
+            'ý' | 'Ý' => 'y',
+            'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => 'z',
             other => other.to_ascii_lowercase(),
         };
         out.push(mapped);
@@ -1402,5 +1602,37 @@ mod tests {
             guard.evaluate_url("https://Ápple.com/"),
             ThreatVerdict::IdnHomograph { .. }
         ));
+    }
+
+    #[test]
+    fn test_bloom_oom_cap_fullwidth_homograph_idna_dots_and_ipv6_canonicalization() {
+        // LocalBloomFilter caps huge bit_count requests safely without OOM
+        let huge_bloom = LocalBloomFilter::with_bit_count(usize::MAX);
+        assert_eq!(huge_bloom.bit_count, MAX_BLOOM_BITS);
+
+        let guard = ThreatGuard::default();
+
+        // Fullwidth Latin homograph (`ａｐｐｌｅ.com`) must be detected as IdnHomograph
+        assert_eq!(
+            confusable_ascii_skeleton("\u{FF41}\u{FF50}\u{FF50}\u{FF4C}\u{FF45}.com"),
+            "apple.com"
+        );
+        assert!(matches!(
+            guard.evaluate_url("https://\u{FF41}\u{FF50}\u{FF50}\u{FF4C}\u{FF45}.com/signin"),
+            ThreatVerdict::IdnHomograph { .. }
+        ));
+
+        // IDNA fullwidth dot (`。`) must not bypass malware/phishing path signatures
+        assert!(matches!(
+            guard.evaluate_url(
+                "https://testsafebrowsing\u{3002}appspot\u{3002}com/s/malware.html"
+            ),
+            ThreatVerdict::Malware { .. }
+        ));
+
+        // Malformed bracketed IPv6 authority with trailing garbage rejects cleanly
+        assert_eq!(canonicalize_threat_indicator("https://[::1]evil/path"), "");
+        // Unbracketed IPv6 is preserved intact instead of stripping `:80`
+        assert_eq!(canonicalize_threat_indicator("fe80::80"), "fe80::80");
     }
 }

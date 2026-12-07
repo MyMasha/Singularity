@@ -1,12 +1,13 @@
 use super::{
-    cached_download_file_exists, err_json, has_parent_dir_component, invoke_open_download_file,
-    invoke_open_downloads_folder, invoke_reveal_download_file, is_dangerous_auto_open_filename,
-    is_unc_canonical_path, is_unc_or_device_path, jstr, jstr_opt, jstr_or, ju64, lock_shell,
-    ok_flag, ok_json, ok_true, param_str, parse_body, post_body, require_post,
-    verify_safe_local_path, CEF_DOWNLOAD_CONTROL_HOOK,
+    cached_download_file_exists, deserialize_field, deserialize_json, err_json, has_control_chars,
+    has_parent_dir_component, invoke_open_download_file, invoke_open_downloads_folder,
+    invoke_reveal_download_file, is_dangerous_auto_open_filename, is_unc_canonical_path,
+    is_unc_or_device_path, j_opt_finite_f64, jstr, jstr_opt, jstr_or, ju64, ok_flag, ok_json,
+    ok_true, try_resp, validate_bounded_str, validate_http_url, validate_nonempty_str,
+    verify_safe_local_path, ApiRouteModule, RouteContext, CEF_DOWNLOAD_CONTROL_HOOK,
 };
 use crate::roaming_store::unix_now;
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::server::HttpResponse;
 use crate::shell::SingularityBrowserShell;
 use singularity_cast::CastPlaybackCommand;
 use singularity_core::{
@@ -18,9 +19,11 @@ use singularity_media::{
     format_as_webvtt, parse_ass, parse_srt, parse_vtt, probe_platform_capabilities,
     EqualizerPreset, LiveCaptionsConfig, MediaControlAction, TabMediaSession, TtsConfig,
 };
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::{Component, Path, PathBuf};
+
+const MAX_DOWNLOAD_ROUTING_RULES: usize = 256;
+const MAX_SUBTITLE_TEXT_BYTES: usize = 512 * 1024;
+const MAX_TTS_TEXT_BYTES: usize = 256 * 1024;
 
 fn schedule_downloads_if_persistent(shell: &mut SingularityBrowserShell) {
     if !shell.private_browsing_active {
@@ -37,20 +40,94 @@ fn push_non_unc_canonical_dir(out: &mut Vec<PathBuf>, dir: &Path) {
     }
 }
 
-pub(super) fn handle(
-    path: &str,
-    req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    _cfg: Option<&ServerConfig>,
-) -> Option<HttpResponse> {
-    let resp = match path {
+fn validate_routing_rule(rule: &mut DownloadRoutingRule) -> Result<(), HttpResponse> {
+    let id = validate_nonempty_str(&rule.id, "id", 128)?.to_string();
+    rule.id = id;
+    let target_dir = rule.target_dir.trim();
+    if target_dir.is_empty()
+        || target_dir.len() > 1024
+        || is_unc_or_device_path(target_dir)
+        || has_parent_dir_component(target_dir)
+    {
+        return Err(err_json(
+            "400 Bad Request",
+            "Invalid or disallowed download routing target_dir",
+        ));
+    }
+    for comp in Path::new(target_dir).components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(err_json(
+                    "400 Bad Request",
+                    "Path traversal is not permitted in target_dir",
+                ));
+            }
+            Component::Prefix(pref) if !matches!(pref.kind(), std::path::Prefix::Disk(_)) => {
+                return Err(err_json(
+                    "400 Bad Request",
+                    "Only local drive paths are permitted in target_dir",
+                ));
+            }
+            Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
+                return Err(err_json(
+                    "400 Bad Request",
+                    "Alternate data streams are not permitted in target_dir",
+                ));
+            }
+            _ => {}
+        }
+    }
+    rule.target_dir = target_dir.to_string();
+
+    if let Some(ref tpl) = rule.filename_template {
+        let t = tpl.trim();
+        if t.len() > 256
+            || has_control_chars(t)
+            || t.contains('/')
+            || t.contains('\\')
+            || t.contains("..")
+            || t.contains(':')
+        {
+            return Err(err_json(
+                "400 Bad Request",
+                "Invalid filename_template in download routing rule",
+            ));
+        }
+    }
+    if let Some(ref ext) = rule.extension_glob {
+        validate_bounded_str(ext, "extension_glob", 256, false)?;
+    }
+    if let Some(ref dom) = rule.source_domain_glob {
+        validate_bounded_str(dom, "source_domain_glob", 256, false)?;
+    }
+    Ok(())
+}
+
+pub(super) struct DownloadsMediaRoutes;
+
+impl ApiRouteModule for DownloadsMediaRoutes {
+    fn name(&self) -> &'static str {
+        "downloads_media"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/downloads/", "/api/media/", "/api/cast/"]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle(ctx)
+    }
+}
+
+fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let resp = match ctx.path {
         // ====================================================================
         // DOMAIN 6: DOWNLOADS, GLOBAL MEDIA CONTROLS, DSP EQ 600%, TTS, CAPTIONS, CAST
         // ====================================================================
         "/api/downloads/list" => {
+            try_resp!(ctx.require_get());
             let (raw_records, active_count, queued_count, max_concurrent, rules) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 (
                     shell.core.download_manager.records().to_vec(),
                     shell.core.download_manager.active_count(),
@@ -144,13 +221,40 @@ pub(super) fn handle(
             })
         }
         "/api/downloads/enqueue" => {
-            let body = post_body!(req);
-            let url = jstr(&body, "url");
-            let filename = jstr_or(&body, "filename", "download.bin");
-            let referrer = jstr_opt(&body, "referrer");
-            let mime = jstr_opt(&body, "mime");
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_http_url(
+                jstr(&body, "url"),
+                4096,
+                "Invalid download URL: only http:// and https:// URLs are allowed",
+            ));
+            let raw_filename = jstr_or(&body, "filename", "download.bin").trim();
+            let filename = if raw_filename.is_empty() {
+                "download.bin"
+            } else {
+                if raw_filename.len() > 255
+                    || has_control_chars(raw_filename)
+                    || raw_filename == "."
+                    || raw_filename == ".."
+                    || raw_filename.contains("..")
+                    || raw_filename.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+                {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid download filename (path separators, traversal, and reserved characters are disallowed)",
+                    ));
+                }
+                raw_filename
+            };
+            let referrer = jstr_opt(&body, "referrer")
+                .map(|r| validate_bounded_str(r, "referrer", 4096, false))
+                .transpose();
+            let referrer = try_resp!(referrer);
+            let mime = jstr_opt(&body, "mime")
+                .map(|m| validate_bounded_str(m, "mime", 256, false))
+                .transpose();
+            let mime = try_resp!(mime);
             let total = body.get("total_bytes").and_then(|v| v.as_u64());
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let is_private = shell.private_browsing_active;
             let core = &mut shell.core;
             let danger = classify_download_danger(filename, url, referrer, Some(&core.threat_guard));
@@ -171,14 +275,14 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "id": id, "record": rec, "danger": danger }))
         }
         "/api/downloads/action" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let id = ju64(&body, "id", 0);
-            let action = jstr(&body, "action");
+            let action = jstr(&body, "action").trim();
             let explicit_path = jstr_opt(&body, "path").map(str::to_string);
 
             match action {
                 "open_folder" => {
-                    let custom_dir = lock_shell(shell_mutex).roaming.profile.download_dir.clone();
+                    let custom_dir = ctx.lock_shell().roaming.profile.download_dir.clone();
                     match invoke_open_downloads_folder(custom_dir.as_deref()) {
                         Ok(()) => ok_true(),
                         Err(e) => err_json("400 Bad Request", e),
@@ -186,7 +290,7 @@ pub(super) fn handle(
                 }
                 "open" | "reveal" => {
                     let (target_path, allowed_dirs, tracked_paths) = {
-                        let shell = lock_shell(shell_mutex);
+                        let shell = ctx.lock_shell();
                         let from_rec = if id != 0 {
                             shell
                                 .core
@@ -250,8 +354,11 @@ pub(super) fn handle(
                     }
                 }
                 "remove" => {
+                    if id == 0 {
+                        return Some(err_json("400 Bad Request", "Missing or invalid download id."));
+                    }
                     let ok = {
-                        let mut shell = lock_shell(shell_mutex);
+                        let mut shell = ctx.lock_shell();
                         let is_ephemeral = shell
                             .core
                             .download_manager
@@ -267,7 +374,7 @@ pub(super) fn handle(
                 }
                 "clear_completed" => {
                     let cleared = {
-                        let mut shell = lock_shell(shell_mutex);
+                        let mut shell = ctx.lock_shell();
                         let n = shell.core.download_manager.clear_completed();
                         schedule_downloads_if_persistent(&mut shell);
                         n
@@ -275,9 +382,12 @@ pub(super) fn handle(
                     ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
                 }
                 "toggle_auto_open" => {
+                    if id == 0 {
+                        return Some(err_json("400 Bad Request", "Missing or invalid download id."));
+                    }
                     let desired_opt = body.get("auto_open").and_then(|v| v.as_bool());
                     let res = {
-                        let mut shell = lock_shell(shell_mutex);
+                        let mut shell = ctx.lock_shell();
                         let Some(rec) = shell.core.download_manager.get(id).cloned() else {
                             return Some(err_json("404 Not Found", "Download record not found."));
                         };
@@ -312,8 +422,11 @@ pub(super) fn handle(
                     ok_json(&serde_json::json!({ "ok": res.0, "auto_open": res.1 }))
                 }
                 "pause" | "resume" | "cancel" | "retry" => {
+                    if id == 0 {
+                        return Some(err_json("400 Bad Request", "Missing or invalid download id."));
+                    }
                     let (ok, cef_id) = {
-                        let mut shell = lock_shell(shell_mutex);
+                        let mut shell = ctx.lock_shell();
                         let (cef_id, is_ephemeral) = shell
                             .core
                             .download_manager
@@ -345,19 +458,22 @@ pub(super) fn handle(
                         "cef_dispatched": cef_dispatched
                     }))
                 }
-                _ => ok_flag(false),
+                _ => err_json("400 Bad Request", "Unsupported download action."),
             }
         }
         "/api/downloads/verify_sha256" => {
-            let body = post_body!(req);
-            let canon_target = match verify_safe_local_path(jstr(&body, "path"), true, None, None) {
-                Ok(c) => c,
-                Err(e) => return Some(err_json("400 Bad Request", e)),
-            };
+            let body = try_resp!(ctx.post_json());
+            let expected_sha256 =
+                try_resp!(validate_nonempty_str(jstr(&body, "expected_sha256"), "expected_sha256", 128));
+            let canon_target =
+                match verify_safe_local_path(jstr(&body, "path"), true, Some(2048), None) {
+                    Ok(c) => c,
+                    Err(e) => return Some(err_json("400 Bad Request", e)),
+                };
             let mut allowed_roots = Vec::with_capacity(3);
             push_non_unc_canonical_dir(&mut allowed_roots, &crate::server::resolve_downloads_dir());
             let (profile_dl, custom_dl_dir) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 (
                     shell.roaming.root_dir().join("downloads"),
                     shell.roaming.profile.download_dir.clone(),
@@ -379,76 +495,96 @@ pub(super) fn handle(
                     "File path must reside inside the configured downloads directory",
                 ));
             }
-            match verify_file_sha256(&canon_target, jstr(&body, "expected_sha256")) {
+            match verify_file_sha256(&canon_target, expected_sha256) {
                 Ok(matched) => ok_json(&serde_json::json!({ "ok": true, "matched": matched })),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
         "/api/downloads/rules" => {
-            if req.method == "POST" {
-                let Ok(rule) = serde_json::from_value::<DownloadRoutingRule>(parse_body(req))
-                else {
-                    return Some(err_json("400 Bad Request", "Invalid DownloadRoutingRule"));
-                };
-                lock_shell(shell_mutex).core.download_manager.add_routing_rule(rule);
+            if ctx.is_post() {
+                let body = try_resp!(ctx.parse_json_strict());
+                let mut rule: DownloadRoutingRule =
+                    try_resp!(deserialize_json(body, "Invalid DownloadRoutingRule"));
+                try_resp!(validate_routing_rule(&mut rule));
+                let mut shell = ctx.lock_shell();
+                if shell.core.download_manager.routing_rules().len() >= MAX_DOWNLOAD_ROUTING_RULES {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Maximum number of download routing rules reached",
+                    ));
+                }
+                shell.core.download_manager.add_routing_rule(rule);
                 ok_true()
             } else {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 ok_json(&serde_json::json!({
                     "rules": shell.core.download_manager.routing_rules()
                 }))
             }
         }
         "/api/media/sessions" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "sessions": shell.media_sessions.sessions(),
                 "os_transport": shell.media_sessions.os_transport_metadata(shell.private_browsing_active),
             }))
         }
         "/api/media/session_upsert" => {
-            let body = post_body!(req);
-            let Ok(session) = serde_json::from_value::<TabMediaSession>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid TabMediaSession"));
-            };
-            lock_shell(shell_mutex).media_sessions.register_or_update(session);
+            let body = try_resp!(ctx.post_json());
+            let session: TabMediaSession =
+                try_resp!(deserialize_json(body, "Invalid TabMediaSession"));
+            ctx.lock_shell().media_sessions.register_or_update(session);
             ok_true()
         }
         "/api/media/control" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let tab_id = body.get("tab_id").and_then(|v| v.as_u64());
-            let Ok(action) = serde_json::from_value::<MediaControlAction>(
-                body.get("action").cloned().unwrap_or(serde_json::Value::Null),
-            ) else {
-                return Some(err_json("400 Bad Request", "Invalid MediaControlAction"));
-            };
-            let applied = lock_shell(shell_mutex)
-                .media_sessions
-                .dispatch_action(tab_id, action);
+            let action: MediaControlAction =
+                try_resp!(deserialize_field(&body, "action", "Invalid MediaControlAction"));
+            let applied = ctx.lock_shell().media_sessions.dispatch_action(tab_id, action);
             ok_json(&serde_json::json!({ "ok": applied.is_some(), "session": applied }))
         }
         "/api/media/capabilities" => ok_json(&probe_platform_capabilities()),
         "/api/media/equalizer" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            if let Some(boost) = body.get("volume_boost_percent").and_then(|v| v.as_f64()) {
+            let body = try_resp!(ctx.post_json());
+            let boost_opt = try_resp!(j_opt_finite_f64(
+                &body,
+                "volume_boost_percent",
+                "Invalid volume_boost_percent"
+            ));
+            if let Some(boost) = boost_opt {
+                if !(0.0..=600.0).contains(&boost) {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "volume_boost_percent must be between 0 and 600",
+                    ));
+                }
+            }
+            let preset_opt = match jstr_opt(&body, "preset") {
+                None => None,
+                Some("flat") => Some(EqualizerPreset::Flat),
+                Some("event_horizon" | "sub_bass") => Some(EqualizerPreset::EventHorizonSubBass),
+                Some("harman") => Some(EqualizerPreset::HarmanOverEar2018),
+                Some("vocal" | "podcast") => Some(EqualizerPreset::VocalPodcast),
+                Some("cinema") => Some(EqualizerPreset::Cinema),
+                Some("gaming") => Some(EqualizerPreset::Gaming),
+                Some(_) => {
+                    return Some(err_json("400 Bad Request", "Unsupported equalizer preset"));
+                }
+            };
+            let mut shell = ctx.lock_shell();
+            if let Some(boost) = boost_opt {
                 shell.equalizer.set_volume_boost_percent(boost);
             }
-            if let Some(preset_str) = jstr_opt(&body, "preset") {
-                let preset = match preset_str {
-                    "event_horizon" | "sub_bass" => EqualizerPreset::EventHorizonSubBass,
-                    "harman" => EqualizerPreset::HarmanOverEar2018,
-                    "vocal" | "podcast" => EqualizerPreset::VocalPodcast,
-                    "cinema" => EqualizerPreset::Cinema,
-                    "gaming" => EqualizerPreset::Gaming,
-                    _ => EqualizerPreset::Flat,
-                };
+            if let Some(preset) = preset_opt {
                 shell.equalizer.apply_preset(preset);
             }
             if let Some(gains) = body.get("bands_db").and_then(|v| v.as_array()) {
                 for (i, g) in gains.iter().take(10).enumerate() {
-                    if let Some(db) = g.as_f64() {
-                        shell.equalizer.set_band_gain_db(i, db, 1.41);
+                    if let Some(db) = g.as_f64().filter(|v| v.is_finite()) {
+                        shell
+                            .equalizer
+                            .set_band_gain_db(i, db.clamp(-24.0, 24.0), 1.41);
                     }
                 }
             }
@@ -459,13 +595,25 @@ pub(super) fn handle(
             }))
         }
         "/api/media/subtitles_convert" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let raw = jstr(&body, "text");
+            if raw.len() > MAX_SUBTITLE_TEXT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Subtitle payload exceeds maximum size limit",
+                ));
+            }
             let offset_ms = body.get("offset_ms").and_then(|v| v.as_i64()).unwrap_or(0);
             let cues = match jstr_or(&body, "format", "srt") {
                 "ass" | "ssa" => parse_ass(raw),
                 "vtt" => parse_vtt(raw),
-                _ => parse_srt(raw),
+                "srt" => parse_srt(raw),
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Unsupported subtitle format (expected 'srt', 'vtt', 'ass', or 'ssa')",
+                    ));
+                }
             };
             ok_json(&serde_json::json!({
                 "cue_count": cues.len(),
@@ -473,7 +621,7 @@ pub(super) fn handle(
             }))
         }
         "/api/media/tts/state" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "state": shell.tts_session.state(),
                 "progress": shell.tts_session.progress(),
@@ -482,10 +630,20 @@ pub(super) fn handle(
             }))
         }
         "/api/media/tts/control" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
-            match jstr(&body, "action") {
-                "load" => shell.tts_session.load_text(jstr(&body, "text")),
+            let body = try_resp!(ctx.post_json());
+            let action = jstr(&body, "action").trim();
+            let mut shell = ctx.lock_shell();
+            match action {
+                "load" => {
+                    let text = jstr(&body, "text");
+                    if text.len() > MAX_TTS_TEXT_BYTES {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "TTS text exceeds maximum size limit",
+                        ));
+                    }
+                    shell.tts_session.load_text(text);
+                }
                 "play" => {
                     let _ = shell.tts_session.play();
                 }
@@ -498,13 +656,11 @@ pub(super) fn handle(
                     let _ = shell.tts_session.prev_sentence();
                 }
                 "config" => {
-                    if let Ok(cfg) = serde_json::from_value::<TtsConfig>(
-                        body.get("config").cloned().unwrap_or(serde_json::Value::Null),
-                    ) {
-                        *shell.tts_session.config_mut() = cfg.sanitized();
-                    }
+                    let cfg: TtsConfig =
+                        try_resp!(deserialize_field(&body, "config", "Invalid TtsConfig"));
+                    *shell.tts_session.config_mut() = cfg.sanitized();
                 }
-                _ => {}
+                _ => return Some(err_json("400 Bad Request", "Unsupported TTS action")),
             }
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -514,31 +670,39 @@ pub(super) fn handle(
             }))
         }
         "/api/media/captions/state" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "config": shell.live_captions.config,
                 "visible_lines": shell.live_captions.visible_lines(),
             }))
         }
         "/api/media/captions/config" => {
-            let body = post_body!(req);
-            let Ok(cfg) = serde_json::from_value::<LiveCaptionsConfig>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid LiveCaptionsConfig"));
-            };
-            lock_shell(shell_mutex).live_captions.config = cfg;
+            let body = try_resp!(ctx.post_json());
+            let mut cfg: LiveCaptionsConfig =
+                try_resp!(deserialize_json(body, "Invalid LiveCaptionsConfig"));
+            cfg.font_size_px = cfg.font_size_px.clamp(12, 72);
+            cfg.bg_opacity_pct = cfg.bg_opacity_pct.min(100);
+            cfg.max_lines = cfg.max_lines.clamp(1, 8);
+            ctx.lock_shell().live_captions.config = cfg;
             ok_true()
         }
         "/api/media/captions/export" => {
-            let shell = lock_shell(shell_mutex);
-            let out = if param_str(params, "format") == "txt" {
-                shell.live_captions.export_txt()
-            } else {
-                shell.live_captions.export_srt()
+            let fmt = ctx.param("format").trim();
+            let shell = ctx.lock_shell();
+            let out = match fmt {
+                "" | "srt" => shell.live_captions.export_srt(),
+                "txt" => shell.live_captions.export_txt(),
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Unsupported captions export format (expected 'srt' or 'txt')",
+                    ));
+                }
             };
             HttpResponse::text("200 OK", &out)
         }
         "/api/cast/status" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "discovery_active": shell.cast_controller.is_discovery_active(),
                 "active_sockets": shell.cast_controller.active_socket_count(),
@@ -548,10 +712,8 @@ pub(super) fn handle(
             }))
         }
         "/api/cast/discover_start" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let mut shell = lock_shell(shell_mutex);
+            try_resp!(ctx.require_post());
+            let mut shell = ctx.lock_shell();
             let res = shell
                 .cast_controller
                 .begin_user_discovery_session(unix_now().saturating_mul(1000));
@@ -561,10 +723,8 @@ pub(super) fn handle(
             }))
         }
         "/api/cast/discover_stop" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
-            let mut shell = lock_shell(shell_mutex);
+            try_resp!(ctx.require_post());
+            let mut shell = ctx.lock_shell();
             shell.cast_controller.end_discovery_session();
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -573,11 +733,10 @@ pub(super) fn handle(
             }))
         }
         "/api/cast/command" => {
-            let body = post_body!(req);
-            let Ok(cmd) = serde_json::from_value::<CastPlaybackCommand>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid CastPlaybackCommand"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let cmd: CastPlaybackCommand =
+                try_resp!(deserialize_json(body, "Invalid CastPlaybackCommand"));
+            let mut shell = ctx.lock_shell();
             match shell.cast_controller.send_command(cmd) {
                 Ok(wire) => ok_json(&serde_json::json!({
                     "ok": true,

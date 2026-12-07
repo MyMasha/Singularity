@@ -185,17 +185,12 @@ fn validate_picked_download_dir(raw: &str) -> Option<String> {
             _ => {}
         }
     }
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     for anc in candidate.ancestors() {
         if anc.as_os_str().is_empty() || anc.parent().is_none() {
             break;
         }
         let meta = std::fs::symlink_metadata(anc).ok()?;
-        if meta.file_type().is_symlink()
-            || !meta.is_dir()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
+        if !meta.is_dir() || crate::api_v3::is_unsafe_symlink_or_reparse(anc, &meta) {
             return None;
         }
     }
@@ -528,6 +523,37 @@ fn flush_dirty_stores(
     }
 }
 
+fn reload_active_tab_checked(
+    st: &BrowserWindowState,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    bypass_cache: bool,
+) {
+    let Some(b) = st.tab_browsers.get(&st.active_tab_id) else {
+        return;
+    };
+    let cur_url =
+        read_live_http_url(b).or_else(|| st.tab_last_urls.get(&st.active_tab_id).cloned());
+    let policy_err = match cur_url {
+        Some(ref u) => check_navigation_policy(u, shared_shell).err(),
+        None => check_killswitch_global_block(shared_shell),
+    };
+    if let Some(reason) = policy_err {
+        emit_ui_sync(
+            &st.ui_browser,
+            &UiNavBlockedSync {
+                tab_id: Some(st.active_tab_id),
+                nav_blocked: true,
+                url: cur_url.as_deref(),
+                reason: &reason,
+            },
+        );
+    } else if bypass_cache {
+        b.reload_ignore_cache();
+    } else {
+        b.reload();
+    }
+}
+
 pub(super) fn run_windows_frameless_browser(
     bind_port: u16,
     server_cfg: &ServerConfig,
@@ -608,8 +634,14 @@ pub(super) fn run_windows_frameless_browser(
             .any(|a| a == "--private" || a == "--incognito");
     let track_global_process_lifecycle = smoke_opt.is_none() && !launched_private;
     let ephemeral_private_profile_dir: Option<PathBuf> = if launched_private {
-        let p = std::env::temp_dir().join(format!("singularity-private-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&p);
+        let mut rnd = [0u8; 16];
+        OsRng.fill_bytes(&mut rnd);
+        let mut hex = String::with_capacity(32);
+        for b in rnd {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{:02x}", b));
+        }
+        let p = std::env::temp_dir().join(format!("singularity-priv-{}", hex));
+        let _ = std::fs::create_dir(&p);
         Some(p)
     } else {
         None
@@ -1245,9 +1277,9 @@ pub(super) fn run_windows_frameless_browser(
                     let fallback = after + Duration::from_millis(pump_ceiling_ms);
                     next_cef_pump = scheduled_cef_pump.map_or(fallback, |s| s.min(fallback));
                 }
-                let still_toast = windows
-                    .values()
-                    .any(|st| st.toast_overlay.as_ref().is_some_and(|t| t.is_active()));
+                let still_toast = windows.values().any(|st| {
+                    !st.was_minimized && st.toast_overlay.as_ref().is_some_and(|t| t.is_active())
+                });
                 if still_toast {
                     let toast_deadline =
                         std::time::Instant::now() + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
@@ -1571,6 +1603,16 @@ pub(super) fn run_windows_frameless_browser(
                 ..
             } => {
                 if let Some(st) = windows.get_mut(&window_id) {
+                    if st.ext_popup.as_ref().is_some_and(|p| p.auto_dismiss) {
+                        st.close_ext_popup();
+                    }
+                    if st
+                        .floating_popover
+                        .as_ref()
+                        .is_some_and(|fp| fp.visible && fp.auto_dismiss)
+                    {
+                        st.hide_floating_popover();
+                    }
                     st.layout_cache.invalidate_ui();
                     st.layout_cache.invalidate_tab(None);
                     let owner_hwnd = st.window.hwnd();
@@ -1721,6 +1763,14 @@ pub(super) fn run_windows_frameless_browser(
                         if st.was_minimized {
                             st.window.set_minimized(false);
                             st.was_minimized = false;
+                            st.layout_cache.invalidate_ui();
+                            st.layout_cache.invalidate_tab(None);
+                            if let Some(ref mut toast) = st.toast_overlay {
+                                toast.set_owner_minimized(false);
+                            }
+                            ensure_win32_clip_children(
+                                st.window.hwnd() as *mut core::ffi::c_void,
+                            );
                         }
                         bring_win32_window_to_front(st.window.hwnd());
                         last_activity_at = std::time::Instant::now();
@@ -2647,10 +2697,10 @@ pub(super) fn run_windows_frameless_browser(
                             if tab_id != st.active_tab_id && tab_id != 0 {
                                 return;
                             }
-                            let anchor_x = (st.left_sidebar_logical_px as i32) + x;
+                            let anchor_x = (st.left_sidebar_logical_px as i32).saturating_add(x);
                             let anchor_y = (APPLE_BAR_LOGICAL_HEIGHT.round() as i32)
-                                + (st.top_bar_extra_logical_px as i32)
-                                + y;
+                                .saturating_add(st.top_bar_extra_logical_px as i32)
+                                .saturating_add(y);
                             emit_ui_sync(
                                 &st.ui_browser,
                                 &serde_json::json!({
@@ -2674,13 +2724,17 @@ pub(super) fn run_windows_frameless_browser(
                     }
                     CefCallbackEvent::ExtensionPopupResized { width, height } => {
                         if let Some(st) = windows.get_mut(&wid) {
-                            let scale = st.window.scale_factor();
+                            let scale = sanitize_scale_factor(st.window.scale_factor());
                             let win_pos = st
                                 .window
                                 .outer_position()
                                 .unwrap_or(TaoPhysicalPosition::new(80, 80));
                             let win_size = st.window.inner_size();
-                            let mon = st.window.current_monitor();
+                            let win_w = win_size.width.min(i32::MAX as u32) as i32;
+                            let mon = st
+                                .window
+                                .current_monitor()
+                                .or_else(|| st.window.primary_monitor());
                             if let Some(ref p) = st.ext_popup {
                                 if p.auto_dismiss {
                                     let pop_w = (width.clamp(240, 800)) as f64;
@@ -2692,33 +2746,48 @@ pub(super) fn run_windows_frameless_browser(
                                     let margin = (8.0 * scale).round() as i32;
                                     let anchor_phys_x = p
                                         .anchor_x
-                                        .map(|ax| (ax * scale).round() as i32)
+                                        .filter(|ax| ax.is_finite())
+                                        .map(|ax| (ax.clamp(-8192.0, 16384.0) * scale).round() as i32)
                                         .unwrap_or(
-                                            (win_size.width as i32)
-                                                - (16.0 * scale).round() as i32,
+                                            win_w.saturating_sub((16.0 * scale).round() as i32),
                                         );
-                                    let raw_x = win_pos.x + anchor_phys_x - pop_phys_w;
-                                    let min_x = win_pos.x + margin;
-                                    let max_x = (win_pos.x + win_size.width as i32
-                                        - pop_phys_w
-                                        - margin)
+                                    let raw_x = win_pos
+                                        .x
+                                        .saturating_add(anchor_phys_x)
+                                        .saturating_sub(pop_phys_w);
+                                    let min_x = win_pos.x.saturating_add(margin);
+                                    let max_x = win_pos
+                                        .x
+                                        .saturating_add(win_w)
+                                        .saturating_sub(pop_phys_w)
+                                        .saturating_sub(margin)
                                         .max(min_x);
                                     let mut px = raw_x.clamp(min_x, max_x);
-                                    let mut py =
-                                        win_pos.y + bar_phys_h + (4.0 * scale).round() as i32;
+                                    let mut py = win_pos
+                                        .y
+                                        .saturating_add(bar_phys_h)
+                                        .saturating_add((4.0 * scale).round() as i32);
                                     if let Some(m) = mon {
                                         let mpos = m.position();
                                         let msize = m.size();
-                                        let mon_max_x = (mpos.x + msize.width as i32
-                                            - pop_phys_w
-                                            - margin)
-                                            .max(mpos.x + margin);
-                                        let mon_max_y = (mpos.y + msize.height as i32
-                                            - pop_phys_h
-                                            - margin)
-                                            .max(mpos.y + margin);
-                                        px = px.clamp(mpos.x + margin, mon_max_x);
-                                        py = py.clamp(mpos.y + margin, mon_max_y);
+                                        let mon_w = msize.width.min(i32::MAX as u32) as i32;
+                                        let mon_h = msize.height.min(i32::MAX as u32) as i32;
+                                        let mon_min_x = mpos.x.saturating_add(margin);
+                                        let mon_min_y = mpos.y.saturating_add(margin);
+                                        let mon_max_x = mpos
+                                            .x
+                                            .saturating_add(mon_w)
+                                            .saturating_sub(pop_phys_w)
+                                            .saturating_sub(margin)
+                                            .max(mon_min_x);
+                                        let mon_max_y = mpos
+                                            .y
+                                            .saturating_add(mon_h)
+                                            .saturating_sub(pop_phys_h)
+                                            .saturating_sub(margin)
+                                            .max(mon_min_y);
+                                        px = px.clamp(mon_min_x, mon_max_x);
+                                        py = py.clamp(mon_min_y, mon_max_y);
                                     }
                                     p.window.set_inner_size(Size::Physical(
                                         tao::dpi::PhysicalSize::new(
@@ -2744,13 +2813,7 @@ pub(super) fn run_windows_frameless_browser(
                     }
                     CefCallbackEvent::ReloadActiveTab { bypass_cache } => {
                         if let Some(st) = windows.get(&wid) {
-                            if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
-                                if bypass_cache {
-                                    b.reload_ignore_cache();
-                                } else {
-                                    b.reload();
-                                }
-                            }
+                            reload_active_tab_checked(st, &shared_shell, bypass_cache);
                         }
                     }
                     CefCallbackEvent::OpenExtensionUrl { url } => {
@@ -3141,6 +3204,13 @@ pub(super) fn run_windows_frameless_browser(
                                     if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                         let next_muted = !b.is_audio_muted();
                                         b.set_audio_muted(next_muted);
+                                        if let Ok(mut shell) = shared_shell.lock() {
+                                            if let Some(sess) =
+                                                shell.media_sessions.get_mut(st.active_tab_id)
+                                            {
+                                                sess.is_muted = next_muted;
+                                            }
+                                        }
                                         emit_ui_sync(
                                             &st.ui_browser,
                                             &UiAudioMutedSync {
@@ -4566,6 +4636,9 @@ pub(super) fn run_windows_frameless_browser(
                                             &mut history_dirty,
                                             &mut bookmarks_dirty,
                                         );
+                                        if track_global_process_lifecycle {
+                                            crate::crash_guard::mark_clean_shutdown(&root_dir);
+                                        }
                                         cef_runtime::run_cookie_hygiene_cef(
                                             &shared_shell,
                                             true,
@@ -4587,9 +4660,6 @@ pub(super) fn run_windows_frameless_browser(
                                             if track_global_process_lifecycle {
                                                 shell.roaming.unregister_live_window();
                                             }
-                                        }
-                                        if track_global_process_lifecycle {
-                                            crate::crash_guard::mark_clean_shutdown(&root_dir);
                                         }
                                         let _ = cef_runtime::drain_browsers_before_shutdown(
                                             Duration::from_millis(1200),
@@ -4807,6 +4877,7 @@ pub(super) fn run_windows_frameless_browser(
                                     .unwrap_or(false);
                                 if let Some(st) = windows.get_mut(&wid) {
                                     if tab_id != st.active_tab_id {
+                                        st.pending_external_protocol = None;
                                         if st.html_fullscreen {
                                             st.html_fullscreen = false;
                                             if !st.user_f11_fullscreen {
@@ -5412,39 +5483,64 @@ pub(super) fn run_windows_frameless_browser(
                                 } else {
                                     (400.0_f64, 540.0_f64)
                                 };
-                                let scale = st.window.scale_factor();
+                                let scale = sanitize_scale_factor(st.window.scale_factor());
                                 let win_pos = st
                                     .window
                                     .outer_position()
                                     .unwrap_or(TaoPhysicalPosition::new(80, 80));
                                 let win_size = st.window.inner_size();
+                                let win_w = win_size.width.min(i32::MAX as u32) as i32;
                                 let pop_phys_w = (pop_w * scale).round() as i32;
                                 let pop_phys_h = (pop_h * scale).round() as i32;
                                 let bar_phys_h = (APPLE_BAR_LOGICAL_HEIGHT * scale).round() as i32;
                                 let margin = (8.0 * scale).round() as i32;
                                 let anchor_phys_x = anchor_x
-                                    .map(|ax| (ax * scale).round() as i32)
+                                    .filter(|ax| ax.is_finite())
+                                    .map(|ax| (ax.clamp(-8192.0, 16384.0) * scale).round() as i32)
                                     .unwrap_or(
-                                        (win_size.width as i32) - (16.0 * scale).round() as i32,
+                                        win_w.saturating_sub((16.0 * scale).round() as i32),
                                     );
-                                let raw_x = win_pos.x + anchor_phys_x - pop_phys_w;
-                                let min_x = win_pos.x + margin;
-                                let max_x =
-                                    (win_pos.x + win_size.width as i32 - pop_phys_w - margin)
-                                        .max(min_x);
+                                let raw_x = win_pos
+                                    .x
+                                    .saturating_add(anchor_phys_x)
+                                    .saturating_sub(pop_phys_w);
+                                let min_x = win_pos.x.saturating_add(margin);
+                                let max_x = win_pos
+                                    .x
+                                    .saturating_add(win_w)
+                                    .saturating_sub(pop_phys_w)
+                                    .saturating_sub(margin)
+                                    .max(min_x);
                                 let mut px = raw_x.clamp(min_x, max_x);
-                                let mut py = win_pos.y + bar_phys_h + (4.0 * scale).round() as i32;
-                                if let Some(mon) = st.window.current_monitor() {
+                                let mut py = win_pos
+                                    .y
+                                    .saturating_add(bar_phys_h)
+                                    .saturating_add((4.0 * scale).round() as i32);
+                                if let Some(mon) = st
+                                    .window
+                                    .current_monitor()
+                                    .or_else(|| st.window.primary_monitor())
+                                {
                                     let mpos = mon.position();
                                     let msize = mon.size();
-                                    let mon_max_x =
-                                        (mpos.x + msize.width as i32 - pop_phys_w - margin)
-                                            .max(mpos.x + margin);
-                                    let mon_max_y =
-                                        (mpos.y + msize.height as i32 - pop_phys_h - margin)
-                                            .max(mpos.y + margin);
-                                    px = px.clamp(mpos.x + margin, mon_max_x);
-                                    py = py.clamp(mpos.y + margin, mon_max_y);
+                                    let mon_w = msize.width.min(i32::MAX as u32) as i32;
+                                    let mon_h = msize.height.min(i32::MAX as u32) as i32;
+                                    let mon_min_x = mpos.x.saturating_add(margin);
+                                    let mon_min_y = mpos.y.saturating_add(margin);
+                                    let mon_max_x = mpos
+                                        .x
+                                        .saturating_add(mon_w)
+                                        .saturating_sub(pop_phys_w)
+                                        .saturating_sub(margin)
+                                        .max(mon_min_x);
+                                    let mon_max_y = mpos
+                                        .y
+                                        .saturating_add(mon_h)
+                                        .saturating_sub(pop_phys_h)
+                                        .saturating_sub(margin)
+                                        .max(mon_min_y);
+                                    px = px.clamp(mon_min_x, mon_max_x);
+                                    py = py.clamp(mon_min_y, mon_max_y);
                                 }
 
                                 let popup_title = format!("{} — Singularity", ext_name);
@@ -5596,8 +5692,12 @@ pub(super) fn run_windows_frameless_browser(
                                                 let _ = GetCursorPos(&mut pt);
                                             }
                                             (
-                                                ((pt.x - win_pos.x) as f64 / scale).round() as i32,
-                                                ((pt.y - win_pos.y) as f64 / scale).round() as i32,
+                                                (pt.x.saturating_sub(win_pos.x) as f64 / scale)
+                                                    .round()
+                                                    as i32,
+                                                (pt.y.saturating_sub(win_pos.y) as f64 / scale)
+                                                    .round()
+                                                    as i32,
                                             )
                                         }
                                     };
@@ -5721,30 +5821,7 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::WebReload => {
                                 if let Some(st) = windows.get(&wid) {
-                                    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
-                                        let cur_url = read_live_http_url(b).or_else(|| {
-                                            st.tab_last_urls.get(&st.active_tab_id).cloned()
-                                        });
-                                        let policy_err = match cur_url {
-                                            Some(ref u) => {
-                                                check_navigation_policy(u, &shared_shell).err()
-                                            }
-                                            None => check_killswitch_global_block(&shared_shell),
-                                        };
-                                        if let Some(reason) = policy_err {
-                                            emit_ui_sync(
-                                                &st.ui_browser,
-                                                &serde_json::json!({
-                                                    "tab_id": st.active_tab_id,
-                                                    "nav_blocked": true,
-                                                    "url": cur_url.unwrap_or_default(),
-                                                    "reason": reason
-                                                }),
-                                            );
-                                        } else {
-                                            b.reload();
-                                        }
-                                    }
+                                    reload_active_tab_checked(st, &shared_shell, false);
                                 }
                             }
                             UiIpcCmd::SyncTokens => {
@@ -5993,6 +6070,9 @@ pub(super) fn run_windows_frameless_browser(
                                     if let Some(st) = windows.get(&wid) {
                                         if st.window.is_maximized() {
                                             st.window.set_maximized(false);
+                                            ensure_win32_clip_children(
+                                                st.window.hwnd() as *mut core::ffi::c_void,
+                                            );
                                         }
                                         st.window.set_outer_position(TaoPhysicalPosition::new(
                                             cur_x.saturating_sub(180),
@@ -6189,8 +6269,12 @@ pub(super) fn run_windows_frameless_browser(
                                                 let _ = GetCursorPos(&mut pt);
                                             }
                                             (
-                                                ((pt.x - win_pos.x) as f64 / scale).round() as i32,
-                                                ((pt.y - win_pos.y) as f64 / scale).round() as i32,
+                                                (pt.x.saturating_sub(win_pos.x) as f64 / scale)
+                                                    .round()
+                                                    as i32,
+                                                (pt.y.saturating_sub(win_pos.y) as f64 / scale)
+                                                    .round()
+                                                    as i32,
                                             )
                                         }
                                     };
@@ -6289,17 +6373,51 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::PageContextAction { action, url, x, y } => {
+                                if action == "back" || action == "forward" {
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        let is_private = shared_shell
+                                            .lock()
+                                            .map(|s| s.private_browsing_active)
+                                            .unwrap_or(false);
+                                        if action == "back" {
+                                            perform_tab_go_back(
+                                                wid,
+                                                st,
+                                                bind_port,
+                                                is_private,
+                                                enable_widevine_drm,
+                                                &root_dir,
+                                                &mut incognito_ctx,
+                                                &mut drm_web_context,
+                                                &proxy,
+                                                &shared_shell,
+                                                &download_resolver,
+                                            );
+                                        } else {
+                                            perform_tab_go_forward(
+                                                wid,
+                                                st,
+                                                bind_port,
+                                                is_private,
+                                                enable_widevine_drm,
+                                                &root_dir,
+                                                &mut incognito_ctx,
+                                                &mut drm_web_context,
+                                                &proxy,
+                                                &shared_shell,
+                                                &download_resolver,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
                                 let mut show_copy_img_toast = false;
                                 if let Some(st) = windows.get(&wid) {
                                     if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                         match action.as_str() {
-                                            "back" => {
-                                                let _ = b.go_back();
+                                            "reload" => {
+                                                reload_active_tab_checked(st, &shared_shell, false);
                                             }
-                                            "forward" => {
-                                                let _ = b.go_forward();
-                                            }
-                                            "reload" => b.reload(),
                                             "print" => b.print(),
                                             "view_source" => b.view_source(),
                                             "inspect" => {
@@ -6380,9 +6498,7 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::HardReload => {
                                 if let Some(st) = windows.get(&wid) {
-                                    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
-                                        b.reload_ignore_cache();
-                                    }
+                                    reload_active_tab_checked(st, &shared_shell, true);
                                 }
                             }
                             UiIpcCmd::StopLoad => {
@@ -6430,7 +6546,26 @@ pub(super) fn run_windows_frameless_browser(
                                     .map(|s| s.private_browsing_active)
                                     .unwrap_or(false);
                                 if let Some(st) = windows.get_mut(&wid) {
-                                    if tab_ids.len() < 2 {
+                                    let mut unique_panes: Vec<(u64, Option<&str>)> =
+                                        Vec::with_capacity(4);
+                                    for (idx, &tid) in tab_ids.iter().enumerate() {
+                                        if tid == 0
+                                            || tid == 9999
+                                            || tid == FLOATING_POPOVER_TAB_ID
+                                            || unique_panes.iter().any(|&(seen, _)| seen == tid)
+                                        {
+                                            continue;
+                                        }
+                                        let pane_url = pane_urls
+                                            .get(idx)
+                                            .map(|s| s.trim())
+                                            .filter(|s| !s.is_empty());
+                                        unique_panes.push((tid, pane_url));
+                                        if unique_panes.len() >= 4 {
+                                            break;
+                                        }
+                                    }
+                                    if unique_panes.len() < 2 {
                                         st.split_layout = None;
                                     } else {
                                         let ori = if orientation.eq_ignore_ascii_case("vertical") {
@@ -6438,7 +6573,8 @@ pub(super) fn run_windows_frameless_browser(
                                         } else {
                                             singularity_core::SplitOrientation::Horizontal
                                         };
-                                        let r = if ratio > 0.15 && ratio < 0.85 {
+                                        let r = if ratio.is_finite() && ratio > 0.15 && ratio < 0.85
+                                        {
                                             singularity_core::snap_split_ratio(ratio)
                                         } else {
                                             0.5
@@ -6447,36 +6583,34 @@ pub(super) fn run_windows_frameless_browser(
                                             orientation: ori,
                                             ratio: r,
                                             first: Box::new(singularity_core::SplitLayoutTree::leaf(
-                                                tab_ids[0],
+                                                unique_panes[0].0,
                                             )),
                                             second: Box::new(singularity_core::SplitLayoutTree::leaf(
-                                                tab_ids[1],
+                                                unique_panes[1].0,
                                             )),
                                         };
-                                        for &extra_tid in tab_ids.iter().skip(2).take(2) {
+                                        for &(extra_tid, _) in unique_panes.iter().skip(2) {
                                             tree = singularity_core::SplitLayoutTree::Split {
                                                 orientation: ori,
                                                 ratio: 0.5,
                                                 first: Box::new(tree),
                                                 second: Box::new(
-                                                    singularity_core::SplitLayoutTree::leaf(extra_tid),
+                                                    singularity_core::SplitLayoutTree::leaf(
+                                                        extra_tid,
+                                                    ),
                                                 ),
                                             };
                                         }
                                         // Automatically spawn missing web panes so Split View never shows black!
-                                        for (idx, &pane_tid) in tab_ids.iter().take(4).enumerate() {
+                                        for &(pane_tid, pane_url_opt) in &unique_panes {
                                             if st.tab_browsers.contains_key(&pane_tid) {
                                                 continue;
                                             }
-                                            let candidate_url = pane_urls
-                                                .get(idx)
-                                                .map(|s| s.trim().to_string())
-                                                .filter(|s| !s.is_empty())
+                                            let candidate_url = pane_url_opt
+                                                .map(str::to_string)
                                                 .or_else(|| st.tab_last_urls.get(&pane_tid).cloned());
                                             if let Some(raw_u) = candidate_url {
-                                                if raw_u.starts_with("https://")
-                                                    || raw_u.starts_with("http://")
-                                                {
+                                                if is_nonempty_http_url_prefix(&raw_u) {
                                                     if let Ok(scrubbed) = check_navigation_policy(
                                                         &raw_u,
                                                         &shared_shell,
@@ -6591,7 +6725,7 @@ pub(super) fn run_windows_frameless_browser(
                             } => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.close_ext_popup();
-                                    let scale = st.window.scale_factor();
+                                    let scale = sanitize_scale_factor(st.window.scale_factor());
                                     let win_inner_pos = st
                                         .window
                                         .inner_position()
@@ -6599,8 +6733,8 @@ pub(super) fn run_windows_frameless_browser(
                                         .unwrap_or(TaoPhysicalPosition::new(80, 80));
                                     let clamped_w = width.clamp(160, 1200);
                                     let clamped_h = height.clamp(80, 1100);
-                                    let phys_w = ((clamped_w as f64) * scale).round() as i32;
-                                    let phys_h = ((clamped_h as f64) * scale).round() as i32;
+                                    let mut phys_w = ((clamped_w as f64) * scale).round() as i32;
+                                    let mut phys_h = ((clamped_h as f64) * scale).round() as i32;
                                     let margin = (6.0 * scale).round() as i32;
                                     let (eff_anchor_x, eff_anchor_y) =
                                         if anchor_corner.as_deref() == Some("bottom_right") {
@@ -6620,28 +6754,53 @@ pub(super) fn run_windows_frameless_browser(
                                                 .clamp(0, max_y);
                                             (bx, by)
                                         } else {
-                                            (anchor_x, anchor_y)
+                                            (
+                                                anchor_x.clamp(-8192, 16384),
+                                                anchor_y.clamp(-8192, 16384),
+                                            )
                                         };
-                                    let mut px = win_inner_pos.x
-                                        + ((eff_anchor_x as f64) * scale).round() as i32;
-                                    let mut py = win_inner_pos.y
-                                        + ((eff_anchor_y as f64) * scale).round() as i32;
-                                    if let Some(mon) = st.window.current_monitor() {
+                                    let mut px = win_inner_pos.x.saturating_add(
+                                        ((eff_anchor_x as f64) * scale).round() as i32,
+                                    );
+                                    let mut py = win_inner_pos.y.saturating_add(
+                                        ((eff_anchor_y as f64) * scale).round() as i32,
+                                    );
+                                    if let Some(mon) = st
+                                        .window
+                                        .current_monitor()
+                                        .or_else(|| st.window.primary_monitor())
+                                    {
                                         let mpos = mon.position();
                                         let msize = mon.size();
-                                        let mon_max_x = (mpos.x + msize.width as i32
-                                            - phys_w
-                                            - margin)
-                                            .max(mpos.x + margin);
-                                        let mon_max_y = (mpos.y + msize.height as i32
-                                            - phys_h
-                                            - margin)
-                                            .max(mpos.y + margin);
-                                        px = px.clamp(mpos.x + margin, mon_max_x);
-                                        let mut min_y = mpos.y + margin;
+                                        let mon_w = msize.width.min(i32::MAX as u32) as i32;
+                                        let mon_h = msize.height.min(i32::MAX as u32) as i32;
+                                        let avail_w = mon_w.saturating_sub(margin.saturating_mul(2));
+                                        let avail_h = mon_h.saturating_sub(margin.saturating_mul(2));
+                                        if avail_w > 0 {
+                                            phys_w = phys_w.min(avail_w).max(160.min(avail_w));
+                                        }
+                                        if avail_h > 0 {
+                                            phys_h = phys_h.min(avail_h).max(80.min(avail_h));
+                                        }
+                                        let mon_min_x = mpos.x.saturating_add(margin);
+                                        let mon_max_x = mpos
+                                            .x
+                                            .saturating_add(mon_w)
+                                            .saturating_sub(phys_w)
+                                            .saturating_sub(margin)
+                                            .max(mon_min_x);
+                                        let mut min_y = mpos.y.saturating_add(margin);
+                                        let mon_max_y = mpos
+                                            .y
+                                            .saturating_add(mon_h)
+                                            .saturating_sub(phys_h)
+                                            .saturating_sub(margin)
+                                            .max(min_y);
+                                        px = px.clamp(mon_min_x, mon_max_x);
                                         if anchor_y >= 72 {
-                                            let bar_floor = win_inner_pos.y
-                                                + ((76.0 * scale).round() as i32);
+                                            let bar_floor = win_inner_pos
+                                                .y
+                                                .saturating_add((76.0 * scale).round() as i32);
                                             if bar_floor <= mon_max_y {
                                                 min_y = min_y.max(bar_floor);
                                             }
@@ -6917,6 +7076,13 @@ pub(super) fn run_windows_frameless_browser(
                                         "mute" => {
                                             if let Some(b) = st.tab_browsers.get(&tid) {
                                                 b.set_audio_muted(true);
+                                                if let Ok(mut shell) = shared_shell.lock() {
+                                                    if let Some(sess) =
+                                                        shell.media_sessions.get_mut(tid)
+                                                    {
+                                                        sess.is_muted = true;
+                                                    }
+                                                }
                                                 emit_ui_sync(
                                                     &st.ui_browser,
                                                     &UiAudioMutedSync {
@@ -6929,6 +7095,13 @@ pub(super) fn run_windows_frameless_browser(
                                         "unmute" => {
                                             if let Some(b) = st.tab_browsers.get(&tid) {
                                                 b.set_audio_muted(false);
+                                                if let Ok(mut shell) = shared_shell.lock() {
+                                                    if let Some(sess) =
+                                                        shell.media_sessions.get_mut(tid)
+                                                    {
+                                                        sess.is_muted = false;
+                                                    }
+                                                }
                                                 emit_ui_sync(
                                                     &st.ui_browser,
                                                     &UiAudioMutedSync {
@@ -6942,6 +7115,13 @@ pub(super) fn run_windows_frameless_browser(
                                             if let Some(b) = st.tab_browsers.get(&tid) {
                                                 let next = !b.is_audio_muted();
                                                 b.set_audio_muted(next);
+                                                if let Ok(mut shell) = shared_shell.lock() {
+                                                    if let Some(sess) =
+                                                        shell.media_sessions.get_mut(tid)
+                                                    {
+                                                        sess.is_muted = next;
+                                                    }
+                                                }
                                                 emit_ui_sync(
                                                     &st.ui_browser,
                                                     &UiAudioMutedSync {

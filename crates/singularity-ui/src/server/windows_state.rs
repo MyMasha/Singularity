@@ -12,6 +12,15 @@ use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 /// Chromium `DelegatedFrameHost::WasHidden()` frame eviction and 1-3s black screens on tab switch.
 pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 6;
 
+#[inline]
+pub(super) fn sanitize_scale_factor(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw.clamp(0.5, 6.0)
+    } else {
+        1.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveDialogKind {
     PageHtml,
@@ -513,7 +522,7 @@ impl TabNavHistory {
     }
 
     pub(super) fn can_go_forward(&self) -> bool {
-        self.cef_can_go_forward || self.index + 1 < self.entries.len()
+        self.cef_can_go_forward || self.index.saturating_add(1) < self.entries.len()
     }
 }
 
@@ -1199,19 +1208,19 @@ impl BrowserWindowState {
         }
         let w = phys.width;
         let h = phys.height;
-        let scale = self.window.scale_factor();
+        let scale = sanitize_scale_factor(self.window.scale_factor());
         let top_logical = APPLE_BAR_LOGICAL_HEIGHT + (self.top_bar_extra_logical_px as f64);
         let bar_h = ((top_logical * scale).round() as u32).min(h);
         let left_w = ((self.left_sidebar_logical_px as f64 * scale).round() as u32)
             .min(w.saturating_sub(200));
         let right_w = ((self.right_sidebar_logical_px as f64 * scale).round() as u32)
-            .min(w.saturating_sub(left_w + 200));
+            .min(w.saturating_sub(left_w.saturating_add(200)));
         let bottom_h = ((self.bottom_bar_logical_px as f64 * scale).round() as u32)
-            .min(h.saturating_sub(bar_h + 100));
-        let content_x = left_w as i32;
-        let content_y = bar_h as i32;
-        let content_w = w.saturating_sub(left_w + right_w).max(1);
-        let content_h = h.saturating_sub(bar_h + bottom_h).max(1);
+            .min(h.saturating_sub(bar_h.saturating_add(100)));
+        let content_x = left_w.min(i32::MAX as u32) as i32;
+        let content_y = bar_h.min(i32::MAX as u32) as i32;
+        let content_w = w.saturating_sub(left_w.saturating_add(right_w)).max(1);
+        let content_h = h.saturating_sub(bar_h.saturating_add(bottom_h)).max(1);
         let in_fs = self.html_fullscreen || self.user_f11_fullscreen;
         // Multi-pane Split View support via `singularity_core::SplitLayoutTree`
         let split_rects: Option<Vec<(u64, (i32, i32, u32, u32))>> =
@@ -1475,7 +1484,11 @@ impl BrowserWindowState {
         server_cfg: &ServerConfig,
         shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     ) {
-        if self.window.fullscreen().is_some() {
+        if self.window.fullscreen().is_some() || self.was_minimized {
+            return;
+        }
+        let hwnd_ptr = self.window.hwnd() as *mut core::ffi::c_void;
+        if !hwnd_ptr.is_null() && unsafe { IsIconic(hwnd_ptr) != 0 } {
             return;
         }
         let phys = self.window.inner_size();
@@ -1483,7 +1496,11 @@ impl BrowserWindowState {
             return;
         }
         let is_max = self.window.is_maximized();
-        let pos = self.window.outer_position().ok();
+        let pos = self
+            .window
+            .outer_position()
+            .ok()
+            .filter(|p| p.x > -30_000 && p.y > -30_000);
         let snapshot = (
             is_max,
             pos.map(|p| (p.x, p.y)),
@@ -2147,8 +2164,8 @@ pub(super) fn create_browser_window(
         .with_min_inner_size(Size::Logical(LogicalSize::new(480.0, 360.0)));
     if let Some((px, py)) = effective_pos {
         win_builder = win_builder.with_position(TaoPhysicalPosition::new(
-            px.max(-32000),
-            py.max(-32000),
+            px.clamp(-32000, 32000),
+            py.clamp(-32000, 32000),
         ));
     }
     let window = win_builder
@@ -2157,15 +2174,37 @@ pub(super) fn create_browser_window(
     let win_id = window.id();
     enable_win32_immersive_dark_window(window.hwnd() as *mut core::ffi::c_void);
 
-    if let (Some((px, py)), Some(mon)) = (effective_pos, window.current_monitor()) {
+    if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
         let mpos = mon.position();
         let msize = mon.size();
-        let wsize = window.outer_size();
-        let max_x = (mpos.x + msize.width as i32 - 360).max(mpos.x);
-        let max_y = (mpos.y + msize.height as i32 - 200).max(mpos.y);
-        let cx = px.clamp(mpos.x - (wsize.width as i32 / 3), max_x);
-        let cy = py.clamp(mpos.y, max_y);
-        window.set_outer_position(TaoPhysicalPosition::new(cx, cy));
+        if !saved_geom.maximized && override_pos.is_none() && msize.width > 0 && msize.height > 0 {
+            let cur_inner = window.inner_size();
+            let clamped_w = cur_inner.width.min(msize.width).max(480.min(msize.width));
+            let clamped_h = cur_inner.height.min(msize.height).max(360.min(msize.height));
+            if clamped_w != cur_inner.width || clamped_h != cur_inner.height {
+                window.set_inner_size(Size::Physical(TaoPhysicalSize::new(clamped_w, clamped_h)));
+            }
+        }
+        if let Some((px, py)) = effective_pos {
+            let wsize = window.outer_size();
+            let mon_w = msize.width.min(i32::MAX as u32) as i32;
+            let mon_h = msize.height.min(i32::MAX as u32) as i32;
+            let win_w = wsize.width.min(i32::MAX as u32) as i32;
+            let max_x = mpos
+                .x
+                .saturating_add(mon_w)
+                .saturating_sub(360)
+                .max(mpos.x);
+            let max_y = mpos
+                .y
+                .saturating_add(mon_h)
+                .saturating_sub(200)
+                .max(mpos.y);
+            let min_x = mpos.x.saturating_sub(win_w / 3).min(max_x);
+            let cx = px.clamp(min_x, max_x);
+            let cy = py.clamp(mpos.y, max_y);
+            window.set_outer_position(TaoPhysicalPosition::new(cx, cy));
+        }
     }
 
     let phys = window.inner_size();

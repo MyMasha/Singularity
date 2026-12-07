@@ -34,6 +34,18 @@ impl Default for SubtitleStyleConfig {
     }
 }
 
+impl SubtitleStyleConfig {
+    /// Returns a copy with font size and sync offset clamped to safe UI bounds.
+    pub fn sanitized(mut self) -> Self {
+        if self.font_family.trim().is_empty() {
+            self.font_family = "Inter Variable".into();
+        }
+        self.font_size_px = self.font_size_px.clamp(10, 96);
+        self.sync_offset_ms = self.sync_offset_ms.clamp(-3_600_000, 3_600_000);
+        self
+    }
+}
+
 /// GPU video super-resolution, sharpening, debanding, ultrawide auto-crop, and color-boost config.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VideoEnhancementConfig {
@@ -408,7 +420,12 @@ impl OledMediaPlayer {
     /// `current_time_sec` seamlessly back to `ab_loop_start_sec` and returns `true`.
     pub fn check_ab_loop_wrap(&mut self) -> bool {
         if let (Some(start), Some(end)) = (self.ab_loop_start_sec, self.ab_loop_end_sec) {
-            if start.is_finite() && end.is_finite() && end > start && self.current_time_sec >= end {
+            if start.is_finite()
+                && end.is_finite()
+                && end > start
+                && self.current_time_sec.is_finite()
+                && self.current_time_sec >= end
+            {
                 self.current_time_sec = start;
                 return true;
             }

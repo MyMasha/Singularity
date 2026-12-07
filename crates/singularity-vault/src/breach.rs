@@ -6,17 +6,15 @@
 use crate::format::{VaultItem, VaultItemKind};
 use crate::matcher::parse_uri_ref;
 use crate::passkey::StoredPasskeyCredential;
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use subtle::ConstantTimeEq;
+use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Threshold in seconds (180 days) after which a login password is flagged as stale/old.
 pub const PASSWORD_MAX_AGE_SECONDS: u64 = 180 * 24 * 60 * 60;
@@ -119,8 +117,9 @@ impl OfflineBreachBloomFilter {
 
     /// Computes the 5-character uppercase SHA-1 k-anonymity prefix for offline HIBP range matching.
     pub fn k_anonymity_sha1_prefix(password: &str) -> (String, String) {
-        let digest = Sha1::digest(password.as_bytes());
-        let full_hex = hex::encode_upper(digest);
+        let mut digest = Sha1::digest(password.as_bytes());
+        let full_hex = Zeroizing::new(hex::encode_upper(&digest));
+        digest.as_mut_slice().zeroize();
         (full_hex[0..5].to_string(), full_hex[5..].to_string())
     }
 
@@ -134,10 +133,15 @@ impl OfflineBreachBloomFilter {
             }
             hasher.update(&buf[..chunk.len()]);
         }
-        let mut digest: [u8; 32] = hasher.finalize().into();
-        let h1 = u64::from_le_bytes(digest[0..8].try_into().unwrap());
-        let h2 = u64::from_le_bytes(digest[8..16].try_into().unwrap()).max(1);
-        digest.zeroize();
+        let digest: Zeroizing<[u8; 32]> = Zeroizing::new(hasher.finalize().into());
+        let h1 = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let h2 = u64::from_le_bytes([
+            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+            digest[15],
+        ])
+        .max(1);
         (h1, h2)
     }
 }
@@ -173,10 +177,9 @@ pub fn parse_hibp_range_response(full_sha1_hex: &str, range_body: &str) -> u64 {
                 for (dst, &src) in cand_upper.iter_mut().zip(suffix_bytes) {
                     *dst = src.to_ascii_uppercase();
                 }
-                if bool::from(cand_upper.as_slice().ct_eq(target_upper.as_slice())) {
-                    if let Ok(c) = count_str.trim().parse::<u64>() {
-                        found_count = c;
-                    }
+                let is_match = cand_upper.as_slice().ct_eq(target_upper.as_slice());
+                if let Ok(c) = count_str.trim().parse::<u64>() {
+                    found_count = u64::conditional_select(&found_count, &c, is_match);
                 }
             }
         }
@@ -205,7 +208,7 @@ pub fn estimate_password_entropy_bits(password: &str) -> f64 {
         let mut freq = Zeroizing::new([0u32; 128]);
         let mut prev_byte: Option<u8> = None;
         for &b in bytes {
-            freq[b as usize] += 1;
+            freq[b as usize] = freq[b as usize].saturating_add(1);
             if b.is_ascii_lowercase() {
                 has_lower = true;
             } else if b.is_ascii_uppercase() {
@@ -232,12 +235,11 @@ pub fn estimate_password_entropy_bits(password: &str) -> f64 {
         }
         h
     } else {
-        let mut freq: HashMap<char, usize> = HashMap::new();
-        let mut count_chars = 0usize;
-        let mut prev_ch: Option<char> = None;
+        let mut scalars = Zeroizing::new(Vec::with_capacity(password.len()));
+        let mut prev_code: Option<u32> = None;
         for ch in password.chars() {
-            count_chars += 1;
-            *freq.entry(ch).or_insert(0) += 1;
+            let code = ch as u32;
+            scalars.push(code);
             if ch.is_ascii_lowercase() {
                 has_lower = true;
             } else if ch.is_ascii_uppercase() {
@@ -247,19 +249,25 @@ pub fn estimate_password_entropy_bits(password: &str) -> f64 {
             } else {
                 has_symbol = true;
             }
-            if let Some(prev) = prev_ch {
-                let a = prev as i64;
-                let b = ch as i64;
-                if a == b || (b - a).abs() == 1 {
+            if let Some(prev) = prev_code {
+                if prev == code || prev.abs_diff(code) == 1 {
                     sequential_or_repeat += 1;
                 }
             }
-            prev_ch = Some(ch);
+            prev_code = Some(code);
         }
-        n = count_chars;
+        n = scalars.len();
+        scalars.sort_unstable();
         let nf = n as f64;
         let mut h = 0.0_f64;
-        for &count in freq.values() {
+        let mut idx = 0usize;
+        while idx < scalars.len() {
+            let cur = scalars[idx];
+            let start = idx;
+            while idx < scalars.len() && scalars[idx] == cur {
+                idx += 1;
+            }
+            let count = idx - start;
             let p = (count as f64) / nf;
             h -= p * p.log2();
         }
@@ -485,42 +493,50 @@ fn detect_keyboard_pattern(password: &str) -> bool {
     false
 }
 
+#[inline]
+fn parse_ascii_2_digits(b0: u8, b1: u8) -> u32 {
+    u32::from(b0 - b'0') * 10 + u32::from(b1 - b'0')
+}
+
+#[inline]
+fn parse_ascii_4_digits(b: &[u8]) -> u32 {
+    parse_ascii_2_digits(b[0], b[1]) * 100 + parse_ascii_2_digits(b[2], b[3])
+}
+
 fn detect_date_pattern(password: &str) -> bool {
     // Check explicit separators like YYYY-MM-DD or DD/MM/YYYY
     let bytes = password.as_bytes();
     for i in 0..bytes.len() {
         // 4-digit year in 1900..=2099
         if i + 4 <= bytes.len() && bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
-            let s = &password[i..i + 4];
-            if let Ok(year) = s.parse::<u32>() {
-                if (1900..=2099).contains(&year) {
-                    // Check if preceded/followed by separators or part of YYYYMMDD / DDMMYYYY
-                    let before_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-                    let after_is_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
-                    if !before_is_digit && !after_is_digit {
+            let year = parse_ascii_4_digits(&bytes[i..i + 4]);
+            if (1900..=2099).contains(&year) {
+                // Check if preceded/followed by separators or part of YYYYMMDD / DDMMYYYY
+                let before_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+                let after_is_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
+                if !before_is_digit && !after_is_digit {
+                    return true;
+                }
+                // YYYYMMDD (8 digits)
+                if !before_is_digit
+                    && i + 8 <= bytes.len()
+                    && bytes[i + 4..i + 8].iter().all(|b| b.is_ascii_digit())
+                {
+                    let mm = parse_ascii_2_digits(bytes[i + 4], bytes[i + 5]);
+                    let dd = parse_ascii_2_digits(bytes[i + 6], bytes[i + 7]);
+                    if (1..=12).contains(&mm) && (1..=31).contains(&dd) {
                         return true;
                     }
-                    // YYYYMMDD (8 digits)
-                    if !before_is_digit
-                        && i + 8 <= bytes.len()
-                        && bytes[i + 4..i + 8].iter().all(|b| b.is_ascii_digit())
-                    {
-                        let mm: u32 = password[i + 4..i + 6].parse().unwrap_or(0);
-                        let dd: u32 = password[i + 6..i + 8].parse().unwrap_or(0);
-                        if (1..=12).contains(&mm) && (1..=31).contains(&dd) {
-                            return true;
-                        }
-                    }
-                    // DDMMYYYY (8 digits ending at i+4)
-                    if !after_is_digit
-                        && i >= 4
-                        && bytes[i - 4..i].iter().all(|b| b.is_ascii_digit())
-                    {
-                        let dd: u32 = password[i - 4..i - 2].parse().unwrap_or(0);
-                        let mm: u32 = password[i - 2..i].parse().unwrap_or(0);
-                        if (1..=31).contains(&dd) && (1..=12).contains(&mm) {
-                            return true;
-                        }
+                }
+                // DDMMYYYY (8 digits ending at i+4)
+                if !after_is_digit
+                    && i >= 4
+                    && bytes[i - 4..i].iter().all(|b| b.is_ascii_digit())
+                {
+                    let dd = parse_ascii_2_digits(bytes[i - 4], bytes[i - 3]);
+                    let mm = parse_ascii_2_digits(bytes[i - 2], bytes[i - 1]);
+                    if (1..=31).contains(&dd) && (1..=12).contains(&mm) {
+                        return true;
                     }
                 }
             }
@@ -731,11 +747,10 @@ pub fn generate_vault_health_report(
     bloom: &OfflineBreachBloomFilter,
     now_unix: u64,
 ) -> VaultHealthReport {
-    let mut ephemeral_hmac_key = [0u8; 32];
-    OsRng.fill_bytes(&mut ephemeral_hmac_key);
-    let base_mac = HmacSha256::new_from_slice(&ephemeral_hmac_key)
-        .expect("HMAC-SHA256 accepts 32-byte key");
-    ephemeral_hmac_key.zeroize();
+    let mut ephemeral_hmac_key = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(ephemeral_hmac_key.as_mut());
+    let base_mac = crate::util::hmac_sha256_infallible(ephemeral_hmac_key.as_ref());
+    drop(ephemeral_hmac_key);
 
     let mut total_logins = 0usize;
     let mut breached_count = 0usize;
@@ -751,12 +766,12 @@ pub fn generate_vault_health_report(
 
     // Pre-index active passkey RP IDs and all dot-separated parent suffixes for O(1) lookup
     let mut active_passkey_rp_domains: HashSet<String> = HashSet::new();
-    let mut active_passkey_ids: HashSet<&str> = HashSet::new();
+    let mut active_passkey_ids: HashSet<String> = HashSet::new();
     for pk in passkeys {
         if pk.is_trashed() {
             continue;
         }
-        active_passkey_ids.insert(pk.credential_id_hex.as_str());
+        active_passkey_ids.insert(pk.credential_id_hex.to_ascii_lowercase());
         let rp_lower = pk.rp_id.to_ascii_lowercase();
         for (idx, b) in rp_lower.bytes().enumerate() {
             if b == b'.' && idx + 1 < rp_lower.len() {
@@ -835,18 +850,18 @@ pub fn generate_vault_health_report(
             });
         }
 
-        // 4. Insecure HTTP URLs + capture primary URI parse once (0 alloc on normalized ASCII URLs)
+        // 4. Insecure HTTP URLs + capture first parseable URI (0 alloc on normalized ASCII URLs)
         let mut has_insecure_http = false;
         let mut primary_parsed = None;
-        for (idx, u) in login.uris.iter().enumerate() {
-            if idx > 0 && has_insecure_http {
+        for u in &login.uris {
+            if primary_parsed.is_some() && has_insecure_http {
                 break;
             }
             if let Some(p) = parse_uri_ref(&u.uri) {
                 if p.scheme.as_deref() == Some("http") && !p.is_secure {
                     has_insecure_http = true;
                 }
-                if idx == 0 {
+                if primary_parsed.is_none() {
                     primary_parsed = Some(p);
                 }
             }
@@ -889,7 +904,7 @@ pub fn generate_vault_health_report(
                 let has_passkey = login
                     .passkey_ids
                     .iter()
-                    .any(|id| active_passkey_ids.contains(id.as_str()))
+                    .any(|id| active_passkey_ids.contains(&id.to_ascii_lowercase()))
                     || active_passkey_rp_domains.contains(domain_str);
                 if support.supports_passkey && !has_passkey {
                     missing_passkey_count += 1;

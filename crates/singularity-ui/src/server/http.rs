@@ -47,7 +47,10 @@ impl HttpThreadPool {
                         let _guard = ConnGuard {
                             counter: Arc::clone(&conns),
                         };
-                        let _ = handle_ipc_connection(stream, Arc::clone(&s), &c, &conns);
+                        let shell_clone = Arc::clone(&s);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = handle_ipc_connection(stream, shell_clone, &c, &conns);
+                        }));
                     }
                 });
         }
@@ -379,7 +382,27 @@ pub(super) fn read_http_request(
         let Some((k, v)) = line.split_once(':') else {
             return Err(HttpResponse::text("400 Bad Request", "Malformed HTTP header"));
         };
-        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        let is_http_tchar = |b: u8| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        };
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
             return Err(HttpResponse::text("400 Bad Request", "Invalid HTTP header name"));
         }
         if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
@@ -411,6 +434,14 @@ pub(super) fn read_http_request(
                 .entry(key)
                 .and_modify(|existing: &mut String| {
                     existing.push_str("; ");
+                    existing.push_str(&val);
+                })
+                .or_insert(val);
+        } else if key == "connection" {
+            headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
                     existing.push_str(&val);
                 })
                 .or_insert(val);
@@ -464,7 +495,12 @@ pub(super) fn read_http_request(
     };
 
     let mut body = Zeroizing::new(Vec::with_capacity(content_length.min(256 * 1024)));
-    body.extend_from_slice(&raw[hdr_end..]);
+    let extra = &raw[hdr_end..];
+    let initial_take = extra.len().min(content_length);
+    body.extend_from_slice(&extra[..initial_take]);
+    if extra.len() > initial_take {
+        residual.extend_from_slice(&extra[initial_take..]);
+    }
     if body.len() < content_length {
         let body_deadline =
             request_deadline.unwrap_or_else(|| Instant::now() + MAX_HTTP_REQUEST_READ_DURATION);
@@ -508,10 +544,6 @@ pub(super) fn read_http_request(
             }
         }
     }
-    if body.len() > content_length {
-        residual.extend_from_slice(&body[content_length..]);
-        body.truncate(content_length);
-    }
 
     let (path, query) = match full_target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -546,7 +578,10 @@ pub(super) fn handle_ipc_connection(
                 let client_wants_close = req
                     .headers
                     .get("connection")
-                    .map(|c| find_ascii_case_insensitive(c, "close").is_some())
+                    .map(|c| {
+                        c.split(',')
+                            .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                    })
                     .unwrap_or(false);
                 let pool_has_headroom =
                     active_conns.load(Ordering::Acquire) < (HTTP_WORKER_THREADS / 2);
@@ -631,11 +666,16 @@ pub(super) fn write_http_response(
     header.push_str("Referrer-Policy: no-referrer\r\n");
     header.push_str(conn_hdr);
     for (k, v) in &resp.extra_headers {
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
+            continue;
+        }
         header.push_str(k);
         header.push_str(": ");
-        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        if v.bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
             for ch in v.chars() {
-                if !matches!(ch, '\r' | '\n' | '\0') {
+                if !((ch as u32) < 0x20 && ch != '\t' || ch == '\x7f') {
                     header.push(ch);
                 }
             }
@@ -777,6 +817,9 @@ pub fn is_nonempty_http_url_prefix(url: &str) -> bool {
 /// Rejects non-HTTP(S) schemes, embedded credentials (`user@host`), backslashes, whitespace,
 /// control characters, empty hosts, and invalid ports, while properly supporting IPv6 literals `[::1]`.
 pub fn parse_http_url_authority(url: &str) -> Result<(String, u16), &'static str> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("URL contains invalid control characters or whitespace.");
+    }
     let trimmed = url.trim();
     let (default_port, after_scheme) = if trimmed
         .as_bytes()
@@ -822,6 +865,9 @@ pub fn parse_http_url_authority(url: &str) -> Result<(String, u16), &'static str
         let port = if rest.is_empty() {
             default_port
         } else if let Some(port_str) = rest.strip_prefix(':') {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Invalid network port.");
+            }
             let p: u16 = port_str.parse().map_err(|_| "Invalid network port.")?;
             if p == 0 {
                 return Err("Invalid network port.");
@@ -838,6 +884,9 @@ pub fn parse_http_url_authority(url: &str) -> Result<(String, u16), &'static str
             if h.contains(':') {
                 return Err("Unbracketed IPv6 address.");
             }
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Invalid network port.");
+            }
             let p: u16 = p_str.parse().map_err(|_| "Invalid network port.")?;
             if p == 0 {
                 return Err("Invalid network port.");
@@ -847,11 +896,22 @@ pub fn parse_http_url_authority(url: &str) -> Result<(String, u16), &'static str
         None => (authority, default_port),
     };
 
+    if host.ends_with("..") {
+        return Err("Hostname contains disallowed trailing dots.");
+    }
     let normalized_host = host.trim_end_matches('.');
     if normalized_host.is_empty()
+        || normalized_host.len() > 253
+        || normalized_host.starts_with('.')
         || !normalized_host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || !normalized_host.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+        })
     {
         return Err("Hostname contains disallowed characters.");
     }
@@ -1184,7 +1244,21 @@ pub fn sanitize_suggested_filename(title: &str, ext: &str) -> String {
     let mut collapsed = String::with_capacity(title.len().min(140));
     let mut prev_space = true;
     for c in title.chars() {
-        if c.is_control() || matches!(c, '<' | '>' | '"' | '?' | '*') {
+        if c.is_control()
+            || matches!(
+                c,
+                '<' | '>'
+                    | '"'
+                    | '?'
+                    | '*'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+                    | '\u{FEFF}'
+            )
+        {
             continue;
         }
         let mapped = if matches!(c, '/' | '\\' | ':' | '|') || c.is_whitespace() {
@@ -1219,10 +1293,17 @@ pub fn sanitize_suggested_filename(title: &str, ext: &str) -> String {
         stem = &stem[..stem.len() - 4];
     }
 
-    let trunc_end = stem
-        .char_indices()
-        .nth(120)
-        .map_or(stem.len(), |(idx, _)| idx);
+    // Enforce both the 120-character readability cap and the 255-byte filesystem component limit
+    // (reserving 2 bytes for the '.' separator and potential '_' prefix on Windows device names).
+    let max_stem_bytes = 255usize.saturating_sub(final_ext.len() + 2);
+    let mut trunc_end = 0usize;
+    for (char_count, (idx, ch)) in stem.char_indices().enumerate() {
+        let next_end = idx + ch.len_utf8();
+        if char_count >= 120 || next_end > max_stem_bytes {
+            break;
+        }
+        trunc_end = next_end;
+    }
     let trimmed = stem[..trunc_end].trim_matches(|c: char| c.is_whitespace() || c == '.');
 
     let mut out = String::with_capacity(trimmed.len().max(4) + 2 + final_ext.len());
@@ -1351,6 +1432,9 @@ pub enum ExternalProtocolVerdict {
 ///   `cmd`, `powershell`, `mshta`, `smb`, etc.) return `BlockedDangerous`.
 /// - Control characters and excessively long URLs (`> 8192` bytes) return `BlockedDangerous`.
 pub fn classify_external_protocol_url(raw_url: &str) -> ExternalProtocolVerdict {
+    if raw_url.bytes().any(|b| b < 0x20 || b == 0x7f) || raw_url.chars().any(|c| c.is_control()) {
+        return ExternalProtocolVerdict::BlockedDangerous;
+    }
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return ExternalProtocolVerdict::NotExternal;
@@ -1485,11 +1569,37 @@ const MAX_EXTERNAL_PROTOCOL_SCHEMES_PER_ORIGIN: usize = 32;
 fn load_external_protocol_allowlist(
     root_dir: &Path,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
+    const MAX_ALLOWLIST_BYTES: u64 = 256 * 1024;
     let path = root_dir.join(EXTERNAL_PROTOCOLS_ALLOWLIST_FILE);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return std::collections::BTreeMap::new();
     };
-    serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&raw).unwrap_or_default()
+    if is_symlink_or_reparse_point(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_ALLOWLIST_BYTES
+    {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return std::collections::BTreeMap::new();
+    };
+    if !fmeta.is_file() || fmeta.len() > MAX_ALLOWLIST_BYTES {
+        return std::collections::BTreeMap::new();
+    }
+    let mut raw = Vec::with_capacity((fmeta.len() as usize).min(MAX_ALLOWLIST_BYTES as usize));
+    if file
+        .take(MAX_ALLOWLIST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_ALLOWLIST_BYTES
+    {
+        return std::collections::BTreeMap::new();
+    }
+    serde_json::from_slice::<std::collections::BTreeMap<String, Vec<String>>>(&raw)
+        .unwrap_or_default()
 }
 
 /// Returns `true` if the user previously chose "Always allow" for `(origin, scheme)`.
@@ -1517,6 +1627,14 @@ pub fn remember_external_protocol_for_origin(
     let norm_origin = origin.trim().to_ascii_lowercase();
     let norm_scheme = scheme.trim().to_ascii_lowercase();
     if norm_origin.is_empty() || norm_scheme.is_empty() {
+        return Ok(());
+    }
+    // Never persist built-in or dangerous OS protocol schemes into the auto-launch allowlist.
+    let probe = format!("{norm_scheme}:x");
+    if !matches!(
+        classify_external_protocol_url(&probe),
+        ExternalProtocolVerdict::External { .. }
+    ) {
         return Ok(());
     }
     let mut map = load_external_protocol_allowlist(root_dir);
@@ -1660,7 +1778,79 @@ mod external_protocol_tests {
             "https://evil.example",
             "roblox-player"
         ));
+        // Dangerous schemes must never be persisted into the allowlist
+        remember_external_protocol_for_origin(&dir, "https://www.roblox.com", "ms-msdt")
+            .expect("dangerous scheme ignored");
+        assert!(!is_external_protocol_allowed_for_origin(
+            &dir,
+            "https://www.roblox.com",
+            "ms-msdt"
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_http_authority_and_header_smuggling_hardening() {
+        // Strict RFC 1123 host label and raw control-char validation
+        for bad in [
+            "https://.example.com/",
+            "https://a..example.com/",
+            "https://-evil.com/",
+            "https://evil-.com/",
+            "https://example.com/\r\n",
+            "https://example.com/\0",
+        ] {
+            assert!(
+                parse_http_url_authority(bad).is_err(),
+                "expected authority parser to reject {bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_http_url_authority("https://sub-1.example.com./ok"),
+            Ok(("sub-1.example.com".to_string(), 443))
+        );
+
+        // Multiple Connection headers must merge rather than overwriting `close`, and non-tchar header names must fail
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cfg = ServerConfig::new(addr.port());
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            let req = concat!(
+                "GET /api/state HTTP/1.1\r\n",
+                "Host: 127.0.0.1\r\n",
+                "Connection: close\r\n",
+                "Connection: keep-alive\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).expect("write");
+        });
+        let (mut srv, _) = listener.accept().expect("accept");
+        let mut residual = Zeroizing::new(Vec::new());
+        let parsed = read_http_request(&mut srv, Duration::from_secs(2), &cfg, &mut residual)
+            .map_err(|e| e.status)
+            .expect("ok")
+            .expect("some");
+        assert!(parsed
+            .headers
+            .get("connection")
+            .is_some_and(|c| c.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
+        client.join().expect("join");
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let cfg2 = ServerConfig::new(addr2.port());
+        let client2 = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr2).expect("connect2");
+            let bad = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nBad(Name): 1\r\n\r\n";
+            s.write_all(bad).expect("write2");
+        });
+        let (mut srv2, _) = listener2.accept().expect("accept2");
+        let mut residual2 = Zeroizing::new(Vec::new());
+        let err = read_http_request(&mut srv2, Duration::from_secs(2), &cfg2, &mut residual2)
+            .err()
+            .expect("non-tchar header name must fail");
+        assert_eq!(err.status, "400 Bad Request");
+        client2.join().expect("join2");
     }
 }
 

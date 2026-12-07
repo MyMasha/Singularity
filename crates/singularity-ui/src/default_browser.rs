@@ -110,6 +110,44 @@ pub fn tokenize_command_line(cmdline: &str) -> Vec<String> {
     out
 }
 
+/// Validates a safe `singularity://settings` or `singularity://settings/<section>` URL
+/// (rejecting bare trailing slashes, control characters, and non-ASCII/special section characters).
+pub fn is_safe_singularity_settings_url(raw: &str) -> bool {
+    const SETTINGS_PREFIX: &str = "singularity://settings/";
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("singularity://settings") {
+        return true;
+    }
+    trimmed.len() > SETTINGS_PREFIX.len()
+        && trimmed.len() <= 64
+        && trimmed
+            .as_bytes()
+            .get(..SETTINGS_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(SETTINGS_PREFIX.as_bytes()))
+        && trimmed.as_bytes()[SETTINGS_PREFIX.len()..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates a URL passed via OS default-browser invocation or CLI positional arguments:
+/// strictly allows `http://`, `https://` (with a non-empty host and zero whitespace/control chars)
+/// or safe `singularity://settings*` internal pages.
+pub fn is_safe_cli_launch_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8192
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return false;
+    }
+    if is_safe_singularity_settings_url(trimmed) {
+        return true;
+    }
+    crate::server::parse_http_url_authority(trimmed).is_ok()
+}
+
 /// Extracts safe external URLs (`http://`, `https://`, or safe `singularity://settings*`) from
 /// positional CLI arguments, skipping program name (`args[0]`), flags, and flag values.
 pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
@@ -136,7 +174,7 @@ pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
                 continue;
             }
             if VALUE_FLAGS.contains(&arg) {
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
             if arg.starts_with('-') {
@@ -144,29 +182,10 @@ pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
                 continue;
             }
         }
-        if !arg.is_empty() && arg.len() <= 8192 && !arg.chars().any(|c| c.is_control()) {
-            const SETTINGS_PREFIX: &str = "singularity://settings/";
-            let is_http = (arg.len() > 8
-                && arg
-                    .get(..8)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
-                || (arg.len() > 7
-                    && arg
-                        .get(..7)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("http://")));
-            let is_safe_settings = arg.eq_ignore_ascii_case("singularity://settings")
-                || (arg.len() <= 64
-                    && arg
-                        .get(..SETTINGS_PREFIX.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(SETTINGS_PREFIX))
-                    && arg.as_bytes()[SETTINGS_PREFIX.len()..]
-                        .iter()
-                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
-            if (is_http || is_safe_settings) && !urls.iter().any(|u| u == arg) {
-                urls.push(arg.to_string());
-                if urls.len() >= 32 {
-                    break;
-                }
+        if is_safe_cli_launch_url(arg) && !urls.iter().any(|u| u == arg) {
+            urls.push(arg.to_string());
+            if urls.len() >= 32 {
+                break;
             }
         }
         i += 1;
@@ -266,6 +285,18 @@ mod win_impl {
         ) -> isize;
     }
 
+    struct RegKeyGuard(Hkey);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
     fn set_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
         let sub_w = to_wide(subkey);
         let mut hkey: Hkey = core::ptr::null_mut();
@@ -285,12 +316,15 @@ mod win_impl {
         if rc != 0 || hkey.is_null() {
             return false;
         }
+        let guard = RegKeyGuard(hkey);
         let name_w = value_name.map(to_wide);
         let data_w = to_wide(data);
-        let byte_len = (data_w.len() * 2) as u32;
+        let Ok(byte_len) = u32::try_from(data_w.len().saturating_mul(2)) else {
+            return false;
+        };
         let set_rc = unsafe {
             RegSetValueExW(
-                hkey,
+                guard.0,
                 name_w
                     .as_ref()
                     .map_or(core::ptr::null(), |v| v.as_ptr()),
@@ -300,9 +334,6 @@ mod win_impl {
                 byte_len,
             )
         };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
         set_rc == 0
     }
 
@@ -325,11 +356,12 @@ mod win_impl {
         if rc != 0 || hkey.is_null() {
             return false;
         }
+        let guard = RegKeyGuard(hkey);
         let name_w = to_wide(value_name);
         let bytes = value.to_le_bytes();
         let set_rc = unsafe {
             RegSetValueExW(
-                hkey,
+                guard.0,
                 name_w.as_ptr(),
                 0,
                 REG_DWORD,
@@ -337,9 +369,6 @@ mod win_impl {
                 bytes.len() as u32,
             )
         };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
         set_rc == 0
     }
 
@@ -356,10 +385,10 @@ mod win_impl {
             )
         };
         if rc == 0 && !hkey.is_null() {
+            let guard = RegKeyGuard(hkey);
             let val_w = to_wide(value_name);
             unsafe {
-                let _ = RegDeleteValueW(hkey, val_w.as_ptr());
-                let _ = RegCloseKey(hkey);
+                let _ = RegDeleteValueW(guard.0, val_w.as_ptr());
             }
         }
     }
@@ -379,12 +408,13 @@ mod win_impl {
         if rc != 0 || hkey.is_null() {
             return None;
         }
+        let guard = RegKeyGuard(hkey);
         let name_w = to_wide(value_name);
         let mut reg_type: u32 = 0;
         let mut cb_data: u32 = 0;
         let q1 = unsafe {
             RegQueryValueExW(
-                hkey,
+                guard.0,
                 name_w.as_ptr(),
                 core::ptr::null_mut(),
                 &mut reg_type,
@@ -393,17 +423,14 @@ mod win_impl {
             )
         };
         if q1 != 0 || cb_data == 0 || cb_data > 8192 {
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
             return None;
         }
-        let u16_len = ((cb_data as usize) + 1) / 2;
+        let u16_len = (cb_data as usize).div_ceil(2);
         let mut buf = vec![0u16; u16_len];
         let mut actual = (buf.len() * 2) as u32;
         let q2 = unsafe {
             RegQueryValueExW(
-                hkey,
+                guard.0,
                 name_w.as_ptr(),
                 core::ptr::null_mut(),
                 &mut reg_type,
@@ -411,9 +438,6 @@ mod win_impl {
                 &mut actual,
             )
         };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
         if q2 != 0 || (reg_type != REG_SZ && reg_type != 2) {
             return None;
         }
@@ -903,6 +927,32 @@ mod tests {
         assert!(!SUPPORTED_HTML_FILE_EXTENSIONS.contains(&".pdf"));
         if st.is_default {
             assert!(st.http_default && st.https_default);
+        }
+    }
+
+    #[test]
+    fn test_cli_launch_url_validation_rejects_empty_host_whitespace_and_bare_settings_slash() {
+        assert!(is_safe_cli_launch_url("https://example.com/path?a=1"));
+        assert!(is_safe_cli_launch_url("http://localhost:8080/"));
+        assert!(is_safe_cli_launch_url("singularity://settings"));
+        assert!(is_safe_cli_launch_url("singularity://settings/privacy_shield"));
+
+        for bad in [
+            "",
+            "https://",
+            "https:///path",
+            "http://?q=1",
+            "https://example.com/a b",
+            "singularity://settings/",
+            "singularity://settings/../evil",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !is_safe_cli_launch_url(bad),
+                "expected is_safe_cli_launch_url to reject {:?}",
+                bad
+            );
         }
     }
 }

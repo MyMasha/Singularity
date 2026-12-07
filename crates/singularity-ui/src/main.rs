@@ -15,7 +15,10 @@ fn main() {
     //    pure Rust FIRST prevents delay-loaded `libcef.dll` from being touched during CLI flags
     //    (`--version`, `--update`, `--uninstall`) or self-healing runtime bootstrap!
     #[cfg(target_os = "windows")]
-    if args.iter().any(|a| a.starts_with("--type=") || a == "--type") {
+    if cli_flags_before_separator(&args)
+        .iter()
+        .any(|a| a.starts_with("--type=") || a == "--type")
+    {
         if !singularity_ui::updater::has_local_cef_runtime() {
             eprintln!(
                 "Refusing CEF subprocess launch: local CEF runtime is missing next to singularity.exe"
@@ -28,24 +31,23 @@ fn main() {
         }
     }
 
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    if has_cli_flag(&args, "--version") || has_cli_flag(&args, "-V") {
         println!("Singularity Browser v{}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
-    if args.iter().any(|a| a == "--uninstall") {
-        let _ = execute_uninstall();
+    if has_cli_flag(&args, "--uninstall") {
+        if let Err(err) = execute_uninstall() {
+            eprintln!("Uninstall error: {}", err);
+            std::process::exit(1);
+        }
         return;
     }
 
     // Wait cleanly for previous instance to release CEF profile lock during planned in-app restart
     #[cfg(target_os = "windows")]
     {
-        if let Some(pid_str) = args
-            .windows(2)
-            .find(|w| w[0] == "--wait-pid")
-            .map(|w| w[1].as_str())
-        {
+        if let Some(pid_str) = cli_flag_value(&args, "--wait-pid") {
             if let Ok(pid) = pid_str.parse::<u32>() {
                 if pid != 0 && pid != std::process::id() {
                     #[link(name = "kernel32")]
@@ -79,16 +81,19 @@ fn main() {
     perform_startup_maintenance();
 
     // 2. Embedded 1-Click updater command line flag
-    if args.iter().any(|a| a == "--update") {
+    if has_cli_flag(&args, "--update") {
         println!("Singularity — Checking for and installing the latest release...");
         match execute_self_update() {
             Ok(msg) => println!("{}", msg),
-            Err(e) => eprintln!("Update error: {}", e),
+            Err(e) => {
+                eprintln!("Update error: {}", e);
+                std::process::exit(1);
+            }
         }
         return;
     }
 
-    let smoke_test_cef_requested = args.iter().any(|a| a == "--smoke-test-cef");
+    let smoke_test_cef_requested = has_cli_flag(&args, "--smoke-test-cef");
     let smoke_test_cef = if smoke_test_cef_requested {
         let env_opt_in = std::env::var("SINGULARITY_ALLOW_SMOKE_TEST_CEF").as_deref() == Ok("1");
         if !is_smoke_test_cef_allowed(env_opt_in) {
@@ -101,7 +106,7 @@ fn main() {
     } else {
         false
     };
-    let verify_only = args.iter().any(|a| a == "--verify-only");
+    let verify_only = has_cli_flag(&args, "--verify-only");
     let (launched_private, force_new_window, launch_urls) = parse_cli_launch_options(&args);
 
     // 2b. `--verify-only`: validate engine boot without consuming/deleting any handoff,
@@ -245,10 +250,34 @@ fn main() {
     }
 }
 
+/// Returns the slice of CLI arguments after `args[0]` and strictly before any `"--"` delimiter,
+/// preventing external URL arguments (`singularity -- "%1"`) from being interpreted as flags.
+fn cli_flags_before_separator(args: &[String]) -> &[String] {
+    let tail = args.get(1..).unwrap_or(&[]);
+    match tail.iter().position(|a| a == "--") {
+        Some(idx) => &tail[..idx],
+        None => tail,
+    }
+}
+
+fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    cli_flags_before_separator(args).iter().any(|a| a == flag)
+}
+
 fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+    let flags = cli_flags_before_separator(args);
+    let mut i = 0usize;
+    while i < flags.len() {
+        let cur = flags[i].as_str();
+        if cur == flag {
+            return flags.get(i + 1).map(String::as_str);
+        }
+        if let Some(rest) = cur.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            return Some(rest);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parses `--private` / `--incognito`, `--new-window`, and positional launch URLs from CLI args,
@@ -256,10 +285,7 @@ fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 fn parse_cli_launch_options(args: &[String]) -> (bool, bool, Vec<String>) {
     let mut is_private = false;
     let mut force_new_window = false;
-    for arg in args.iter().skip(1) {
-        if arg == "--" {
-            break;
-        }
+    for arg in cli_flags_before_separator(args) {
         if arg == "--private" || arg == "--incognito" {
             is_private = true;
         } else if arg == "--new-window" {
@@ -276,9 +302,23 @@ fn is_smoke_test_cef_allowed(env_opt_in: bool) -> bool {
     cfg!(debug_assertions) || env_opt_in
 }
 
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Validates a CLI path supplied to `--smoke-log`, `--smoke-cef-log`, or `--smoke-profile`:
-/// rejects empty paths, NUL bytes, symbolic links on the target or any existing ancestor directory,
-/// and mismatched file/directory types.
+/// rejects empty paths, NUL bytes, symbolic links/reparse points on the target or any existing
+/// ancestor directory, and mismatched file/directory types.
 fn validate_smoke_path(path: &std::path::Path, expect_dir: bool) -> Result<std::path::PathBuf, String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
@@ -289,9 +329,9 @@ fn validate_smoke_path(path: &std::path::Path, expect_dir: bool) -> Result<std::
             break;
         }
         if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(format!(
-                    "ancestor '{}' is a symbolic link",
+                    "ancestor '{}' is a symbolic link or reparse point",
                     ancestor.display()
                 ));
             }
@@ -299,8 +339,11 @@ fn validate_smoke_path(path: &std::path::Path, expect_dir: bool) -> Result<std::
     }
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("target '{}' is a symbolic link", path.display()));
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(format!(
+                    "target '{}' is a symbolic link or reparse point",
+                    path.display()
+                ));
             }
             if expect_dir && !meta.is_dir() {
                 return Err(format!(
@@ -335,7 +378,7 @@ fn create_private_smoke_profile_dir(roaming_root: &std::path::Path) -> Result<st
         .map_err(|e| format!("failed creating smoke-profiles dir: {}", e))?;
     let parent_meta = std::fs::symlink_metadata(&parent)
         .map_err(|e| format!("failed inspecting smoke-profiles dir: {}", e))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+    if is_symlink_or_reparse_point(&parent_meta) || !parent_meta.is_dir() {
         return Err("refusing symlink or non-directory smoke-profiles parent".into());
     }
     #[cfg(unix)]
@@ -353,7 +396,7 @@ fn create_private_smoke_profile_dir(roaming_root: &std::path::Path) -> Result<st
         .map_err(|e| format!("failed exclusively creating {}: {}", candidate.display(), e))?;
     let meta = std::fs::symlink_metadata(&candidate)
         .map_err(|e| format!("failed inspecting {}: {}", candidate.display(), e))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
         return Err("smoke profile directory is not a regular directory".into());
     }
     #[cfg(unix)]
@@ -380,6 +423,12 @@ fn write_smoke_log_no_symlink(log_path: &std::path::Path, contents: &str) -> Res
     let mut f = opts
         .open(&validated)
         .map_err(|e| format!("failed opening smoke log: {}", e))?;
+    let opened_meta = f
+        .metadata()
+        .map_err(|e| format!("failed inspecting opened smoke log: {}", e))?;
+    if !opened_meta.is_file() {
+        return Err("refusing non-regular smoke log target".into());
+    }
     f.write_all(contents.as_bytes())
         .map_err(|e| format!("failed writing smoke log: {}", e))
 }
@@ -473,5 +522,35 @@ mod tests {
         assert!(!priv4);
         assert!(!nw4);
         assert_eq!(urls4, vec!["https://normal.example"]);
+    }
+
+    #[test]
+    fn test_cli_flags_strictly_stop_at_double_dash_separator() {
+        let mk = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let external_invocation = mk(&[
+            "singularity.exe",
+            "--",
+            "--uninstall",
+            "--update",
+            "--smoke-test-cef",
+            "--detach-handoff",
+            "spoofed_id",
+            "https://example.com/",
+        ]);
+        assert!(!has_cli_flag(&external_invocation, "--uninstall"));
+        assert!(!has_cli_flag(&external_invocation, "--update"));
+        assert!(!has_cli_flag(&external_invocation, "--smoke-test-cef"));
+        assert_eq!(cli_flag_value(&external_invocation, "--detach-handoff"), None);
+
+        let legit = mk(&[
+            "singularity.exe",
+            "--detach-handoff=abc123",
+            "--wait-pid",
+            "4242",
+            "--",
+            "https://example.com/",
+        ]);
+        assert_eq!(cli_flag_value(&legit, "--detach-handoff"), Some("abc123"));
+        assert_eq!(cli_flag_value(&legit, "--wait-pid"), Some("4242"));
     }
 }

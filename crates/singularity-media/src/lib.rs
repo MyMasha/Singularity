@@ -18,10 +18,10 @@ pub use decoder::{
     VideoCodec,
 };
 pub use equalizer::{
-    soft_clip_sample, CompressorConfig, DynamicRangeCompressor, EqualizerPreset,
-    LoudnessNormalizer, ParametricBandConfig, PerTabAudioDspManager, TabAudioDspProfile,
-    TenBandParametricEqualizer, ISO_10_BAND_FREQUENCIES_HZ, LUFS_TARGET_PODCAST,
-    LUFS_TARGET_STREAMING, MAX_VOLUME_BOOST_PERCENT,
+    soft_clip_sample, AudioDspChain, AudioProcessor, CompressorConfig, DynamicRangeCompressor,
+    EqualizerPreset, LoudnessNormalizer, ParametricBandConfig, PerTabAudioDspManager,
+    TabAudioDspProfile, TenBandParametricEqualizer, ISO_10_BAND_FREQUENCIES_HZ,
+    LUFS_TARGET_PODCAST, LUFS_TARGET_STREAMING, MAX_VOLUME_BOOST_PERCENT,
 };
 pub use live_captions::{
     downsample_interleaved_stereo_to_16khz_mono, format_captions_as_srt, format_captions_as_txt,

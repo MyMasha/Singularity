@@ -7,6 +7,12 @@ fn main() {
     if let Ok(pubkey) = std::env::var("SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX") {
         let trimmed = pubkey.trim();
         if !trimmed.is_empty() {
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                panic!(
+                    "SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX must be exactly 64 hex characters (got {} bytes).",
+                    trimmed.len()
+                );
+            }
             println!("cargo:rustc-env=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX={trimmed}");
         }
     }
@@ -116,13 +122,30 @@ fn is_output_fresh(output: &Path, inputs: &[&Path]) -> bool {
 }
 
 fn pkg_version_quad() -> (String, String) {
-    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
-    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".to_string());
-    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_string());
+    let parse_u16 = |var: &str| -> u16 {
+        std::env::var(var)
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+    };
+    let major = parse_u16("CARGO_PKG_VERSION_MAJOR");
+    let minor = parse_u16("CARGO_PKG_VERSION_MINOR");
+    let patch = parse_u16("CARGO_PKG_VERSION_PATCH");
     (
         format!("{major},{minor},{patch},0"),
         format!("{major}.{minor}.{patch}.0"),
     )
+}
+
+fn escape_rc_path(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if normalized.contains('"') || normalized.contains('\n') || normalized.contains('\r') {
+        panic!(
+            "Windows .rc resource path contains invalid quote or newline character: '{}'",
+            path.display()
+        );
+    }
+    normalized
 }
 
 fn embed_windows_exe_resources(is_msvc: bool) {
@@ -135,8 +158,8 @@ fn embed_windows_exe_resources(is_msvc: bool) {
         .join("..")
         .join("assets")
         .join("singularity.ico");
-    let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
     let icon_line = if ico_path.is_file() {
+        let ico_escaped = escape_rc_path(&ico_path);
         format!("1 ICON \"{ico_escaped}\"\r\n")
     } else {
         String::new()
@@ -171,7 +194,7 @@ fn embed_windows_exe_resources(is_msvc: bool) {
 "#;
     let manifest_changed = write_if_changed(&manifest_path, manifest_xml.as_bytes())
         .expect("Failed to write Windows asInvoker manifest file");
-    let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
+    let manifest_escaped = escape_rc_path(&manifest_path);
 
     let (ver_comma, ver_dot) = pkg_version_quad();
     let rc_path = out_path.join("singularity_setup_res.rc");
@@ -316,8 +339,17 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    versions.sort();
-    versions.reverse();
+    let version_key = |p: &Path| -> Vec<u64> {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| {
+                s.split('.')
+                    .map(|part| part.parse::<u64>().unwrap_or(0))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    versions.sort_by(|a, b| version_key(b).cmp(&version_key(a)).then_with(|| b.cmp(a)));
     for ver in versions {
         let cand = ver.join("x64").join("rc.exe");
         if cand.is_file() {
@@ -377,7 +409,10 @@ fn find_windres_exe() -> Option<PathBuf> {
                 .join("x86_64-w64-mingw32-windres"),
         );
     }
-    candidates
-        .into_iter()
-        .find(|cand| Command::new(cand).arg("--version").output().is_ok())
+    candidates.into_iter().find(|cand| {
+        Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }

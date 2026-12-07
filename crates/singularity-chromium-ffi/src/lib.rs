@@ -8,7 +8,9 @@ pub mod strip_telemetry;
 pub use ffi::{CBrowserViewHandle, CChromiumInitParams, ChromiumEngineBridge};
 pub use hardening::{
     apply_audiocontext_frequency_noise, apply_deterministic_canvas_noise,
-    compute_letterboxed_viewport, LetterboxGeometry, MullvadAntiFingerprintProfile,
+    compute_letterboxed_viewport, HardeningContext, HardeningFlags, HardeningPipeline,
+    HardeningRule, LetterboxGeometry, MullvadAntiFingerprintProfile, TimezoneLocaleUniformityRule,
+    V8JitlessHardeningRule, WebGlFingerprintUniformityRule, WebRtcIpLeakRule,
 };
 pub use strip_telemetry::{
     apply_chromium_telemetry_strip, scrub_source_buffer, StripTelemetryReport,

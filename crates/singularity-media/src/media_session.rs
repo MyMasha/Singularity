@@ -597,8 +597,13 @@ impl MediaSessionRegistry {
                 }
                 MediaControlAction::SeekTo(pos) => {
                     if pos.is_finite() {
-                        session.position_sec = if session.duration_sec > 0.0 {
-                            pos.clamp(0.0, session.duration_sec)
+                        let dur = if session.duration_sec.is_finite() {
+                            session.duration_sec.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        session.position_sec = if dur > 0.0 {
+                            pos.clamp(0.0, dur)
                         } else {
                             pos.max(0.0)
                         };
@@ -606,19 +611,25 @@ impl MediaSessionRegistry {
                 }
                 MediaControlAction::SeekDelta(delta) => {
                     if delta.is_finite() {
-                        let next = session.position_sec + delta;
+                        let dur = if session.duration_sec.is_finite() {
+                            session.duration_sec.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let cur_pos = if session.position_sec.is_finite() {
+                            session.position_sec.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let next = cur_pos + delta;
                         if next.is_finite() {
-                            session.position_sec = if session.duration_sec > 0.0 {
-                                next.clamp(0.0, session.duration_sec)
+                            session.position_sec = if dur > 0.0 {
+                                next.clamp(0.0, dur)
                             } else {
                                 next.max(0.0)
                             };
                         } else if next.is_sign_positive() {
-                            session.position_sec = if session.duration_sec > 0.0 {
-                                session.duration_sec
-                            } else {
-                                f64::MAX
-                            };
+                            session.position_sec = if dur > 0.0 { dur } else { f64::MAX };
                         } else {
                             session.position_sec = 0.0;
                         }
@@ -886,5 +897,12 @@ mod tests {
             .dispatch_action(Some(9), MediaControlAction::SeekDelta(f64::MAX))
             .unwrap();
         assert!(updated.position_sec.is_finite());
+
+        // SeekDelta after direct NaN mutation via get_mut must recover cleanly from 0.0
+        reg.get_mut(9).unwrap().position_sec = f64::NAN;
+        let recovered = reg
+            .dispatch_action(Some(9), MediaControlAction::SeekDelta(15.0))
+            .unwrap();
+        assert!((recovered.position_sec - 15.0).abs() < 1e-9);
     }
 }

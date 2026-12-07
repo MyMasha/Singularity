@@ -241,7 +241,7 @@ fn atomic_write_regular_file(path: &Path, data: &[u8]) -> bool {
         }
     }
 
-    if std::fs::rename(&tmp_path, path).is_err() {
+    if crate::common::rename_with_windows_retry(&tmp_path, path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return false;
     }
@@ -540,7 +540,10 @@ fn copy_widevine_tree_no_symlinks(
     let Ok(entries) = std::fs::read_dir(src) else {
         return false;
     };
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
         let src_path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
             return false;
@@ -831,17 +834,14 @@ mod windows_drm {
     }
 
     fn update_last_url(slot: &Mutex<String>, url: &str) -> bool {
-        slot.lock()
-            .map(|mut guard| {
-                if guard.as_str() != url {
-                    guard.clear();
-                    guard.push_str(url);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_str() != url {
+            guard.clear();
+            guard.push_str(url);
+            true
+        } else {
+            false
+        }
     }
 
     /// Fail-closed gate for WebView2 `<iframe>` navigations (`add_FrameNavigationStarting`) and
@@ -921,6 +921,14 @@ mod windows_drm {
         wry::WebContext::new(Some(data_dir))
     }
 
+    #[derive(Default)]
+    struct ComEventTokens {
+        frame_nav: Option<i64>,
+        web_res: Option<i64>,
+        fullscreen: Option<i64>,
+        history: Option<i64>,
+    }
+
     /// Embedded Windows WebView2 child browser used exclusively for signed VMP/PlayReady DRM tabs.
     /// Never exposes `window.ipc` to web content.
     pub struct DrmWebViewHandle {
@@ -930,6 +938,7 @@ mod windows_drm {
         can_back: Arc<AtomicBool>,
         can_fwd: Arc<AtomicBool>,
         muted: AtomicBool,
+        com_tokens: Mutex<ComEventTokens>,
     }
 
     impl DrmWebViewHandle {
@@ -985,7 +994,9 @@ mod windows_drm {
                 .with_autoplay(true)
                 .with_incognito(is_private)
                 .with_devtools(cfg!(debug_assertions))
-                .with_url(url)
+                // SECURITY (WIN-01): Defer initial `load_url(url)` until AFTER COM
+                // `FrameNavigationStarting` and `WebResourceRequested` filters are registered
+                // so the first document/subresource fetch cannot bypass shield/kill-switch policy.
                 .with_navigation_handler(move |nav_url| {
                     if !is_allowed_drm_navigation_url(&nav_url, bind_port, &nav_policy_cb) {
                         return false;
@@ -1050,6 +1061,7 @@ mod windows_drm {
             // Fail closed if any security-critical COM filter registration fails.
             let core_wv = webview.webview();
             let core_env = webview.environment();
+            let mut registered_tokens = ComEventTokens::default();
             let com_filters_res: Result<(), String> = unsafe {
                 if let Ok(settings) = core_wv.Settings() {
                     let _ = settings.SetIsStatusBarEnabled(false);
@@ -1084,6 +1096,7 @@ mod windows_drm {
                 core_wv
                     .add_FrameNavigationStarting(&frame_nav_handler, &mut frame_nav_token)
                     .map_err(|e| format!("Failed registering FrameNavigationStarting filter: {e}"))?;
+                registered_tokens.frame_nav = Some(frame_nav_token);
 
                 // 2. Network-layer subresource filter across ALL resource contexts (fetch, XHR,
                 //    scripts, media, images, iframes, WebSockets) — short-circuits disallowed
@@ -1139,9 +1152,18 @@ mod windows_drm {
                 core_wv
                     .add_WebResourceRequested(&res_handler, &mut res_token)
                     .map_err(|e| format!("Failed registering WebResourceRequested handler: {e}"))?;
+                registered_tokens.web_res = Some(res_token);
                 Ok(())
             };
             if let Err(err) = com_filters_res {
+                unsafe {
+                    if let Some(tok) = registered_tokens.frame_nav.take() {
+                        let _ = core_wv.remove_FrameNavigationStarting(tok);
+                    }
+                    if let Some(tok) = registered_tokens.web_res.take() {
+                        let _ = core_wv.remove_WebResourceRequested(tok);
+                    }
+                }
                 let _ = webview.set_visible(false);
                 let _ = unsafe { webview.controller().Close() };
                 return Err(err);
@@ -1164,7 +1186,12 @@ mod windows_drm {
                         Ok(())
                     }),
                 );
-                let _ = core_wv.add_ContainsFullScreenElementChanged(&fs_handler, &mut fs_token);
+                if core_wv
+                    .add_ContainsFullScreenElementChanged(&fs_handler, &mut fs_token)
+                    .is_ok()
+                {
+                    registered_tokens.fullscreen = Some(fs_token);
+                }
 
                 let hist_sink = Arc::clone(&sink);
                 let hist_back = Arc::clone(&can_back);
@@ -1204,7 +1231,17 @@ mod windows_drm {
                         }
                         Ok(())
                     }));
-                let _ = core_wv.add_HistoryChanged(&hist_handler, &mut hist_token);
+                if core_wv
+                    .add_HistoryChanged(&hist_handler, &mut hist_token)
+                    .is_ok()
+                {
+                    registered_tokens.history = Some(hist_token);
+                }
+            }
+
+            // Now that all COM security filters are active, initiate the initial navigation.
+            if let Err(err) = webview.load_url(url) {
+                return Err(format!("Failed navigating DRM WebView2 tab: {}", err));
             }
 
             Ok(Self {
@@ -1214,6 +1251,7 @@ mod windows_drm {
                 can_back,
                 can_fwd,
                 muted: AtomicBool::new(false),
+                com_tokens: Mutex::new(registered_tokens),
             })
         }
 
@@ -1244,11 +1282,12 @@ mod windows_drm {
                     return Some(current);
                 }
             }
-            self.last_url
-                .lock()
-                .ok()
-                .filter(|u| !u.is_empty())
-                .map(|u| u.clone())
+            let guard = self.last_url.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                None
+            } else {
+                Some(guard.clone())
+            }
         }
 
         pub fn evaluate_script(&self, js: &str) {
@@ -1328,7 +1367,30 @@ mod windows_drm {
             let _ = self.webview.zoom(factor);
         }
 
+        fn unregister_com_handlers(&self) {
+            let tokens = {
+                let mut guard = self.com_tokens.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            let core_wv = self.webview.webview();
+            unsafe {
+                if let Some(tok) = tokens.frame_nav {
+                    let _ = core_wv.remove_FrameNavigationStarting(tok);
+                }
+                if let Some(tok) = tokens.web_res {
+                    let _ = core_wv.remove_WebResourceRequested(tok);
+                }
+                if let Some(tok) = tokens.fullscreen {
+                    let _ = core_wv.remove_ContainsFullScreenElementChanged(tok);
+                }
+                if let Some(tok) = tokens.history {
+                    let _ = core_wv.remove_HistoryChanged(tok);
+                }
+            }
+        }
+
         pub fn close_force(&self) {
+            self.unregister_com_handlers();
             let _ = self.webview.set_visible(false);
             let _ = unsafe { self.webview.controller().Close() };
         }
@@ -1355,6 +1417,7 @@ mod windows_drm {
 
     impl Drop for DrmWebViewHandle {
         fn drop(&mut self) {
+            self.unregister_com_handlers();
             let _ = self.webview.set_visible(false);
         }
     }
@@ -1429,9 +1492,9 @@ pub fn inspect_widevine_status(cef_profile_dir: &Path) -> WidevineStatusReport {
             }
         })
         .or_else(|| {
-            if nested_root.is_dir() {
+            if is_safe_dir(&nested_root) {
                 Some(nested_root.to_string_lossy().to_string())
-            } else if direct_root.is_dir() {
+            } else if is_safe_dir(&direct_root) {
                 Some(direct_root.to_string_lossy().to_string())
             } else {
                 None

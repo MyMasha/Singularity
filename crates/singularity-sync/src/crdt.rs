@@ -12,30 +12,41 @@ use std::fmt;
 use thiserror::Error;
 use zeroize::Zeroize;
 
-/// Recursively zeroizes all string keys and string values inside a `serde_json::Value`.
+/// Iteratively zeroizes all string keys and string values inside a `serde_json::Value`
+/// without recursion (immune to stack overflow on deeply nested JSON).
 pub(crate) fn zeroize_json_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
             *value = serde_json::Value::Null;
+            return;
         }
         serde_json::Value::String(s) => {
             s.zeroize();
             *value = serde_json::Value::Null;
+            return;
         }
-        serde_json::Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                zeroize_json_value(item);
+        _ => {}
+    }
+
+    let mut stack = vec![std::mem::take(value)];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => {}
+            serde_json::Value::String(mut s) => {
+                s.zeroize();
             }
-            arr.clear();
-            *value = serde_json::Value::Null;
-        }
-        serde_json::Value::Object(map) => {
-            let owned = std::mem::take(map);
-            for (mut k, mut v) in owned {
-                k.zeroize();
-                zeroize_json_value(&mut v);
+            serde_json::Value::Array(mut arr) => {
+                stack.extend(arr.drain(..));
             }
-            *value = serde_json::Value::Null;
+            serde_json::Value::Object(mut map) => {
+                let owned = std::mem::take(&mut map);
+                for (mut k, v) in owned {
+                    k.zeroize();
+                    stack.push(v);
+                }
+            }
         }
     }
 }
@@ -563,6 +574,9 @@ impl Drop for CrdtDocument {
     }
 }
 
+/// Upper wall-clock bound guarding against Byzantine/corrupted saturated `u64::MAX` HLC timestamps.
+const MAX_SAFE_HLC_WALL_MS: u64 = u64::MAX - 1_000_000_000;
+
 impl CrdtDocument {
     pub fn new(collection: SyncCollectionKind) -> Self {
         Self {
@@ -579,8 +593,11 @@ impl CrdtDocument {
         if local_wall_ms > self.max_wall_ms {
             self.max_wall_ms = local_wall_ms;
             self.max_logical = 0;
-        } else {
-            self.max_logical = self.max_logical.saturating_add(1);
+        } else if let Some(next_logical) = self.max_logical.checked_add(1) {
+            self.max_logical = next_logical;
+        } else if let Some(next_wall) = self.max_wall_ms.checked_add(1) {
+            self.max_wall_ms = next_wall;
+            self.max_logical = 0;
         }
         LwwTimestamp {
             wall_time_ms: self.max_wall_ms,
@@ -590,6 +607,9 @@ impl CrdtDocument {
     }
 
     fn observe_hlc_timestamp(&mut self, ts: &LwwTimestamp) {
+        if ts.wall_time_ms >= MAX_SAFE_HLC_WALL_MS {
+            return;
+        }
         if ts.wall_time_ms > self.max_wall_ms {
             self.max_wall_ms = ts.wall_time_ms;
             self.max_logical = ts.logical_counter;
@@ -668,9 +688,9 @@ impl CrdtDocument {
         })
     }
 
-    /// Purges and zeroizes the `add` payload and any dominated historical `Upsert` operations
-    /// from `op_log` when a tombstone dominates an item in `VaultCredentials`.
-    fn purge_tombstoned_vault_item(&mut self, item_id: &str) {
+    /// Purges and zeroizes the `add` payload (when tombstoned) and any historical `Upsert`
+    /// operations in `op_log` superseded by a newer `Upsert` or `Delete` for `VaultCredentials`.
+    fn purge_superseded_vault_item(&mut self, item_id: &str) {
         if self.collection != SyncCollectionKind::VaultCredentials {
             return;
         }
@@ -682,24 +702,37 @@ impl CrdtDocument {
                 zeroize_json_value(&mut old_add.value);
                 old_add.value_digest_hex.zeroize();
             }
-            if let Some(ref rem_ts) = state.remove {
-                self.op_log.retain(|_, dev_ops| {
-                    dev_ops.retain(|_, logged| match &logged.kind {
-                        CrdtOperationKind::Upsert {
-                            item_id: logged_id,
-                            timestamp: logged_ts,
-                            ..
-                        } => !(logged_id == item_id && logged_ts <= rem_ts),
-                        CrdtOperationKind::Delete { .. } => true,
-                    });
-                    !dev_ops.is_empty()
-                });
-            }
         }
+        let rem_ts = state.remove.clone();
+        let win_add = state
+            .add
+            .as_ref()
+            .map(|a| (a.timestamp.clone(), a.value_digest_hex.clone()));
+        self.op_log.retain(|_, dev_ops| {
+            dev_ops.retain(|_, logged| match &logged.kind {
+                CrdtOperationKind::Upsert {
+                    item_id: logged_id,
+                    value: logged_val,
+                    timestamp: logged_ts,
+                } if logged_id == item_id => {
+                    if rem_ts.as_ref().is_some_and(|rem| logged_ts <= rem) {
+                        return false;
+                    }
+                    match win_add.as_ref() {
+                        Some((win_ts, win_dig)) => {
+                            logged_ts == win_ts && compute_value_digest_hex(logged_val) == *win_dig
+                        }
+                        None => false,
+                    }
+                }
+                _ => true,
+            });
+            !dev_ops.is_empty()
+        });
     }
 
     /// Purges all historical `Upsert` operations from `op_log` that are dominated by a tombstone
-    /// in `self.elements` for `VaultCredentials` in a single `O(O log E)` pass.
+    /// or superseded by a newer `Upsert` in `self.elements` for `VaultCredentials` in a single pass.
     /// Removed `Upsert` payloads are automatically zeroized via `Drop for CrdtOperationKind`.
     fn purge_all_dominated_vault_op_log_entries(&mut self) {
         if self.collection != SyncCollectionKind::VaultCredentials {
@@ -709,9 +742,22 @@ impl CrdtDocument {
         self.op_log.retain(|_, dev_ops| {
             dev_ops.retain(|_, logged| match &logged.kind {
                 CrdtOperationKind::Upsert {
-                    item_id, timestamp, ..
-                } => match elements.get(item_id.as_str()).and_then(|s| s.remove.as_ref()) {
-                    Some(rem_ts) => timestamp > rem_ts,
+                    item_id,
+                    value,
+                    timestamp,
+                } => match elements.get(item_id.as_str()) {
+                    Some(state) => {
+                        if state.remove.as_ref().is_some_and(|rem| timestamp <= rem) {
+                            return false;
+                        }
+                        match state.add.as_ref() {
+                            Some(win) => {
+                                timestamp == &win.timestamp
+                                    && compute_value_digest_hex(value) == win.value_digest_hex
+                            }
+                            None => false,
+                        }
+                    }
                     None => true,
                 },
                 CrdtOperationKind::Delete { .. } => true,
@@ -726,17 +772,28 @@ impl CrdtDocument {
         }
         if let CrdtOperationKind::Upsert {
             ref item_id,
+            ref value,
             ref timestamp,
-            ..
         } = kind
         {
-            if let Some(existing_rem) = self
-                .elements
-                .get(item_id.as_str())
-                .and_then(|s| s.remove.as_ref())
-            {
-                if timestamp <= existing_rem {
+            if let Some(state) = self.elements.get(item_id.as_str()) {
+                if state
+                    .remove
+                    .as_ref()
+                    .is_some_and(|existing_rem| timestamp <= existing_rem)
+                {
                     return true;
+                }
+                if let Some(existing_add) = state.add.as_ref() {
+                    match timestamp.cmp(&existing_add.timestamp) {
+                        Ordering::Less => return true,
+                        Ordering::Equal => {
+                            if compute_value_digest_hex(value) < existing_add.value_digest_hex {
+                                return true;
+                            }
+                        }
+                        Ordering::Greater => {}
+                    }
                 }
             }
         }
@@ -761,7 +818,14 @@ impl CrdtDocument {
                     state.apply_upsert(value, timestamp);
                     self.elements.insert(item_id.clone(), state);
                 }
-                false
+                if self.collection == SyncCollectionKind::VaultCredentials {
+                    if purge_op_log_immediately {
+                        self.purge_superseded_vault_item(item_id.as_str());
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             CrdtOperationKind::Delete { item_id, timestamp } => {
                 if let Some(state) = self.elements.get_mut(item_id.as_str()) {
@@ -782,7 +846,7 @@ impl CrdtDocument {
                 }
                 if self.collection == SyncCollectionKind::VaultCredentials {
                     if purge_op_log_immediately {
-                        self.purge_tombstoned_vault_item(item_id.as_str());
+                        self.purge_superseded_vault_item(item_id.as_str());
                     }
                     true
                 } else {
@@ -799,6 +863,12 @@ impl CrdtDocument {
         op: std::borrow::Cow<'_, CrdtOperation>,
         purge_op_log_immediately: bool,
     ) -> (bool, bool) {
+        // Reject Byzantine/corrupted operations carrying saturated wall_time_ms timestamps
+        // so a malicious peer cannot permanently freeze HLC progression or item resurrection.
+        if op.timestamp().wall_time_ms >= MAX_SAFE_HLC_WALL_MS {
+            return (false, false);
+        }
+
         if let Some(existing_op) = self
             .op_log
             .get(op.device_id.as_str())
@@ -814,25 +884,25 @@ impl CrdtDocument {
             if self.is_dominated_vault_upsert(&op.kind) {
                 return (false, false);
             }
-            let saw_vault_delete =
+            let needs_vault_purge =
                 self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
-            return (false, saw_vault_delete);
+            return (false, needs_vault_purge);
         }
 
         self.vector_clock.observe(&op.device_id, op.device_seq);
         self.observe_hlc_timestamp(op.timestamp());
 
-        // For VaultCredentials, if an incoming Upsert is already dominated by a tombstone,
-        // never retain its secret payload in `elements` or `op_log`.
+        // For VaultCredentials, if an incoming Upsert is already dominated by a tombstone or
+        // a newer Upsert, never retain its superseded secret payload in `elements` or `op_log`.
         if self.is_dominated_vault_upsert(&op.kind) {
             return (false, false);
         }
 
-        let saw_vault_delete =
+        let needs_vault_purge =
             self.apply_kind_to_elements_inner(&op.kind, purge_op_log_immediately);
 
         self.insert_op_log_entry(op.into_owned());
-        (true, saw_vault_delete)
+        (true, needs_vault_purge)
     }
 
     /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
@@ -845,7 +915,7 @@ impl CrdtDocument {
         &mut self,
         collection: SyncCollectionKind,
         ops: impl IntoIterator<Item = std::borrow::Cow<'a, CrdtOperation>>,
-        clock: &VectorClock,
+        _clock: &VectorClock,
     ) -> Result<usize, CrdtError> {
         if collection != self.collection {
             return Err(CrdtError::CollectionMismatch {
@@ -854,18 +924,20 @@ impl CrdtDocument {
             });
         }
         let mut newly_applied = 0usize;
-        let mut saw_vault_delete = false;
+        let mut needs_vault_purge = false;
         for op in ops {
-            let (applied, deleted_vault) = self.apply_operation_cow(op, false);
+            let (applied, vault_mutated) = self.apply_operation_cow(op, false);
             if applied {
                 newly_applied += 1;
             }
-            saw_vault_delete |= deleted_vault;
+            needs_vault_purge |= vault_mutated;
         }
-        if saw_vault_delete {
+        if needs_vault_purge {
             self.purge_all_dominated_vault_op_log_entries();
         }
-        self.vector_clock.merge(clock);
+        // Only observe vector clock entries proven by actual operations in `apply_operation_cow`.
+        // Merging untrusted remote `vector_clock` claims blindly would allow a malicious peer to
+        // inject `u64::MAX` for a victim's `device_id` and silence all future local replication.
         Ok(newly_applied)
     }
 
@@ -896,11 +968,35 @@ impl CrdtDocument {
                 actual: other.collection,
             });
         }
+        let is_vault = self.collection == SyncCollectionKind::VaultCredentials;
         for (item_id, state) in &other.elements {
+            let add_safe = state
+                .add
+                .as_ref()
+                .filter(|a| a.timestamp.wall_time_ms < MAX_SAFE_HLC_WALL_MS);
+            let rem_safe = state
+                .remove
+                .as_ref()
+                .filter(|r| r.wall_time_ms < MAX_SAFE_HLC_WALL_MS);
+            if add_safe.is_none() && rem_safe.is_none() {
+                continue;
+            }
+            let sanitized_state = LwwElementState {
+                add: add_safe.cloned(),
+                remove: rem_safe.cloned(),
+            };
             if let Some(existing) = self.elements.get_mut(item_id.as_str()) {
-                existing.merge(state);
+                existing.merge(&sanitized_state);
+            } else if is_vault && sanitized_state.is_tombstoned() {
+                self.elements.insert(
+                    item_id.clone(),
+                    LwwElementState {
+                        add: None,
+                        remove: sanitized_state.remove,
+                    },
+                );
             } else {
-                self.elements.insert(item_id.clone(), state.clone());
+                self.elements.insert(item_id.clone(), sanitized_state);
             }
         }
         if self.collection == SyncCollectionKind::VaultCredentials {
@@ -915,6 +1011,10 @@ impl CrdtDocument {
         }
         for (dev_id, other_dev_ops) in &other.op_log {
             for (&seq, op) in other_dev_ops {
+                if op.timestamp().wall_time_ms >= MAX_SAFE_HLC_WALL_MS {
+                    continue;
+                }
+                self.vector_clock.observe(dev_id.as_str(), seq);
                 self.observe_hlc_timestamp(op.timestamp());
                 let already_present = self
                     .op_log
@@ -928,12 +1028,13 @@ impl CrdtDocument {
         if self.collection == SyncCollectionKind::VaultCredentials {
             self.purge_all_dominated_vault_op_log_entries();
         }
-        self.vector_clock.merge(&other.vector_clock);
-        if other.max_wall_ms > self.max_wall_ms {
-            self.max_wall_ms = other.max_wall_ms;
-            self.max_logical = other.max_logical;
-        } else if other.max_wall_ms == self.max_wall_ms && other.max_logical > self.max_logical {
-            self.max_logical = other.max_logical;
+        if other.max_wall_ms < MAX_SAFE_HLC_WALL_MS {
+            if other.max_wall_ms > self.max_wall_ms {
+                self.max_wall_ms = other.max_wall_ms;
+                self.max_logical = other.max_logical;
+            } else if other.max_wall_ms == self.max_wall_ms && other.max_logical > self.max_logical {
+                self.max_logical = other.max_logical;
+            }
         }
         Ok(())
     }
@@ -1543,5 +1644,59 @@ mod tests {
 
         assert_eq!(merge_ab.active_items(), merge_ba.active_items());
         assert_eq!(merge_ab.active_items(), peer_ab.active_items());
+    }
+
+    #[test]
+    fn hlc_logical_counter_max_carries_and_delayed_vault_delete_purges_old_secret() {
+        // 1. Observing a remote op with logical_counter == u64::MAX must carry wall_time_ms
+        //    instead of stalling local monotonicity.
+        let mut doc = CrdtDocument::new(SyncCollectionKind::Settings);
+        let remote_max = CrdtOperation {
+            device_id: "dev-skew".to_string(),
+            device_seq: 1,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "k".to_string(),
+                value: json!("remote"),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 50_000,
+                    logical_counter: u64::MAX,
+                    device_id: "dev-skew".to_string(),
+                },
+            },
+        };
+        assert!(doc.apply_operation(remote_max.clone()));
+        let local_next = doc.upsert("dev-local", "k", json!("local-override"), 40_000);
+        assert!(
+            local_next.timestamp() > remote_max.timestamp(),
+            "Local HLC timestamp must strictly dominate observed logical_counter=u64::MAX"
+        );
+        assert_eq!(local_next.timestamp().wall_time_ms, 50_001);
+        assert_eq!(local_next.timestamp().logical_counter, 0);
+        assert_eq!(doc.get("k"), Some(&json!("local-override")));
+
+        // 2. Delayed Delete(t=10) arriving after Upsert(t=5) + Upsert(t=20) via apply_operation
+        //    must still purge the dominated Upsert(t=5) secret from VaultCredentials op_log.
+        let old_secret = "DELAYED_DELETE_PURGE_SECRET";
+        let new_secret = "RESURRECTED_LIVE_SECRET";
+        let mut vdoc = CrdtDocument::new(SyncCollectionKind::VaultCredentials);
+        vdoc.upsert("dev-a", "cred-1", json!({"pw": old_secret}), 5);
+        vdoc.upsert("dev-a", "cred-1", json!({"pw": new_secret}), 20);
+        let delayed_del = CrdtOperation {
+            device_id: "dev-b".to_string(),
+            device_seq: 1,
+            kind: CrdtOperationKind::Delete {
+                item_id: "cred-1".to_string(),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 10,
+                    logical_counter: 0,
+                    device_id: "dev-b".to_string(),
+                },
+            },
+        };
+        vdoc.apply_operation(delayed_del);
+        assert_eq!(vdoc.get("cred-1"), Some(&json!({"pw": new_secret})));
+        let exported = serde_json::to_string(&vdoc.export_full_delta("dev-a")).unwrap();
+        assert!(!exported.contains(old_secret));
+        assert!(exported.contains(new_secret));
     }
 }

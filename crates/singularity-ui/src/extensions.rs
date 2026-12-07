@@ -26,16 +26,117 @@ use subtle::ConstantTimeEq;
 const MAX_CRX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB compressed package cap
 const MAX_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB total uncompressed cap
 const MAX_MANIFEST_JSON_BYTES: usize = 1024 * 1024; // 1 MiB manifest.json cap
+const MAX_META_JSON_BYTES: usize = 1024 * 1024; // 1 MiB extension meta cap
+const MAX_NATIVE_MESSAGING_MANIFEST_BYTES: usize = 256 * 1024; // 256 KiB native messaging JSON cap
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
+const MAX_LOCAL_COPY_ENTRIES: usize = 8192;
+
+/// Extensible lifecycle observer trait for runtime hosts (CEF / WebView2 / policy engines)
+/// to react to extension installs, toggles, removals, and permission policy changes.
+pub trait ExtensionLifecycleObserver: Send + Sync {
+    fn on_installed(&self, _info: &ChromeExtensionInfo) {}
+    fn on_toggled(&self, _id: &str, _enabled: bool) {}
+    fn on_removed(&self, _id: &str) {}
+    fn on_policy_updated(&self, _id: &str) {}
+}
+
+static LIFECYCLE_OBSERVERS: OnceLock<RwLock<Vec<Arc<dyn ExtensionLifecycleObserver>>>> =
+    OnceLock::new();
+
+/// Registers a global extension lifecycle observer.
+pub fn register_lifecycle_observer(observer: Arc<dyn ExtensionLifecycleObserver>) {
+    let lock = LIFECYCLE_OBSERVERS.get_or_init(|| RwLock::new(Vec::new()));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    guard.push(observer);
+}
+
+fn notify_lifecycle_observers(f: impl Fn(&dyn ExtensionLifecycleObserver)) {
+    let Some(lock) = LIFECYCLE_OBSERVERS.get() else {
+        return;
+    };
+    let snapshot: Vec<Arc<dyn ExtensionLifecycleObserver>> = {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        guard.clone()
+    };
+    for obs in snapshot {
+        f(obs.as_ref());
+    }
+}
+
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_windows_reserved_device_segment(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim();
+    let b = stem.as_bytes();
+    if b.len() < 3 || b.len() > 4 || !stem.is_ascii() {
+        return false;
+    }
+    let mut upper = [0u8; 4];
+    for (dst, &src) in upper.iter_mut().zip(b.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    let s = std::str::from_utf8(&upper[..b.len()]).unwrap_or("");
+    matches!(
+        s,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
 
 fn read_file_bounded(path: &Path, max_bytes: usize, size_err: &str) -> Result<Vec<u8>, String> {
+    let lmeta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("Failed inspecting file: {}", e))?;
+    if is_symlink_or_reparse_point(&lmeta) || !lmeta.is_file() {
+        return Err("Refusing symbolic link, reparse point, or non-regular file.".into());
+    }
+    if lmeta.len() > max_bytes as u64 {
+        return Err(size_err.to_string());
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("Failed opening file: {}", e))?;
     let mut initial_cap = 0usize;
     if let Ok(meta) = file.metadata() {
+        if !meta.is_file() {
+            return Err("Refusing non-regular file.".into());
+        }
         if meta.len() > max_bytes as u64 {
             return Err(size_err.to_string());
         }
-        initial_cap = meta.len() as usize;
+        initial_cap = (meta.len() as usize).min(max_bytes);
     }
     let mut buf = Vec::with_capacity(initial_cap);
     file.take(max_bytes as u64 + 1)
@@ -367,7 +468,7 @@ fn origin_matches_mv3_pattern(pattern: &str, origin: &str) -> bool {
         return false;
     }
     if let Some(pat_path) = pat_path_opt {
-        if !pat_path.is_empty() && pat_path != "*" {
+        if pat_path != "*" {
             let orig_rel = orig_path.trim_start_matches('/');
             if !wildcard_match_ext(pat_path, orig_rel) {
                 return false;
@@ -466,13 +567,15 @@ fn default_stdio_type() -> String {
 
 impl NativeMessagingHost {
     pub fn allows_extension(&self, extension_id: &str) -> bool {
-        const PREFIX: &str = "chrome-extension://";
-        let expected_len = PREFIX.len() + extension_id.len() + 1;
+        const PREFIX: &[u8] = b"chrome-extension://";
+        let ext_bytes = extension_id.as_bytes();
+        let expected_len = PREFIX.len() + ext_bytes.len() + 1;
         self.allowed_origins.iter().any(|o| {
-            o.len() == expected_len
-                && o.as_bytes()[expected_len - 1] == b'/'
-                && o[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-                && o[PREFIX.len()..expected_len - 1].eq_ignore_ascii_case(extension_id)
+            let ob = o.as_bytes();
+            ob.len() == expected_len
+                && ob[expected_len - 1] == b'/'
+                && ob[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+                && ob[PREFIX.len()..expected_len - 1].eq_ignore_ascii_case(ext_bytes)
         })
     }
 }
@@ -622,7 +725,13 @@ pub fn extensions_meta_dir(roaming_root: &Path) -> PathBuf {
 }
 
 fn read_manifest_json(ext_dir: &Path) -> Option<serde_json::Value> {
-    let raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
+    let raw_bytes = read_file_bounded(
+        &ext_dir.join("manifest.json"),
+        MAX_MANIFEST_JSON_BYTES,
+        "manifest.json exceeds 1 MiB limit",
+    )
+    .ok()?;
+    let raw = std::str::from_utf8(&raw_bytes).ok()?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
@@ -647,7 +756,7 @@ pub fn read_extension_meta(roaming_root: &Path, dir_id: &str) -> ExtensionMeta {
         return ExtensionMeta::default();
     }
     let path = extensions_meta_dir(roaming_root).join(format!("{}.json", dir_id));
-    std::fs::read(&path)
+    read_file_bounded(&path, MAX_META_JSON_BYTES, "Extension meta exceeds 1 MiB limit")
         .ok()
         .and_then(|raw| serde_json::from_slice::<ExtensionMeta>(&raw).ok())
         .unwrap_or_default()
@@ -740,10 +849,16 @@ pub fn is_valid_extension_dir_id(id: &str) -> bool {
 
 /// Validates a relative path inside an extension directory or archive, rejecting Windows drive
 /// prefixes (`Component::Prefix`, `:`), root dirs (`Component::RootDir`), parent traversal
-/// (`Component::ParentDir`), backslashes, and NUL bytes.
+/// (`Component::ParentDir`), backslashes, control characters, trailing dots/spaces, Windows
+/// reserved DOS device names (`CON`, `NUL`, `COM1`..`LPT9`), and NUL bytes.
 fn is_safe_relative_extension_path(rel: &Path) -> bool {
     let raw = rel.to_string_lossy();
-    if raw.is_empty() || raw.contains(':') || raw.contains('\0') || raw.contains('\\') {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.contains(':')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
         return false;
     }
     let mut has_normal = false;
@@ -751,7 +866,12 @@ fn is_safe_relative_extension_path(rel: &Path) -> bool {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s.is_empty() || s.contains(':') {
+                if s.is_empty()
+                    || s.contains(':')
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || is_windows_reserved_device_segment(&s)
+                {
                     return false;
                 }
                 has_normal = true;
@@ -876,6 +996,11 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
                     created_dirs.insert(parent.to_path_buf());
                 }
             }
+            if let Ok(existing_meta) = std::fs::symlink_metadata(&out_path) {
+                if is_symlink_or_reparse_point(&existing_meta) || existing_meta.is_dir() {
+                    return Err("Disallowed symlink or path collision inside archive.".into());
+                }
+            }
             let mut out_file = std::fs::File::create(&out_path)
                 .map_err(|e| format!("Failed writing {}: {}", rel_path.display(), e))?;
             loop {
@@ -896,7 +1021,10 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
     }
 
     // If the archive had a single top-level wrapper folder containing manifest.json, unwrap it.
-    if !dest_dir.join("manifest.json").is_file() {
+    let root_manifest = dest_dir.join("manifest.json");
+    let has_root_manifest = std::fs::symlink_metadata(&root_manifest)
+        .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file());
+    if !has_root_manifest {
         let subdirs: Vec<PathBuf> = std::fs::read_dir(dest_dir)
             .ok()
             .into_iter()
@@ -905,7 +1033,7 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
             .map(|e| e.path())
             .filter(|p| {
                 std::fs::symlink_metadata(p)
-                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .map(|m| !is_symlink_or_reparse_point(&m) && m.is_dir())
                     .unwrap_or(false)
                     && p.file_name()
                         .and_then(|n| n.to_str())
@@ -913,7 +1041,10 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
                         .unwrap_or(true)
             })
             .collect();
-        if subdirs.len() == 1 && subdirs[0].join("manifest.json").is_file() {
+        if subdirs.len() == 1
+            && std::fs::symlink_metadata(subdirs[0].join("manifest.json"))
+                .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file())
+        {
             let inner = &subdirs[0];
             let unwrap_tmp = dest_dir.join(format!(".__unwrap_{}", random_hex_nonce()));
             let move_src = if std::fs::rename(inner, &unwrap_tmp).is_ok() {
@@ -922,9 +1053,7 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
                 inner.clone()
             };
             let entries: Vec<PathBuf> = std::fs::read_dir(&move_src)
-                .ok()
-                .into_iter()
-                .flatten()
+                .map_err(|e| format!("Failed reading archive wrapper directory: {}", e))?
                 .flatten()
                 .map(|e| e.path())
                 .collect();
@@ -932,7 +1061,20 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
                 if let Some(fname) = item.file_name() {
                     let target = dest_dir.join(fname);
                     if target != item {
-                        let _ = std::fs::rename(&item, &target);
+                        if let Ok(tmeta) = std::fs::symlink_metadata(&target) {
+                            if tmeta.is_dir() && !is_symlink_or_reparse_point(&tmeta) {
+                                let _ = std::fs::remove_dir_all(&target);
+                            } else {
+                                let _ = std::fs::remove_file(&target);
+                            }
+                        }
+                        std::fs::rename(&item, &target).map_err(|e| {
+                            format!(
+                                "Failed unwrapping archive entry {}: {}",
+                                fname.to_string_lossy(),
+                                e
+                            )
+                        })?;
                     }
                 }
             }
@@ -940,7 +1082,9 @@ pub fn extract_crx_or_zip_to_dir(raw: &[u8], dest_dir: &Path) -> Result<(), Stri
         }
     }
 
-    if !dest_dir.join("manifest.json").is_file() {
+    if !std::fs::symlink_metadata(&root_manifest)
+        .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file())
+    {
         return Err("manifest.json not found inside this Chrome extension.".into());
     }
     Ok(())
@@ -1034,7 +1178,7 @@ impl<'a> ExtensionI18nResolver<'a> {
         let Ok(loc_meta) = std::fs::symlink_metadata(&locales_root) else {
             return;
         };
-        if loc_meta.file_type().is_symlink() || !loc_meta.is_dir() {
+        if is_symlink_or_reparse_point(&loc_meta) || !loc_meta.is_dir() {
             return;
         }
 
@@ -1076,17 +1220,26 @@ impl<'a> ExtensionI18nResolver<'a> {
         push_locale("en_GB");
 
         for locale in locales {
-            let p = locales_root.join(&locale).join("messages.json");
-            let Ok(m) = std::fs::symlink_metadata(&p) else {
+            let locale_dir = locales_root.join(&locale);
+            let Ok(ld_meta) = std::fs::symlink_metadata(&locale_dir) else {
                 continue;
             };
-            if m.file_type().is_symlink() || !m.is_file() {
+            if is_symlink_or_reparse_point(&ld_meta) || !ld_meta.is_dir() {
                 continue;
             }
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                let clean = text.trim_start_matches('\u{feff}');
-                if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(clean) {
-                    self.locale_maps.push(obj);
+            let p = locale_dir.join("messages.json");
+            if let Ok(raw_bytes) = read_file_bounded(
+                &p,
+                MAX_MANIFEST_JSON_BYTES,
+                "messages.json exceeds 1 MiB limit",
+            ) {
+                if let Ok(text) = std::str::from_utf8(&raw_bytes) {
+                    let clean = text.trim_start_matches('\u{feff}');
+                    if let Ok(serde_json::Value::Object(obj)) =
+                        serde_json::from_str::<serde_json::Value>(clean)
+                    {
+                        self.locale_maps.push(obj);
+                    }
                 }
             }
         }
@@ -1767,19 +1920,13 @@ pub fn host_matches_extension_domains(host: &str, ext_domains: &[String]) -> boo
 /// Invalidates the cached extensions snapshot after any install, uninstall, toggle, or pin mutation.
 pub fn invalidate_extensions_cache() {
     if let Some(lock) = EXTENSIONS_CACHE.get() {
-        if let Ok(mut guard) = lock.write() {
-            *guard = None;
-        }
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if let Some(lock) = EXTENSION_HOST_DOMAINS_CACHE.get() {
-        if let Ok(mut guard) = lock.write() {
-            *guard = None;
-        }
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if let Some(lock) = PROFILE_LANG_CACHE.get() {
-        if let Ok(mut guard) = lock.write() {
-            *guard = None;
-        }
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -2179,10 +2326,14 @@ pub fn read_extension_icon(roaming_root: &Path, id: &str) -> Option<(Vec<u8>, &'
         let Some(icon_path) = resolve_safe_child_path(&ext_dir, &rel) else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&icon_path) else {
+        let Ok(bytes) = read_file_bounded(
+            &icon_path,
+            2 * 1024 * 1024,
+            "Extension icon exceeds 2 MiB limit",
+        ) else {
             continue;
         };
-        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        if bytes.is_empty() {
             continue;
         }
         let ext = icon_path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -3194,6 +3345,20 @@ fn move_dir_with_fallback(stage_dir: &Path, final_dir: &Path) -> Result<(), Stri
     Ok(())
 }
 
+/// Moves `src` to `dst` via atomic rename with a safe copy fallback that preserves `src` intact
+/// if copying fails (suitable for toggling live installed extension directories).
+fn move_dir_preserving_src_on_err(src: &Path, dst: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if let Err(err) = copy_dir_recursive(src, dst, &mut 0) {
+        let _ = std::fs::remove_dir_all(dst);
+        return Err(format!("Failed updating extension state: {}", err));
+    }
+    let _ = std::fs::remove_dir_all(src);
+    Ok(())
+}
+
 fn install_bytes_under_id_with_verified(
     roaming_root: &Path,
     ext_id: &str,
@@ -3309,20 +3474,24 @@ fn install_bytes_under_id_with_verified(
     move_dir_with_fallback(&stage_dir, &final_dir)?;
 
     invalidate_extensions_cache();
-    parse_extension_dir(roaming_root, &final_dir, ext_id, true, pinned_ids)
-        .ok_or_else(|| "Extension installed, but manifest.json could not be parsed.".to_string())
+    let info = parse_extension_dir(roaming_root, &final_dir, ext_id, true, pinned_ids)
+        .ok_or_else(|| "Extension installed, but manifest.json could not be parsed.".to_string())?;
+    notify_lifecycle_observers(|obs| obs.on_installed(&info));
+    Ok(info)
 }
 
 const MAX_EXTENSION_COPY_DEPTH: usize = 64;
 
 fn copy_dir_recursive(src: &Path, dst: &Path, total_bytes: &mut u64) -> Result<(), String> {
-    copy_dir_recursive_inner(src, dst, total_bytes, 0)
+    let mut entry_count = 0usize;
+    copy_dir_recursive_inner(src, dst, total_bytes, &mut entry_count, 0)
 }
 
 fn copy_dir_recursive_inner(
     src: &Path,
     dst: &Path,
     total_bytes: &mut u64,
+    entry_count: &mut usize,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_EXTENSION_COPY_DEPTH {
@@ -3340,17 +3509,24 @@ fn copy_dir_recursive_inner(
             {
                 continue;
             }
+            if is_windows_reserved_device_segment(name_str) {
+                continue;
+            }
         }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             continue;
+        }
+        *entry_count = entry_count.saturating_add(1);
+        if *entry_count > MAX_LOCAL_COPY_ENTRIES {
+            return Err("Local extension exceeds maximum file count limit.".into());
         }
         let target = dst.join(&fname);
         if meta.is_dir() {
-            copy_dir_recursive_inner(&path, &target, total_bytes, depth + 1)?;
+            copy_dir_recursive_inner(&path, &target, total_bytes, entry_count, depth + 1)?;
         } else if meta.is_file() {
             *total_bytes = total_bytes.saturating_add(meta.len());
             if *total_bytes > MAX_EXTRACTED_BYTES {
@@ -3596,7 +3772,7 @@ fn copy_manifest_and_referenced_files(
     // Use `symlink_metadata()` instead of `.is_dir()` so symlinked `_locales` cannot exfiltrate files
     let locales_src = src_dir.join("_locales");
     if let Ok(meta) = std::fs::symlink_metadata(&locales_src) {
-        if !meta.file_type().is_symlink() && meta.is_dir() {
+        if !is_symlink_or_reparse_point(&meta) && meta.is_dir() {
             copy_dir_recursive(&locales_src, &dst_dir.join("_locales"), &mut total_bytes)?;
         }
     }
@@ -3610,7 +3786,7 @@ fn copy_manifest_and_referenced_files(
         let Ok(raw_meta) = std::fs::symlink_metadata(&raw_src_candidate) else {
             continue;
         };
-        if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+        if is_symlink_or_reparse_point(&raw_meta) || !raw_meta.is_file() {
             continue;
         }
         if let Some(src_file) = resolve_safe_child_path(src_dir, &rel) {
@@ -3618,7 +3794,7 @@ fn copy_manifest_and_referenced_files(
                 let Ok(meta) = std::fs::symlink_metadata(&src_file) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse_point(&meta) {
                     continue;
                 }
                 total_bytes = total_bytes.saturating_add(meta.len());
@@ -3738,8 +3914,14 @@ pub fn install_from_local_path(
         (sub, mf)
     };
 
-    let manifest_raw = std::fs::read_to_string(&manifest_file)
-        .map_err(|e| format!("Failed reading manifest.json: {}", e))?;
+    let manifest_bytes = read_file_bounded(
+        &manifest_file,
+        MAX_MANIFEST_JSON_BYTES,
+        "manifest.json exceeds 1 MiB limit.",
+    )
+    .map_err(|e| format!("Failed reading manifest.json: {}", e))?;
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .map_err(|e| format!("Invalid manifest.json UTF-8: {}", e))?;
     let manifest: serde_json::Value =
         serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("Invalid manifest.json JSON syntax: {}", e))?;
@@ -3899,8 +4081,10 @@ pub fn install_from_local_path(
     }
 
     invalidate_extensions_cache();
-    parse_extension_dir(roaming_root, &final_dir, &id, true, pinned_ids)
-        .ok_or_else(|| "Extension copied, but manifest.json is invalid.".to_string())
+    let info = parse_extension_dir(roaming_root, &final_dir, &id, true, pinned_ids)
+        .ok_or_else(|| "Extension copied, but manifest.json is invalid.".to_string())?;
+    notify_lifecycle_observers(|obs| obs.on_installed(&info));
+    Ok(info)
 }
 
 /// Refreshes an installed extension from its recorded local source (`manifest.json`, folder, or
@@ -3991,9 +4175,10 @@ fn pick_latest_version_subdir(ext_root: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             std::fs::symlink_metadata(p)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .map(|m| !is_symlink_or_reparse_point(&m) && m.is_dir())
                 .unwrap_or(false)
-                && p.join("manifest.json").is_file()
+                && std::fs::symlink_metadata(p.join("manifest.json"))
+                    .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_file())
         })
         .collect();
     dirs.sort_by(|a, b| {
@@ -4026,9 +4211,9 @@ pub fn set_extension_enabled(roaming_root: &Path, id: &str, enabled: bool) -> Re
         return Err("Extension not found.".into());
     }
     let _ = std::fs::remove_dir_all(&dst);
-    std::fs::rename(&src, &dst)
-        .map_err(|e| format!("Failed updating extension state: {}", e))?;
+    move_dir_preserving_src_on_err(&src, &dst)?;
     invalidate_extensions_cache();
+    notify_lifecycle_observers(|obs| obs.on_toggled(id, enabled));
     Ok(())
 }
 
@@ -4040,6 +4225,7 @@ pub fn remove_extension(roaming_root: &Path, id: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(disabled_extensions_dir(roaming_root).join(id));
     remove_extension_meta(roaming_root, id);
     invalidate_extensions_cache();
+    notify_lifecycle_observers(|obs| obs.on_removed(id));
     Ok(())
 }
 
@@ -4323,8 +4509,18 @@ pub fn describe_extension_permissions(
 /// Inspects an unpacked directory or `.crx`/`.zip`/`.xpi` archive and returns a permission review
 /// summary without permanently enabling the extension.
 pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview, String> {
-    let manifest_raw = if source.is_dir() {
+    let src_meta = std::fs::symlink_metadata(source)
+        .map_err(|e| format!("Cannot inspect extension source: {}", e))?;
+    if src_meta.file_type().is_symlink() {
+        return Err("Refusing symlinked extension source path".to_string());
+    }
+    let manifest_raw = if src_meta.is_dir() {
         let mf_path = source.join("manifest.json");
+        let mf_meta = std::fs::symlink_metadata(&mf_path)
+            .map_err(|e| format!("Cannot read manifest.json: {}", e))?;
+        if mf_meta.file_type().is_symlink() || !mf_meta.is_file() {
+            return Err("Refusing symlinked or non-regular manifest.json".to_string());
+        }
         let mf_file = std::fs::File::open(&mf_path)
             .map_err(|e| format!("Cannot read manifest.json: {}", e))?;
         read_reader_bounded_utf8(
@@ -4333,7 +4529,7 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
             "manifest.json exceeds 1 MiB limit",
             "Cannot read manifest.json",
         )?
-    } else if source.is_file() {
+    } else if src_meta.is_file() {
         let mut file =
             std::fs::File::open(source).map_err(|e| format!("Cannot read archive: {}", e))?;
         let file_len = file
@@ -4425,6 +4621,18 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
         let mf = archive
             .by_name(&manifest_entry_name)
             .map_err(|_| "Archive does not contain a root manifest.json".to_string())?;
+        if mf
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            return Err("Disallowed symbolic link manifest.json inside archive.".to_string());
+        }
+        let Some(mf_rel) = mf.enclosed_name().map(|p| p.to_path_buf()) else {
+            return Err("Disallowed manifest.json path inside archive.".to_string());
+        };
+        if !is_safe_relative_extension_path(&mf_rel) {
+            return Err("Disallowed manifest.json path component inside archive.".to_string());
+        }
         read_reader_bounded_utf8(
             mf,
             MAX_MANIFEST_JSON_BYTES,
@@ -4437,6 +4645,9 @@ pub fn stage_extension_for_review(source: &Path) -> Result<StagedExtensionReview
 
     let manifest: serde_json::Value = serde_json::from_str(manifest_raw.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Invalid manifest.json: {}", e))?;
+    if !manifest.is_object() {
+        return Err("Invalid manifest.json: root must be a JSON object.".to_string());
+    }
     let name = manifest
         .get("name")
         .and_then(|v| v.as_str())
@@ -4557,6 +4768,7 @@ pub fn set_extension_site_access(
         meta.site_access_mode = mode;
         meta.allowed_sites = sanitized_sites;
     })?;
+    notify_lifecycle_observers(|obs| obs.on_policy_updated(dir_id));
     if mode != SiteAccessMode::OnAllSites {
         eprintln!(
             "[singularity-extensions] Saved site_access_mode={:?} for '{}'; note: CEF Extensions.loadUnpacked does not yet natively enforce per-extension site restrictions at runtime.",
@@ -4584,6 +4796,7 @@ pub fn set_extension_privacy_flags(
             meta.allow_user_scripts = v;
         }
     })?;
+    notify_lifecycle_observers(|obs| obs.on_policy_updated(dir_id));
     eprintln!(
         "[singularity-extensions] Saved privacy flags for '{}'; note: CEF Extensions.loadUnpacked does not yet natively enforce incognito/file-URL/user-script flags at runtime.",
         dir_id
@@ -4598,22 +4811,33 @@ pub fn set_extension_command_shortcut(
     shortcut: Option<String>,
 ) -> Result<(), String> {
     let cmd = command_name.trim();
-    if !is_valid_extension_dir_id(dir_id) || cmd.is_empty() {
+    if !is_valid_extension_dir_id(dir_id)
+        || cmd.is_empty()
+        || cmd.len() > 64
+        || cmd.chars().any(|c| c.is_control())
+    {
         return Err("Invalid extension ID or command name".to_string());
     }
-    update_extension_meta(roaming_root, dir_id, |meta| {
-        match shortcut
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(key) => {
-                meta.custom_shortcuts
-                    .insert(cmd.to_string(), key.to_string());
+    let clean_key = shortcut
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| {
+            if k.len() > 64 || k.chars().any(|c| c.is_control()) {
+                Err("Invalid extension shortcut key".to_string())
+            } else {
+                Ok(k.to_string())
             }
-            None => {
-                meta.custom_shortcuts.remove(cmd);
+        })
+        .transpose()?;
+    update_extension_meta(roaming_root, dir_id, |meta| match clean_key {
+        Some(key) => {
+            if meta.custom_shortcuts.len() < 64 || meta.custom_shortcuts.contains_key(cmd) {
+                meta.custom_shortcuts.insert(cmd.to_string(), key);
             }
+        }
+        None => {
+            meta.custom_shortcuts.remove(cmd);
         }
     })
 }
@@ -4621,8 +4845,12 @@ pub fn set_extension_command_shortcut(
 pub fn record_extension_error(
     roaming_root: &Path,
     dir_id: &str,
-    entry: ExtensionErrorEntry,
+    mut entry: ExtensionErrorEntry,
 ) -> Result<(), String> {
+    entry.level = entry.level.chars().take(32).collect();
+    entry.message = entry.message.chars().take(2048).collect();
+    entry.source = entry.source.chars().take(512).collect();
+    entry.stack = entry.stack.map(|s| s.chars().take(4096).collect());
     update_extension_meta(roaming_root, dir_id, |meta| {
         meta.errors.push(entry);
         if meta.errors.len() > 200 {
@@ -4642,16 +4870,36 @@ pub fn clear_extension_errors(roaming_root: &Path, dir_id: &str) -> Result<(), S
     })
 }
 
+fn is_valid_badge_hex_color(raw: &str) -> bool {
+    let Some(hex) = raw.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn set_extension_action_badge(
     roaming_root: &Path,
     dir_id: &str,
     badge_text: String,
     badge_bg_color: Option<String>,
 ) -> Result<(), String> {
+    let validated_bg = match badge_bg_color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(bg) if is_valid_badge_hex_color(bg) => Some(bg.to_string()),
+        Some(_) => return Err("Invalid badge background color (expected #RGB, #RRGGBB, or #RRGGBBAA).".to_string()),
+        None => None,
+    };
     update_extension_meta(roaming_root, dir_id, |meta| {
-        meta.action_state.badge_text = badge_text.chars().take(8).collect();
-        if let Some(bg) = badge_bg_color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            meta.action_state.badge_bg_color = bg.to_string();
+        meta.action_state.badge_text = badge_text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(8)
+            .collect();
+        if let Some(bg) = validated_bg {
+            meta.action_state.badge_bg_color = bg;
         }
     })
 }
@@ -4693,7 +4941,11 @@ pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
             None => break,
         };
         let app_tag = &rest[..app_tag_end];
-        let app_id = extract_attr(app_tag, "appid").unwrap_or("");
+        if app_tag.trim_end().ends_with('/') {
+            rest = &rest[(app_tag_end + 1).min(rest.len())..];
+            continue;
+        }
+        let app_id = extract_attr(app_tag, "appid").unwrap_or("").trim();
         let next_section_end = rest.find("</app>").unwrap_or(rest.len());
         if app_tag_end > next_section_end {
             rest = &rest[(app_tag_end + 1).min(rest.len())..];
@@ -4706,16 +4958,26 @@ pub fn parse_omaha_update_xml(xml: &str) -> Vec<ExtensionUpdateAvailable> {
                 let uc_tag = &uc_rest[..uc_end];
                 let status = extract_attr(uc_tag, "status").unwrap_or("ok");
                 if status == "ok" {
-                    if let (Some(version), Some(codebase_raw)) =
+                    if let (Some(version_raw), Some(codebase_raw)) =
                         (extract_attr(uc_tag, "version"), extract_attr(uc_tag, "codebase"))
                     {
+                        let version = version_raw.trim();
+                        let version_ok = !version.is_empty()
+                            && version.len() <= 64
+                            && !version.bytes().any(|b| b <= 0x20 || b == 0x7f);
                         let codebase_decoded = decode_xml_char_entities(codebase_raw.trim());
                         let codebase = codebase_decoded.trim();
                         let sha256 = extract_attr(uc_tag, "hash_sha256")
-                            .or_else(|| extract_attr(uc_tag, "fp"));
+                            .or_else(|| extract_attr(uc_tag, "fp"))
+                            .map(str::trim)
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.len() <= 128
+                                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                            });
                         let valid_https = crate::winhttp_client::parse_http_url_parts(codebase)
                             .is_ok_and(|p| p.is_https);
-                        if !app_id.is_empty() && valid_https {
+                        if is_valid_extension_dir_id(app_id) && version_ok && valid_https {
                             out.push(ExtensionUpdateAvailable {
                                 id: app_id.to_string(),
                                 version: version.to_string(),
@@ -4744,7 +5006,11 @@ pub fn discover_native_messaging_hosts(dirs: &[PathBuf]) -> Vec<NativeMessagingH
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(raw) = std::fs::read(&p) {
+            if let Ok(raw) = read_file_bounded(
+                &p,
+                MAX_NATIVE_MESSAGING_MANIFEST_BYTES,
+                "Native messaging host manifest exceeds 256 KiB limit",
+            ) {
                 if let Ok(host) = serde_json::from_slice::<NativeMessagingHost>(&raw) {
                     if !host.name.trim().is_empty() && !host.path.trim().is_empty() {
                         hosts.push(host);
@@ -5459,6 +5725,58 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &second),
             "repeated calls with same (root, pinned, lang) must return the exact same Arc without cloning"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extension_path_dos_devices_badge_color_omaha_appid_and_observer_hardening() {
+        // 1. Windows DOS device segments & trailing dots/spaces rejected in relative paths
+        for bad in [
+            "CON",
+            "con.js",
+            "subdir/NUL",
+            "assets/COM1.png",
+            "assets/LPT9.txt",
+            "scripts/file. ",
+            "scripts/dot.",
+        ] {
+            assert!(
+                !is_safe_relative_extension_path(Path::new(bad)),
+                "must reject unsafe relative extension path {:?}",
+                bad
+            );
+        }
+
+        // 2. Omaha XML rejects path-traversal appid
+        let bad_xml = r#"<gupdate><app appid="../../evil"><updatecheck status="ok" version="1.0" codebase="https://clients2.googleusercontent.com/crx/a.crx"/></app></gupdate>"#;
+        assert!(parse_omaha_update_xml(bad_xml).is_empty());
+
+        // 3. Badge background color rejects CSS injection and accepts hex colors
+        let tmp = std::env::temp_dir().join(format!(
+            "singularity-ext-hardening2-{}-{}",
+            std::process::id(),
+            random_hex_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(set_extension_action_badge(
+            &tmp,
+            "badge_ext",
+            "99".into(),
+            Some("red;background:url(https://evil.test)".into()),
+        )
+        .is_err());
+        assert!(set_extension_action_badge(
+            &tmp,
+            "badge_ext",
+            "99".into(),
+            Some("#7C3AED".into()),
+        )
+        .is_ok());
+        assert_eq!(
+            read_extension_meta(&tmp, "badge_ext").action_state.badge_bg_color,
+            "#7C3AED"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

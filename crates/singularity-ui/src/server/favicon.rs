@@ -24,10 +24,17 @@ pub(super) fn is_valid_favicon_host(host: &str) -> bool {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && host.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+        })
 }
 
 const MAX_RAM_FAVICONS: usize = 400;
 const RAM_FAVICON_EVICT_BATCH: usize = 40;
+const MAX_RAM_FAVICON_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const FAVICON_MISS_TTL_SECS: u64 = 1800;
 const MAX_RAM_FAVICON_MISSES: usize = 512;
 const FAVICON_PRUNE_INTERVAL: usize = 32;
@@ -36,6 +43,7 @@ fn evict_oldest_entries<V, K: Ord + Copy>(
     map: &mut HashMap<String, V>,
     evict_count: usize,
     key_fn: impl Fn(&V) -> K,
+    mut on_removed: impl FnMut(&V),
 ) {
     if evict_count == 0 || map.is_empty() {
         return;
@@ -56,12 +64,15 @@ fn evict_oldest_entries<V, K: Ord + Copy>(
             .collect()
     };
     for old_key in victims {
-        map.remove(&old_key);
+        if let Some(removed) = map.remove(&old_key) {
+            on_removed(&removed);
+        }
     }
 }
 
 pub(super) struct FaviconRamCache {
     map: HashMap<String, (Arc<[u8]>, &'static str, u64)>,
+    total_bytes: usize,
     seq: u64,
 }
 
@@ -69,6 +80,7 @@ impl FaviconRamCache {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            total_bytes: 0,
             seq: 0,
         }
     }
@@ -80,23 +92,58 @@ impl FaviconRamCache {
         Some((Arc::clone(&entry.0), entry.1))
     }
 
+    fn evict_oldest_bytes(&mut self, evict_count: usize) {
+        let total_bytes = &mut self.total_bytes;
+        evict_oldest_entries(
+            &mut self.map,
+            evict_count,
+            |(_, _, s)| *s,
+            |(old_bytes, _, _)| {
+                *total_bytes = total_bytes.saturating_sub(old_bytes.len());
+            },
+        );
+    }
+
     pub(super) fn insert(&mut self, key: String, bytes: Arc<[u8]>, mime: &'static str) {
+        let new_len = bytes.len();
+        if new_len > MAX_RAM_FAVICON_TOTAL_BYTES {
+            return;
+        }
         self.seq = self.seq.wrapping_add(1);
         let stamp = self.seq;
-        if !self.map.contains_key(&key) && self.map.len() >= MAX_RAM_FAVICONS {
+        let existing_len = self.map.get(&key).map_or(0, |(b, _, _)| b.len());
+        if existing_len == 0 && self.map.len() >= MAX_RAM_FAVICONS {
             let evict_count = self
                 .map
                 .len()
                 .saturating_sub(MAX_RAM_FAVICONS - RAM_FAVICON_EVICT_BATCH)
                 .max(1);
-            evict_oldest_entries(&mut self.map, evict_count, |(_, _, s)| *s);
+            self.evict_oldest_bytes(evict_count);
         }
-        self.map.insert(key, (bytes, mime, stamp));
+        while !self.map.is_empty()
+            && self
+                .total_bytes
+                .saturating_sub(existing_len)
+                .saturating_add(new_len)
+                > MAX_RAM_FAVICON_TOTAL_BYTES
+        {
+            let batch = RAM_FAVICON_EVICT_BATCH.min(self.map.len()).max(1);
+            self.evict_oldest_bytes(batch);
+        }
+        if let Some((prev_bytes, _, _)) = self.map.insert(key, (bytes, mime, stamp)) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(new_len);
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.map.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     #[cfg(test)]
@@ -116,9 +163,9 @@ fn favicon_miss_ram_cache() -> &'static Mutex<HashMap<String, Instant>> {
 }
 
 pub(super) fn is_fresh_favicon_miss_in_ram(key: &str) -> bool {
-    let Ok(mut map) = favicon_miss_ram_cache().lock() else {
-        return false;
-    };
+    let mut map = favicon_miss_ram_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(&recorded_at) = map.get(key) {
         if recorded_at.elapsed().as_secs() < FAVICON_MISS_TTL_SECS {
             return true;
@@ -130,9 +177,9 @@ pub(super) fn is_fresh_favicon_miss_in_ram(key: &str) -> bool {
 
 fn check_fresh_favicon_misses_in_ram(keys: &[(&String, String)]) -> [bool; 2] {
     let mut misses = [false; 2];
-    let Ok(mut map) = favicon_miss_ram_cache().lock() else {
-        return misses;
-    };
+    let mut map = favicon_miss_ram_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     for (idx, (_, key)) in keys.iter().take(misses.len()).enumerate() {
         if let Some(&recorded_at) = map.get(key.as_str()) {
@@ -147,23 +194,25 @@ fn check_fresh_favicon_misses_in_ram(keys: &[(&String, String)]) -> [bool; 2] {
 }
 
 pub(super) fn record_favicon_miss_in_ram(key: &str) {
-    if let Ok(mut map) = favicon_miss_ram_cache().lock() {
-        let now = Instant::now();
-        if !map.contains_key(key) && map.len() >= MAX_RAM_FAVICON_MISSES {
-            map.retain(|_, ts| now.saturating_duration_since(*ts).as_secs() < FAVICON_MISS_TTL_SECS);
-            if map.len() >= MAX_RAM_FAVICON_MISSES {
-                let evict_count = map.len().clamp(1, 64);
-                evict_oldest_entries(&mut map, evict_count, |ts| *ts);
-            }
+    let mut map = favicon_miss_ram_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !map.contains_key(key) && map.len() >= MAX_RAM_FAVICON_MISSES {
+        map.retain(|_, ts| now.saturating_duration_since(*ts).as_secs() < FAVICON_MISS_TTL_SECS);
+        if map.len() >= MAX_RAM_FAVICON_MISSES {
+            let evict_count = map.len().clamp(1, 64);
+            evict_oldest_entries(&mut map, evict_count, |ts| *ts, |_| {});
         }
-        map.insert(key.to_string(), now);
     }
+    map.insert(key.to_string(), now);
 }
 
 fn clear_favicon_miss_in_ram(key: &str) {
-    if let Ok(mut map) = favicon_miss_ram_cache().lock() {
-        map.remove(key);
-    }
+    let mut map = favicon_miss_ram_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(key);
 }
 
 type InFlightFaviconResult = Option<(Arc<[u8]>, &'static str)>;
@@ -359,6 +408,13 @@ pub(super) fn fetch_favicon_bytes_safe(
         let resolved_ips = kill_switch
             .authorize_outbound_host_and_dns(&host, port)
             .ok()?;
+        if resolved_ips.is_empty()
+            || resolved_ips
+                .iter()
+                .any(|&ip| singularity_net_mullvad::killswitch::is_non_global_ip(ip))
+        {
+            return None;
+        }
 
         #[cfg(target_os = "windows")]
         let (status_code, location, body_vec) = {
@@ -400,15 +456,17 @@ pub(super) fn fetch_favicon_bytes_safe(
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .trim_end_matches('.');
-            if !bare_host.is_empty() && bare_host.parse::<IpAddr>().is_err() {
-                if let Some(ip) = resolved_ips.first() {
-                    let ip_str = match ip {
-                        IpAddr::V4(v4) => v4.to_string(),
-                        IpAddr::V6(v6) => format!("[{}]", v6),
-                    };
-                    cmd.arg("--resolve")
-                        .arg(format!("{}:{}:{}", bare_host, port, ip_str));
-                }
+            if bare_host.is_empty() {
+                return None;
+            }
+            if bare_host.parse::<IpAddr>().is_err() {
+                let ip = resolved_ips.first()?;
+                let ip_str = match ip {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => format!("[{}]", v6),
+                };
+                cmd.arg("--resolve")
+                    .arg(format!("{}:{}:{}", bare_host, port, ip_str));
             }
             cmd.arg("--").arg(&current_url);
 
@@ -418,7 +476,9 @@ pub(super) fn fetch_favicon_bytes_safe(
                 (
                     c,
                     l,
-                    body_slice.as_ptr() as usize - raw_stdout.as_ptr() as usize,
+                    (body_slice.as_ptr() as usize)
+                        .saturating_sub(raw_stdout.as_ptr() as usize)
+                        .min(raw_stdout.len()),
                 )
             };
             raw_stdout.drain(..body_offset);
@@ -452,10 +512,13 @@ pub(super) fn prune_favicon_cache_if_needed(favicons_dir: &std::path::Path) {
         if !matches!(ext, Some("bin" | "miss")) {
             continue;
         }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         if ext == Some("bin") {
             entries.push((mtime, p));
         } else if mtime
@@ -491,9 +554,10 @@ pub(super) fn prune_favicon_cache_if_needed(favicons_dir: &std::path::Path) {
 
 pub(super) fn cache_favicon_in_ram(key: &str, bytes: Arc<[u8]>, mime: &'static str) {
     clear_favicon_miss_in_ram(key);
-    if let Ok(mut ram) = favicon_ram_cache().lock() {
-        ram.insert(key.to_string(), bytes, mime);
-    }
+    let mut ram = favicon_ram_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ram.insert(key.to_string(), bytes, mime);
 }
 
 pub(super) fn favicon_cache_key(url: &str) -> String {
@@ -504,7 +568,10 @@ pub(super) fn favicon_cache_key(url: &str) -> String {
 }
 
 pub(super) fn is_fresh_favicon_miss(miss_path: &Path) -> bool {
-    if let Ok(meta) = std::fs::metadata(miss_path) {
+    if let Ok(meta) = std::fs::symlink_metadata(miss_path) {
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+            return false;
+        }
         if let Ok(modified) = meta.modified() {
             return modified
                 .elapsed()
@@ -621,10 +688,12 @@ pub(super) fn handle_favicon_request_with_cfg(
         .collect();
 
     // Fast path 1: zero-disk, zero-copy, zero-`shell_mutex` RAM cache hit keyed per candidate URL
-    let ram_hit = favicon_ram_cache()
-        .lock()
-        .ok()
-        .and_then(|mut ram| cand_keys.iter().find_map(|(_, key)| ram.get(key)));
+    let ram_hit = {
+        let mut ram = favicon_ram_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cand_keys.iter().find_map(|(_, key)| ram.get(key))
+    };
     if let Some((shared_bytes, ct)) = ram_hit {
         return cached_favicon_response(ct, shared_bytes);
     }
@@ -639,10 +708,9 @@ pub(super) fn handle_favicon_request_with_cfg(
 
     // Resolve `favicons_dir` only on RAM miss, using `OnceLock` cache on `ServerConfig` so steady-state
     // disk cache probes also avoid `shell_mutex`.
-    let favicons_dir = match pre_favicons_dir {
-        Some(dir) => dir,
-        None => {
-            let c = cfg.expect("cfg is Some when pre_favicons_dir is None");
+    let favicons_dir = match (pre_favicons_dir, cfg) {
+        (Some(dir), _) => dir,
+        (None, Some(c)) => {
             if let Some(cached) = c.favicons_dir_cache.get() {
                 cached.clone()
             } else {
@@ -657,6 +725,14 @@ pub(super) fn handle_favicon_request_with_cfg(
                 }
                 dir
             }
+        }
+        (None, None) => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if shell.private_browsing_active {
+                drop(shell);
+                return handle_private_favicon_request(&candidates, shell_mutex);
+            }
+            shell.roaming.favicons_dir()
         }
     };
 
@@ -709,16 +785,23 @@ pub(super) fn handle_favicon_request_with_cfg(
         match enter_favicon_singleflight(key) {
             SingleflightRole::Follower(entry) => {
                 if let Some((shared, mime)) = wait_for_favicon_singleflight(&entry) {
+                    if is_now_private() {
+                        return HttpResponse::shared("200 OK", mime, shared)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Content-Security-Policy", FAVICON_CSP);
+                    }
                     return cached_favicon_response(mime, shared);
                 }
             }
             SingleflightRole::Leader(leader_guard) => {
                 // Double-check RAM cache in case a previous leader completed right before we registered.
-                if let Some((shared, mime)) = favicon_ram_cache()
-                    .lock()
-                    .ok()
-                    .and_then(|mut ram| ram.get(key))
-                {
+                let double_check_hit = {
+                    let mut ram = favicon_ram_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    ram.get(key)
+                };
+                if let Some((shared, mime)) = double_check_hit {
                     leader_guard.complete(Some((Arc::clone(&shared), mime)));
                     return cached_favicon_response(mime, shared);
                 }
@@ -736,10 +819,8 @@ pub(super) fn handle_favicon_request_with_cfg(
                         let _ = std::fs::create_dir_all(&favicons_dir);
                         maybe_prune_favicon_cache(&favicons_dir);
                         let bin_path = favicons_dir.join(format!("{}.bin", key));
-                        let mime_path = favicons_dir.join(format!("{}.mime", key));
                         let miss_path = favicons_dir.join(format!("{}.miss", key));
-                        let _ = std::fs::write(&bin_path, &bytes);
-                        let _ = std::fs::write(&mime_path, mime);
+                        let _ = atomic_write_file_safe(&bin_path, &bytes);
                         let _ = std::fs::remove_file(&miss_path);
                         let shared: Arc<[u8]> = Arc::from(bytes);
                         cache_favicon_in_ram(key, Arc::clone(&shared), mime);
@@ -756,7 +837,7 @@ pub(super) fn handle_favicon_request_with_cfg(
                         let _ = std::fs::create_dir_all(&favicons_dir);
                         maybe_prune_favicon_cache(&favicons_dir);
                         let miss_path = favicons_dir.join(format!("{}.miss", key));
-                        let _ = std::fs::write(&miss_path, b"0");
+                        let _ = atomic_write_file_safe(&miss_path, b"0");
                     }
                     leader_guard.complete(None);
                 }
@@ -1034,6 +1115,37 @@ mod opt09_favicon_tests {
         drop(held_slots);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_favicon_host_validation_and_ram_byte_ceiling() {
+        assert!(is_valid_favicon_host("sub-1.example.com"));
+        for bad in [
+            "",
+            "localhost",
+            ".example.com",
+            "example.com.",
+            "a..example.com",
+            "-evil.example.com",
+            "evil-.example.com",
+        ] {
+            assert!(
+                !is_valid_favicon_host(bad),
+                "expected invalid favicon host to be rejected: {bad:?}"
+            );
+        }
+
+        // Total RAM byte ceiling prevents 400 x 128 KiB favicons from exceeding 16 MiB
+        let mut cache = FaviconRamCache::new();
+        let big_icon: Arc<[u8]> = Arc::from(vec![0x42u8; 131_072]);
+        for i in 0..200 {
+            cache.insert(format!("big-{i}"), Arc::clone(&big_icon), "image/png");
+        }
+        assert!(
+            cache.total_bytes() <= MAX_RAM_FAVICON_TOTAL_BYTES,
+            "FaviconRamCache must respect total byte ceiling: {}",
+            cache.total_bytes()
+        );
     }
 }
 

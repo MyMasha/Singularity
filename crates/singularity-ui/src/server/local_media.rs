@@ -161,8 +161,8 @@ pub(super) fn ingest_dropped_local_image(
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| "Missing image filename".to_string())?
+        .filter(|n| !n.is_empty() && n.len() <= 255 && !n.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .ok_or_else(|| "Missing or invalid image filename".to_string())?
         .to_string();
     if is_windows_reserved_device_name(&filename) || !is_allowed_local_image_extension(path) {
         return Err("Unsupported image file type".to_string());
@@ -279,6 +279,12 @@ pub(super) fn decode_html_entities_for_scan(input: &str) -> std::borrow::Cow<'_,
         ("quot", '"'),
         ("apos", '\''),
         ("amp", '&'),
+        ("sol", '/'),
+        ("bsol", '\\'),
+        ("lpar", '('),
+        ("rpar", ')'),
+        ("commat", '@'),
+        ("semi", ';'),
     ];
     let bytes = input.as_bytes();
     let Some(first_amp) = bytes.iter().position(|&b| b == b'&') else {
@@ -370,12 +376,21 @@ pub(super) fn decode_html_entities_for_scan(input: &str) -> std::borrow::Cow<'_,
 }
 
 fn decode_html_entities_twice(input: &str) -> std::borrow::Cow<'_, str> {
-    match decode_html_entities_for_scan(input) {
-        std::borrow::Cow::Borrowed(s) => std::borrow::Cow::Borrowed(s),
-        std::borrow::Cow::Owned(once) => {
-            std::borrow::Cow::Owned(decode_html_entities_for_scan(&once).into_owned())
-        }
+    let mut cur = decode_html_entities_for_scan(input);
+    if matches!(cur, std::borrow::Cow::Borrowed(_)) {
+        return cur;
     }
+    for _ in 0..3 {
+        if !cur.as_bytes().contains(&b'&') {
+            break;
+        }
+        let next = decode_html_entities_for_scan(&cur);
+        if next.as_ref() == cur.as_ref() {
+            break;
+        }
+        cur = std::borrow::Cow::Owned(next.into_owned());
+    }
+    cur
 }
 
 pub(super) use crate::common::compact_ascii_lower;
@@ -459,10 +474,18 @@ pub(super) fn is_safe_svg_css(raw_css: &str) -> bool {
     let compact = compact_ascii_lower(&no_comments);
     const FORBIDDEN_CSS_TOKENS: &[&str] = &[
         "@import",
+        "@font-face",
+        "@namespace",
         "expression(",
+        "image-set(",
+        "-webkit-image-set(",
+        "src(",
         "javascript:",
         "vbscript:",
         "data:",
+        "file:",
+        "blob:",
+        "ftp:",
         "behavior:",
         "-moz-binding",
         "http:",
@@ -496,12 +519,40 @@ fn xml_local_name(raw: &str) -> &str {
     raw.rsplit_once(':').map_or(raw, |(_, l)| l)
 }
 
+#[inline]
+fn is_valid_xml_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'-' | b'.'))
+}
+
+#[inline]
+fn is_fragment_only_svg_ref(raw_val: &str) -> bool {
+    let decoded = decode_html_entities_twice(raw_val);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.starts_with('#')
+        && !trimmed.bytes().any(|b| {
+            b < 0x20 || b == 0x7f || matches!(b, b'<' | b'>' | b'\\' | b':')
+        })
+}
+
 /// Strict SVG active-content validator rejecting DTD/ENTITY/CDATA/XSLT, `<script>` / `<*:script>`,
 /// `<foreignObject>`, SMIL animation elements (`<set>`, `<animate*>`, `<discard>`, `<mpath>`),
 /// embedded active elements, all `on*` event handler attributes (including namespaced `ev:onload`),
-/// dangerous URIs (`javascript:`, `vbscript:`, `data:`, external URLs), and unsafe CSS.
+/// dangerous URIs (`javascript:`, `vbscript:`, `data:`, external/relative URLs), and unsafe CSS.
 pub(super) fn is_safe_svg(svg: &str) -> bool {
-    if svg.is_empty() || svg.len() > MAX_PROXY_BODY_BYTES || svg.contains('\0') {
+    if svg.is_empty()
+        || svg.len() > MAX_PROXY_BODY_BYTES
+        || svg
+            .bytes()
+            .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
+    {
         return false;
     }
     let trimmed = svg.trim_start_matches('\u{feff}').trim_start();
@@ -519,10 +570,10 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
 
     let is_forbidden_tag = |local: &str| -> bool {
         let b = local.as_bytes();
-        if b.is_empty() || b.len() > 16 || !local.is_ascii() {
+        if b.is_empty() || b.len() > 24 || !local.is_ascii() {
             return false;
         }
-        let mut lower_buf = [0u8; 16];
+        let mut lower_buf = [0u8; 24];
         for (dst, &src) in lower_buf.iter_mut().zip(b.iter()) {
             *dst = src.to_ascii_lowercase();
         }
@@ -559,11 +610,20 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 | "button"
                 | "textarea"
                 | "select"
+                | "template"
+                | "noscript"
+                | "noembed"
+                | "xmp"
+                | "plaintext"
+                | "annotation-xml"
+                | "portal"
+                | "marquee"
         )
     };
 
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
+    let mut saw_first_tag = false;
     let mut saw_svg_root = false;
 
     while i < bytes.len() {
@@ -612,7 +672,7 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 return false;
             };
             let close_name = trimmed[i + 2..i + 2 + gt_rel].trim();
-            if is_forbidden_tag(xml_local_name(close_name)) {
+            if !is_valid_xml_name(close_name) || is_forbidden_tag(xml_local_name(close_name)) {
                 return false;
             }
             i = i + 2 + gt_rel + 1;
@@ -632,11 +692,19 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
         if p == tag_start || p >= bytes.len() {
             return false;
         }
-        let local_tag = xml_local_name(&trimmed[tag_start..p]);
+        let tag_raw = &trimmed[tag_start..p];
+        if !is_valid_xml_name(tag_raw) {
+            return false;
+        }
+        let local_tag = xml_local_name(tag_raw);
         if is_forbidden_tag(local_tag) {
             return false;
         }
-        if local_tag.eq_ignore_ascii_case("svg") {
+        if !saw_first_tag {
+            saw_first_tag = true;
+            if !local_tag.eq_ignore_ascii_case("svg") {
+                return false;
+            }
             saw_svg_root = true;
         }
 
@@ -672,6 +740,9 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
                 return false;
             }
             let attr_raw = &trimmed[attr_start..p];
+            if !is_valid_xml_name(attr_raw) {
+                return false;
+            }
             let local_attr = xml_local_name(attr_raw);
 
             // Reject all `on*` event handlers (including namespaced `ev:onload`) and active attrs
@@ -724,6 +795,16 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
             let is_xmlns =
                 attr_raw.eq_ignore_ascii_case("xmlns") || starts_with_icase(attr_raw, b"xmlns:");
             if contains_forbidden_svg_uri(attr_val, is_xmlns) {
+                return false;
+            }
+            if (local_attr.eq_ignore_ascii_case("href")
+                || local_attr.eq_ignore_ascii_case("src")
+                || local_attr.eq_ignore_ascii_case("action")
+                || local_attr.eq_ignore_ascii_case("poster")
+                || local_attr.eq_ignore_ascii_case("codebase")
+                || local_attr.eq_ignore_ascii_case("ping"))
+                && !is_fragment_only_svg_ref(attr_val)
+            {
                 return false;
             }
             if local_attr.eq_ignore_ascii_case("style") && !is_safe_svg_css(attr_val) {
@@ -840,6 +921,36 @@ mod tests {
                 "2 MiB SVG with forbidden tail `{bad_tail}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_is_safe_svg_blocks_non_svg_root_relative_href_and_css_image_set() {
+        for bad_svg in [
+            // Non-<svg> root after <?xml ...?>
+            r#"<?xml version="1.0"?><html><svg xmlns="http://www.w3.org/2000/svg"/></html>"#,
+            // Relative same-origin URI in href/xlink:href
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="/api/local_media?id=abc"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="other.svg#x"/></svg>"#,
+            // Triple-encoded javascript: URI
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="&#38;#38;#106;avascript:alert(1)"/></svg>"#,
+            // CSS image-set relative URL and @font-face
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect { background: image-set("/api/state" 1x); }</style></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@font-face { font-family: x; }</style></svg>"#,
+            // XML 1.0 forbidden control characters (form feed)
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"\x0c><rect/></svg>",
+            // mXSS container tags
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><template><rect/></template></svg>"#,
+        ] {
+            assert!(
+                !is_safe_svg(bad_svg),
+                "is_safe_svg must reject bypass vector: {bad_svg:?}"
+            );
+        }
+
+        // Benign SVG with internal #fragment href remains accepted
+        assert!(is_safe_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="icon"><circle r="4"/></g></defs><use href="#icon"/></svg>"##
+        ));
     }
 }
 

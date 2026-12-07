@@ -539,8 +539,66 @@ impl BookmarksStore {
             redo_stack: Vec::new(),
         };
         store.ensure_system_roots(now_unix_secs());
+        store.sanitize_loaded_tree();
         store.rebuild_indexes();
         Ok(store)
+    }
+
+    /// Repairs corrupted on-disk tree invariants: enforces system root properties and breaks
+    /// any parent-pointer cycles or dangling/non-folder parents by reparenting to `other_bookmarks`.
+    fn sanitize_loaded_tree(&mut self) {
+        for &root_id in &[
+            ROOT_BOOKMARK_BAR,
+            ROOT_OTHER_BOOKMARKS,
+            ROOT_MOBILE_BOOKMARKS,
+            ROOT_TRASH,
+        ] {
+            if let Some(root) = self.nodes.get_mut(root_id) {
+                root.parent_id = None;
+                root.kind = BookmarkNodeKind::Folder;
+            }
+        }
+
+        let ids: Vec<String> = self.nodes.keys().cloned().collect();
+        let mut to_reparent: Vec<String> = Vec::new();
+        for id in &ids {
+            if Self::is_system_root(id) {
+                continue;
+            }
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(id.as_str());
+            let mut cursor = self.nodes.get(id).and_then(|n| n.parent_id.as_deref());
+            let mut broken = cursor.is_none();
+            while let Some(pid) = cursor {
+                if !visited.insert(pid) {
+                    broken = true;
+                    break;
+                }
+                match self.nodes.get(pid) {
+                    Some(parent) if parent.kind == BookmarkNodeKind::Folder => {
+                        if Self::is_system_root(pid) {
+                            break;
+                        }
+                        cursor = parent.parent_id.as_deref();
+                    }
+                    _ => {
+                        broken = true;
+                        break;
+                    }
+                }
+            }
+            if broken {
+                to_reparent.push(id.clone());
+            }
+        }
+
+        for id in to_reparent {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.parent_id = Some(ROOT_OTHER_BOOKMARKS.to_string());
+                node.trashed_from = None;
+                node.trashed_unix = None;
+            }
+        }
     }
 
     pub fn save_to_dir(&self, dir: &Path) -> Result<PathBuf, BookmarkError> {
@@ -757,7 +815,9 @@ impl BookmarksStore {
                         lp < new_pos || (lp == new_pos && last_id.as_str() < cid.as_str())
                     });
                     if last_ok {
-                        children.push(valid_ids.into_iter().next().unwrap());
+                        if let Some(cid) = valid_ids.into_iter().next() {
+                            children.push(cid);
+                        }
                         continue;
                     }
                 }
@@ -889,7 +949,7 @@ impl BookmarksStore {
                 .get(&input.parent_id)
                 .and_then(|v| v.last())
                 .and_then(|last_id| self.nodes.get(last_id))
-                .is_none_or(|last| last.position + 1 == existing_count);
+                .is_none_or(|last| last.position.checked_add(1) == Some(existing_count));
 
         if !is_clean_append {
             if let Some(sibling_ids) = self.children_by_parent.get(&input.parent_id).cloned() {
@@ -897,7 +957,7 @@ impl BookmarksStore {
                     if let Some(node) = self.nodes.get_mut(&cid) {
                         if node.position >= target_pos {
                             tx.entries.push((cid.clone(), Some(node.clone()), None));
-                            node.position += 1;
+                            node.position = node.position.saturating_add(1);
                         }
                     }
                 }
@@ -971,7 +1031,10 @@ impl BookmarksStore {
             unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &before);
         }
 
-        let node = self.nodes.get_mut(node_id).unwrap();
+        let node = self
+            .nodes
+            .get_mut(node_id)
+            .ok_or_else(|| BookmarkError::NotFound(node_id.to_string()))?;
         if let Some(title) = patch.title {
             node.title = title;
         }
@@ -1033,9 +1096,10 @@ impl BookmarksStore {
             return Err(BookmarkError::ParentNotFolder(new_parent_id.to_string()));
         }
 
-        // Strict anti-cycle check
-        if node.kind == BookmarkNodeKind::Folder
-            && self.is_descendant_or_self(node_id, new_parent_id)
+        // Strict anti-cycle check: reject moving any node into itself or a folder into its descendant
+        if node_id == new_parent_id
+            || (node.kind == BookmarkNodeKind::Folder
+                && self.is_descendant_or_self(node_id, new_parent_id))
         {
             return Err(BookmarkError::CycleDetected(
                 node_id.to_string(),
@@ -1059,6 +1123,7 @@ impl BookmarksStore {
         let insert_idx = new_position.min(ordered_ids.len());
         ordered_ids.insert(insert_idx, node_id.to_string());
 
+        let was_in_trash = self.is_in_trash(node_id);
         let target_in_trash =
             new_parent_id == ROOT_TRASH || self.is_in_trash(new_parent_id);
         if let Some(n) = self.nodes.get_mut(node_id) {
@@ -1066,7 +1131,12 @@ impl BookmarksStore {
             n.parent_id = Some(new_parent_id.to_string());
             n.position = insert_idx;
             n.updated_unix = now_unix;
-            if !target_in_trash {
+            if target_in_trash {
+                if !was_in_trash {
+                    n.trashed_from = old_parent_id.clone();
+                    n.trashed_unix = Some(now_unix);
+                }
+            } else {
                 n.trashed_from = None;
                 n.trashed_unix = None;
             }
@@ -1123,7 +1193,7 @@ impl BookmarksStore {
             .get(ROOT_TRASH)
             .and_then(|v| v.last())
             .and_then(|last_id| self.nodes.get(last_id))
-            .is_none_or(|last| last.position + 1 == trash_len);
+            .is_none_or(|last| last.position.checked_add(1) == Some(trash_len));
 
         if let Some(n) = self.nodes.get_mut(node_id) {
             tx.entries.push((node_id.to_string(), Some(n.clone()), None));
@@ -1178,6 +1248,10 @@ impl BookmarksStore {
             .to_string();
 
         let old_parent = node.parent_id.clone();
+        // Guarantee the fallback system root always exists so restored nodes can never be orphaned.
+        if !self.nodes.contains_key(&target_parent) {
+            self.ensure_system_roots(now_unix);
+        }
         let mut tx = UndoTransaction::default();
 
         let pos = self
@@ -1189,7 +1263,7 @@ impl BookmarksStore {
             .get(&target_parent)
             .and_then(|v| v.last())
             .and_then(|last_id| self.nodes.get(last_id))
-            .is_none_or(|last| last.position + 1 == pos);
+            .is_none_or(|last| last.position.checked_add(1) == Some(pos));
 
         if let Some(n) = self.nodes.get_mut(node_id) {
             tx.entries.push((node_id.to_string(), Some(n.clone()), None));
@@ -1376,7 +1450,9 @@ impl BookmarksStore {
             self.children_by_parent
                 .insert(folder_id.to_string(), ordered_ids);
         }
-        self.push_undo_transaction(tx);
+        if !tx.entries.is_empty() {
+            self.push_undo_transaction(tx);
+        }
         Ok(())
     }
 
@@ -1682,10 +1758,13 @@ impl BookmarksStore {
 
     /// Evaluates a dynamic `SmartFolderRule` over non-trashed URL bookmarks.
     pub fn evaluate_smart_folder(&self, rule: &SmartFolderRule) -> Vec<&BookmarkNode> {
-        let dom_sub_lower = rule
-            .domain_contains
-            .as_deref()
-            .map(|s| s.to_ascii_lowercase());
+        let dom_sub_lower = rule.domain_contains.as_deref().map(|s| {
+            if s.is_ascii() {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_lowercase()
+            }
+        });
         let rule_tags_lower: Vec<String> = rule
             .tags
             .iter()
@@ -1697,9 +1776,13 @@ impl BookmarksStore {
                 }
             })
             .collect();
+        let trash_has_items = self.trash_has_items();
 
         let matches_rule = |n: &BookmarkNode| -> bool {
             if n.kind != BookmarkNodeKind::Url {
+                return false;
+            }
+            if trash_has_items && self.is_in_trash(&n.id) {
                 return false;
             }
             if rule.has_note
@@ -1730,10 +1813,9 @@ impl BookmarksStore {
         };
 
         let mut filtered: Vec<&BookmarkNode> = if rule.query.trim().is_empty() {
-            let trash_has_items = self.trash_has_items();
             self.nodes
                 .values()
-                .filter(|n| matches_rule(n) && !(trash_has_items && self.is_in_trash(&n.id)))
+                .filter(|n| matches_rule(n))
                 .collect()
         } else {
             let mut results = self.search(&rule.query);
@@ -3778,7 +3860,7 @@ mod tests {
                     parent_id: f0.clone(),
                     position: Some(0),
                     kind: BookmarkNodeKind::Url,
-                    title: "Front Item".into(),
+                    title: "Zebra Front Item".into(),
                     url: Some("https://front.example.org/".into()),
                     nickname: Some("front".into()),
                     description: None,
@@ -4617,5 +4699,113 @@ mod tests {
             })
             .collect();
         assert_eq!(text_parts, vec!["hello "]);
+    }
+
+    #[test]
+    fn test_part15_cycle_protection_disk_sanitization_and_trash_restore_fallback() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_000;
+        let root_f = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "RootF".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+        let child_f = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: root_f.clone(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "ChildF".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 1,
+            )
+            .unwrap();
+        let leaf = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: child_f.clone(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Leaf".into(),
+                    url: Some("https://example.org/leaf".into()),
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 2,
+            )
+            .unwrap();
+
+        // Moving folder into itself or descendant is strictly rejected
+        assert!(matches!(
+            store.move_node(&root_f, &root_f, 0, now + 3),
+            Err(BookmarkError::CycleDetected(_, _))
+        ));
+        assert!(matches!(
+            store.move_node(&root_f, &child_f, 0, now + 3),
+            Err(BookmarkError::CycleDetected(_, _))
+        ));
+
+        // Moving into Trash via move_node records trashed_from, and restoring after original parent is deleted falls back to other_bookmarks
+        store.move_node(&leaf, ROOT_TRASH, 0, now + 4).unwrap();
+        assert!(store.is_in_trash(&leaf));
+        assert_eq!(
+            store.get_node(&leaf).and_then(|n| n.trashed_from.as_deref()),
+            Some(child_f.as_str())
+        );
+        store.soft_delete(&root_f, now + 5).unwrap();
+        let restored_parent = store.restore_from_trash(&leaf, now + 6).unwrap();
+        assert_eq!(restored_parent, ROOT_OTHER_BOOKMARKS);
+        assert!(!store.is_in_trash(&leaf));
+
+        // Corrupted on-disk cycle is broken cleanly on load without infinite loops
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "singularity_bm_cycle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let corrupt_path = tmp_dir.join("corrupt_cycle.json");
+        let corrupt_json = r#"{
+            "schema_version": 1,
+            "next_id": 10,
+            "nodes": [
+                {"id":"bm_1","parent_id":"bm_2","position":0,"kind":"folder","title":"A","created_unix":1,"updated_unix":1},
+                {"id":"bm_2","parent_id":"bm_1","position":0,"kind":"folder","title":"B","created_unix":1,"updated_unix":1}
+            ],
+            "smart_folders": []
+        }"#;
+        std::fs::write(&corrupt_path, corrupt_json).unwrap();
+        let loaded = BookmarksStore::load_from_path(&corrupt_path).unwrap();
+        assert_eq!(
+            loaded.get_node("bm_1").and_then(|n| n.parent_id.as_deref()),
+            Some(ROOT_OTHER_BOOKMARKS)
+        );
+        assert_eq!(
+            loaded.get_node("bm_2").and_then(|n| n.parent_id.as_deref()),
+            Some(ROOT_OTHER_BOOKMARKS)
+        );
+        let _ = std::fs::remove_file(&corrupt_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 }

@@ -20,7 +20,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -264,12 +264,10 @@ impl DeviceRegistry {
             if existing.revoked {
                 return Err(TransportError::DeviceRevoked(device_id.to_string()));
             }
-            if !bool::from(
-                existing
-                    .ed25519_pubkey_hex
-                    .as_bytes()
-                    .ct_eq(sender_pubkey_hex.as_bytes()),
-            ) {
+            if !bool::from(ct_eq_ascii_ignore_case(
+                existing.ed25519_pubkey_hex.as_bytes(),
+                sender_pubkey_hex.as_bytes(),
+            )) {
                 return Err(TransportError::DeviceKeyMismatch(device_id.to_string()));
             }
         } else if self.has_revoked_devices() {
@@ -830,7 +828,8 @@ fn build_signature_transcript(
 }
 
 fn append_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(bytes);
 }
 
@@ -875,7 +874,10 @@ impl EncryptedFolderBackend {
         validate_identifier(&envelope.device_id)?;
         fs::create_dir_all(&self.root_dir)?;
 
-        let chain_prefix = &envelope.chain_id[..envelope.chain_id.len().min(12)];
+        let chain_prefix = envelope
+            .chain_id
+            .get(..12)
+            .unwrap_or(envelope.chain_id.as_str());
         let kind_tag = match envelope.payload_kind {
             EnvelopePayloadKind::CrdtDelta => envelope.collection.as_str(),
             EnvelopePayloadKind::SendTab => "send_tab",
@@ -892,7 +894,14 @@ impl EncryptedFolderBackend {
         let tmp_path = self.root_dir.join(&tmp_name);
 
         {
-            let mut file = File::create(&tmp_path)?;
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts.open(&tmp_path)?;
             let write_res: Result<(), TransportError> = (|| {
                 let mut writer = BufWriter::new(&mut file);
                 serde_json::to_writer(&mut writer, envelope)
@@ -976,9 +985,9 @@ impl EncryptedFolderBackend {
         }
         let file = File::open(path).ok()?;
         scratch.clear();
-        let est = (meta.len() as usize).min(64 * 1024);
+        let est = meta.len().min(64 * 1024) as usize;
         if scratch.capacity() < est {
-            scratch.reserve(est - scratch.len());
+            scratch.reserve(est);
         }
         file.take(MAX_ENVELOPE_WIRE_BYTES as u64 + 1)
             .read_to_end(scratch)
@@ -1096,15 +1105,36 @@ impl LanSyncTransport {
         Ok(frame)
     }
 
-    /// Decodes a `LanDiscoveryBeacon` from a received UDP datagram.
+    /// Decodes and validates a `LanDiscoveryBeacon` from a received UDP datagram.
     pub fn decode_beacon(datagram: &[u8]) -> Result<LanDiscoveryBeacon, TransportError> {
-        if datagram.len() < 5 || &datagram[..4] != LAN_FRAME_MAGIC {
+        if datagram.len() < 5 || datagram.len() > 65_535 || &datagram[..4] != LAN_FRAME_MAGIC {
             return Err(TransportError::MalformedFrame(
                 "Invalid LAN discovery beacon magic".into(),
             ));
         }
-        serde_json::from_slice(&datagram[4..])
-            .map_err(|e| TransportError::Serialization(e.to_string()))
+        let beacon: LanDiscoveryBeacon = serde_json::from_slice(&datagram[4..])
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        if beacon.protocol_version != SEALED_ENVELOPE_VERSION {
+            return Err(TransportError::UnsupportedVersion(beacon.protocol_version));
+        }
+        if beacon.tcp_port == 0 {
+            return Err(TransportError::MalformedFrame(
+                "LAN discovery beacon tcp_port must be non-zero".into(),
+            ));
+        }
+        validate_identifier(&beacon.chain_id)?;
+        validate_identifier(&beacon.device_id)?;
+        if beacon.x25519_pubkey_hex.len() != 64
+            || !beacon
+                .x25519_pubkey_hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(TransportError::MalformedFrame(
+                "LAN discovery beacon x25519_pubkey_hex must be 64 ASCII hex characters".into(),
+            ));
+        }
+        Ok(beacon)
     }
 
     /// Sends a single UDP discovery beacon to `target_addr` (broadcast or unicast peer).

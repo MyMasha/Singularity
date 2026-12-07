@@ -1,7 +1,9 @@
 //! Power Telemetry (`/sys/class/power_supply` on Linux), Energy Saver Activation Policies,
 //! Shader Battery Adaptation, and Power Policy Orchestrator.
 
+use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Live host power-supply telemetry sampled without external dependencies.
@@ -53,7 +55,8 @@ impl PowerTelemetry {
 
         let mut saw_mains = false;
         let mut mains_online = false;
-        let mut battery_percents: Vec<u8> = Vec::new();
+        let mut battery_sum: u64 = 0;
+        let mut battery_count: u64 = 0;
         let mut any_charging = false;
         let mut any_discharging = false;
 
@@ -62,44 +65,45 @@ impl PowerTelemetry {
             if !path.is_dir() {
                 continue;
             }
-            let supply_type = std::fs::read_to_string(path.join("type"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
+            let supply_type_raw = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+            let supply_type = supply_type_raw.trim();
 
-            match supply_type.as_str() {
-                "mains" | "usb" => {
-                    saw_mains = true;
-                    if let Ok(online) = std::fs::read_to_string(path.join("online")) {
-                        if online.trim() == "1" {
-                            mains_online = true;
-                        }
+            if let Ok(scope_raw) = std::fs::read_to_string(path.join("scope")) {
+                if scope_raw.trim().eq_ignore_ascii_case("device") {
+                    continue;
+                }
+            }
+
+            if supply_type.eq_ignore_ascii_case("mains") || supply_type.eq_ignore_ascii_case("usb")
+            {
+                saw_mains = true;
+                if let Ok(online) = std::fs::read_to_string(path.join("online")) {
+                    if online.trim() == "1" {
+                        mains_online = true;
                     }
                 }
-                "battery" => {
-                    if let Ok(cap_str) = std::fs::read_to_string(path.join("capacity")) {
-                        if let Ok(cap) = cap_str.trim().parse::<u8>() {
-                            battery_percents.push(cap.min(100));
-                        }
-                    }
-                    if let Ok(status) = std::fs::read_to_string(path.join("status")) {
-                        let st = status.trim().to_ascii_lowercase();
-                        if st == "charging" || st == "full" {
-                            any_charging = true;
-                        } else if st == "discharging" {
-                            any_discharging = true;
-                        }
+            } else if supply_type.eq_ignore_ascii_case("battery") {
+                if let Ok(cap_str) = std::fs::read_to_string(path.join("capacity")) {
+                    if let Ok(cap) = cap_str.trim().parse::<u8>() {
+                        battery_sum = battery_sum.saturating_add(u64::from(cap.min(100)));
+                        battery_count = battery_count.saturating_add(1);
                     }
                 }
-                _ => {}
+                if let Ok(status) = std::fs::read_to_string(path.join("status")) {
+                    let st = status.trim();
+                    if st.eq_ignore_ascii_case("charging") || st.eq_ignore_ascii_case("full") {
+                        any_charging = true;
+                    } else if st.eq_ignore_ascii_case("discharging") {
+                        any_discharging = true;
+                    }
+                }
             }
         }
 
-        let battery_percent = if battery_percents.is_empty() {
+        let battery_percent = if battery_count == 0 {
             None
         } else {
-            let sum: u32 = battery_percents.iter().map(|&p| u32::from(p)).sum();
-            Some((sum / battery_percents.len() as u32).min(100) as u8)
+            Some((battery_sum / battery_count).min(100) as u8)
         };
 
         let on_ac_power = if saw_mains {
@@ -150,6 +154,12 @@ pub struct PowerAdaptationDecision {
     pub reason: String,
 }
 
+/// Extensible contract allowing browser subsystems to adapt automatically whenever
+/// [`PowerPolicyOrchestrator`] emits a new [`PowerAdaptationDecision`].
+pub trait PowerPolicyReactor {
+    fn apply_power_decision(&mut self, decision: &PowerAdaptationDecision);
+}
+
 /// Evaluates [`PowerTelemetry`] under [`EnergySaverActivationPolicy`] to adapt frame rate,
 /// GPU shaders, timer coalescing, speculative preloading, and tab freezing aggressiveness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +202,13 @@ impl PowerPolicyOrchestrator {
         self.eco_target_fps = eco_fps.clamp(15, self.battery_target_fps);
     }
 
+    pub fn target_fps_tiers(&self) -> (u32, u32, u32) {
+        let ac = self.ac_target_fps.clamp(30, 360);
+        let battery = self.battery_target_fps.clamp(24, ac);
+        let eco = self.eco_target_fps.clamp(15, battery);
+        (ac, battery, eco)
+    }
+
     pub fn last_telemetry(&self) -> PowerTelemetry {
         self.last_telemetry
     }
@@ -203,13 +220,29 @@ impl PowerPolicyOrchestrator {
     }
 
     /// Evaluates adaptation directives for an explicit [`PowerTelemetry`] snapshot.
-    pub fn evaluate(&mut self, telemetry: PowerTelemetry) -> PowerAdaptationDecision {
+    pub fn evaluate(&mut self, mut telemetry: PowerTelemetry) -> PowerAdaptationDecision {
+        telemetry.battery_percent = telemetry.battery_percent.map(|p| p.min(100));
         self.last_telemetry = telemetry;
+        let (ac_fps, battery_fps, eco_fps) = self.target_fps_tiers();
 
         // Critical battery emergency (<= 10% discharging) always pauses shaders unless policy is Off.
         let critical_battery = !telemetry.on_ac_power
             && !telemetry.is_charging
             && telemetry.battery_percent.is_some_and(|p| p <= 10);
+
+        if critical_battery && self.policy != EnergySaverActivationPolicy::Off {
+            return PowerAdaptationDecision {
+                energy_saver_engaged: true,
+                target_frame_rate_hz: eco_fps,
+                shader_mode: ShaderBatteryMode::StaticPaused,
+                background_timer_throttle_ms: 2_000,
+                disable_speculative_preload: true,
+                freeze_timeout_seconds: 30,
+                prefer_low_power_gpu: true,
+                reason: "Critical battery level (<= 10%): pausing shaders and aggressive freezing"
+                    .into(),
+            };
+        }
 
         let (engage_saver, reason) = match self.policy {
             EnergySaverActivationPolicy::Off => (false, "Energy saver disabled by user".into()),
@@ -224,6 +257,7 @@ impl PowerPolicyOrchestrator {
                 }
             }
             EnergySaverActivationPolicy::BelowBatteryPercent(threshold) => {
+                let threshold = threshold.min(100);
                 if telemetry.os_battery_saver {
                     (true, "OS battery saver active".into())
                 } else if !telemetry.on_ac_power
@@ -250,24 +284,10 @@ impl PowerPolicyOrchestrator {
             }
         };
 
-        if critical_battery && self.policy != EnergySaverActivationPolicy::Off {
-            return PowerAdaptationDecision {
-                energy_saver_engaged: true,
-                target_frame_rate_hz: self.eco_target_fps,
-                shader_mode: ShaderBatteryMode::StaticPaused,
-                background_timer_throttle_ms: 2_000,
-                disable_speculative_preload: true,
-                freeze_timeout_seconds: 30,
-                prefer_low_power_gpu: true,
-                reason: "Critical battery level (<= 10%): pausing shaders and aggressive freezing"
-                    .into(),
-            };
-        }
-
         if engage_saver {
             return PowerAdaptationDecision {
                 energy_saver_engaged: true,
-                target_frame_rate_hz: self.eco_target_fps,
+                target_frame_rate_hz: eco_fps,
                 shader_mode: ShaderBatteryMode::Lite30Fps,
                 background_timer_throttle_ms: 1_000,
                 disable_speculative_preload: true,
@@ -280,7 +300,7 @@ impl PowerPolicyOrchestrator {
         if !telemetry.on_ac_power {
             return PowerAdaptationDecision {
                 energy_saver_engaged: false,
-                target_frame_rate_hz: self.battery_target_fps,
+                target_frame_rate_hz: battery_fps,
                 shader_mode: ShaderBatteryMode::Lite30Fps,
                 background_timer_throttle_ms: 500,
                 disable_speculative_preload: false,
@@ -292,13 +312,51 @@ impl PowerPolicyOrchestrator {
 
         PowerAdaptationDecision {
             energy_saver_engaged: false,
-            target_frame_rate_hz: self.ac_target_fps,
+            target_frame_rate_hz: ac_fps,
             shader_mode: ShaderBatteryMode::Full,
             background_timer_throttle_ms: 100,
             disable_speculative_preload: false,
             freeze_timeout_seconds: 180,
             prefer_low_power_gpu: false,
             reason,
+        }
+    }
+}
+
+impl SubsystemDiagnostics for PowerPolicyOrchestrator {
+    fn subsystem_name(&self) -> &'static str {
+        "power_policy_orchestrator"
+    }
+
+    fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+        let t = self.last_telemetry;
+        let (ac_fps, battery_fps, eco_fps) = self.target_fps_tiers();
+        let status = if !t.on_ac_power
+            && !t.is_charging
+            && t.battery_percent.is_some_and(|p| p <= 10)
+        {
+            HealthStatus::Critical
+        } else if t.os_battery_saver
+            || (!t.on_ac_power && t.battery_percent.is_some_and(|p| p <= 20))
+        {
+            HealthStatus::Warning
+        } else {
+            HealthStatus::Healthy
+        };
+        let mut metrics = BTreeMap::new();
+        metrics.insert("on_ac_power".into(), if t.on_ac_power { 1.0 } else { 0.0 });
+        if let Some(pct) = t.battery_percent {
+            metrics.insert("battery_percent".into(), f64::from(pct.min(100)));
+        }
+        metrics.insert("ac_target_fps".into(), f64::from(ac_fps));
+        metrics.insert("battery_target_fps".into(), f64::from(battery_fps));
+        metrics.insert("eco_target_fps".into(), f64::from(eco_fps));
+        SubsystemHealthSnapshot {
+            subsystem: self.subsystem_name().into(),
+            status,
+            item_count: 1,
+            memory_bytes: None,
+            metrics,
         }
     }
 }
@@ -357,5 +415,29 @@ mod tests {
         assert!(!ac.energy_saver_engaged);
         assert_eq!(ac.shader_mode, ShaderBatteryMode::Full);
         assert_eq!(ac.target_frame_rate_hz, 200);
+
+        // Deserialized zero-FPS orchestrator clamps safely and never emits 0 Hz
+        let bad_json = r#"{
+            "policy": "AlwaysOn",
+            "ac_target_fps": 0,
+            "battery_target_fps": 0,
+            "eco_target_fps": 0,
+            "last_telemetry": {
+                "on_ac_power": false,
+                "battery_percent": 250,
+                "is_charging": false,
+                "os_battery_saver": false
+            }
+        }"#;
+        let mut bad_orch: PowerPolicyOrchestrator = serde_json::from_str(bad_json).unwrap();
+        let safe_decision = bad_orch.evaluate(PowerTelemetry {
+            on_ac_power: false,
+            battery_percent: Some(250),
+            is_charging: false,
+            os_battery_saver: false,
+        });
+        assert!(safe_decision.target_frame_rate_hz >= 15);
+        assert_eq!(bad_orch.last_telemetry().battery_percent, Some(100));
+        assert_eq!(bad_orch.health_snapshot().subsystem, "power_policy_orchestrator");
     }
 }

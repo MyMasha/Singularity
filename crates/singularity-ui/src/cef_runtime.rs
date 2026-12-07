@@ -1652,16 +1652,16 @@ wrap_v8_handler! {
                                 .browser()
                                 .map(|b| {
                                     let bid = b.identifier();
-                                    RENDERER_CONFIGS.with(|map| {
-                                        map.borrow()
-                                            .get(&bid)
-                                            .is_some_and(|cfg| {
+                                    RENDERER_CONFIGS.with(|cell| {
+                                        cell.try_borrow().ok().is_some_and(|map| {
+                                            map.get(&bid).is_some_and(|cfg| {
                                                 cfg.is_ui
                                                     && is_exact_local_ui_origin(
                                                         &frame_url,
                                                         cfg.ui_port,
                                                     )
                                             })
+                                        })
                                     })
                                 })
                                 .unwrap_or(false);
@@ -1719,10 +1719,12 @@ wrap_v8_handler! {
                                         .browser()
                                         .map(|b| {
                                             let bid = b.identifier();
-                                            RENDERER_CONFIGS.with(|map| {
-                                                map.borrow().get(&bid).is_some_and(
-                                                    |cfg| cfg.is_ext_popup && !cfg.is_ui,
-                                                )
+                                            RENDERER_CONFIGS.with(|cell| {
+                                                cell.try_borrow().ok().is_some_and(|map| {
+                                                    map.get(&bid).is_some_and(|cfg| {
+                                                        cfg.is_ext_popup && !cfg.is_ui
+                                                    })
+                                                })
                                             })
                                         })
                                         .unwrap_or(false);
@@ -1786,15 +1788,17 @@ wrap_v8_handler! {
                                     .browser()
                                     .map(|b| {
                                         let bid = b.identifier();
-                                        RENDERER_CONFIGS.with(|map| {
-                                            map.borrow().get(&bid).is_some_and(|cfg| {
-                                                !cfg.is_ui
-                                                    && !cfg.is_ext_popup
-                                                    && (cfg.ui_port == 0
-                                                        || !is_blocked_local_ipc_url(
-                                                            &frame_url,
-                                                            cfg.ui_port,
-                                                        ))
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui
+                                                        && !cfg.is_ext_popup
+                                                        && (cfg.ui_port == 0
+                                                            || !is_blocked_local_ipc_url(
+                                                                &frame_url,
+                                                                cfg.ui_port,
+                                                            ))
+                                                })
                                             })
                                         })
                                     })
@@ -1857,15 +1861,17 @@ wrap_v8_handler! {
                                     .browser()
                                     .map(|b| {
                                         let bid = b.identifier();
-                                        RENDERER_CONFIGS.with(|map| {
-                                            map.borrow().get(&bid).is_some_and(|cfg| {
-                                                !cfg.is_ui
-                                                    && !cfg.is_ext_popup
-                                                    && (cfg.ui_port == 0
-                                                        || !is_blocked_local_ipc_url(
-                                                            &frame_url,
-                                                            cfg.ui_port,
-                                                        ))
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui
+                                                        && !cfg.is_ext_popup
+                                                        && (cfg.ui_port == 0
+                                                            || !is_blocked_local_ipc_url(
+                                                                &frame_url,
+                                                                cfg.ui_port,
+                                                            ))
+                                                })
                                             })
                                         })
                                     })
@@ -1937,15 +1943,17 @@ wrap_v8_handler! {
                                     .browser()
                                     .map(|b| {
                                         let bid = b.identifier();
-                                        RENDERER_CONFIGS.with(|map| {
-                                            map.borrow().get(&bid).is_some_and(|cfg| {
-                                                !cfg.is_ui
-                                                    && !cfg.is_ext_popup
-                                                    && (cfg.ui_port == 0
-                                                        || !is_blocked_local_ipc_url(
-                                                            &frame_url,
-                                                            cfg.ui_port,
-                                                        ))
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui
+                                                        && !cfg.is_ext_popup
+                                                        && (cfg.ui_port == 0
+                                                            || !is_blocked_local_ipc_url(
+                                                                &frame_url,
+                                                                cfg.ui_port,
+                                                            ))
+                                                })
                                             })
                                         })
                                     })
@@ -2674,17 +2682,23 @@ wrap_render_process_handler! {
                     cfg.resume_script = cef_str_userfree(info.string(Some(&k_resume)));
                 }
             }
-            RENDERER_CONFIGS.with(|map| {
-                map.borrow_mut().insert(bid, Arc::new(cfg));
+            let replaced = RENDERER_CONFIGS.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut map| map.insert(bid, Arc::new(cfg)))
             });
+            drop(replaced);
         }
 
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 let bid = browser.identifier();
-                RENDERER_CONFIGS.with(|map| {
-                    map.borrow_mut().remove(&bid);
+                let removed = RENDERER_CONFIGS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.remove(&bid))
                 });
+                drop(removed);
             }
         }
 
@@ -2703,7 +2717,11 @@ wrap_render_process_handler! {
             }
             let is_main = frame.is_main() != 0;
             let bid = browser.identifier();
-            let cfg_opt = RENDERER_CONFIGS.with(|map| map.borrow().get(&bid).cloned());
+            let cfg_opt = RENDERER_CONFIGS.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&bid).cloned())
+            });
             let Some(cfg) = cfg_opt else {
                 return;
             };
@@ -3728,6 +3746,28 @@ impl ClientConfig {
         }
         true
     }
+
+    fn for_standalone_popup(&self, is_ext_popup: bool, last_user_gesture_ms: u64) -> Self {
+        Self {
+            is_ui: false,
+            is_ext_popup,
+            ext_auto_resize: false,
+            is_standalone_popup: true,
+            tab_id: 0,
+            bind_port: self.bind_port,
+            sink: Arc::clone(&self.sink),
+            shared_shell: Arc::clone(&self.shared_shell),
+            roaming_root: Arc::clone(&self.roaming_root),
+            kill_switch: Arc::clone(&self.kill_switch),
+            download_resolver: Arc::clone(&self.download_resolver),
+            downloads: Arc::new(Mutex::new(HashMap::new())),
+            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
+            last_user_gesture_ms: Arc::new(AtomicU64::new(last_user_gesture_ms)),
+            no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
+            last_drag_files: Arc::new(Mutex::new(None)),
+            last_drag_data_image: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 wrap_context_menu_handler! {
@@ -3973,7 +4013,7 @@ wrap_life_span_handler! {
             popup_features: Option<&PopupFeatures>,
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
@@ -4013,26 +4053,11 @@ wrap_life_span_handler! {
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
+                    if let Some(s) = settings {
+                        s.background_color = 0xFF00_0000;
+                    }
                     if let Some(client_slot) = client {
-                        let ext_popup_cfg = ClientConfig {
-                            is_ui: false,
-                            is_ext_popup: true,
-                            ext_auto_resize: false,
-                            is_standalone_popup: true,
-                            tab_id: 0,
-                            bind_port: self.cfg.bind_port,
-                            sink: Arc::clone(&self.cfg.sink),
-                            shared_shell: Arc::clone(&self.cfg.shared_shell),
-                            roaming_root: Arc::clone(&self.cfg.roaming_root),
-                            kill_switch: Arc::clone(&self.cfg.kill_switch),
-                            download_resolver: Arc::clone(&self.cfg.download_resolver),
-                            downloads: Arc::new(Mutex::new(HashMap::new())),
-                            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
-                            last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
-                            no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
-                            last_drag_files: Arc::new(Mutex::new(None)),
-                            last_drag_data_image: Arc::new(Mutex::new(None)),
-                        };
+                        let ext_popup_cfg = self.cfg.for_standalone_popup(true, monotonic_millis());
                         *client_slot = Some(SingularityCefClient::new(ext_popup_cfg));
                     }
                     return 0;
@@ -4043,26 +4068,11 @@ wrap_life_span_handler! {
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
+                    if let Some(s) = settings {
+                        s.background_color = 0xFF00_0000;
+                    }
                     if let Some(client_slot) = client {
-                        let popup_cfg = ClientConfig {
-                            is_ui: false,
-                            is_ext_popup: false,
-                            ext_auto_resize: false,
-                            is_standalone_popup: true,
-                            tab_id: 0,
-                            bind_port: self.cfg.bind_port,
-                            sink: Arc::clone(&self.cfg.sink),
-                            shared_shell: Arc::clone(&self.cfg.shared_shell),
-                            roaming_root: Arc::clone(&self.cfg.roaming_root),
-                            kill_switch: Arc::clone(&self.cfg.kill_switch),
-                            download_resolver: Arc::clone(&self.cfg.download_resolver),
-                            downloads: Arc::new(Mutex::new(HashMap::new())),
-                            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
-                            last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
-                            no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
-                            last_drag_files: Arc::new(Mutex::new(None)),
-                            last_drag_data_image: Arc::new(Mutex::new(None)),
-                        };
+                        let popup_cfg = self.cfg.for_standalone_popup(false, monotonic_millis());
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
                     return 0;
@@ -4075,34 +4085,18 @@ wrap_life_span_handler! {
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
+                    if let Some(s) = settings {
+                        s.background_color = 0xFF00_0000;
+                    }
                     // SECURITY (N3 #27): Allow OAuth/SSO popup dialogs opened from Chrome extension
                     // popups so `window.opener` handoffs complete cleanly, BUT attach a fresh client
                     // with `is_ext_popup: false` so `ResourceRequestHandler` (adblocker + local IPC
                     // guard) stays fully enforced on the external web popup!
                     if let Some(client_slot) = client {
-                        let popup_cfg = ClientConfig {
-                            is_ui: false,
-                            is_ext_popup: false,
-                            ext_auto_resize: false,
-                            is_standalone_popup: true,
-                            tab_id: 0,
-                            bind_port: self.cfg.bind_port,
-                            sink: Arc::clone(&self.cfg.sink),
-                            shared_shell: Arc::clone(&self.cfg.shared_shell),
-                            roaming_root: Arc::clone(&self.cfg.roaming_root),
-                            kill_switch: Arc::clone(&self.cfg.kill_switch),
-                            download_resolver: Arc::clone(&self.cfg.download_resolver),
-                            downloads: Arc::new(Mutex::new(HashMap::new())),
-                            tab_adblocked_count: Arc::new(AtomicU64::new(0)),
-                            last_user_gesture_ms: Arc::new(AtomicU64::new(if user_gesture != 0 {
-                                monotonic_millis()
-                            } else {
-                                0
-                            })),
-                            no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
-                            last_drag_files: Arc::new(Mutex::new(None)),
-                            last_drag_data_image: Arc::new(Mutex::new(None)),
-                        };
+                        let popup_cfg = self.cfg.for_standalone_popup(
+                            false,
+                            if user_gesture != 0 { monotonic_millis() } else { 0 },
+                        );
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
                     return 0;
@@ -4130,26 +4124,11 @@ wrap_life_span_handler! {
                 if let Some(wi) = window_info {
                     wi.runtime_style = RuntimeStyle::ALLOY;
                 }
+                if let Some(s) = settings {
+                    s.background_color = 0xFF00_0000;
+                }
                 if let Some(client_slot) = client {
-                    let pip_cfg = ClientConfig {
-                        is_ui: false,
-                        is_ext_popup: false,
-                        ext_auto_resize: false,
-                        is_standalone_popup: true,
-                        tab_id: 0,
-                        bind_port: self.cfg.bind_port,
-                        sink: Arc::clone(&self.cfg.sink),
-                        shared_shell: Arc::clone(&self.cfg.shared_shell),
-                        roaming_root: Arc::clone(&self.cfg.roaming_root),
-                        kill_switch: Arc::clone(&self.cfg.kill_switch),
-                        download_resolver: Arc::clone(&self.cfg.download_resolver),
-                        downloads: Arc::new(Mutex::new(HashMap::new())),
-                        tab_adblocked_count: Arc::new(AtomicU64::new(0)),
-                        last_user_gesture_ms: Arc::new(AtomicU64::new(monotonic_millis())),
-                        no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
-                        last_drag_files: Arc::new(Mutex::new(None)),
-                        last_drag_data_image: Arc::new(Mutex::new(None)),
-                    };
+                    let pip_cfg = self.cfg.for_standalone_popup(false, monotonic_millis());
                     *client_slot = Some(SingularityCefClient::new(pip_cfg));
                 }
                 return 0;
@@ -4173,30 +4152,14 @@ wrap_life_span_handler! {
                 if let Some(wi) = window_info {
                     wi.runtime_style = RuntimeStyle::ALLOY;
                 }
+                if let Some(s) = settings {
+                    s.background_color = 0xFF00_0000;
+                }
                 if let Some(client_slot) = client {
-                    let oauth_popup_cfg = ClientConfig {
-                        is_ui: false,
-                        is_ext_popup: false,
-                        ext_auto_resize: false,
-                        is_standalone_popup: true,
-                        tab_id: 0,
-                        bind_port: self.cfg.bind_port,
-                        sink: Arc::clone(&self.cfg.sink),
-                        shared_shell: Arc::clone(&self.cfg.shared_shell),
-                        roaming_root: Arc::clone(&self.cfg.roaming_root),
-                        kill_switch: Arc::clone(&self.cfg.kill_switch),
-                        download_resolver: Arc::clone(&self.cfg.download_resolver),
-                        downloads: Arc::new(Mutex::new(HashMap::new())),
-                        tab_adblocked_count: Arc::new(AtomicU64::new(0)),
-                        last_user_gesture_ms: Arc::new(AtomicU64::new(if user_gesture != 0 {
-                            monotonic_millis()
-                        } else {
-                            0
-                        })),
-                        no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
-                        last_drag_files: Arc::new(Mutex::new(None)),
-                        last_drag_data_image: Arc::new(Mutex::new(None)),
-                    };
+                    let oauth_popup_cfg = self.cfg.for_standalone_popup(
+                        false,
+                        if user_gesture != 0 { monotonic_millis() } else { 0 },
+                    );
                     *client_slot = Some(SingularityCefClient::new(oauth_popup_cfg));
                 }
                 return 0;
@@ -5390,7 +5353,11 @@ thread_local! {
 
 /// Controls a live in-progress CEF download on the CEF UI thread (`"pause"`, `"resume"`, `"cancel"`).
 pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
-    let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|map| map.borrow().get(&cef_id).cloned());
+    let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|map| map.get(&cef_id).cloned())
+    });
     let Some(cb) = cb_opt else {
         return false;
     };
@@ -5639,14 +5606,21 @@ wrap_download_handler! {
             let is_canceled = item.is_canceled() != 0;
             let is_paused = item.is_paused() != 0;
 
-            if is_complete || is_canceled {
-                let _removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|map| map.borrow_mut().remove(&dl_id));
-            } else if is_in_progress {
-                if let Some(cb) = callback {
-                    let cloned_cb = cb.clone();
-                    let _replaced =
-                        ACTIVE_DOWNLOAD_CALLBACKS.with(|map| map.borrow_mut().insert(dl_id, cloned_cb));
-                }
+            if is_complete || is_canceled || !is_in_progress {
+                let removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.remove(&dl_id))
+                });
+                drop(removed);
+            } else if let Some(cb) = callback {
+                let cloned_cb = cb.clone();
+                let replaced = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.insert(dl_id, cloned_cb))
+                });
+                drop(replaced);
             }
 
             let received_bytes = item.received_bytes().max(0) as u64;
@@ -6350,8 +6324,11 @@ fn register_pending_permission_prompt(
     callback: PendingCefPermissionCallback,
 ) -> u64 {
     let prompt_id = NEXT_PERMISSION_PROMPT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut callback_opt = Some(callback);
     let to_dismiss = PENDING_PERMISSION_PROMPTS.with(|cell| {
-        let mut map = cell.borrow_mut();
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return Vec::new();
+        };
         let mut evicted = take_expired_permission_prompts_locked(&mut map);
         while map.len() >= MAX_PENDING_PERMISSION_PROMPTS {
             let oldest = map
@@ -6366,26 +6343,35 @@ fn register_pending_permission_prompt(
                 break;
             }
         }
-        map.insert(
-            prompt_id,
-            PendingCefPermissionPrompt {
-                tab_id,
-                cef_prompt_id,
-                origin,
-                kinds,
-                created_at: std::time::Instant::now(),
-                callback,
-            },
-        );
+        if let Some(cb) = callback_opt.take() {
+            if let Some(replaced) = map.insert(
+                prompt_id,
+                PendingCefPermissionPrompt {
+                    tab_id,
+                    cef_prompt_id,
+                    origin,
+                    kinds,
+                    created_at: std::time::Instant::now(),
+                    callback: cb,
+                },
+            ) {
+                evicted.push(replaced);
+            }
+        }
         evicted
     });
+    if let Some(unregistered_cb) = callback_opt {
+        unregistered_cb.dismiss();
+    }
     dismiss_permission_prompts_unlocked(to_dismiss);
     prompt_id
 }
 
 fn remove_pending_permission_prompt_by_cef_id(cef_prompt_id: u64) {
-    let (expired, _removed) = PENDING_PERMISSION_PROMPTS.with(|cell| {
-        let mut map = cell.borrow_mut();
+    let (expired, removed) = PENDING_PERMISSION_PROMPTS.with(|cell| {
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return (Vec::new(), None);
+        };
         let expired = take_expired_permission_prompts_locked(&mut map);
         let match_id = map
             .iter()
@@ -6394,6 +6380,7 @@ fn remove_pending_permission_prompt_by_cef_id(cef_prompt_id: u64) {
         let removed = match_id.and_then(|id| map.remove(&id));
         (expired, removed)
     });
+    drop(removed);
     dismiss_permission_prompts_unlocked(expired);
 }
 
@@ -6401,7 +6388,9 @@ fn remove_pending_permission_prompt_by_cef_id(cef_prompt_id: u64) {
 /// authoritative `(origin, kinds)` if the prompt was still active.
 pub fn cef_resolve_permission_prompt(prompt_id: u64, decision: &str) -> Option<(String, Vec<String>)> {
     let (expired, entry_opt) = PENDING_PERMISSION_PROMPTS.with(|cell| {
-        let mut map = cell.borrow_mut();
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return (Vec::new(), None);
+        };
         let expired = take_expired_permission_prompts_locked(&mut map);
         let entry = map.remove(&prompt_id);
         (expired, entry)
@@ -6418,7 +6407,9 @@ pub fn cef_resolve_permission_prompt(prompt_id: u64, decision: &str) -> Option<(
 /// (and prunes any expired entries >60s).
 pub fn cef_cancel_tab_permission_prompts(tab_id: u64) {
     let to_dismiss = PENDING_PERMISSION_PROMPTS.with(|cell| {
-        let mut map = cell.borrow_mut();
+        let Ok(mut map) = cell.try_borrow_mut() else {
+            return Vec::new();
+        };
         let mut entries = take_expired_permission_prompts_locked(&mut map);
         let tab_ids: Vec<u64> = map
             .iter()

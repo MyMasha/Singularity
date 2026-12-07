@@ -6,15 +6,16 @@ SGX1 self-extracting PE overlay onto Singularity-Setup.exe (SHA-256 + optional E
 from __future__ import annotations
 
 import base64
-import glob
 import hashlib
 import hmac
 import os
+import re
 import shutil
 import struct
 import sys
+import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Fixed 116-byte SGX1 SFX trailer synchronized with crates/singularity-installer/src/main.rs:
 #   [0..4]    b"SGX1"
@@ -26,6 +27,9 @@ from pathlib import Path
 #   [112..116] b"SGX1"
 SFX_TRAILER_MAGIC = b"SGX1"
 SFX_FLAG_ED25519_SIGNED = 0x01
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_STAGE_ROOT_SUFFIXES = frozenset({".dll", ".dat", ".bin", ".pak"})
+_STAGE_ROOT_EXACT = frozenset({"vk_swiftshader_icd.json"})
 
 # RFC 8032 Ed25519 curve constants (zero third-party dependencies)
 _ED_P = 2**255 - 19
@@ -95,9 +99,13 @@ def _parse_asn1_tlv(buf: bytes, offset: int) -> tuple[int, bytes, int]:
     pos = offset + 2
     if length & 0x80:
         nbytes = length & 0x7F
-        if nbytes == 0 or pos + nbytes > len(buf):
+        if nbytes == 0 or nbytes > 4 or pos + nbytes > len(buf):
             raise ValueError("Invalid ASN.1 DER length encoding")
+        if buf[pos] == 0:
+            raise ValueError("Non-canonical ASN.1 DER length encoding")
         length = int.from_bytes(buf[pos : pos + nbytes], "big")
+        if length < 0x80:
+            raise ValueError("Non-minimal ASN.1 DER length encoding")
         pos += nbytes
     if pos + length > len(buf):
         raise ValueError("ASN.1 DER value exceeds buffer")
@@ -139,19 +147,40 @@ def parse_ed25519_pkcs8_pem(pem_text: str) -> bytes:
     return seed
 
 
-def ed25519_derive_pubkey_and_sign(seed32: bytes, msg: bytes) -> tuple[bytes, bytes]:
-    """Returns (32-byte public key, 64-byte RFC 8032 Ed25519 signature over msg)."""
+def _ed25519_expand_seed(seed32: bytes) -> tuple[int, bytes, bytes]:
+    if len(seed32) != 32:
+        raise ValueError("Ed25519 seed must be exactly 32 bytes")
     h = hashlib.sha512(seed32).digest()
     a = int.from_bytes(h[:32], "little")
     a &= (1 << 254) - 8
     a |= 1 << 254
     prefix = h[32:]
     pub = _ed_encodepoint(_ed_scalarmult(_ED_B, a))
+    return a, prefix, pub
+
+
+def ed25519_derive_pubkey(seed32: bytes) -> bytes:
+    """Returns the 32-byte RFC 8032 Ed25519 public key for `seed32`."""
+    _, _, pub = _ed25519_expand_seed(seed32)
+    return pub
+
+
+def ed25519_derive_pubkey_and_sign(seed32: bytes, msg: bytes) -> tuple[bytes, bytes]:
+    """Returns (32-byte public key, 64-byte RFC 8032 Ed25519 signature over msg)."""
+    a, prefix, pub = _ed25519_expand_seed(seed32)
     r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
     r_enc = _ed_encodepoint(_ed_scalarmult(_ED_B, r))
     k = int.from_bytes(hashlib.sha512(r_enc + pub + msg).digest(), "little") % _ED_L
     s = (r + k * a) % _ED_L
     return pub, r_enc + s.to_bytes(32, "little")
+
+
+def _is_debug_target_path(path_str: str) -> bool:
+    parts = [p.lower() for p in Path(path_str).parts]
+    for idx in range(len(parts) - 1):
+        if parts[idx] == "target" and parts[idx + 1] == "debug":
+            return True
+    return False
 
 
 def find_cef_runtime_dir() -> str | None:
@@ -169,27 +198,56 @@ def find_cef_runtime_dir() -> str | None:
         if not os.path.isdir(root):
             continue
         if (
-            os.path.isfile(os.path.join(root, "libcef.dll"))
+            not _is_debug_target_path(root)
+            and os.path.isfile(os.path.join(root, "libcef.dll"))
             and os.path.isfile(os.path.join(root, "icudtl.dat"))
         ):
             return root
-        for dp, dns, fns in os.walk(root):
-            dns[:] = [
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            dns[:] = sorted(
                 d
                 for d in dns
                 if d not in ("include", "libcef_dll", "cmake", "out", "CMakeFiles")
-            ]
-            if "libcef.dll" in fns and "icudtl.dat" in fns:
+                and not _is_debug_target_path(os.path.join(dp, d))
+            )
+            if not _is_debug_target_path(dp) and "libcef.dll" in fns and "icudtl.dat" in fns:
                 return dp
     return None
 
 
-def _is_debug_target_path(path_str: str) -> bool:
-    parts = [p.lower() for p in Path(path_str).parts]
-    for idx in range(len(parts) - 1):
-        if parts[idx] == "target" and parts[idx + 1] == "debug":
-            return True
-    return False
+def validate_bundle_zip(bundle_zip: str) -> None:
+    """Verifies that `bundle_zip` is a safe, well-formed CEF runtime archive with zero
+    path-traversal, NTFS ADS, duplicate/case-colliding, or symlink entries before sealing
+    it into Singularity-Setup.exe."""
+    entries: set[str] = set()
+    seen_lower: set[str] = set()
+    try:
+        with zipfile.ZipFile(bundle_zip, "r") as zf:
+            infos = zf.infolist()
+            if not infos:
+                raise ValueError("CEF bundle ZIP archive is empty")
+            for info in infos:
+                name = info.filename
+                if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+                    raise ValueError(f"Unsafe ZIP entry name: {name!r}")
+                parts = PurePosixPath(name).parts
+                if not parts or any(p in ("", "..") or ":" in p for p in parts):
+                    raise ValueError(f"Refusing path-traversal or NTFS ADS ZIP entry: {name!r}")
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode not in (0, 0o100000, 0o040000):
+                    raise ValueError(f"Refusing symlink or special file in ZIP: {name!r}")
+                norm_key = "/".join(parts).lower()
+                if norm_key in seen_lower:
+                    raise ValueError(f"Refusing duplicate or case-colliding ZIP entry: {name!r}")
+                seen_lower.add(norm_key)
+                if not info.is_dir():
+                    entries.add(name)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Corrupt or invalid ZIP archive: {exc}") from exc
+
+    for required in ("singularity.exe", "libcef.dll"):
+        if required not in entries:
+            raise ValueError(f"CEF bundle ZIP is missing required entry '{required}'")
 
 
 def attach_sfx(
@@ -211,13 +269,36 @@ def attach_sfx(
         print(f"ERROR: Missing CEF bundle archive: {bundle_zip}", file=sys.stderr)
         return 1
 
+    try:
+        validate_bundle_zip(bundle_zip)
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: Invalid CEF bundle archive '{bundle_zip}': {exc}", file=sys.stderr)
+        return 1
+
     signing_pem = ""
-    if signing_key_file:
-        signing_pem = Path(signing_key_file).read_text(encoding="utf-8").strip()
+    if signing_key_file is not None:
+        key_path = Path(signing_key_file)
+        if not key_path.is_file():
+            print(f"ERROR: Signing key file not found: {signing_key_file}", file=sys.stderr)
+            return 1
+        try:
+            signing_pem = key_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"ERROR: Failed to read signing key file '{signing_key_file}': {exc}", file=sys.stderr)
+            return 1
+        if not signing_pem:
+            print(f"ERROR: Signing key file is empty: {signing_key_file}", file=sys.stderr)
+            return 1
     else:
         signing_pem = os.environ.get("SINGULARITY_RELEASE_SIGNING_KEY", "").strip()
 
     expected_pub_hex = os.environ.get("SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX", "").strip().lower()
+    if expected_pub_hex and not _HEX64_RE.fullmatch(expected_pub_hex):
+        print(
+            "ERROR: SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX must be 64 lowercase/uppercase hex characters.",
+            file=sys.stderr,
+        )
+        return 1
     if expected_pub_hex and not signing_pem:
         print(
             "ERROR: SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX is set (installer requires Ed25519 signature), "
@@ -226,12 +307,14 @@ def attach_sfx(
         )
         return 1
 
-    os.makedirs(os.path.dirname(output_exe) or ".", exist_ok=True)
-
     seed32: bytes | None = None
     if signing_pem:
-        seed32 = parse_ed25519_pkcs8_pem(signing_pem)
-        pub32, _ = ed25519_derive_pubkey_and_sign(seed32, b"")
+        try:
+            seed32 = parse_ed25519_pkcs8_pem(signing_pem)
+            pub32 = ed25519_derive_pubkey(seed32)
+        except ValueError as exc:
+            print(f"ERROR: Invalid Ed25519 signing key: {exc}", file=sys.stderr)
+            return 1
         derived_hex = pub32.hex()
         if expected_pub_hex and not hmac.compare_digest(derived_hex, expected_pub_hex):
             print(
@@ -240,16 +323,22 @@ def attach_sfx(
             )
             return 1
 
+    out_dir = os.path.dirname(os.path.abspath(output_exe)) or "."
+    os.makedirs(out_dir, exist_ok=True)
+
     zip_hasher = hashlib.sha256()
     zip_len = 0
-    out_dir = os.path.dirname(os.path.abspath(output_exe)) or "."
-    tmp_out_path = os.path.join(
-        out_dir,
-        f".{os.path.basename(output_exe)}.{os.getpid()}.tmp",
-    )
+    tmp_out_path: str | None = None
 
     try:
-        with open(tmp_out_path, "wb") as out_f:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_dir,
+            prefix=f".{os.path.basename(output_exe)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as out_f:
+            tmp_out_path = out_f.name
             with open(stub_exe, "rb") as stub_f:
                 shutil.copyfileobj(stub_f, out_f, 1024 * 1024)
             with open(bundle_zip, "rb") as zip_f:
@@ -261,6 +350,9 @@ def attach_sfx(
                     zip_hasher.update(chunk)
                     zip_len += len(chunk)
 
+            if zip_len == 0:
+                raise RuntimeError("CEF bundle archive is empty")
+
             zip_sha256 = zip_hasher.digest()
             flags = SFX_FLAG_ED25519_SIGNED if seed32 is not None else 0x00
             signed_header = (
@@ -269,7 +361,8 @@ def attach_sfx(
                 + zip_sha256
                 + bytes([flags, 0, 0, 0])
             )
-            assert len(signed_header) == 48
+            if len(signed_header) != 48:
+                raise RuntimeError(f"Internal error: SGX1 header length {len(signed_header)} != 48")
 
             if seed32 is not None:
                 pub32, sig64 = ed25519_derive_pubkey_and_sign(seed32, signed_header)
@@ -280,17 +373,21 @@ def attach_sfx(
                 auth_desc = "SGX1 SHA-256 sealed (unsigned dev/dry-run build)"
 
             trailer = signed_header + sig64 + SFX_TRAILER_MAGIC
-            assert len(trailer) == 116
+            if len(trailer) != 116:
+                raise RuntimeError(f"Internal error: SGX1 trailer length {len(trailer)} != 116")
             out_f.write(trailer)
 
         os.replace(tmp_out_path, output_exe)
-    except Exception:
-        try:
-            if os.path.exists(tmp_out_path):
+        tmp_out_path = None
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: Failed to build self-extracting installer '{output_exe}': {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if tmp_out_path and os.path.exists(tmp_out_path):
+            try:
                 os.remove(tmp_out_path)
-        except OSError:
-            pass
-        raise
+            except OSError:
+                pass
 
     total_mb = os.path.getsize(output_exe) / 1048576.0
     print(
@@ -300,8 +397,139 @@ def attach_sfx(
     return 0
 
 
+def _stage_and_bundle(compress_level: int) -> int:
+    release_dir = Path("target") / "release"
+    dist_dir = Path("dist")
+    stage_dir = dist_dir / "stage"
+    locales_dst = stage_dir / "locales"
+    bundle_zip = dist_dir / "singularity-bundle.zip"
+
+    if stage_dir.is_symlink():
+        stage_dir.unlink()
+    elif stage_dir.is_dir():
+        shutil.rmtree(stage_dir)
+    if bundle_zip.is_symlink() or bundle_zip.is_file():
+        bundle_zip.unlink()
+    locales_dst.mkdir(parents=True, exist_ok=True)
+
+    exe_src = release_dir / "singularity.exe"
+    if exe_src.is_symlink() or not exe_src.is_file():
+        print(
+            f"ERROR: Missing required release binary '{exe_src}'. "
+            "Silent fallback to target/debug is disabled; build with `cargo build --release --bin singularity`.",
+            file=sys.stderr,
+        )
+        return 1
+    shutil.copy2(exe_src, stage_dir / "singularity.exe")
+
+    cef_dir = find_cef_runtime_dir()
+    if not cef_dir:
+        print(
+            f"ERROR: Could not locate release Pure Chromium CEF runtime directory "
+            f"(CEF_PATH={os.environ.get('CEF_PATH', '')}; target/debug fallback is disabled)",
+            file=sys.stderr,
+        )
+        return 1
+    cef_path = Path(cef_dir)
+    print(f"[INFO] Staging Pure Chromium (CEF) runtime from: {cef_path}")
+
+    staged_names: set[str] = set()
+    skipped: list[str] = []
+    for entry in sorted(cef_path.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name == "locales":
+            continue
+        if (
+            not entry.is_symlink()
+            and entry.is_file()
+            and (
+                entry.suffix.lower() in _STAGE_ROOT_SUFFIXES
+                or name.lower() in _STAGE_ROOT_EXACT
+            )
+        ):
+            shutil.copy2(entry, stage_dir / name)
+            staged_names.add(name)
+        else:
+            skipped.append(name)
+
+    print(f"[INFO] Staged CEF root files ({len(staged_names)}): {', '.join(sorted(staged_names))}")
+    if skipped:
+        print(f"[INFO] Unstaged entries in CEF dir: {', '.join(skipped[:20])}")
+
+    locales_src = cef_path / "locales"
+    for loc in ("en-US.pak", "fr.pak"):
+        src = locales_src / loc
+        if not src.is_symlink() and src.is_file():
+            shutil.copy2(src, locales_dst / loc)
+
+    for required in (
+        "singularity.exe",
+        "libcef.dll",
+        "icudtl.dat",
+        "resources.pak",
+        os.path.join("locales", "en-US.pak"),
+        os.path.join("locales", "fr.pak"),
+    ):
+        req_path = stage_dir / required
+        if not req_path.is_file():
+            print(f"ERROR: Missing required Pure Chromium runtime file: {req_path}", file=sys.stderr)
+            return 1
+
+    raw_bytes = 0
+    file_count = 0
+    zip_compression = zipfile.ZIP_STORED if compress_level == 0 else zipfile.ZIP_DEFLATED
+    zip_compresslevel = None if compress_level == 0 else compress_level
+    tmp_zip_path: str | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dist_dir),
+            prefix=".singularity-bundle.",
+            suffix=".zip.tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_zip_path = tmp_fh.name
+
+        with zipfile.ZipFile(
+            tmp_zip_path,
+            "w",
+            compression=zip_compression,
+            compresslevel=zip_compresslevel,
+        ) as zf:
+            for dp, dns, fns in os.walk(stage_dir, followlinks=False):
+                dns.sort()
+                for fn in sorted(fns):
+                    full = Path(dp) / fn
+                    if full.is_symlink() or not full.is_file():
+                        raise RuntimeError(f"Refusing symlink or non-regular file in stage dir: {full}")
+                    rel = full.relative_to(stage_dir).as_posix()
+                    raw_bytes += full.stat().st_size
+                    file_count += 1
+                    zf.write(full, rel)
+
+        os.replace(tmp_zip_path, bundle_zip)
+        tmp_zip_path = None
+    except (OSError, RuntimeError) as exc:
+        print(f"ERROR: Failed to create CEF bundle archive '{bundle_zip}': {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if tmp_zip_path and os.path.exists(tmp_zip_path):
+            try:
+                os.remove(tmp_zip_path)
+            except OSError:
+                pass
+
+    zip_bytes = bundle_zip.stat().st_size
+    print(
+        f"[OK] Packaged {file_count} Pure Chromium CEF runtime files into {bundle_zip}: "
+        f"{zip_bytes / 1048576:.2f} MB compressed ({raw_bytes / 1048576:.2f} MB uncompressed)"
+    )
+    return 0
+
+
 def main() -> int:
-    if len(sys.argv) >= 5 and sys.argv[1] == "--attach-sfx":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--attach-sfx":
         signing_key_file: str | None = None
         if len(sys.argv) == 7 and sys.argv[5] == "--signing-key-file":
             signing_key_file = sys.argv[6]
@@ -339,94 +567,7 @@ def main() -> int:
             )
             return 2
 
-    release_dir = os.path.join("target", "release")
-    stage_dir = os.path.join("dist", "stage")
-    locales_dst = os.path.join(stage_dir, "locales")
-    bundle_zip = os.path.join("dist", "singularity-bundle.zip")
-
-    if os.path.isdir(stage_dir):
-        shutil.rmtree(stage_dir)
-    if os.path.isfile(bundle_zip):
-        os.remove(bundle_zip)
-    os.makedirs(locales_dst, exist_ok=True)
-
-    exe_src = os.path.join(release_dir, "singularity.exe")
-    if not os.path.isfile(exe_src):
-        print(
-            f"ERROR: Missing required release binary '{exe_src}'. "
-            "Silent fallback to target/debug is disabled; build with `cargo build --release --bin singularity`.",
-            file=sys.stderr,
-        )
-        return 1
-    shutil.copy2(exe_src, os.path.join(stage_dir, "singularity.exe"))
-
-    cef_dir = find_cef_runtime_dir()
-    if not cef_dir:
-        print(
-            f"ERROR: Could not locate release Pure Chromium CEF runtime directory "
-            f"(CEF_PATH={os.environ.get('CEF_PATH', '')}; target/debug fallback is disabled)",
-            file=sys.stderr,
-        )
-        return 1
-    print(f"[INFO] Staging Pure Chromium (CEF) runtime from: {cef_dir}")
-
-    staged_names: set[str] = set()
-    for pattern in ("*.dll", "*.dat", "*.bin", "*.pak", "vk_swiftshader_icd.json"):
-        for src in glob.glob(os.path.join(cef_dir, pattern)):
-            if os.path.isfile(src):
-                name = os.path.basename(src)
-                shutil.copy2(src, os.path.join(stage_dir, name))
-                staged_names.add(name)
-
-    skipped = sorted(
-        entry
-        for entry in os.listdir(cef_dir)
-        if entry not in staged_names and entry != "locales"
-    )
-    print(f"[INFO] Staged CEF root files ({len(staged_names)}): {', '.join(sorted(staged_names))}")
-    if skipped:
-        print(f"[INFO] Unstaged entries in CEF dir: {', '.join(skipped[:20])}")
-
-    locales_src = os.path.join(cef_dir, "locales")
-    for loc in ("en-US.pak", "fr.pak"):
-        src = os.path.join(locales_src, loc)
-        if os.path.isfile(src):
-            shutil.copy2(src, os.path.join(locales_dst, loc))
-
-    for required in (
-        "singularity.exe",
-        "libcef.dll",
-        "icudtl.dat",
-        "resources.pak",
-        os.path.join("locales", "en-US.pak"),
-        os.path.join("locales", "fr.pak"),
-    ):
-        path = os.path.join(stage_dir, required)
-        if not os.path.isfile(path):
-            print(f"ERROR: Missing required Pure Chromium runtime file: {path}", file=sys.stderr)
-            return 1
-
-    raw_bytes = 0
-    file_count = 0
-    zip_compression = zipfile.ZIP_STORED if compress_level == 0 else zipfile.ZIP_DEFLATED
-    with zipfile.ZipFile(
-        bundle_zip, "w", compression=zip_compression, compresslevel=compress_level
-    ) as zf:
-        for dp, dns, fns in os.walk(stage_dir):
-            dns.sort()
-            for fn in sorted(fns):
-                full = os.path.join(dp, fn)
-                rel = os.path.relpath(full, stage_dir).replace("\\", "/")
-                raw_bytes += os.path.getsize(full)
-                file_count += 1
-                zf.write(full, rel)
-
-    zip_bytes = os.path.getsize(bundle_zip)
-    print(
-        f"[OK] Packaged {file_count} Pure Chromium CEF runtime files into {bundle_zip}: "
-        f"{zip_bytes / 1048576:.2f} MB compressed ({raw_bytes / 1048576:.2f} MB uncompressed)"
-    )
-    return 0
+    return _stage_and_bundle(compress_level)
 
 
 if __name__ == "__main__":

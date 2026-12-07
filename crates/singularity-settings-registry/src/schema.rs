@@ -1,7 +1,9 @@
 //! Core schema definitions for the Singularity 2,000+ Settings Registry.
 
+use crate::ascii_util::{
+    ascii_lower_cow, ends_with_ignore_ascii_case, starts_with_ignore_ascii_case,
+};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::fmt;
 
 /// The 9 mandatory power-user configuration categories in `singularity://settings` & `singularity://flags`.
@@ -78,6 +80,15 @@ impl SettingCategory {
         }
     }
 
+    /// Parses a [`SettingCategory`] from its canonical slug (case-insensitive).
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let trimmed = slug.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|cat| cat.slug().eq_ignore_ascii_case(trimmed))
+    }
+
     #[inline]
     pub(crate) const fn index(self) -> usize {
         match self {
@@ -123,6 +134,26 @@ pub enum TargetSubsystem {
 }
 
 impl TargetSubsystem {
+    pub const ALL: [TargetSubsystem; 17] = [
+        Self::ChromiumSandbox,
+        Self::V8Engine,
+        Self::BlinkFingerprintingGuard,
+        Self::RustNetworkPool,
+        Self::MullvadWireGuardTunnel,
+        Self::GpuCompositor,
+        Self::Argon2Vault,
+        Self::MediaPipeline,
+        Self::OledThemeEngine,
+        Self::CustomCursorEngine,
+        Self::ExtensionRuntime,
+        Self::UserscriptEngine,
+        Self::PwaHost,
+        Self::SyncEngine,
+        Self::TranslateEngine,
+        Self::AccessibilityEngine,
+        Self::DevToolsEngine,
+    ];
+
     pub fn slug(&self) -> &'static str {
         match self {
             Self::ChromiumSandbox => "chromium_sandbox",
@@ -143,6 +174,15 @@ impl TargetSubsystem {
             Self::AccessibilityEngine => "accessibility_engine",
             Self::DevToolsEngine => "devtools_engine",
         }
+    }
+
+    /// Parses a [`TargetSubsystem`] from its canonical slug (case-insensitive).
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let trimmed = slug.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|sub| sub.slug().eq_ignore_ascii_case(trimmed))
     }
 }
 
@@ -230,20 +270,20 @@ const SPACE_ALLOWED_CHROMIUM_SWITCHES: &[&str] = &[
     "singularity-global-csp",
 ];
 
-#[inline]
-fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(s.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(s)
-    }
-}
+/// Maximum allowed byte length for a hierarchical setting key.
+const MAX_SETTING_KEY_LEN: usize = 256;
 
-#[inline]
-fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
-    let sb = s.as_bytes();
-    let xb = suffix.as_bytes();
-    sb.len() >= xb.len() && sb[sb.len() - xb.len()..].eq_ignore_ascii_case(xb)
+/// Validates that a hierarchical setting key obeys the strict catalog key format:
+/// non-empty, `<= 256` bytes, ASCII lowercase/digits/`_`/`.`, no leading/trailing `.`, and no `..`.
+pub fn is_valid_setting_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_SETTING_KEY_LEN
+        && !key.starts_with('.')
+        && !key.ends_with('.')
+        && !key.contains("..")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
 }
 
 #[inline]
@@ -305,6 +345,9 @@ fn is_safe_cli_value(switch: &str, value: &str) -> bool {
 }
 
 fn is_path_sensitive_key(key_lower: &str) -> bool {
+    if key_lower.starts_with("ui.keybind.") {
+        return false;
+    }
     key_lower.contains("path")
         || key_lower.contains("dir")
         || key_lower.contains("file")
@@ -325,8 +368,7 @@ fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
     if value != value.trim() {
         return true;
     }
-    let starts_with_file_scheme =
-        value.len() >= 5 && value.as_bytes()[..5].eq_ignore_ascii_case(b"file:");
+    let starts_with_file_scheme = starts_with_ignore_ascii_case(value, "file:");
     if value.contains("..")
         || value.starts_with("\\\\")
         || value.starts_with("//")
@@ -351,7 +393,7 @@ fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
         return value == "." || value.contains('/') || value.contains('\\') || value.contains(':');
     }
 
-    if value.len() >= 10 && value.as_bytes()[..10].eq_ignore_ascii_case(b"builtin://") {
+    if starts_with_ignore_ascii_case(value, "builtin://") {
         let rest = &value[10..];
         let allow_builtin = key_lower.contains("cursor") || key_lower.contains("theme");
         return !allow_builtin || rest.is_empty() || rest.contains('\\') || rest.starts_with('/');
@@ -395,11 +437,13 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
             let is_private =
                 a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
             let is_cgnat = a == 100 && (64..=127).contains(&b);
+            let is_reserved_future = a >= 240;
             if a == 0
                 || v4.is_unspecified()
                 || is_link_local
                 || v4.is_multicast()
                 || v4.is_broadcast()
+                || is_reserved_future
             {
                 return true;
             }
@@ -412,18 +456,34 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
             let seg = v6.segments();
             let is_ula = (seg[0] & 0xfe00) == 0xfc00;
             let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let is_local_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+            let is_6to4 = seg[0] == 0x2002;
             if v6.is_unspecified() || is_link_local || v6.is_multicast() {
                 return true;
             }
-            if !allow_private_proxy && (v6.is_loopback() || is_ula) {
+            if !allow_private_proxy
+                && (v6.is_loopback() || is_ula || is_site_local || is_local_nat64 || is_6to4)
+            {
                 return true;
             }
+            // RFC 3056 6to4 embeds IPv4 in seg[1..=2]
+            if is_6to4 {
+                let mapped = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                );
+                return is_forbidden_ip(std::net::IpAddr::V4(mapped), allow_private_proxy);
+            }
             // Check IPv4-mapped (::ffff:a.b.c.d), deprecated IPv4-compatible (::a.b.c.d, excluding :: and ::1),
-            // IPv4-translated (::ffff:0:a.b.c.d), and NAT64 well-known prefix (64:ff9b::a.b.c.d)
+            // IPv4-translated (::ffff:0:a.b.c.d), NAT64 well-known (64:ff9b::a.b.c.d), and local-use NAT64 (64:ff9b:1::a.b.c.d)
             let has_embedded_v4 = (seg[0..5] == [0, 0, 0, 0, 0]
                 && (seg[5] == 0xffff || (seg[5] == 0 && (seg[6] != 0 || seg[7] > 1))))
                 || (seg[0..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0)
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0]);
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0])
+                || (is_local_nat64 && seg[3..6] == [0, 0, 0]);
             if has_embedded_v4 {
                 let mapped = std::net::Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
@@ -546,7 +606,9 @@ fn is_valid_host_port(host_port: &str, key_lower: &str, is_proxy: bool) -> bool 
         } else if !is_proxy
             && (host.eq_ignore_ascii_case("localhost")
                 || ends_with_ignore_ascii_case(host, ".localhost")
-                || host.eq_ignore_ascii_case("metadata.google.internal"))
+                || host.eq_ignore_ascii_case("localhost.localdomain")
+                || host.eq_ignore_ascii_case("metadata.google.internal")
+                || host.eq_ignore_ascii_case("metadata.goog"))
         {
             return false;
         }
@@ -595,7 +657,7 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
         return false;
     }
 
-    if rest.is_empty() || rest.contains("..") {
+    if rest.is_empty() || rest.contains("..") || rest.contains("%00") {
         return false;
     }
 
@@ -605,7 +667,7 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
     }
 
     let host_port = if let Some((userinfo, hp)) = authority.rsplit_once('@') {
-        if !is_proxy || userinfo.is_empty() {
+        if !is_proxy || userinfo.is_empty() || userinfo.contains('@') {
             return false;
         }
         hp
@@ -681,15 +743,13 @@ impl SettingEntry {
             }
 
             let key_lower = ascii_lower_cow(&self.key);
-            if is_path_sensitive_key(&key_lower) && has_unsafe_path(&key_lower, s) {
-                return false;
-            }
-
             if is_endpoint_like_key(&key_lower, &self.constraint) {
                 let default_is_empty = self.default_value.as_str() == Some("");
                 if !is_valid_endpoint_uri(&key_lower, s, default_is_empty) {
                     return false;
                 }
+            } else if is_path_sensitive_key(&key_lower) && has_unsafe_path(&key_lower, s) {
+                return false;
             }
         }
 
@@ -786,6 +846,69 @@ pub struct SettingDiffRow {
     pub current_value: SettingValue,
     pub hot_reloadable: bool,
     pub locked_by_policy: bool,
+}
+
+/// Extensible catalog provider trait allowing new setting domains, subsystems, or plugins
+/// to contribute typed [`SettingEntry`] descriptors to a [`crate::SettingsRegistry`] without
+/// modifying core registry internals.
+pub trait SettingsCatalogProvider: Send + Sync {
+    /// Unique identifier for this catalog provider (e.g. `"builtin.catalog"`, `"plugin.ai"`).
+    fn provider_id(&self) -> &str;
+
+    /// Appends this provider's setting entries into `out`.
+    /// Sequential entry IDs are normalized automatically during registration.
+    fn register_entries(&self, out: &mut Vec<SettingEntry>);
+}
+
+/// Lightweight closure-backed [`SettingsCatalogProvider`] so new setting domains can be
+/// plugged in cleanly in a few lines without boilerplate struct definitions.
+pub struct FnCatalogProvider<F>
+where
+    F: Fn(&mut Vec<SettingEntry>) + Send + Sync,
+{
+    id: String,
+    builder: F,
+}
+
+impl<F> FnCatalogProvider<F>
+where
+    F: Fn(&mut Vec<SettingEntry>) + Send + Sync,
+{
+    pub fn new(id: impl Into<String>, builder: F) -> Self {
+        Self {
+            id: id.into(),
+            builder,
+        }
+    }
+}
+
+impl<F> SettingsCatalogProvider for FnCatalogProvider<F>
+where
+    F: Fn(&mut Vec<SettingEntry>) + Send + Sync,
+{
+    fn provider_id(&self) -> &str {
+        &self.id
+    }
+
+    fn register_entries(&self, out: &mut Vec<SettingEntry>) {
+        (self.builder)(out);
+    }
+}
+
+/// Extensible runtime validator evaluated by [`crate::SettingsRegistry`] whenever a setting
+/// value is mutated, batch-applied, imported, or enforced via enterprise policy.
+pub trait SettingValidator: Send + Sync {
+    /// Human-readable validator rule name surfaced in [`crate::RegistryError::ValidationRejected`].
+    fn name(&self) -> &str;
+
+    /// Fast predicate indicating whether this validator applies to `entry`.
+    fn applies_to(&self, entry: &SettingEntry) -> bool {
+        let _ = entry;
+        true
+    }
+
+    /// Validates `candidate` for `entry`, returning `Ok(())` if permitted or `Err(reason)` if rejected.
+    fn validate(&self, entry: &SettingEntry, candidate: &SettingValue) -> Result<(), String>;
 }
 
 /// Zero-allocation static compile-time representation of [`SettingValue`] stored in `.rodata`.
@@ -1385,6 +1508,74 @@ mod tests {
         );
         assert!(!path_entry.validate_value(&SettingValue::Text(
             "~/.config/singularity/vault%00.db".into()
+        )));
+    }
+
+    #[test]
+    fn test_schema_slug_parsing_key_validation_and_endpoint_path_separation() {
+        for cat in SettingCategory::ALL {
+            assert_eq!(SettingCategory::from_slug(cat.slug()), Some(cat));
+            assert_eq!(
+                SettingCategory::from_slug(&cat.slug().to_ascii_uppercase()),
+                Some(cat)
+            );
+        }
+        assert_eq!(SettingCategory::from_slug("unknown_cat"), None);
+
+        for sub in TargetSubsystem::ALL {
+            assert_eq!(TargetSubsystem::from_slug(sub.slug()), Some(sub));
+        }
+        assert_eq!(TargetSubsystem::from_slug("nonexistent"), None);
+
+        assert!(is_valid_setting_key("domain.feature.flag_1"));
+        assert!(!is_valid_setting_key(""));
+        assert!(!is_valid_setting_key(".leading.dot"));
+        assert!(!is_valid_setting_key("trailing.dot."));
+        assert!(!is_valid_setting_key("double..dot"));
+        assert!(!is_valid_setting_key("Upper.Case"));
+        assert!(!is_valid_setting_key("has space"));
+
+        // vault.alias.api_endpoint is an endpoint key, not a local path key
+        let vault_ep = sample_entry(
+            "vault.alias.api_endpoint",
+            SettingValue::Text(String::new()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        assert!(vault_ep.validate_value(&SettingValue::Text(
+            "https://app.simplelogin.io/api/v2?next=a%2Fb".into()
+        )));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://app.simplelogin.io/api/v2%00".into()
+        )));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://metadata.goog/computeMetadata/v1".into()
+        )));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://localhost.localdomain/admin".into()
+        )));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://[fec0::1]/internal".into()
+        )));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://[64:ff9b:1::10.0.0.1]/internal".into()
+        )));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://240.0.0.1/reserved".into()
+        )));
+
+        // Proxy userinfo must reject unencoded duplicate '@' authority confusion
+        let proxy = sample_entry(
+            "network.proxy.global_socks5_endpoint",
+            SettingValue::Text(String::new()),
+            ValueConstraint::Unconstrained,
+            Some("proxy-server"),
+        );
+        assert!(proxy.validate_value(&SettingValue::Text(
+            "socks5h://user:pass@10.64.0.1:1080".into()
+        )));
+        assert!(!proxy.validate_value(&SettingValue::Text(
+            "socks5h://user@evil@10.64.0.1:1080".into()
         )));
     }
 }

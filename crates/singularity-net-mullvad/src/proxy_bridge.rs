@@ -176,11 +176,20 @@ impl ProxyProfileConfig {
         }
         match &self.mode {
             ProxyMode::Direct | ProxyMode::System => Ok(()),
-            ProxyMode::PacScript { url, .. } => {
+            ProxyMode::PacScript { url, cached_script } => {
                 if url.chars().any(|c| c.is_control()) {
                     return Err("PAC URL contains control characters".into());
                 }
                 let trimmed = url.trim();
+                let has_cached = cached_script
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if trimmed.is_empty() && !has_cached {
+                    return Err(
+                        "PAC profile must specify an https:// URL or non-empty cached_script"
+                            .into(),
+                    );
+                }
                 if !trimmed.is_empty() && !is_valid_pac_url(trimmed) {
                     return Err(format!(
                         "PAC URL '{}' must use https:// with a valid host and no userinfo/whitespace",
@@ -189,12 +198,22 @@ impl ProxyProfileConfig {
                 }
                 Ok(())
             }
-            ProxyMode::Manual { host, port, .. } => {
+            ProxyMode::Manual {
+                host,
+                port,
+                username,
+                ..
+            } => {
                 if !is_valid_proxy_host(host) {
                     return Err(format!("Invalid manual proxy host '{}'", host));
                 }
                 if *port == 0 {
                     return Err("Manual proxy port must be non-zero".into());
+                }
+                if let Some(u) = username {
+                    if u.chars().any(|c| c.is_control()) {
+                        return Err("Manual proxy username contains control characters".into());
+                    }
                 }
                 Ok(())
             }
@@ -273,7 +292,7 @@ fn has_valid_proxy_token_chars(s: &str, allow_slash: bool) -> bool {
 }
 
 fn is_valid_proxy_host(host: &str) -> bool {
-    if !has_valid_proxy_token_chars(host, false) {
+    if !has_valid_proxy_token_chars(host, false) || !host.is_ascii() {
         return false;
     }
     if host.contains(':') || host.contains('[') || host.contains(']') {
@@ -282,6 +301,10 @@ fn is_valid_proxy_host(host: &str) -> bool {
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
         return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.split('.').any(|label| label.is_empty()) {
+        return false;
     }
     true
 }
@@ -321,7 +344,48 @@ fn is_valid_pac_url(url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let (host, port) = split_host_and_port(authority);
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_inner, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6_inner.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(port) = port_str.parse::<u16>() else {
+                return false;
+            };
+            if port == 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+    let colon_count = authority.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        // Reject unbracketed IPv6 literals per RFC 3986 §3.2.2
+        return false;
+    }
+    let (host, port) = if let Some((h, p)) = authority.split_once(':') {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(parsed_port) = p.parse::<u16>() else {
+            return false;
+        };
+        (h, Some(parsed_port))
+    } else {
+        (authority, None)
+    };
     port != Some(0) && is_valid_proxy_host(host)
 }
 
@@ -588,6 +652,11 @@ fn resolve_route_inner<'a>(
     find_domain_rule: impl FnOnce(&ParsedHost<'_>) -> Option<&'a SplitTunnelRule>,
 ) -> RouteDecision {
     let parsed = ParsedHost::parse(host);
+    if parsed.clean_host.is_empty() {
+        return RouteDecision::Blocked {
+            reason: "Empty destination host (fail-closed)".into(),
+        };
+    }
 
     // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default even when None)
     if parsed.is_onion() {
@@ -803,8 +872,18 @@ impl<'a> ParsedHost<'a> {
 
     #[inline]
     pub(crate) fn is_onion(&self) -> bool {
-        let bytes = self.clean_host.as_bytes();
-        bytes.len() > 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".onion")
+        let is_idna_dot = |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+        let trimmed = self.clean_host.trim_end_matches(is_idna_dot);
+        let Some(dot_idx) = trimmed.rfind(is_idna_dot) else {
+            return false;
+        };
+        let sep_len = trimmed[dot_idx..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
+        let prefix = &trimmed[..dot_idx];
+        let tld = &trimmed[dot_idx + sep_len..];
+        !prefix.is_empty() && tld.eq_ignore_ascii_case("onion")
     }
 }
 
@@ -893,9 +972,10 @@ impl CompiledMatcher {
     fn matches(&self, parsed: &ParsedHost<'_>) -> bool {
         match self {
             Self::Any => !parsed.clean_host.is_empty(),
-            Self::Local => parsed
-                .ip
-                .map_or_else(|| !parsed.clean_host.contains('.'), |ip| ip.is_loopback()),
+            Self::Local => parsed.ip.map_or_else(
+                || !parsed.clean_host.contains('.'),
+                |ip| normalize_ip(ip).is_loopback(),
+            ),
             Self::Cidr(spec) => parsed.ip.is_some_and(|ip| spec.matches_ip(ip)),
             Self::ExactIpOrDomain {
                 normalized_ip,
@@ -961,7 +1041,7 @@ fn compile_pattern(pattern: &str) -> CompiledPattern {
 
     let (raw_rule_host, rule_port) = split_host_and_port(raw_rule);
     let clean_rule = raw_rule_host.trim_end_matches('.');
-    if clean_rule.is_empty() {
+    if clean_rule.is_empty() || (raw_rule_host.starts_with("*.") && clean_rule == "*") {
         return CompiledPattern::Never;
     }
     if clean_rule.eq_ignore_ascii_case("localhost") {
@@ -1659,24 +1739,31 @@ fn verify_session_credentials(
     expected_username: &str,
     expected_token: &[u8],
 ) -> Option<RequestRoutingContext> {
-    if !constant_time_eq(password, expected_token) {
-        return None;
-    }
-
     let mut parts = username.split(':');
     let base_user = parts.next()?;
-    if base_user != expected_username {
+    let pass_ok = constant_time_eq(password, expected_token);
+    let user_ok = constant_time_eq(base_user.as_bytes(), expected_username.as_bytes());
+    if !(pass_ok & user_ok) {
         return None;
     }
 
     let mut ctx = RequestRoutingContext::default();
     for segment in parts {
         if let Some(tab_str) = segment.strip_prefix("t=") {
-            ctx.tab_id = tab_str.parse::<u64>().ok();
-        } else if let Some(cid) = segment.strip_prefix("c=") {
-            if !cid.is_empty() {
-                ctx.container_id = Some(cid.to_string());
+            if ctx.tab_id.is_some() {
+                return None;
             }
+            ctx.tab_id = Some(tab_str.parse::<u64>().ok()?);
+        } else if let Some(cid) = segment.strip_prefix("c=") {
+            if ctx.container_id.is_some()
+                || cid.is_empty()
+                || cid.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            ctx.container_id = Some(cid.to_string());
+        } else {
+            return None;
         }
     }
     Some(ctx)
@@ -1856,6 +1943,7 @@ fn perform_rfc1929_server_auth(
             state.session_token.as_bytes(),
         )
     });
+    uname_buf[..ulen].zeroize();
     pass_buf[..plen].zeroize();
 
     match verified {
@@ -2008,31 +2096,44 @@ fn read_http_headers_with_deadline(
     Ok(raw)
 }
 
+struct ZeroizeHeaderGuard<'a>(&'a mut Vec<u8>);
+
+impl Drop for ZeroizeHeaderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+        self.0.clear();
+        if self.0.capacity() > 4096 {
+            *self.0 = Vec::with_capacity(1024);
+        }
+    }
+}
+
 fn handle_http_connect(
     stream: &mut TcpStream,
     first_byte: u8,
     state: &Arc<BridgeSharedState>,
     bufs: &mut WorkerBuffers,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    if let Err(e) = read_http_headers_with_deadline_into(
-        stream,
-        Some(first_byte),
-        MAX_HTTP_HEADER_BYTES,
-        deadline,
-        &mut bufs.http_hdr,
-    ) {
-        if e.kind() == io::ErrorKind::InvalidData {
-            stream.write_all(
-                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
-            )?;
-            return Ok(());
-        }
-        return Err(e);
-    }
-
     let maybe_upstream: Option<TcpStream> = {
-        let header_text = match std::str::from_utf8(&bufs.http_hdr) {
+        let hdr_guard = ZeroizeHeaderGuard(&mut bufs.http_hdr);
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        if let Err(e) = read_http_headers_with_deadline_into(
+            stream,
+            Some(first_byte),
+            MAX_HTTP_HEADER_BYTES,
+            deadline,
+            &mut *hdr_guard.0,
+        ) {
+            if e.kind() == io::ErrorKind::InvalidData {
+                stream.write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                )?;
+                return Ok(());
+            }
+            return Err(e);
+        }
+
+        let header_text = match std::str::from_utf8(hdr_guard.0.as_slice()) {
             Ok(s) => s,
             Err(_) => {
                 stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
@@ -2042,23 +2143,28 @@ fn handle_http_connect(
 
         let mut lines = header_text.split("\r\n");
         let request_line = match lines.next() {
-            Some(l) => l,
-            None => {
+            Some(l) if !l.is_empty() && !l.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) => l,
+            _ => {
                 stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
                 return Ok(());
             }
         };
 
-        let mut req_parts = request_line.split_whitespace();
+        let mut req_parts = request_line.split(' ');
         let method = req_parts.next().unwrap_or("");
         let authority = req_parts.next().unwrap_or("");
         let version = req_parts.next().unwrap_or("");
+        let has_extra = req_parts.next().is_some();
 
         if method != "CONNECT" {
             stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")?;
             return Ok(());
         }
-        if !version.starts_with("HTTP/1.") {
+        if has_extra
+            || authority.is_empty()
+            || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+            || request_line.contains('\t')
+        {
             stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
             return Ok(());
         }
@@ -2072,31 +2178,85 @@ fn handle_http_connect(
         };
 
         let mut proxy_auth_header: Option<&str> = None;
+        let mut duplicate_proxy_auth = false;
         let mut header_tab_id: Option<u64> = None;
         let mut header_container_id: Option<&str> = None;
+
+        let is_valid_http_tchar = |b: u8| -> bool {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        };
 
         for line in lines {
             if line.is_empty() {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':') {
-                let name_t = name.trim();
-                let val = value.trim();
-                if name_t.eq_ignore_ascii_case("proxy-authorization") {
-                    proxy_auth_header = Some(val);
-                } else if name_t.eq_ignore_ascii_case("x-singularity-tab-id") {
-                    header_tab_id = val.parse::<u64>().ok();
-                } else if name_t.eq_ignore_ascii_case("x-singularity-container-id")
-                    && !val.is_empty()
-                {
-                    header_container_id = Some(val);
+            // Reject bare CR/LF/NUL, obs-fold leading whitespace, missing colon, and invalid
+            // header field names (including whitespace before `:` per RFC 9112 §5.1).
+            if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                || line.starts_with(' ')
+                || line.starts_with('\t')
+            {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            };
+            if name.is_empty() || !name.bytes().all(is_valid_http_tchar) {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            if value
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+            {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            // RFC 9110 §9.3.6: CONNECT requests have no defined message body; reject
+            // Content-Length and Transfer-Encoding to prevent HTTP request smuggling.
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                || name.eq_ignore_ascii_case("content-length")
+            {
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                return Ok(());
+            }
+            let val = value.trim();
+            if name.eq_ignore_ascii_case("proxy-authorization") {
+                if proxy_auth_header.is_some() {
+                    duplicate_proxy_auth = true;
                 }
+                proxy_auth_header = Some(val);
+            } else if name.eq_ignore_ascii_case("x-singularity-tab-id") {
+                header_tab_id = val.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("x-singularity-container-id") && !val.is_empty() {
+                header_container_id = Some(val);
             }
         }
 
         let mut ctx = RequestRoutingContext::default();
         if state.require_auth {
-            let verified = proxy_auth_header
+            let verified = (!duplicate_proxy_auth)
+                .then_some(proxy_auth_header)
+                .flatten()
                 .and_then(|hdr| verify_http_proxy_basic_auth(hdr, state));
             match verified {
                 Some(c) => ctx = c,
@@ -2126,7 +2286,7 @@ fn handle_http_connect(
             Err(reason) => {
                 let mut resp = StackBuf::<800>::new();
                 let _ = resp.write_str("HTTP/1.1 403 Forbidden\r\nX-Singularity-Block-Reason: ");
-                for c in reason.chars().filter(|&c| c != '\r' && c != '\n').take(180) {
+                for c in reason.chars().filter(|c| !c.is_control()).take(180) {
                     let _ = resp.write_char(c);
                 }
                 let _ = resp.write_str("\r\nConnection: close\r\n\r\n");
@@ -2147,10 +2307,6 @@ fn handle_http_connect(
             }
         }
     };
-
-    if bufs.http_hdr.capacity() > 4096 {
-        bufs.http_hdr = Vec::with_capacity(1024);
-    }
 
     let Some(upstream) = maybe_upstream else {
         return Ok(());
@@ -2221,6 +2377,38 @@ fn authorize_and_route(
     Ok(decision)
 }
 
+fn is_self_bridge_addr(state: &BridgeSharedState, addr: SocketAddr) -> bool {
+    let bound = state.bound_port.load(Ordering::Acquire);
+    bound != 0 && addr.port() == bound && normalize_ip(addr.ip()).is_loopback()
+}
+
+fn ensure_not_self_proxy_host(
+    state: &BridgeSharedState,
+    proxy_host: &str,
+    proxy_port: u16,
+) -> io::Result<()> {
+    let bound = state.bound_port.load(Ordering::Acquire);
+    if bound == 0 || proxy_port != bound {
+        return Ok(());
+    }
+    let trimmed = proxy_host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.');
+    let is_loopback_target = unbracketed.eq_ignore_ascii_case("localhost")
+        || parse_host_ip(unbracketed).is_some_and(|ip| normalize_ip(ip).is_loopback());
+    if is_loopback_target {
+        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing self-loop dial to local LoopbackProxyBridge listener",
+        ));
+    }
+    Ok(())
+}
+
 fn dial_upstream(
     state: &BridgeSharedState,
     decision: &RouteDecision,
@@ -2243,6 +2431,7 @@ fn dial_upstream(
                     "Invalid Tor SOCKS5h proxy host or port (fail-closed)",
                 ));
             }
+            ensure_not_self_proxy_host(state, socks5h_host, *socks5h_port)?;
             let auth = Some((stream_isolation_key.as_str(), stream_isolation_key.as_str()));
             dial_via_upstream_socks5h(socks5h_host, *socks5h_port, auth, dest_host, dest_port)
         }
@@ -2287,6 +2476,7 @@ fn dial_upstream(
                             "Invalid upstream manual proxy host or port (fail-closed)",
                         ));
                     }
+                    ensure_not_self_proxy_host(state, host, *port)?;
                     match scheme {
                         ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
                             let auth = username.as_deref().map(|u| (u, ""));
@@ -2320,6 +2510,13 @@ fn dial_upstream(
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(socks_addr) = upstream_socks {
+                if is_self_bridge_addr(state, socks_addr) {
+                    state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Refusing self-loop dial to local LoopbackProxyBridge listener",
+                    ));
+                }
                 dial_via_upstream_socks5h_addr(socks_addr, None, dest_host, dest_port)
             } else {
                 state.blocked_requests.fetch_add(1, Ordering::Relaxed);
@@ -2361,35 +2558,54 @@ fn dial_direct_checked(
     dest_host: &str,
     dest_port: u16,
 ) -> io::Result<TcpStream> {
+    if !is_relay_permitted(state) {
+        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Kill-switch or bridge shutdown engaged before direct dial",
+        ));
+    }
     let kill_switch = &state.kill_switch;
-    if kill_switch.is_block_lan_rfc1918() {
+    let resolved_addrs: Vec<SocketAddr> = if kill_switch.is_block_lan_rfc1918() {
         let verified_ips = kill_switch
             .authorize_outbound_host_and_dns(dest_host, dest_port)
             .map_err(|e| {
                 state.blocked_requests.fetch_add(1, Ordering::Relaxed);
                 io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())
             })?;
-        connect_first_addr(
-            verified_ips.into_iter().map(|ip| SocketAddr::new(ip, dest_port)),
-            "No resolved addresses",
-            true,
-        )
+        verified_ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, dest_port))
+            .collect()
     } else {
-        connect_first_addr(
-            (dest_host, dest_port).to_socket_addrs()?,
-            "No resolved addresses",
-            true,
-        )
+        (dest_host, dest_port).to_socket_addrs()?.collect()
+    };
+
+    if resolved_addrs
+        .iter()
+        .any(|&addr| is_self_bridge_addr(state, addr))
+    {
+        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing self-loop dial to local LoopbackProxyBridge listener",
+        ));
     }
+
+    connect_first_addr(resolved_addrs, "No resolved addresses", true)
 }
 
 /// Validates that a destination hostname/IP contains no ASCII control characters
-/// (`< 0x20` or `0x7F`), NUL bytes, CR/LF, or whitespace.
+/// (`< 0x20` or `0x7F`), NUL bytes, CR/LF, whitespace, or URI/header delimiter injection chars.
 fn is_valid_dest_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
         && !host.bytes().any(|b| b <= 0x20 || b == 0x7F)
-        && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '@' | '/' | '\\' | '?' | '#' | ';' | ',' | '"' | '\'')
+        })
 }
 
 fn is_relay_permitted(state: &BridgeSharedState) -> bool {
@@ -2607,17 +2823,30 @@ fn dial_via_upstream_http_connect(
     let trimmed = dest_host.trim();
     let needs_brackets = trimmed.contains(':') && !trimmed.starts_with('[') && !trimmed.ends_with(']');
     let mut authority = StackBuf::<272>::new();
-    if needs_brackets {
-        let _ = write!(authority, "[{}]:{}", trimmed, dest_port);
+    let auth_fmt = if needs_brackets {
+        write!(authority, "[{}]:{}", trimmed, dest_port)
     } else {
-        let _ = write!(authority, "{}:{}", trimmed, dest_port);
+        write!(authority, "{}:{}", trimmed, dest_port)
+    };
+    if auth_fmt.is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Destination authority exceeds HTTP CONNECT buffer",
+        ));
     }
     let mut req = StackBuf::<640>::new();
-    let _ = write!(
+    if write!(
         req,
         "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
         authority.as_str()
-    );
+    )
+    .is_err()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP CONNECT request exceeds buffer",
+        ));
+    }
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
@@ -2876,7 +3105,7 @@ impl<'a> RelayHalf<'a> {
                 }
                 Ok(w) => {
                     self.pos += w;
-                    self.batch_bytes += w as u64;
+                    self.batch_bytes = self.batch_bytes.saturating_add(w as u64);
                     self.blocked_since = None;
                     if self.pos == self.len {
                         self.pos = 0;
@@ -2932,7 +3161,7 @@ impl<'a> RelayHalf<'a> {
                             }
                             Ok(w) => {
                                 written += w;
-                                self.batch_bytes += w as u64;
+                                self.batch_bytes = self.batch_bytes.saturating_add(w as u64);
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -3217,7 +3446,8 @@ fn relay_bidirectional(
 fn ends_with_subdomain_ascii_ci(host: &str, suffix: &str) -> bool {
     let hb = host.as_bytes();
     let sb = suffix.as_bytes();
-    hb.len() > sb.len() + 1
+    !sb.is_empty()
+        && hb.len() > sb.len() + 1
         && hb[hb.len() - sb.len() - 1] == b'.'
         && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
 }
@@ -3233,9 +3463,10 @@ pub(crate) fn parsed_host_matches_pattern(parsed: &ParsedHost<'_>, pattern: &str
     }
 
     if raw_rule.eq_ignore_ascii_case("<local>") {
-        return parsed
-            .ip
-            .map_or_else(|| !parsed.clean_host.contains('.'), |ip| ip.is_loopback());
+        return parsed.ip.map_or_else(
+            || !parsed.clean_host.contains('.'),
+            |ip| normalize_ip(ip).is_loopback(),
+        );
     }
 
     // CIDR check (e.g. `192.168.0.0/16`, `10.0.0.0/8`, `fe80::/10`)
@@ -3249,7 +3480,7 @@ pub(crate) fn parsed_host_matches_pattern(parsed: &ParsedHost<'_>, pattern: &str
     }
 
     let clean_rule = raw_rule_host.trim_end_matches('.');
-    if clean_rule.is_empty() {
+    if clean_rule.is_empty() || (raw_rule_host.starts_with("*.") && clean_rule == "*") {
         return false;
     }
 
@@ -3361,17 +3592,24 @@ fn format_host_for_uri(host: &str) -> String {
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
+    if p.is_empty() || t.is_empty() {
+        return false;
+    }
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_idx, mut match_idx) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && p[pi].eq_ignore_ascii_case(&t[ti]) {
+        if pi < p.len() && p[pi] == b'*' {
+            // Collapse consecutive '*' wildcards before literal matching so literal '*'
+            // bytes in `text` cannot bypass wildcard recording and repeated '*' cannot waste work.
+            while pi < p.len() && p[pi] == b'*' {
+                star_idx = Some(pi);
+                pi += 1;
+            }
+            match_idx = ti;
+        } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
         } else if let Some(si) = star_idx {
             pi = si + 1;
             match_idx += 1;
@@ -3395,7 +3633,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn escape_json_str(input: &str) -> String {
@@ -4742,5 +4980,94 @@ mod tests {
             );
             let _ = accept_handle.join();
         }
+    }
+
+    #[test]
+    fn regression_glob_redos_empty_patterns_pac_fail_closed_and_self_dial_ssrf() {
+        // 1. Glob ReDoS resistance & literal '*' / empty pattern edge cases
+        let redos_pattern = format!("{}b", "*a".repeat(30));
+        let redos_text = "a".repeat(256);
+        assert!(!glob_match(&redos_pattern, &redos_text));
+        assert!(glob_match("*a", "*ba"));
+        assert!(!glob_match("", "example.com"));
+        assert!(!glob_match("example.com", ""));
+
+        // Empty wildcard suffix "*." / "*.." must NOT degrade into match-all "*"
+        for bad_pat in ["", "   ", ".", "*.", "*..", "*.:443"] {
+            assert!(!host_matches_pattern("example.com", bad_pat));
+            let compiled = CompiledDomainRules::from_patterns(&[bad_pat.to_string()]);
+            assert!(compiled
+                .first_matching_index(&ParsedHost::parse("example.com"))
+                .is_none());
+        }
+
+        // 2. `<local>` must match IPv4-mapped IPv6 loopback consistently in compiled & uncompiled paths
+        let mapped_lo = "::ffff:127.0.0.1";
+        assert!(host_matches_pattern(mapped_lo, "<local>"));
+        let compiled_local = CompiledDomainRules::from_patterns(&["<local>".to_string()]);
+        assert_eq!(
+            compiled_local.first_matching_index(&ParsedHost::parse(mapped_lo)),
+            Some(0)
+        );
+
+        // 3. Empty PAC profile (no URL and no cached_script) must fail validation and fail-closed
+        let empty_pac = ProxyProfileConfig::pac("", None);
+        assert!(empty_pac.validate().is_err());
+        assert!(empty_pac
+            .to_cef_proxy_pref_json()
+            .contains(r#""pac_mandatory":true"#));
+
+        // 4. Scoped username tag smuggling & duplicate tags must be rejected
+        assert!(verify_session_credentials("singularity:t=1:t=2", b"tok", "singularity", b"tok").is_none());
+        assert!(verify_session_credentials("singularity:c=a:c=b", b"tok", "singularity", b"tok").is_none());
+        assert!(verify_session_credentials("singularity:bogus", b"tok", "singularity", b"tok").is_none());
+        assert!(verify_session_credentials("singularity:t=notnum", b"tok", "singularity", b"tok").is_none());
+
+        // 5. LoopbackProxyBridge must reject self-loop CONNECT to its own listening port & duplicate Proxy-Authorization
+        let ks = Arc::new(AtomicSocketKillSwitch::new(true, false));
+        ks.set_tunnel_established(true);
+        let mut bridge = LoopbackProxyBridge::new(
+            Arc::clone(&ks),
+            SplitTunnelPolicy::default(),
+            HashMap::new(),
+        );
+        let port = bridge.start().expect("start bridge");
+        let auth_b64 = BASE64.encode(format!(
+            "{}:{}",
+            bridge.session_username(),
+            bridge.session_token()
+        ));
+
+        // Self-loop CONNECT 127.0.0.1:<bridge_port> must fail with 403 Forbidden
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "Self-loop CONNECT must be blocked with 403, got: {resp:?}"
+            );
+        }
+
+        // Duplicate Proxy-Authorization header must fail with 407
+        {
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\nProxy-Authorization: Basic {auth_b64}\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+                "Duplicate Proxy-Authorization must return 407, got: {resp:?}"
+            );
+        }
+
+        bridge.stop();
     }
 }

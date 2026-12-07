@@ -53,6 +53,8 @@ pub(super) struct PersistQueueState {
     flushed_generation: u64,
 }
 
+const MAX_PERSIST_DIGEST_CACHE_ENTRIES: usize = 256;
+
 impl PersistQueueState {
     fn is_queues_empty(&self) -> bool {
         self.dirty.is_empty()
@@ -68,12 +70,80 @@ impl PersistQueueState {
     }
 
     #[inline]
-    fn notify_if_idle(&mut self, done_cond: &Condvar) {
-        if self.is_queues_empty() && self.in_flight == 0 && self.generation > self.flushed_generation
-        {
-            self.flushed_generation = self.generation;
-            done_cond.notify_all();
+    fn clear_invalidations_if_idle(&mut self) {
+        if self.is_queues_empty() && self.in_flight == 0 {
+            self.profile_invalidation_gen_by_key.clear();
+            self.profile_invalidation_gen_by_root.clear();
+            self.settings_invalidation_gen.clear();
+            self.tokens_invalidation_gen.clear();
+            self.file_invalidation_gen.clear();
         }
+    }
+
+    #[inline]
+    fn notify_if_idle(&mut self, done_cond: &Condvar) {
+        if self.is_queues_empty() && self.in_flight == 0 {
+            self.clear_invalidations_if_idle();
+            if self.generation > self.flushed_generation {
+                self.flushed_generation = self.generation;
+                done_cond.notify_all();
+            }
+        }
+    }
+}
+
+struct DrainedPersistBatch {
+    profiles: Vec<(PathBuf, String, UserProfile, WindowGeometry, u64)>,
+    settings: Vec<(PathBuf, String, u64)>,
+    tokens: Vec<(PathBuf, RoamingTokensPlaintext, Zeroizing<[u8; 32]>, u64)>,
+    files: Vec<(PathBuf, PendingFileWrite, u64)>,
+    batch_max_gen: u64,
+    force_bak: bool,
+}
+
+impl DrainedPersistBatch {
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.profiles.len() + self.settings.len() + self.tokens.len() + self.files.len()
+    }
+}
+
+fn drain_locked_queues(st: &mut PersistQueueState, force_bak: bool) -> DrainedPersistBatch {
+    let mut batch_max_gen = st.flushed_generation;
+    let mut profiles = Vec::with_capacity(st.dirty.len());
+    for ((root_dir, window_id), (profile, geometry, gen_id)) in st.dirty.drain() {
+        batch_max_gen = batch_max_gen.max(gen_id);
+        st.in_flight_profiles
+            .insert((root_dir.clone(), window_id.clone()));
+        profiles.push((root_dir, window_id, profile, geometry, gen_id));
+    }
+    let mut settings = Vec::with_capacity(st.dirty_settings.len());
+    for (root_dir, (toml, gen_id)) in st.dirty_settings.drain() {
+        batch_max_gen = batch_max_gen.max(gen_id);
+        st.in_flight_settings.insert(root_dir.clone());
+        settings.push((root_dir, toml, gen_id));
+    }
+    let mut tokens = Vec::with_capacity(st.dirty_tokens.len());
+    for (root_dir, (tok, key, gen_id)) in st.dirty_tokens.drain() {
+        batch_max_gen = batch_max_gen.max(gen_id);
+        st.in_flight_tokens.insert(root_dir.clone());
+        tokens.push((root_dir, tok, key, gen_id));
+    }
+    let mut files = Vec::with_capacity(st.dirty_files.len());
+    for (path, (payload, gen_id)) in st.dirty_files.drain() {
+        batch_max_gen = batch_max_gen.max(gen_id);
+        st.in_flight_files.insert(path.clone());
+        files.push((path, payload, gen_id));
+    }
+    let total = profiles.len() + settings.len() + tokens.len() + files.len();
+    st.in_flight = st.in_flight.saturating_add(total);
+    DrainedPersistBatch {
+        profiles,
+        settings,
+        tokens,
+        files,
+        batch_max_gen,
+        force_bak,
     }
 }
 
@@ -134,20 +204,29 @@ impl ProfilePersistWorker {
                     // Wait until OnceLock initialization completes, then loop forever draining
                     // dirty snapshots until convergence so concurrent writes are never lost.
                     let w = profile_persist_worker();
+                    struct WorkerExitGuard(&'static ProfilePersistWorker);
+                    impl Drop for WorkerExitGuard {
+                        fn drop(&mut self) {
+                            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.worker_alive = false;
+                            st.in_flight_profiles.clear();
+                            st.in_flight_settings.clear();
+                            st.in_flight_tokens.clear();
+                            st.in_flight_files.clear();
+                            st.in_flight = 0;
+                            st.flush_requested = false;
+                            self.0.done_cond.notify_all();
+                        }
+                    }
+                    let _exit_guard = WorkerExitGuard(w);
+
                     let mut last_backup_at = Instant::now()
                         .checked_sub(Duration::from_secs(60))
                         .unwrap_or_else(Instant::now);
                     let mut last_written_gen_by_key: HashMap<(PathBuf, String), u64> =
                         HashMap::new();
                     loop {
-                        let (
-                            batch,
-                            settings_batch,
-                            tokens_batch,
-                            files_batch,
-                            batch_max_gen,
-                            force_bak,
-                        ) = {
+                        let drained = {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 while st.is_queues_empty() {
@@ -178,279 +257,18 @@ impl ProfilePersistWorker {
                                 }
                                 break;
                             }
-
-                            let st = &mut *st;
-                            let mut batch_max_gen = st.flushed_generation;
-                            let mut batch = Vec::with_capacity(st.dirty.len());
-                            for ((root_dir, window_id), (profile, geometry, gen_id)) in
-                                st.dirty.drain()
-                            {
-                                batch_max_gen = batch_max_gen.max(gen_id);
-                                st.in_flight_profiles
-                                    .insert((root_dir.clone(), window_id.clone()));
-                                batch.push((root_dir, window_id, profile, geometry, gen_id));
-                            }
-                            let mut settings_batch = Vec::with_capacity(st.dirty_settings.len());
-                            for (root_dir, (toml, gen_id)) in st.dirty_settings.drain() {
-                                batch_max_gen = batch_max_gen.max(gen_id);
-                                st.in_flight_settings.insert(root_dir.clone());
-                                settings_batch.push((root_dir, toml, gen_id));
-                            }
-                            let mut tokens_batch = Vec::with_capacity(st.dirty_tokens.len());
-                            for (root_dir, (tokens, key, gen_id)) in st.dirty_tokens.drain() {
-                                batch_max_gen = batch_max_gen.max(gen_id);
-                                st.in_flight_tokens.insert(root_dir.clone());
-                                tokens_batch.push((root_dir, tokens, key, gen_id));
-                            }
-                            let mut files_batch = Vec::with_capacity(st.dirty_files.len());
-                            for (path, (payload, gen_id)) in st.dirty_files.drain() {
-                                batch_max_gen = batch_max_gen.max(gen_id);
-                                st.in_flight_files.insert(path.clone());
-                                files_batch.push((path, payload, gen_id));
-                            }
-
                             let force_bak = st.flush_requested;
-                            st.in_flight += batch.len()
-                                + settings_batch.len()
-                                + tokens_batch.len()
-                                + files_batch.len();
-                            (
-                                batch,
-                                settings_batch,
-                                tokens_batch,
-                                files_batch,
-                                batch_max_gen,
-                                force_bak,
-                            )
+                            drain_locked_queues(&mut st, force_bak)
                         };
 
-                        let batch_len = batch.len()
-                            + settings_batch.len()
-                            + tokens_batch.len()
-                            + files_batch.len();
-                        let ordered_batch =
-                            sort_and_filter_persist_batch(batch, &last_written_gen_by_key);
-                        let mut wrote_backup = false;
-                        for (root_dir, window_id, profile, geometry, gen_id) in ordered_batch {
-                            let write_backup =
-                                force_bak || last_backup_at.elapsed() >= Duration::from_secs(30);
-                            let key = (root_dir.clone(), window_id.clone());
-                            let (key_superseded, cached_state, cached_session_state) = {
-                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                                let superseded = st
-                                    .profile_invalidation_gen_by_key
-                                    .get(&key)
-                                    .is_some_and(|&inv_gen| inv_gen >= gen_id);
-                                let root_invalidated = st
-                                    .profile_invalidation_gen_by_root
-                                    .get(&root_dir)
-                                    .is_some_and(|&inv_gen| inv_gen >= gen_id);
-                                let (cached, cached_sess) = if superseded || root_invalidated {
-                                    (None, None)
-                                } else {
-                                    (
-                                        st.last_written_state_by_key.get(&key).copied(),
-                                        st.last_written_session_state_by_key.get(&key).copied(),
-                                    )
-                                };
-                                (superseded, cached, cached_sess)
-                            };
-                            if key_superseded {
-                                last_written_gen_by_key.insert(key, gen_id);
-                                continue;
-                            }
-                            let pre_json = serialize_user_profile_prealloc(&profile).ok();
-                            let digest_opt: Option<[u8; 32]> =
-                                pre_json.as_deref().map(|b| Sha256::digest(b).into());
-                            let session_digest_opt: Option<[u8; 32]> =
-                                compute_window_session_digest(&profile, geometry);
-                            let session_exists =
-                                RoamingSingularityStore::window_session_path_checked(
-                                    &root_dir.join("sessions"),
-                                    &window_id,
-                                )
-                                .is_ok_and(|p| p.is_file());
-                            let skip_session_write = match (session_digest_opt, cached_session_state)
-                            {
-                                (Some(sdig), Some((prev_sdig, prev_shas_bak))) => {
-                                    let sess_bak_satisfied = !write_backup
-                                        || prev_shas_bak
-                                        || profile.saved_tabs.is_empty();
-                                    prev_sdig == sdig && sess_bak_satisfied && session_exists
-                                }
-                                _ => false,
-                            };
-                            let write_session = !skip_session_write;
-
-                            if let (Some(digest), Some((prev_digest, prev_geom, prev_has_bak))) =
-                                (digest_opt, cached_state)
-                            {
-                                let bak_satisfied = !write_backup
-                                    || prev_has_bak
-                                    || profile.saved_tabs.is_empty();
-                                if prev_digest == digest
-                                    && prev_geom == geometry
-                                    && bak_satisfied
-                                    && !write_session
-                                    && root_dir.join("profile.json").is_file()
-                                    && session_exists
-                                {
-                                    last_written_gen_by_key.insert(key, gen_id);
-                                    continue;
-                                }
-                            }
-                            if RoamingSingularityStore::write_profile_snapshot_with_json(
-                                &root_dir,
-                                &window_id,
-                                &profile,
-                                geometry,
-                                write_backup,
-                                write_session,
-                                pre_json,
-                            )
-                            .is_ok()
-                            {
-                                if digest_opt.is_some()
-                                    || (write_session && session_digest_opt.is_some())
-                                {
-                                    let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    let invalidated_since = st
-                                        .profile_invalidation_gen_by_key
-                                        .get(&key)
-                                        .is_some_and(|&inv_gen| inv_gen >= gen_id)
-                                        || st
-                                            .profile_invalidation_gen_by_root
-                                            .get(&root_dir)
-                                            .is_some_and(|&inv_gen| inv_gen >= gen_id);
-                                    if !invalidated_since {
-                                        if let Some(digest) = digest_opt {
-                                            st.last_written_state_by_key.retain(|(r, w_id), _| {
-                                                r != &root_dir || w_id == &window_id
-                                            });
-                                            let prev_has_bak = st
-                                                .last_written_state_by_key
-                                                .get(&key)
-                                                .is_some_and(|&(d, g, hb)| {
-                                                    d == digest && g == geometry && hb
-                                                });
-                                            st.last_written_state_by_key.insert(
-                                                key.clone(),
-                                                (digest, geometry, write_backup || prev_has_bak),
-                                            );
-                                        }
-                                        if write_session {
-                                            if let Some(sdig) = session_digest_opt {
-                                                let prev_shas_bak = st
-                                                    .last_written_session_state_by_key
-                                                    .get(&key)
-                                                    .is_some_and(|&(d, hb)| d == sdig && hb);
-                                                st.last_written_session_state_by_key.insert(
-                                                    key.clone(),
-                                                    (sdig, write_backup || prev_shas_bak),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                last_written_gen_by_key.insert(key, gen_id);
-                                if write_backup {
-                                    wrote_backup = true;
-                                }
-                            }
+                        w.execute_drained_batch(
+                            drained,
+                            &mut last_backup_at,
+                            &mut last_written_gen_by_key,
+                        );
+                        if last_written_gen_by_key.len() > MAX_PERSIST_DIGEST_CACHE_ENTRIES {
+                            last_written_gen_by_key.clear();
                         }
-                        if wrote_backup {
-                            last_backup_at = Instant::now();
-                        }
-
-                        for (root_dir, toml_content, gen_id) in settings_batch {
-                            let superseded = {
-                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.settings_invalidation_gen
-                                    .get(&root_dir)
-                                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
-                            };
-                            if superseded {
-                                continue;
-                            }
-                            let path = root_dir.join("settings.toml");
-                            if !file_bytes_equal(&path, toml_content.as_bytes()) {
-                                let _ = atomic_write(&path, toml_content.as_bytes());
-                            }
-                        }
-
-                        for (root_dir, tokens, master_key, gen_id) in tokens_batch {
-                            let superseded = {
-                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.tokens_invalidation_gen
-                                    .get(&root_dir)
-                                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
-                            };
-                            if superseded {
-                                continue;
-                            }
-                            if let Ok(encoded) = encode_tokens_envelope(&tokens, &master_key) {
-                                if let Ok(_lock) =
-                                    InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))
-                                {
-                                    let _ = write_tokens_encoded_with_backup(&root_dir, &encoded);
-                                }
-                            }
-                        }
-
-                        for (path, payload, gen_id) in files_batch {
-                            let superseded = {
-                                let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.file_invalidation_gen
-                                    .get(&path)
-                                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
-                            };
-                            if superseded {
-                                continue;
-                            }
-                            match payload {
-                                PendingFileWrite::AtomicBytes {
-                                    bytes,
-                                    write_backup,
-                                } => {
-                                    if let Some(parent) = path.parent() {
-                                        if !parent.as_os_str().is_empty() {
-                                            let _ = std::fs::create_dir_all(parent);
-                                        }
-                                    }
-                                    if !file_bytes_equal(&path, &bytes) {
-                                        let _ = atomic_write(&path, &bytes);
-                                    }
-                                    if write_backup {
-                                        let bak = backup_path_for(&path);
-                                        if !file_bytes_equal(&bak, &bytes) {
-                                            let _ = atomic_write(&bak, &bytes);
-                                        }
-                                    }
-                                }
-                                PendingFileWrite::CustomSave(save_fn) => {
-                                    let _ = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(save_fn),
-                                    );
-                                }
-                            }
-                        }
-
-                        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.in_flight_profiles.clear();
-                        st.in_flight_settings.clear();
-                        st.in_flight_tokens.clear();
-                        st.in_flight_files.clear();
-                        st.in_flight = st.in_flight.saturating_sub(batch_len);
-                        if batch_max_gen > st.flushed_generation {
-                            st.flushed_generation = batch_max_gen;
-                        }
-                        if st.is_queues_empty() && st.in_flight == 0 {
-                            if st.generation > st.flushed_generation {
-                                st.flushed_generation = st.generation;
-                            }
-                            st.flush_requested = false;
-                        }
-                        w.done_cond.notify_all();
                     }
                 });
             if spawn_res.is_err() {
@@ -459,6 +277,246 @@ impl ProfilePersistWorker {
             }
             worker
         })
+    }
+
+    fn execute_drained_batch(
+        &self,
+        drained: DrainedPersistBatch,
+        last_backup_at: &mut Instant,
+        last_written_gen_by_key: &mut HashMap<(PathBuf, String), u64>,
+    ) {
+        let batch_len = drained.total_len();
+        let batch_max_gen = drained.batch_max_gen;
+        let force_bak = drained.force_bak;
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ordered_batch =
+                sort_and_filter_persist_batch(drained.profiles, last_written_gen_by_key);
+            let mut wrote_backup = false;
+            for (root_dir, window_id, profile, geometry, gen_id) in ordered_batch {
+                let write_backup =
+                    force_bak || last_backup_at.elapsed() >= Duration::from_secs(30);
+                let key = (root_dir.clone(), window_id.clone());
+                let (key_superseded, cached_state, cached_session_state) = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let superseded = st
+                        .profile_invalidation_gen_by_key
+                        .get(&key)
+                        .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                    let root_invalidated = st
+                        .profile_invalidation_gen_by_root
+                        .get(&root_dir)
+                        .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                    let (cached, cached_sess) = if superseded || root_invalidated {
+                        (None, None)
+                    } else {
+                        (
+                            st.last_written_state_by_key.get(&key).copied(),
+                            st.last_written_session_state_by_key.get(&key).copied(),
+                        )
+                    };
+                    (superseded, cached, cached_sess)
+                };
+                if key_superseded {
+                    last_written_gen_by_key.insert(key, gen_id);
+                    continue;
+                }
+                let pre_json = serialize_user_profile_prealloc(&profile).ok();
+                let digest_opt: Option<[u8; 32]> =
+                    pre_json.as_deref().map(|b| Sha256::digest(b).into());
+                let session_digest_opt: Option<[u8; 32]> =
+                    compute_window_session_digest(&profile, geometry);
+                let session_exists = RoamingSingularityStore::window_session_path_checked(
+                    &root_dir.join("sessions"),
+                    &window_id,
+                )
+                .is_ok_and(|p| p.is_file());
+                let skip_session_write = match (session_digest_opt, cached_session_state) {
+                    (Some(sdig), Some((prev_sdig, prev_shas_bak))) => {
+                        let sess_bak_satisfied = !write_backup
+                            || prev_shas_bak
+                            || profile.saved_tabs.is_empty();
+                        prev_sdig == sdig && sess_bak_satisfied && session_exists
+                    }
+                    _ => false,
+                };
+                let write_session = !skip_session_write;
+
+                if let (Some(digest), Some((prev_digest, prev_geom, prev_has_bak))) =
+                    (digest_opt, cached_state)
+                {
+                    let bak_satisfied =
+                        !write_backup || prev_has_bak || profile.saved_tabs.is_empty();
+                    if prev_digest == digest
+                        && prev_geom == geometry
+                        && bak_satisfied
+                        && !write_session
+                        && root_dir.join("profile.json").is_file()
+                        && session_exists
+                    {
+                        last_written_gen_by_key.insert(key, gen_id);
+                        continue;
+                    }
+                }
+                if RoamingSingularityStore::write_profile_snapshot_with_json(
+                    &root_dir,
+                    &window_id,
+                    &profile,
+                    geometry,
+                    write_backup,
+                    write_session,
+                    pre_json,
+                )
+                .is_ok()
+                {
+                    if digest_opt.is_some() || (write_session && session_digest_opt.is_some()) {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let invalidated_since = st
+                            .profile_invalidation_gen_by_key
+                            .get(&key)
+                            .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                            || st
+                                .profile_invalidation_gen_by_root
+                                .get(&root_dir)
+                                .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                        if !invalidated_since {
+                            if st.last_written_state_by_key.len()
+                                >= MAX_PERSIST_DIGEST_CACHE_ENTRIES
+                            {
+                                st.last_written_state_by_key.clear();
+                            }
+                            if st.last_written_session_state_by_key.len()
+                                >= MAX_PERSIST_DIGEST_CACHE_ENTRIES
+                            {
+                                st.last_written_session_state_by_key.clear();
+                            }
+                            if let Some(digest) = digest_opt {
+                                st.last_written_state_by_key
+                                    .retain(|(r, w_id), _| r != &root_dir || w_id == &window_id);
+                                let prev_has_bak = st
+                                    .last_written_state_by_key
+                                    .get(&key)
+                                    .is_some_and(|&(d, g, hb)| {
+                                        d == digest && g == geometry && hb
+                                    });
+                                st.last_written_state_by_key.insert(
+                                    key.clone(),
+                                    (digest, geometry, write_backup || prev_has_bak),
+                                );
+                            }
+                            if write_session {
+                                if let Some(sdig) = session_digest_opt {
+                                    let prev_shas_bak = st
+                                        .last_written_session_state_by_key
+                                        .get(&key)
+                                        .is_some_and(|&(d, hb)| d == sdig && hb);
+                                    st.last_written_session_state_by_key.insert(
+                                        key.clone(),
+                                        (sdig, write_backup || prev_shas_bak),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    last_written_gen_by_key.insert(key, gen_id);
+                    if write_backup {
+                        wrote_backup = true;
+                    }
+                }
+            }
+            if wrote_backup {
+                *last_backup_at = Instant::now();
+            }
+
+            for (root_dir, toml_content, gen_id) in drained.settings {
+                let superseded = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.settings_invalidation_gen
+                        .get(&root_dir)
+                        .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                };
+                if superseded {
+                    continue;
+                }
+                let path = root_dir.join("settings.toml");
+                if !file_bytes_equal(&path, toml_content.as_bytes()) {
+                    let _ = atomic_write(&path, toml_content.as_bytes());
+                }
+            }
+
+            for (root_dir, tokens, master_key, gen_id) in drained.tokens {
+                let superseded = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tokens_invalidation_gen
+                        .get(&root_dir)
+                        .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                };
+                if superseded {
+                    continue;
+                }
+                if let Ok(encoded) = encode_tokens_envelope(&tokens, &master_key) {
+                    if let Ok(_lock) =
+                        InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))
+                    {
+                        let _ = write_tokens_encoded_with_backup(&root_dir, &encoded);
+                    }
+                }
+            }
+
+            for (path, payload, gen_id) in drained.files {
+                let superseded = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.file_invalidation_gen
+                        .get(&path)
+                        .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                };
+                if superseded {
+                    continue;
+                }
+                match payload {
+                    PendingFileWrite::AtomicBytes {
+                        bytes,
+                        write_backup,
+                    } => {
+                        if let Some(parent) = path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        if !file_bytes_equal(&path, &bytes) {
+                            let _ = atomic_write(&path, &bytes);
+                        }
+                        if write_backup {
+                            let bak = backup_path_for(&path);
+                            if !file_bytes_equal(&bak, &bytes) {
+                                let _ = atomic_write(&bak, &bytes);
+                            }
+                        }
+                    }
+                    PendingFileWrite::CustomSave(save_fn) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(save_fn));
+                    }
+                }
+            }
+        }));
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_profiles.clear();
+        st.in_flight_settings.clear();
+        st.in_flight_tokens.clear();
+        st.in_flight_files.clear();
+        st.in_flight = st.in_flight.saturating_sub(batch_len);
+        if batch_max_gen > st.flushed_generation {
+            st.flushed_generation = batch_max_gen;
+        }
+        if st.is_queues_empty() && st.in_flight == 0 {
+            st.clear_invalidations_if_idle();
+            if st.generation > st.flushed_generation {
+                st.flushed_generation = st.generation;
+            }
+            st.flush_requested = false;
+        }
+        self.done_cond.notify_all();
     }
 
     #[inline]
@@ -576,7 +634,7 @@ impl ProfilePersistWorker {
         let key = (root_dir.to_path_buf(), window_id.to_string());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let inv_gen = st.bump_gen();
-        st.dirty.remove(&key);
+        st.dirty.retain(|(r, _), _| r != root_dir);
         st.profile_invalidation_gen_by_key
             .insert(key.clone(), inv_gen);
         st.profile_invalidation_gen_by_root
@@ -587,12 +645,11 @@ impl ProfilePersistWorker {
             .retain(|(r, _), _| r != root_dir);
 
         let mut st = self.wait_done_while(st, |s| {
-            s.in_flight_profiles.iter().any(|(r, _)| r == root_dir)
+            s.worker_alive && s.in_flight_profiles.iter().any(|(r, _)| r == root_dir)
         });
 
-        if st.dirty.get(&key).is_some_and(|e| e.2 <= inv_gen) {
-            st.dirty.remove(&key);
-        }
+        st.dirty
+            .retain(|(r, _), e| r != root_dir || e.2 > inv_gen);
         st.last_written_state_by_key
             .retain(|(r, _), _| r != root_dir);
         st.last_written_session_state_by_key
@@ -608,7 +665,9 @@ impl ProfilePersistWorker {
         st.settings_invalidation_gen
             .insert(root_dir.to_path_buf(), inv_gen);
 
-        let mut st = self.wait_done_while(st, |s| s.in_flight_settings.contains(root_dir));
+        let mut st = self.wait_done_while(st, |s| {
+            s.worker_alive && s.in_flight_settings.contains(root_dir)
+        });
 
         if st
             .dirty_settings
@@ -632,7 +691,9 @@ impl ProfilePersistWorker {
         st.tokens_invalidation_gen
             .insert(root_dir.to_path_buf(), inv_gen);
 
-        let mut st = self.wait_done_while(st, |s| s.in_flight_tokens.contains(root_dir));
+        let mut st = self.wait_done_while(st, |s| {
+            s.worker_alive && s.in_flight_tokens.contains(root_dir)
+        });
 
         if st
             .dirty_tokens
@@ -654,7 +715,9 @@ impl ProfilePersistWorker {
         st.dirty_files.remove(path);
         st.file_invalidation_gen.insert(path.to_path_buf(), inv_gen);
 
-        let mut st = self.wait_done_while(st, |s| s.in_flight_files.contains(path));
+        let mut st = self.wait_done_while(st, |s| {
+            s.worker_alive && s.in_flight_files.contains(path)
+        });
 
         if st.dirty_files.get(path).is_some_and(|e| e.1 <= inv_gen) {
             st.dirty_files.remove(path);
@@ -662,9 +725,26 @@ impl ProfilePersistWorker {
         st.notify_if_idle(&self.done_cond);
     }
 
+    fn drain_synchronously<'a>(&'a self, mut st: MutexGuard<'a, PersistQueueState>) {
+        let mut last_bak = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(Instant::now);
+        let mut gens = HashMap::new();
+        while !st.is_queues_empty() {
+            let drained = drain_locked_queues(&mut st, true);
+            drop(st);
+            self.execute_drained_batch(drained, &mut last_bak, &mut gens);
+            st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        st.notify_if_idle(&self.done_cond);
+    }
+
     pub(super) fn flush_now(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.worker_alive {
+            // Worker thread failed to spawn or exited unexpectedly: drain synchronously so no
+            // scheduled profiles, settings, tokens, or files are ever silently dropped on shutdown.
+            self.drain_synchronously(st);
             return;
         }
         let target = st.generation;
@@ -673,7 +753,10 @@ impl ProfilePersistWorker {
         }
         st.flush_requested = true;
         self.wake_cond.notify_one();
-        drop(self.wait_done_while(st, |s| s.flushed_generation < target));
+        let st = self.wait_done_while(st, |s| s.worker_alive && s.flushed_generation < target);
+        if !st.worker_alive && !st.is_queues_empty() {
+            self.drain_synchronously(st);
+        }
     }
 }
 

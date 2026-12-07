@@ -92,11 +92,16 @@ impl AtomicSocketKillSwitch {
     }
 
     /// Evaluates whether an outbound socket packet to `destination_host` is permitted to leave.
+    /// Fails closed on any syntactically invalid host, malformed bracketed IPv6, or invalid/zero port.
     pub fn authorize_outbound_packet(&self, destination_host: &str) -> Result<(), KillSwitchBlockReason> {
         if self.emergency_lockdown.load(Ordering::SeqCst) {
             return Err(self.drop_with(KillSwitchBlockReason::EmergencyLockdown));
         }
-        if self.block_lan_rfc1918.load(Ordering::SeqCst) && is_rfc1918_or_local(destination_host) {
+        let Some(clean) = parse_valid_destination_host(destination_host) else {
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
+        };
+        if self.block_lan_rfc1918.load(Ordering::SeqCst) && is_cleaned_host_local_or_non_global(clean)
+        {
             return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
         if self.is_strict_disconnected() {
@@ -121,6 +126,7 @@ impl AtomicSocketKillSwitch {
 
     /// Resolves `destination_host` via DNS and verifies EVERY returned IP is globally routable,
     /// blocking SSRF and DNS-rebinding attacks against localhost/LAN/metadata endpoints.
+    /// Fails closed on port `0`, invalid host syntax, zone-scoped IPv6, or empty/failed DNS resolution.
     pub fn authorize_outbound_host_and_dns(
         &self,
         destination_host: &str,
@@ -129,9 +135,14 @@ impl AtomicSocketKillSwitch {
         if self.emergency_lockdown.load(Ordering::SeqCst) {
             return Err(self.drop_with(KillSwitchBlockReason::EmergencyLockdown));
         }
+        if port == 0 {
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
+        }
+        let Some(clean) = parse_valid_destination_host(destination_host) else {
+            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
+        };
 
-        let clean = strip_host_brackets_and_dot(destination_host);
-        let is_local_name = is_local_hostname_cleaned(clean);
+        let is_local_name = clean.contains('%') || is_local_hostname_cleaned(clean);
         let parsed_ip = (!is_local_name)
             .then(|| parse_any_ip_representation(clean))
             .flatten();
@@ -168,35 +179,136 @@ impl AtomicSocketKillSwitch {
     }
 }
 
-fn strip_host_brackets_and_dot(host: &str) -> &str {
+fn parse_valid_nonzero_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn parse_ipv6_with_optional_zone(s: &str) -> Option<Ipv6Addr> {
+    if let Ok(v6) = s.parse::<Ipv6Addr>() {
+        return Some(v6);
+    }
+    let (addr_part, zone) = s.split_once('%')?;
+    if zone.is_empty() || zone.contains('%') {
+        return None;
+    }
+    addr_part.parse::<Ipv6Addr>().ok()
+}
+
+/// Strictly validates and normalizes an outbound destination host (stripping valid `[ipv6]`
+/// brackets, valid non-zero `:port`, and trailing root dots). Returns `None` on any malformed
+/// host, invalid/zero port, control character, whitespace, or delimiter injection so callers
+/// fail closed.
+fn parse_valid_destination_host(host: &str) -> Option<&str> {
     let h = host.trim();
-    let h = if let Some(rest) = h.strip_prefix('[') {
-        if let Some((bracketed, after)) = rest.split_once(']') {
-            if after.is_empty()
-                || after
-                    .strip_prefix(':')
-                    .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok())
-            {
-                bracketed
-            } else {
-                h
-            }
-        } else {
-            h
+    if h.is_empty() || h.len() > 255 || !h.is_ascii() {
+        return None;
+    }
+    if h.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7F
+            || matches!(
+                b,
+                b'@' | b'/' | b'\\' | b'?' | b'#' | b';' | b',' | b'"' | b'\''
+            )
+    }) {
+        return None;
+    }
+
+    let extracted = if let Some(rest) = h.strip_prefix('[') {
+        let (bracketed, after) = rest.split_once(']')?;
+        if bracketed.is_empty()
+            || bracketed.contains('[')
+            || bracketed.contains(']')
+            || after.contains('[')
+            || after.contains(']')
+        {
+            return None;
         }
-    } else if h.bytes().filter(|&b| b == b':').count() == 1 {
-        match h.rsplit_once(':') {
-            Some((host_part, port_part))
-                if !host_part.is_empty() && port_part.parse::<u16>().is_ok() =>
-            {
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            parse_valid_nonzero_port(port_str)?;
+        }
+        parse_ipv6_with_optional_zone(bracketed)?;
+        bracketed
+    } else {
+        if h.contains('[') || h.contains(']') {
+            return None;
+        }
+        let colon_count = h.bytes().filter(|&b| b == b':').count();
+        match colon_count {
+            0 => h,
+            1 => {
+                let (host_part, port_part) = h.rsplit_once(':')?;
+                if host_part.is_empty() {
+                    return None;
+                }
+                parse_valid_nonzero_port(port_part)?;
                 host_part
             }
-            _ => h,
+            _ => {
+                parse_ipv6_with_optional_zone(h)?;
+                h
+            }
         }
-    } else {
-        h
     };
-    h.trim_end_matches('.')
+
+    let clean = extracted.trim_end_matches('.');
+    if clean.is_empty() {
+        return None;
+    }
+    if parse_any_ip_representation(clean).is_some() {
+        return Some(clean);
+    }
+    // Not a literal/obfuscated IP: reject zone/plus/colon syntax and empty DNS labels
+    if clean.contains(':') || clean.contains('%') || clean.contains('+') {
+        return None;
+    }
+    if clean.split('.').any(|label| label.is_empty()) {
+        return None;
+    }
+    // Reject malformed numeric IPv4 literals (e.g. leading-zero decimal octets with 8/9 like
+    // `0169.254.169.254`, `127.0.0.08`, `02130706433`) whose final label is all digits or hex
+    // — RFC 1123 / WHATWG URL standard forbids all-numeric/hex TLDs on DNS hostnames.
+    if let Some(last_label) = clean.rsplit('.').next() {
+        let is_all_digits = !last_label.is_empty() && last_label.bytes().all(|b| b.is_ascii_digit());
+        let is_hex_literal = last_label
+            .strip_prefix("0x")
+            .or_else(|| last_label.strip_prefix("0X"))
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if is_all_digits || is_hex_literal {
+            return None;
+        }
+    }
+    Some(clean)
+}
+
+#[inline]
+fn is_cleaned_host_local_or_non_global(cleaned: &str) -> bool {
+    if cleaned.contains('%') || is_local_hostname_cleaned(cleaned) {
+        return true;
+    }
+    if let Some(ip) = parse_any_ip_representation(cleaned) {
+        if is_non_global_ip(ip) {
+            return true;
+        }
+        // Fail closed on ambiguous leading-zero IPv4 notations (e.g. `02130706433`, which
+        // POSIX `inet_aton` parses as octal `17.99.137.27` while decimal parsers resolve it
+        // as `127.0.0.1`).
+        if matches!(ip, IpAddr::V4(_))
+            && cleaned.split('.').any(|part| {
+                let p = part.strip_prefix('+').unwrap_or(part);
+                p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return true;
+        }
+        return false;
+    }
+    false
 }
 
 /// Checks whether an IPv4 address is loopback, private (RFC1918), CGNAT (100.64/10),
@@ -213,6 +325,7 @@ pub fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
         || a == 0                                  // 0.0.0.0/8 ("this network")
         || (a == 100 && (64..=127).contains(&b))   // 100.64.0.0/10 CGNAT
         || (a == 192 && b == 0 && c == 0)          // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 88 && c == 99)        // 192.88.99.0/24 deprecated 6to4 relay anycast (RFC 7526)
         || (a == 198 && (b == 18 || b == 19))      // 198.18.0.0/15 benchmarking
         || a >= 240                                // 240.0.0.0/4 reserved
 }
@@ -223,12 +336,13 @@ pub fn is_non_global_ipv4(ip: Ipv4Addr) -> bool {
 /// exceptions), IPv4-mapped/compatible/SIIT (`::ffff:0:0/96`), or an IPv6 transition/tunneling
 /// prefix (NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001::/32`).
 pub fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+    if let Some(v4) = ip.to_ipv4_mapped() {
         return is_non_global_ipv4(v4);
     }
     let segs = ip.segments();
-    // SIIT IPv4-translated prefix ::ffff:0:0/96 (RFC 2765) — non-global per RFC 6890
-    if segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
+    // Deprecated IPv4-compatible IPv6 (::/96, RFC 4291 / RFC 6890), SIIT (::ffff:0:0/96, RFC 2765),
+    // and IANA-reserved 0000::/8 (except IPv4-mapped ::ffff:0:0/96 handled above).
+    if segs[0] < 0x0100 || segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
         return true;
     }
     // 2001::/23 IETF Protocol Assignments (RFC 2928, incl. Teredo 2001::/32),
@@ -252,6 +366,8 @@ pub fn is_non_global_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // 2001:2::/48 Benchmarking (RFC 5180)
         || is_ietf_protocol_non_global // 2001::/23 non-global IETF protocol assignments (incl. Teredo 2001::/32)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 Documentation
+        || (segs[0] & 0xfff0) == 0x3ff0 // 3fff::/20 Documentation (RFC 9637)
+        || segs[0] == 0x5f00 // 5f00::/16 SRv6 SIDs (RFC 9602)
         || segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] // 64:ff9b::/96 NAT64 Well-Known Prefix (RFC 6052)
         || segs[..3] == [0x0064, 0xff9b, 0x0001] // 64:ff9b:1::/48 NAT64 Local-Use Prefix (RFC 8215)
         || segs[0] == 0x2002 // 2002::/16 6to4 Transition Prefix (RFC 3056)
@@ -359,14 +475,10 @@ fn is_local_hostname_cleaned(cleaned: &str) -> bool {
 }
 
 pub fn is_rfc1918_or_local(host: &str) -> bool {
-    let cleaned = strip_host_brackets_and_dot(host);
-    if is_local_hostname_cleaned(cleaned) {
+    let Some(cleaned) = parse_valid_destination_host(host) else {
         return true;
-    }
-    if let Some(ip) = parse_any_ip_representation(cleaned) {
-        return is_non_global_ip(ip);
-    }
-    false
+    };
+    is_cleaned_host_local_or_non_global(cleaned)
 }
 
 #[cfg(test)]
@@ -525,6 +637,94 @@ mod tests {
         assert_eq!(
             parse_any_ip_representation("127.0.0.0x"),
             Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)))
+        );
+    }
+
+    #[test]
+    fn fail_closed_on_invalid_hosts_ports_zone_scoped_ipv6_and_ipv4_compatible() {
+        let ks = AtomicSocketKillSwitch::new(true, true);
+        ks.set_tunnel_established(true);
+
+        // Invalid hosts, out-of-range/zero ports, malformed brackets, and zone-scoped IPv6
+        // must fail closed even when block_lan_rfc1918 is disabled.
+        let ks_lan_open = AtomicSocketKillSwitch::new(true, false);
+        ks_lan_open.set_tunnel_established(true);
+
+        for bad_target in [
+            "",
+            "   ",
+            "...",
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "127.0.0.1:80.",
+            "[::1]:99999",
+            "[::1]:0",
+            "[::1",
+            "[::1]evil",
+            "[example.com]:443",
+            "example.com:0",
+            "example.com:abc",
+            "foo:bar:baz",
+            "user@example.com",
+            "example.com/path",
+            "bad\r\nhost",
+            "a..example.com",
+        ] {
+            assert!(
+                is_rfc1918_or_local(bad_target),
+                "Expected invalid target '{bad_target}' to fail closed"
+            );
+            assert_eq!(
+                ks.authorize_outbound_packet(bad_target),
+                Err(KillSwitchBlockReason::LanAccessBlocked),
+                "KillSwitch must reject '{bad_target}'"
+            );
+            assert_eq!(
+                ks_lan_open.authorize_outbound_packet(bad_target),
+                Err(KillSwitchBlockReason::LanAccessBlocked),
+                "KillSwitch with LAN allowed must still fail closed on invalid '{bad_target}'"
+            );
+        }
+
+        // Zone-scoped IPv6 (even with global prefix) is interface-local and must be blocked
+        assert_eq!(
+            ks.authorize_outbound_packet("2606:4700:4700::1111%eth0"),
+            Err(KillSwitchBlockReason::LanAccessBlocked)
+        );
+        assert_eq!(
+            ks.authorize_outbound_packet("[2606:4700:4700::1111%eth0]:443"),
+            Err(KillSwitchBlockReason::LanAccessBlocked)
+        );
+
+        // Port 0 in authorize_outbound_host_and_dns must fail closed
+        assert_eq!(
+            ks.authorize_outbound_host_and_dns("1.1.1.1", 0),
+            Err(KillSwitchBlockReason::LanAccessBlocked)
+        );
+        assert_eq!(
+            ks.authorize_outbound_host_and_dns("1.1.1.1", 443),
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))])
+        );
+
+        // Deprecated IPv4-compatible ::8.8.8.8, RFC 9637 3fff::/20, RFC 9602 5f00::/16, RFC 7526 192.88.99.1
+        for non_global in ["::8.8.8.8", "3fff::1", "5f00::1", "192.88.99.1"] {
+            let ip: IpAddr = non_global.parse().expect("valid ip");
+            assert!(is_non_global_ip(ip), "Expected {non_global} to be non-global");
+            assert_eq!(
+                ks.authorize_outbound_ip(ip),
+                Err(KillSwitchBlockReason::LanAccessBlocked)
+            );
+        }
+
+        // Dual-stack IPv4-mapped public IPv4 remains allowed while mapped private/loopback is blocked
+        let mapped_pub: IpAddr = "::ffff:1.1.1.1".parse().unwrap();
+        let mapped_priv: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(!is_non_global_ip(mapped_pub));
+        assert!(is_non_global_ip(mapped_priv));
+        assert!(ks.authorize_outbound_ip(mapped_pub).is_ok());
+        assert_eq!(
+            ks.authorize_outbound_ip(mapped_priv),
+            Err(KillSwitchBlockReason::LanAccessBlocked)
         );
     }
 }

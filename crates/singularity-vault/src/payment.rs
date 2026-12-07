@@ -67,6 +67,7 @@ pub fn validate_luhn(number: &str) -> bool {
     let mut sum: u32 = 0;
     let mut double = false;
     let mut digit_count: usize = 0;
+    let mut any_nonzero = false;
 
     for byte in number.bytes().rev() {
         if byte.is_ascii_whitespace() || byte == b'-' {
@@ -76,7 +77,13 @@ pub fn validate_luhn(number: &str) -> bool {
             return false;
         }
         digit_count += 1;
+        if digit_count > 19 {
+            return false;
+        }
         let mut digit = u32::from(byte - b'0');
+        if digit != 0 {
+            any_nonzero = true;
+        }
         if double {
             digit *= 2;
             if digit > 9 {
@@ -86,7 +93,7 @@ pub fn validate_luhn(number: &str) -> bool {
         sum += digit;
         double = !double;
     }
-    (12..=19).contains(&digit_count) && sum.is_multiple_of(10)
+    any_nonzero && (12..=19).contains(&digit_count) && sum.is_multiple_of(10)
 }
 
 /// Detects the payment network / brand from the card BIN/IIN prefix.
@@ -103,7 +110,7 @@ pub fn detect_card_brand(number: &str) -> CardBrand {
         if count < 6 {
             prefix[count] = byte - b'0';
         }
-        count += 1;
+        count = count.saturating_add(1);
     }
     if count < 4 {
         return CardBrand::Unknown;
@@ -161,23 +168,29 @@ pub fn detect_card_brand(number: &str) -> CardBrand {
 }
 
 /// Masks a payment card number displaying only the last 4 digits (`•••• •••• •••• 4242`).
+/// Inputs with fewer than 8 digits are fully masked (`••••`) to avoid exposing short secrets/PINs.
 pub fn mask_card_number(number: &str) -> String {
     let mut last4 = [0u8; 4];
     let mut found = 0usize;
+    let mut total_digits = 0usize;
     for byte in number.bytes().rev() {
         if byte.is_ascii_digit() {
-            last4[3 - found] = byte;
-            found += 1;
-            if found == 4 {
-                break;
+            total_digits = total_digits.saturating_add(1);
+            if found < 4 {
+                last4[3 - found] = byte;
+                found += 1;
             }
         }
     }
-    if found < 4 {
+    if total_digits < 8 {
         return "••••".to_string();
     }
-    let last4_str = std::str::from_utf8(&last4).expect("ASCII digits are valid UTF-8");
-    format!("•••• •••• •••• {}", last4_str)
+    let mut out = String::with_capacity("•••• •••• •••• ".len() + 4);
+    out.push_str("•••• •••• •••• ");
+    for b in last4 {
+        out.push(b as char);
+    }
+    out
 }
 
 /// Checks whether a card with `(exp_month, exp_year)` is expired at `(current_year, current_month)`.
@@ -195,7 +208,12 @@ pub fn is_card_expired(
     } else {
         exp_year
     };
-    (full_exp_year, exp_month) < (current_year, current_month)
+    let full_current_year = if current_year < 100 {
+        2000 + current_year
+    } else {
+        current_year
+    };
+    (full_exp_year, exp_month) < (full_current_year, current_month.clamp(1, 12))
 }
 
 /// Short-lived (default 60 s) constant-time reauthentication token guard protecting
@@ -340,5 +358,27 @@ mod tests {
         // One-shot consume revokes token immediately
         assert!(guard.verify_and_consume(&tok, 1_030));
         assert!(!guard.verify(&tok, 1_031));
+    }
+
+    #[test]
+    fn test_luhn_masking_and_expiry_hardening() {
+        // All-zero PAN and >19-digit PAN must be rejected
+        assert!(!validate_luhn("0000 0000 0000 0000"));
+        assert!(!validate_luhn("42424242424242424242"));
+        assert!(!validate_luhn("4242"));
+
+        // Short inputs (< 8 digits) must be completely masked to avoid exposing PINs
+        assert_eq!(mask_card_number(""), "••••");
+        assert_eq!(mask_card_number("4242"), "••••");
+        assert_eq!(mask_card_number("1234567"), "••••");
+        assert_eq!(mask_card_number("12345678"), "•••• •••• •••• 5678");
+
+        // Expiry checks with both 4-digit and 2-digit years and invalid months
+        assert!(is_card_expired(0, 2030, 2026, 6));
+        assert!(is_card_expired(13, 2030, 2026, 6));
+        assert!(is_card_expired(5, 2026, 2026, 6));
+        assert!(!is_card_expired(6, 2026, 2026, 6));
+        assert!(is_card_expired(12, 25, 26, 5));
+        assert!(!is_card_expired(12, 27, 26, 5));
     }
 }

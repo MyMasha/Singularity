@@ -346,7 +346,11 @@ fn host_matches_wildcard_base(u_host: &str, base: &str) -> bool {
     if u_host.eq_ignore_ascii_case(base) {
         return true;
     }
-    let Some(dot_idx) = u_host.len().checked_sub(base.len() + 1) else {
+    let Some(dot_idx) = base
+        .len()
+        .checked_add(1)
+        .and_then(|need| u_host.len().checked_sub(need))
+    else {
         return false;
     };
     u_host.as_bytes()[dot_idx] == b'.'
@@ -442,22 +446,45 @@ fn normalize_url_scheme_host(input: &str, normalize_rest: bool) -> Cow<'_, str> 
     let authority = &after_scheme[..authority_end];
     let rest = &after_scheme[authority_end..];
 
-    let (userinfo_prefix, host_port) = match authority.rfind('@') {
+    let (userinfo_prefix, raw_host_port) = match authority.rfind('@') {
         Some(at_idx) => (&authority[..=at_idx], &authority[at_idx + 1..]),
         None => ("", authority),
     };
 
+    // For live URLs (`normalize_rest == true`), strip userinfo and default scheme ports (`:443`
+    // for https, `:80` for http) so `@exclude https://bank.example/*` cannot be bypassed by
+    // `https://x@bank.example/...`, `https://bank.example:443/...`, `https://bank.example`, or
+    // `https://bank.example#frag`.
+    let effective_userinfo = if normalize_rest { "" } else { userinfo_prefix };
+    let host_port = if normalize_rest {
+        if scheme.eq_ignore_ascii_case("https") {
+            raw_host_port.strip_suffix(":443").unwrap_or(raw_host_port)
+        } else if scheme.eq_ignore_ascii_case("http") {
+            raw_host_port.strip_suffix(":80").unwrap_or(raw_host_port)
+        } else {
+            raw_host_port
+        }
+    } else {
+        raw_host_port
+    };
+
+    let stripped_authority_part =
+        effective_userinfo.len() != userinfo_prefix.len() || host_port.len() != raw_host_port.len();
     let needs_lower = scheme.bytes().any(|b| b.is_ascii_uppercase())
         || host_port.bytes().any(|b| b.is_ascii_uppercase());
-    let needs_rest_norm = normalize_rest && (rest.starts_with('?') || rest.contains('\\'));
-    if !needs_lower && !needs_rest_norm {
+    let needs_rest_norm = normalize_rest
+        && (rest.is_empty()
+            || rest.starts_with('?')
+            || rest.starts_with('#')
+            || rest.contains('\\'));
+    if !stripped_authority_part && !needs_lower && !needs_rest_norm {
         return Cow::Borrowed(input);
     }
 
     let mut out = String::with_capacity(input.len() + usize::from(needs_rest_norm));
     push_ascii_lowercased(&mut out, scheme);
     out.push_str("://");
-    out.push_str(userinfo_prefix);
+    out.push_str(effective_userinfo);
     push_ascii_lowercased(&mut out, host_port);
     if needs_rest_norm && rest.contains('\\') {
         if !rest.starts_with('/') && !rest.starts_with('\\') {
@@ -466,7 +493,8 @@ fn normalize_url_scheme_host(input: &str, normalize_rest: bool) -> Cow<'_, str> 
         for ch in rest.chars() {
             out.push(if ch == '\\' { '/' } else { ch });
         }
-    } else if needs_rest_norm && rest.starts_with('?') {
+    } else if needs_rest_norm && (rest.is_empty() || rest.starts_with('?') || rest.starts_with('#'))
+    {
         out.push('/');
         out.push_str(rest);
     } else {
@@ -506,41 +534,31 @@ pub fn match_glob_url(pattern: &str, url: &str) -> bool {
     match_glob_normalized(pat, &norm_url)
 }
 
-fn glob_match_slice<T: PartialEq>(p: &[T], t: &[T], star: T) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == star {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == star {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
+/// Strictly linear-time `O(|pattern| + |text|)`, zero-allocation wildcard (`*`) glob matcher
+/// backed by Rust's Two-Way `str::find`. Immune to backtracking DoS and handles literal `*`
+/// characters in `text` without breaking wildcard expansion.
 fn glob_match(pattern: &str, text: &str) -> bool {
-    if pattern.is_ascii() && text.is_ascii() {
-        glob_match_slice(pattern.as_bytes(), text.as_bytes(), b'*')
-    } else {
-        let p: Vec<char> = pattern.chars().collect();
-        let t: Vec<char> = text.chars().collect();
-        glob_match_slice(&p, &t, '*')
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(last) = parts.next_back() else {
+        return text == first;
+    };
+    let Some(rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some(mut middle) = rest.strip_suffix(last) else {
+        return false;
+    };
+    for seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(idx) = middle.find(seg) else {
+            return false;
+        };
+        middle = &middle[idx + seg.len()..];
     }
+    true
 }
 
 fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
@@ -770,13 +788,40 @@ fn extract_sri_alg_and_digest(token: &str) -> Option<(&'static str, &str)> {
     ];
     let trimmed = token.trim();
     for &(prefix, canonical_alg) in PREFIXES {
-        if trimmed.len() > prefix.len()
+        if trimmed.len() >= prefix.len()
             && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         {
             return Some((canonical_alg, trimmed[prefix.len()..].trim()));
         }
     }
     None
+}
+
+fn has_valid_sri_pin(require_url: &str) -> bool {
+    let Some(idx) = require_url.find('#') else {
+        return false;
+    };
+    let spec_part = require_url[idx + 1..].trim();
+    if spec_part.is_empty() {
+        return false;
+    }
+    let mut found_valid = false;
+    for token in spec_part.split([',', ';', ' ']).filter(|s| !s.is_empty()) {
+        let Some((alg, encoded)) = extract_sri_alg_and_digest(token) else {
+            continue;
+        };
+        let digest_len = match alg {
+            "sha256" => 32,
+            "sha384" => 48,
+            "sha512" => 64,
+            _ => continue,
+        };
+        if decode_digest_bytes(encoded, digest_len).is_none() {
+            return false;
+        }
+        found_valid = true;
+    }
+    found_valid
 }
 
 fn decode_digest_bytes(encoded: &str, expected_len: usize) -> Option<Vec<u8>> {
@@ -820,11 +865,6 @@ pub struct ScriptRiskBadge {
     pub title_en: String,
     pub title_fr: String,
     pub detail: String,
-}
-
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Inspects parsed metadata and source code to produce actionable security risk badges.
@@ -917,11 +957,7 @@ pub fn analyze_script_risks(meta: &UserScriptMeta, source: &str) -> Vec<ScriptRi
     let unverified_count = meta
         .requires
         .iter()
-        .filter(|r| {
-            !contains_ascii_ci(r, "#sha256=")
-                && !contains_ascii_ci(r, "#sha384=")
-                && !contains_ascii_ci(r, "#sha512=")
-        })
+        .filter(|r| !has_valid_sri_pin(r))
         .count();
     if unverified_count > 0 {
         push_badge(
@@ -1043,6 +1079,7 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
   const __run = (function() {{
     const __SCRIPT_ID__ = {script_id_json};
     const __freeze = Object.freeze;
+    const __defineProperty = Object.defineProperty;
     const __objectAssign = Object.assign;
     const __objectCreate = Object.create;
     const __objectKeys = Object.keys;
@@ -1090,7 +1127,12 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
     const __CONNECT_ALLOW__ = __freeze({connects_json}.slice());
     const __KV__ = __objectAssign(__objectCreate(null), {kv_json});
     const __RAW_WINDOW__ = typeof window !== "undefined" ? window : undefined;
-    const __BRIDGE__ = (__RAW_WINDOW__ && __RAW_WINDOW__.__singularityUserscriptBridge) || null;
+    const __BRIDGE_DESC__ = __RAW_WINDOW__
+      ? __getOwnPropDesc(__RAW_WINDOW__, "__singularityUserscriptBridge")
+      : null;
+    const __BRIDGE__ = (__BRIDGE_DESC__ && !__BRIDGE_DESC__.get && !__BRIDGE_DESC__.set)
+      ? (__BRIDGE_DESC__.value || null)
+      : null;
     const __BRIDGE_INVOKE__ = (__BRIDGE__ && typeof __BRIDGE__.invoke === "function")
       ? __BRIDGE__.invoke.bind(__BRIDGE__)
       : null;
@@ -1098,15 +1140,24 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       ? __BRIDGE__.bindMenuCallback.bind(__BRIDGE__)
       : null;
 
-    // Remove the privileged bridge from the global Window immediately before executing
-    // any userscript body so it cannot be reached via document.defaultView, top, parent,
-    // frames, opener, or Function("return this")(), while keeping the property slot
-    // re-injectable by the host for subsequent userscripts on the same page.
-    if (__RAW_WINDOW__ && "__singularityUserscriptBridge" in __RAW_WINDOW__) {{
+    // Clear and permanently lock the privileged bridge slot as a non-configurable,
+    // non-enumerable, writable data property holding `undefined`. This allows the host to
+    // re-assign `window.__singularityUserscriptBridge = nextBridge` before each subsequent
+    // userscript on the same page while preventing any earlier userscript from calling
+    // `Object.defineProperty(realGlobal, "__singularityUserscriptBridge", {{ set(...) }})`
+    // to steal the next script's bridge.
+    if (__RAW_WINDOW__) {{
       try {{
         delete __RAW_WINDOW__.__singularityUserscriptBridge;
       }} catch (_) {{}}
-      if ("__singularityUserscriptBridge" in __RAW_WINDOW__) {{
+      try {{
+        __defineProperty(__RAW_WINDOW__, "__singularityUserscriptBridge", {{
+          value: undefined,
+          writable: true,
+          enumerable: false,
+          configurable: false,
+        }});
+      }} catch (_) {{
         try {{
           __RAW_WINDOW__.__singularityUserscriptBridge = undefined;
         }} catch (_) {{}}
@@ -1546,7 +1597,10 @@ impl UserscriptManager {
         self.write_script_source(&id, source)?;
         self.upsert_parsed_in_memory(&id, meta, source);
         self.save_index()?;
-        Ok(self.scripts[&id].clone())
+        self.scripts
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("Userscript '{}' missing after install", id))
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, String> {
@@ -2150,9 +2204,12 @@ console.log("bank");
         assert!(wrapped.contains("const __CONNECT_ALLOW__ = __freeze("));
         assert!(wrapped.contains("const GM = __freeze(gmAsync);"));
 
-        // Privileged bridge is deleted from __RAW_WINDOW__ without irreversibly locking the slot
+        // Privileged bridge is deleted and permanently locked as a writable, non-configurable
+        // data property holding `undefined` so earlier scripts cannot install setter traps while
+        // the host can still assign the bridge for subsequent scripts.
         assert!(wrapped.contains("delete __RAW_WINDOW__.__singularityUserscriptBridge;"));
-        assert!(!wrapped.contains("configurable: false"));
+        assert!(wrapped.contains("writable: true"));
+        assert!(wrapped.contains("configurable: false"));
 
         // __resolveAllowedUrl uses captured native URL/getters and enforces http:/https: + loopback blocking
         assert!(wrapped.contains("const __URL__ = typeof URL === \"function\" ? URL : null;"));
@@ -2543,7 +2600,12 @@ const assert = require("assert");
     }},
   }};
   vm.runInContext({s1_js}, ctx);
-  assert.strictEqual("__singularityUserscriptBridge" in ctx, false, "bridge must be removed after script1");
+  assert.strictEqual(ctx.__singularityUserscriptBridge, undefined, "bridge must be cleared after script1");
+  assert.strictEqual(
+    Object.getOwnPropertyDescriptor(ctx, "__singularityUserscriptBridge").configurable,
+    false,
+    "bridge slot must be locked non-configurable after script1"
+  );
 
   ctx.__singularityUserscriptBridge = {{
     invoke(scriptId, action, payload) {{
@@ -2552,7 +2614,7 @@ const assert = require("assert");
     }},
   }};
   vm.runInContext({s2_js}, ctx);
-  assert.strictEqual("__singularityUserscriptBridge" in ctx, false, "bridge must be removed after script2");
+  assert.strictEqual(ctx.__singularityUserscriptBridge, undefined, "bridge must be cleared after script2");
 
   assert.strictEqual(calls.length, 2, "both scripts must invoke their respective bridges");
   assert.strictEqual(calls[0].which, 1);
@@ -2755,5 +2817,30 @@ console.log("ipv6");
         // Malformed IPv6 authorities with trailing garbage or unclosed brackets must not match
         assert!(!matches_url(&meta, "https://[2001:db8::1]evil.example/home", true));
         assert!(!matches_url(&meta, "https://[2001:db8::1/home", true));
+    }
+
+    #[test]
+    fn test_glob_match_linear_time_no_backtracking_dos_and_literal_star_url() {
+        // Literal '*' inside a URL must NOT bypass `@exclude` or `@match` wildcard rules
+        let script = r#"// ==UserScript==
+// @name          Literal Star Exclude Guard
+// @match         https://example.com/*
+// @exclude       *://example.com/*admin*
+// ==/UserScript==
+console.log("ok");
+"#;
+        let meta = parse_userscript_metadata(script).unwrap();
+        assert!(matches_url(&meta, "https://example.com/*public", true));
+        assert!(!matches_url(&meta, "https://example.com/*admin/panel", true));
+        assert!(glob_match("https://example.com/*", "https://example.com/*foo"));
+        assert!(glob_match("a**b*c", "axxxbyyyc"));
+        assert!(!glob_match("a*a", "a"));
+        assert!(glob_match("a*a", "aa"));
+        assert!(glob_match("é*ü", "é_mid_ü"));
+
+        // Pathological multi-star pattern that causes catastrophic/quadratic backtracking in naive matchers
+        let evil_pattern = format!("{}b", "*a".repeat(2000));
+        let evil_text = format!("{}c", "a".repeat(20_000));
+        assert!(!glob_match(&evil_pattern, &evil_text));
     }
 }

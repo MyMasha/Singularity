@@ -3,8 +3,12 @@
 
 use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use crate::tabs::wildcard_match;
+use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+
+/// Hard cap on per-origin performance policy overrides to prevent unbounded growth.
+pub const MAX_ORIGIN_POLICIES: usize = 512;
 
 /// High-level browser performance profile presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,27 +124,71 @@ impl ResourceLimiterConfig {
     }
 }
 
-/// Lock-free atomic Token Bucket bandwidth shaper (testable with deterministic timestamps).
+#[derive(Debug, Clone, Copy)]
+struct TokenBucketState {
+    rate_bytes_per_sec: u64,
+    burst_capacity_scaled: u64,
+    tokens_scaled: u64,
+    last_refill_ms: u64,
+}
+
+impl TokenBucketState {
+    fn refill(&mut self, now_ms: u64) {
+        if self.rate_bytes_per_sec == 0 || now_ms <= self.last_refill_ms {
+            return;
+        }
+        let elapsed_ms = now_ms - self.last_refill_ms;
+        self.last_refill_ms = now_ms;
+        // rate bytes/sec * elapsed_ms = rate * elapsed_ms milli-bytes (exact for TOKEN_SCALE=1000)
+        let added_scaled = self.rate_bytes_per_sec.saturating_mul(elapsed_ms);
+        self.tokens_scaled = self
+            .tokens_scaled
+            .saturating_add(added_scaled)
+            .min(self.burst_capacity_scaled);
+    }
+}
+
+/// Thread-safe linearizable Token Bucket bandwidth shaper (testable with deterministic timestamps).
 ///
 /// Internally stores token balance scaled by `TOKEN_SCALE = 1_000` (milli-bytes) so small
-/// millisecond refill increments preserve exact throughput accuracy without floating-point locks.
+/// millisecond refill increments preserve exact throughput accuracy without floating-point drift,
+/// while updating `(tokens_scaled, last_refill_ms)` atomically so concurrent threads never
+/// over-allocate above burst capacity or spuriously observe stale pre-refill balances.
 pub struct BandwidthTokenBucket {
-    rate_bytes_per_sec: AtomicU64,
-    burst_capacity_scaled: AtomicU64,
-    tokens_scaled: AtomicU64,
-    last_refill_ms: AtomicU64,
+    state: std::sync::Mutex<TokenBucketState>,
 }
 
 const TOKEN_SCALE: u64 = 1_000;
+
+#[inline]
+fn kbps_to_rate_and_burst(kbps: u32, burst_ms: u64) -> (u64, u64) {
+    let bytes_per_sec = ((u64::from(kbps)) * 1_000 / 8).max(1);
+    let burst_bytes = ((bytes_per_sec.saturating_mul(burst_ms.max(100))) / 1_000).max(1024);
+    (bytes_per_sec, burst_bytes)
+}
+
+#[inline]
+fn effective_bandwidth_kbps(config: &ResourceLimiterConfig) -> (u32, u32) {
+    if config.enabled {
+        (
+            config.net_download_kbps.unwrap_or(0),
+            config.net_upload_kbps.unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    }
+}
 
 impl BandwidthTokenBucket {
     /// Creates an unlimited (pass-through) token bucket.
     pub fn unlimited() -> Self {
         Self {
-            rate_bytes_per_sec: AtomicU64::new(0),
-            burst_capacity_scaled: AtomicU64::new(0),
-            tokens_scaled: AtomicU64::new(0),
-            last_refill_ms: AtomicU64::new(0),
+            state: std::sync::Mutex::new(TokenBucketState {
+                rate_bytes_per_sec: 0,
+                burst_capacity_scaled: 0,
+                tokens_scaled: 0,
+                last_refill_ms: 0,
+            }),
         }
     }
 
@@ -151,8 +199,7 @@ impl BandwidthTokenBucket {
         if kbps == 0 {
             return Self::unlimited();
         }
-        let bytes_per_sec = ((u64::from(kbps)) * 1_000 / 8).max(1);
-        let burst_bytes = ((bytes_per_sec.saturating_mul(burst_ms.max(100))) / 1_000).max(1024);
+        let (bytes_per_sec, burst_bytes) = kbps_to_rate_and_burst(kbps, burst_ms);
         Self::from_bytes_per_sec(bytes_per_sec, burst_bytes, initial_now_ms)
     }
 
@@ -168,128 +215,105 @@ impl BandwidthTokenBucket {
             .max(1)
             .saturating_mul(TOKEN_SCALE);
         Self {
-            rate_bytes_per_sec: AtomicU64::new(bytes_per_sec),
-            burst_capacity_scaled: AtomicU64::new(cap_scaled),
-            tokens_scaled: AtomicU64::new(cap_scaled),
-            last_refill_ms: AtomicU64::new(initial_now_ms),
+            state: std::sync::Mutex::new(TokenBucketState {
+                rate_bytes_per_sec: bytes_per_sec,
+                burst_capacity_scaled: cap_scaled,
+                tokens_scaled: cap_scaled,
+                last_refill_ms: initial_now_ms,
+            }),
         }
+    }
+
+    #[inline]
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, TokenBucketState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_unlimited(&self) -> bool {
-        self.rate_bytes_per_sec.load(Ordering::Acquire) == 0
+        self.lock_state().rate_bytes_per_sec == 0
+    }
+
+    pub fn rate_bytes_per_sec(&self) -> u64 {
+        self.lock_state().rate_bytes_per_sec
+    }
+
+    pub fn burst_capacity_bytes(&self) -> u64 {
+        self.lock_state().burst_capacity_scaled / TOKEN_SCALE
     }
 
     pub fn set_rate_kbps(&self, kbps: u32, burst_ms: u64) {
+        let mut st = self.lock_state();
         if kbps == 0 {
-            self.rate_bytes_per_sec.store(0, Ordering::Release);
-            self.burst_capacity_scaled.store(0, Ordering::Release);
-            self.tokens_scaled.store(0, Ordering::Release);
-            self.last_refill_ms.store(0, Ordering::Release);
+            st.rate_bytes_per_sec = 0;
+            st.burst_capacity_scaled = 0;
+            st.tokens_scaled = 0;
+            st.last_refill_ms = 0;
             return;
         }
-        let bytes_per_sec = ((u64::from(kbps)) * 1_000 / 8).max(1);
-        let burst_bytes = ((bytes_per_sec.saturating_mul(burst_ms.max(100))) / 1_000).max(1024);
+        let (bytes_per_sec, burst_bytes) = kbps_to_rate_and_burst(kbps, burst_ms);
         let cap_scaled = burst_bytes.saturating_mul(TOKEN_SCALE);
-        self.burst_capacity_scaled
-            .store(cap_scaled, Ordering::Release);
-        let prev_rate = self
-            .rate_bytes_per_sec
-            .swap(bytes_per_sec, Ordering::AcqRel);
+        let prev_rate = st.rate_bytes_per_sec;
+        st.burst_capacity_scaled = cap_scaled;
+        st.rate_bytes_per_sec = bytes_per_sec;
         if prev_rate == 0 {
-            self.tokens_scaled.store(cap_scaled, Ordering::Release);
+            st.tokens_scaled = cap_scaled;
         } else {
-            let _ = self
-                .tokens_scaled
-                .fetch_min(cap_scaled, Ordering::AcqRel);
+            st.tokens_scaled = st.tokens_scaled.min(cap_scaled);
         }
     }
 
-    fn refill(&self, now_ms: u64) {
-        let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
-        if rate == 0 {
-            return;
-        }
-        let cap = self.burst_capacity_scaled.load(Ordering::Acquire);
-
-        // Lock-free advance of `last_refill_ms`
-        let elapsed_ms = loop {
-            let prev_ms = self.last_refill_ms.load(Ordering::Acquire);
-            if now_ms <= prev_ms {
-                return;
-            }
-            if self
-                .last_refill_ms
-                .compare_exchange_weak(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                break now_ms - prev_ms;
-            }
-        };
-
-        // rate bytes/sec * elapsed_ms = rate * elapsed_ms milli-bytes (exact for TOKEN_SCALE=1000)
-        let added_scaled = rate.saturating_mul(elapsed_ms);
-        loop {
-            let cur = self.tokens_scaled.load(Ordering::Acquire);
-            let next = cur.saturating_add(added_scaled).min(cap);
-            if self
-                .tokens_scaled
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                break;
-            }
-        }
-    }
-
-    /// Lock-free attempt to consume `bytes` at timestamp `now_ms`.
+    /// Atomically refills up to `now_ms` and attempts to consume `bytes`.
     /// Returns `true` if allowed immediately, `false` if bandwidth quota is exhausted.
     pub fn try_consume(&self, bytes: u64, now_ms: u64) -> bool {
-        if self.is_unlimited() || bytes == 0 {
+        if bytes == 0 {
             return true;
         }
-        self.refill(now_ms);
+        let mut st = self.lock_state();
+        if st.rate_bytes_per_sec == 0 {
+            return true;
+        }
+        st.refill(now_ms);
         let Some(needed_scaled) = bytes.checked_mul(TOKEN_SCALE) else {
             return false;
         };
-        loop {
-            let cur = self.tokens_scaled.load(Ordering::Acquire);
-            if cur < needed_scaled {
-                return false;
-            }
-            let next = cur - needed_scaled;
-            if self
-                .tokens_scaled
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return true;
-            }
+        if st.tokens_scaled < needed_scaled {
+            return false;
         }
+        st.tokens_scaled -= needed_scaled;
+        true
     }
 
     /// Returns currently available whole bytes after refilling up to `now_ms`.
     pub fn available_bytes(&self, now_ms: u64) -> u64 {
-        if self.is_unlimited() {
+        let mut st = self.lock_state();
+        if st.rate_bytes_per_sec == 0 {
             return u64::MAX;
         }
-        self.refill(now_ms);
-        self.tokens_scaled.load(Ordering::Acquire) / TOKEN_SCALE
+        st.refill(now_ms);
+        st.tokens_scaled / TOKEN_SCALE
     }
 
     /// Estimates how many milliseconds must elapse before `bytes` can be consumed.
+    /// Returns `u64::MAX` if `bytes` exceeds the bucket's maximum burst capacity (impossible request).
     pub fn estimated_wait_ms(&self, bytes: u64, now_ms: u64) -> u64 {
-        let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
-        if rate == 0 || bytes == 0 {
+        if bytes == 0 {
             return 0;
         }
-        self.refill(now_ms);
+        let mut st = self.lock_state();
+        if st.rate_bytes_per_sec == 0 {
+            return 0;
+        }
         let needed_scaled = u128::from(bytes) * u128::from(TOKEN_SCALE);
-        let cur = u128::from(self.tokens_scaled.load(Ordering::Acquire));
+        if needed_scaled > u128::from(st.burst_capacity_scaled) {
+            return u64::MAX;
+        }
+        st.refill(now_ms);
+        let cur = u128::from(st.tokens_scaled);
         if cur >= needed_scaled {
             return 0;
         }
         let deficit_scaled = needed_scaled - cur;
-        let wait = deficit_scaled.div_ceil(u128::from(rate));
+        let wait = deficit_scaled.div_ceil(u128::from(st.rate_bytes_per_sec));
         u64::try_from(wait).unwrap_or(u64::MAX)
     }
 }
@@ -308,11 +332,20 @@ pub struct OriginPerformancePolicy {
 impl OriginPerformancePolicy {
     pub fn matches_host(&self, host: &str) -> bool {
         let norm_host = normalize_host_cow(host);
-        let pat = to_ascii_lowercase_cow(self.origin_pattern.trim());
+        let raw_pat = self.origin_pattern.trim();
+        if let Some(after_star_dot) = raw_pat.strip_prefix("*.") {
+            if after_star_dot.trim_end_matches('.').is_empty() {
+                return false;
+            }
+        }
+        let pat = to_ascii_lowercase_cow(raw_pat.trim_end_matches('.'));
         if norm_host.is_empty() || pat.is_empty() {
             return false;
         }
-        if let Some(suffix) = pat.strip_prefix("*.") {
+        if let Some(suffix) = pat
+            .strip_prefix("*.")
+            .filter(|s| !s.contains('*') && !s.contains('?'))
+        {
             host_is_or_subdomain(&norm_host, suffix)
         } else if pat.contains('*') || pat.contains('?') {
             wildcard_match(&pat, &norm_host)
@@ -320,6 +353,15 @@ impl OriginPerformancePolicy {
             host_is_or_subdomain(&norm_host, &pat)
         }
     }
+}
+
+/// Extensible resource-policy contract evaluating effective limits for a target host.
+pub trait ResourcePolicy {
+    fn effective_profile(&self, host: &str) -> PerformanceProfilePreset;
+    fn max_fps_for_host(&self, host: &str) -> Option<u32>;
+    fn allows_background_throttling(&self, host: &str) -> bool;
+    fn effective_ram_cap_mb(&self, host: &str) -> Option<u32>;
+    fn has_priority_boost(&self, host: &str) -> bool;
 }
 
 /// Orchestrates global [`ResourceLimiterConfig`], download/upload [`BandwidthTokenBucket`]s,
@@ -339,16 +381,7 @@ impl Default for ResourceLimiterManager {
 
 impl ResourceLimiterManager {
     pub fn new(config: ResourceLimiterConfig) -> Self {
-        let dl_kbps = if config.enabled {
-            config.net_download_kbps.unwrap_or(0)
-        } else {
-            0
-        };
-        let ul_kbps = if config.enabled {
-            config.net_upload_kbps.unwrap_or(0)
-        } else {
-            0
-        };
+        let (dl_kbps, ul_kbps) = effective_bandwidth_kbps(&config);
         let dl = BandwidthTokenBucket::new(dl_kbps, 1_000, 0);
         let ul = BandwidthTokenBucket::new(ul_kbps, 1_000, 0);
         Self {
@@ -357,6 +390,12 @@ impl ResourceLimiterManager {
             upload_bucket: ul,
             origin_policies: Vec::new(),
         }
+    }
+
+    /// Validated constructor returning `Err` if [`ResourceLimiterConfig::validate`] fails.
+    pub fn try_new(config: ResourceLimiterConfig) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self::new(config))
     }
 
     pub fn config(&self) -> &ResourceLimiterConfig {
@@ -370,16 +409,7 @@ impl ResourceLimiterManager {
 
     pub fn set_config(&mut self, config: ResourceLimiterConfig) -> Result<(), String> {
         config.validate()?;
-        let dl_kbps = if config.enabled {
-            config.net_download_kbps.unwrap_or(0)
-        } else {
-            0
-        };
-        let ul_kbps = if config.enabled {
-            config.net_upload_kbps.unwrap_or(0)
-        } else {
-            0
-        };
+        let (dl_kbps, ul_kbps) = effective_bandwidth_kbps(&config);
         self.download_bucket.set_rate_kbps(dl_kbps, 1_000);
         self.upload_bucket.set_rate_kbps(ul_kbps, 1_000);
         self.config = config;
@@ -394,22 +424,27 @@ impl ResourceLimiterManager {
         &self.upload_bucket
     }
 
-    pub fn add_origin_policy(&mut self, policy: OriginPerformancePolicy) {
+    pub fn add_origin_policy(&mut self, mut policy: OriginPerformancePolicy) {
+        policy.origin_pattern = policy.origin_pattern.trim().to_string();
+        if policy.origin_pattern.is_empty() {
+            return;
+        }
         if let Some(pos) = self
             .origin_policies
             .iter()
             .position(|p| p.origin_pattern.eq_ignore_ascii_case(&policy.origin_pattern))
         {
             self.origin_policies[pos] = policy;
-        } else {
+        } else if self.origin_policies.len() < MAX_ORIGIN_POLICIES {
             self.origin_policies.push(policy);
         }
     }
 
     pub fn remove_origin_policy(&mut self, origin_pattern: &str) -> bool {
+        let needle = origin_pattern.trim();
         let before = self.origin_policies.len();
         self.origin_policies
-            .retain(|p| !p.origin_pattern.eq_ignore_ascii_case(origin_pattern));
+            .retain(|p| !p.origin_pattern.eq_ignore_ascii_case(needle));
         self.origin_policies.len() != before
     }
 
@@ -419,6 +454,71 @@ impl ResourceLimiterManager {
 
     pub fn origin_policies(&self) -> &[OriginPerformancePolicy] {
         &self.origin_policies
+    }
+}
+
+impl ResourcePolicy for ResourceLimiterManager {
+    fn effective_profile(&self, host: &str) -> PerformanceProfilePreset {
+        self.policy_for_host(host)
+            .map(|p| p.profile_override)
+            .unwrap_or(self.config.active_profile)
+    }
+
+    fn max_fps_for_host(&self, host: &str) -> Option<u32> {
+        self.policy_for_host(host).and_then(|p| p.max_fps)
+    }
+
+    fn allows_background_throttling(&self, host: &str) -> bool {
+        self.policy_for_host(host)
+            .map(|p| p.allow_background_throttling)
+            .unwrap_or(self.config.enabled)
+    }
+
+    fn effective_ram_cap_mb(&self, host: &str) -> Option<u32> {
+        if let Some(override_mb) = self.policy_for_host(host).and_then(|p| p.ram_cap_override_mb) {
+            return Some(override_mb);
+        }
+        if self.config.enabled {
+            self.config.ram_hard_cap_mb.or(self.config.ram_soft_cap_mb)
+        } else {
+            None
+        }
+    }
+
+    fn has_priority_boost(&self, host: &str) -> bool {
+        self.policy_for_host(host)
+            .map(|p| p.priority_boost)
+            .unwrap_or(false)
+    }
+}
+
+impl SubsystemDiagnostics for ResourceLimiterManager {
+    fn subsystem_name(&self) -> &'static str {
+        "resource_limiter_manager"
+    }
+
+    fn health_snapshot(&self) -> SubsystemHealthSnapshot {
+        let mut metrics = BTreeMap::new();
+        metrics.insert("enabled".into(), if self.config.enabled { 1.0 } else { 0.0 });
+        metrics.insert(
+            "download_rate_bps".into(),
+            self.download_bucket.rate_bytes_per_sec() as f64,
+        );
+        metrics.insert(
+            "upload_rate_bps".into(),
+            self.upload_bucket.rate_bytes_per_sec() as f64,
+        );
+        metrics.insert(
+            "origin_policy_count".into(),
+            self.origin_policies.len() as f64,
+        );
+        SubsystemHealthSnapshot {
+            subsystem: self.subsystem_name().into(),
+            status: HealthStatus::Healthy,
+            item_count: self.origin_policies.len(),
+            memory_bytes: None,
+            metrics,
+        }
     }
 }
 
@@ -543,5 +643,26 @@ mod tests {
         };
         assert!(!pol.matches_host("example.com"));
         assert!(!pol.matches_host(""));
+
+        // ResourcePolicy trait + multi-wildcard origin policy + validated try_new
+        let mut mgr = ResourceLimiterManager::default();
+        mgr.add_origin_policy(OriginPerformancePolicy {
+            origin_pattern: "*.studio.*.example.".into(),
+            profile_override: PerformanceProfilePreset::MaxPerformance200Hz,
+            max_fps: Some(144),
+            allow_background_throttling: false,
+            ram_cap_override_mb: Some(8192),
+            priority_boost: true,
+        });
+        let policy: &dyn ResourcePolicy = &mgr;
+        assert_eq!(policy.max_fps_for_host("a.studio.eu.example"), Some(144));
+        assert!(!policy.allows_background_throttling("a.studio.eu.example"));
+        assert_eq!(policy.effective_ram_cap_mb("a.studio.eu.example"), Some(8192));
+        assert!(policy.has_priority_boost("a.studio.eu.example"));
+        assert_eq!(mgr.health_snapshot().subsystem, "resource_limiter_manager");
+
+        let mut bad_cfg = ResourceLimiterConfig::default();
+        bad_cfg.cpu_percent_cap = Some(0);
+        assert!(ResourceLimiterManager::try_new(bad_cfg).is_err());
     }
 }

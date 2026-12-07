@@ -1132,7 +1132,7 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
         }
     }
 
-    if encoded.is_empty() {
+    if encoded.is_empty() || encoded.len() > 256 {
         return None;
     }
 
@@ -1182,7 +1182,7 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
                 break;
             }
             w = w.checked_mul(BASE - t)?;
-            k += BASE;
+            k = k.checked_add(BASE)?;
         }
 
         let out_len = (output.len() + 1) as u32;
@@ -3135,16 +3135,31 @@ fn try_dev_radix_or_bitwise(input: &str, lower: &str) -> Option<InstantAnswer> {
                     "XOR" => a ^ b,
                     _ => return None,
                 };
+                let hex_s = if res < 0 {
+                    format!("-0x{:X}", res.unsigned_abs())
+                } else {
+                    format!("0x{:X}", res)
+                };
+                let bin_s = if res < 0 {
+                    format!("-0b{:b}", res.unsigned_abs())
+                } else {
+                    format!("0b{:b}", res)
+                };
+                let oct_s = if res < 0 {
+                    format!("-0o{:o}", res.unsigned_abs())
+                } else {
+                    format!("0o{:o}", res)
+                };
                 return Some(InstantAnswer {
                     kind: InstantAnswerKind::DevBitwise,
                     headline: format!("Bitwise {}", op_name),
-                    result: format!("{} (0x{:X})", res, res),
+                    result: format!("{} ({})", res, hex_s),
                     copy_value: res.to_string(),
                     details: vec![
                         ("DEC".into(), res.to_string()),
-                        ("HEX".into(), format!("0x{:X}", res)),
-                        ("BIN".into(), format!("0b{:b}", res)),
-                        ("OCT".into(), format!("0o{:o}", res)),
+                        ("HEX".into(), hex_s),
+                        ("BIN".into(), bin_s),
+                        ("OCT".into(), oct_s),
                     ],
                     color_preview_hex: None,
                 });
@@ -3410,6 +3425,21 @@ fn split_leading_number_and_unit(s: &str) -> Option<(f64, &str)> {
     if !saw_digit {
         return None;
     }
+    // Optional scientific notation exponent (e.g. `1e300`, `2.5e-3`), only consumed when
+    // followed by at least one ASCII digit so units like `100 EUR` stay untouched.
+    if end < bytes.len() && (bytes[end] == b'e' || bytes[end] == b'E') {
+        let mut exp_pos = end + 1;
+        if exp_pos < bytes.len() && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+            exp_pos += 1;
+        }
+        let exp_digit_start = exp_pos;
+        while exp_pos < bytes.len() && bytes[exp_pos].is_ascii_digit() {
+            exp_pos += 1;
+        }
+        if exp_pos > exp_digit_start {
+            end = exp_pos;
+        }
+    }
     let num_str = trimmed[..end].replace(',', ".");
     let val = num_str.parse::<f64>().ok()?;
     if !val.is_finite() {
@@ -3439,14 +3469,19 @@ fn try_unit_conversion(lower: &str) -> Option<InstantAnswer> {
             "K" => value - 273.15,
             _ => return None,
         };
+        if celsius < -273.15 - 1e-9 {
+            return None;
+        }
         match to_u.canonical_symbol {
             "°C" => celsius,
             "°F" => celsius * 9.0 / 5.0 + 32.0,
             "K" => celsius + 273.15,
             _ => return None,
         }
+    } else if from_u.canonical_symbol == to_u.canonical_symbol {
+        value
     } else {
-        (value * from_u.to_base) / to_u.to_base
+        value * (from_u.to_base / to_u.to_base)
     };
     if !result.is_finite() {
         return None;
@@ -3746,20 +3781,23 @@ fn tokenize_math(input: &str) -> Option<Vec<MathToken>> {
         {
             let start = i;
             let mut saw_dot = c == '.';
+            let mut saw_exp = false;
             i += 1;
             while i < chars.len() {
                 if chars[i].is_ascii_digit() {
                     i += 1;
-                } else if chars[i] == '.' && !saw_dot {
+                } else if chars[i] == '.' && !saw_dot && !saw_exp {
                     saw_dot = true;
                     i += 1;
-                } else if (chars[i] == 'e' || chars[i] == 'E')
+                } else if !saw_exp
+                    && (chars[i] == 'e' || chars[i] == 'E')
                     && i + 1 < chars.len()
                     && (chars[i + 1].is_ascii_digit()
                         || ((chars[i + 1] == '+' || chars[i + 1] == '-')
                             && i + 2 < chars.len()
                             && chars[i + 2].is_ascii_digit()))
                 {
+                    saw_exp = true;
                     i += 1;
                     if chars[i] == '+' || chars[i] == '-' {
                         i += 1;
@@ -3770,6 +3808,9 @@ fn tokenize_math(input: &str) -> Option<Vec<MathToken>> {
             }
             let s: String = chars[start..i].iter().collect();
             let v = s.parse::<f64>().ok()?;
+            if !v.is_finite() {
+                return None;
+            }
             tokens.push(MathToken::Number(v));
             continue;
         }
@@ -3861,6 +3902,10 @@ impl<'a> MathParser<'a> {
                     } else {
                         lhs -= rhs;
                     }
+                    if !lhs.is_finite() {
+                        self.depth -= 1;
+                        return None;
+                    }
                 }
                 _ => break,
             }
@@ -3879,16 +3924,23 @@ impl<'a> MathParser<'a> {
             match self.peek() {
                 Some(MathToken::Star) => {
                     self.next_tok();
-                    lhs *= self.parse_power()?;
+                    let rhs = self.parse_power()?;
+                    lhs *= rhs;
+                    if !lhs.is_finite() {
+                        return None;
+                    }
                     simple_pct = false;
                 }
                 Some(MathToken::Slash) => {
                     self.next_tok();
                     let rhs = self.parse_power()?;
-                    if rhs == 0.0 {
+                    if rhs == 0.0 || !rhs.is_finite() {
                         return None;
                     }
                     lhs /= rhs;
+                    if !lhs.is_finite() {
+                        return None;
+                    }
                     simple_pct = false;
                 }
                 Some(MathToken::Percent) => {
@@ -3896,10 +3948,13 @@ impl<'a> MathParser<'a> {
                     if self.is_binary_modulo_ahead() {
                         self.next_tok();
                         let rhs = self.parse_power()?;
-                        if rhs == 0.0 {
+                        if rhs == 0.0 || !rhs.is_finite() {
                             return None;
                         }
                         lhs %= rhs;
+                        if !lhs.is_finite() {
+                            return None;
+                        }
                         simple_pct = false;
                     } else {
                         break;
@@ -3907,7 +3962,11 @@ impl<'a> MathParser<'a> {
                 }
                 // Implicit multiplication: `2pi`, `2(3+4)`, `(2+1)(3+1)`
                 Some(MathToken::LParen) | Some(MathToken::Ident(_)) => {
-                    lhs *= self.parse_power()?;
+                    let rhs = self.parse_power()?;
+                    lhs *= rhs;
+                    if !lhs.is_finite() {
+                        return None;
+                    }
                     simple_pct = false;
                 }
                 _ => break,
@@ -3932,23 +3991,7 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_power_with_pct_flag(&mut self) -> Option<(f64, bool)> {
-        if self.depth >= MAX_MATH_DEPTH {
-            return None;
-        }
-        self.depth += 1;
-        let res = match self.parse_unary_with_pct_flag() {
-            Some((base, is_pct)) => {
-                if matches!(self.peek(), Some(MathToken::Caret)) {
-                    self.next_tok();
-                    self.parse_power().map(|exp| (base.powf(exp), false))
-                } else {
-                    Some((base, is_pct))
-                }
-            }
-            None => None,
-        };
-        self.depth -= 1;
-        res
+        self.parse_unary_with_pct_flag()
     }
 
     fn parse_unary_with_pct_flag(&mut self) -> Option<(f64, bool)> {
@@ -3963,9 +4006,38 @@ impl<'a> MathParser<'a> {
             }
             Some(MathToken::Minus) => {
                 self.next_tok();
-                self.parse_unary_with_pct_flag().map(|(v, p)| (-v, p))
+                self.parse_unary_with_pct_flag().and_then(|(v, p)| {
+                    let neg = -v;
+                    neg.is_finite().then_some((neg, p))
+                })
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_exp_with_pct_flag(),
+        };
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_exp_with_pct_flag(&mut self) -> Option<(f64, bool)> {
+        if self.depth >= MAX_MATH_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = match self.parse_postfix() {
+            Some((base, is_pct)) => {
+                if matches!(self.peek(), Some(MathToken::Caret)) {
+                    self.next_tok();
+                    self.parse_unary_with_pct_flag().and_then(|(exp, _)| {
+                        if !base.is_finite() || !exp.is_finite() {
+                            return None;
+                        }
+                        let val = base.powf(exp);
+                        val.is_finite().then_some((val, false))
+                    })
+                } else {
+                    Some((base, is_pct))
+                }
+            }
+            None => None,
         };
         self.depth -= 1;
         res
@@ -3973,6 +4045,9 @@ impl<'a> MathParser<'a> {
 
     fn parse_postfix(&mut self) -> Option<(f64, bool)> {
         let mut val = self.parse_primary()?;
+        if !val.is_finite() {
+            return None;
+        }
         let mut is_pct = false;
         loop {
             match self.peek() {
@@ -3984,6 +4059,9 @@ impl<'a> MathParser<'a> {
                 Some(MathToken::Percent) if !self.is_binary_modulo_ahead() => {
                     self.next_tok();
                     val /= 100.0;
+                    if !val.is_finite() {
+                        return None;
+                    }
                     is_pct = true;
                 }
                 _ => break,
@@ -4045,7 +4123,7 @@ fn compute_factorial(v: f64) -> Option<f64> {
     for k in 2..=n {
         acc *= k as f64;
     }
-    Some(acc)
+    acc.is_finite().then_some(acc)
 }
 
 fn eval_math_func(name: &str, args: &[f64]) -> Option<f64> {
@@ -4102,11 +4180,19 @@ pub fn eval_math_expr(expr: &str) -> Option<f64> {
 
 fn format_clean_float(val: f64) -> String {
     if !val.is_finite() {
-        return val.to_string();
+        return String::new();
     }
     let rounded_int = val.round();
     if (val - rounded_int).abs() < 1e-10 && rounded_int.abs() < 1e15 {
         return format!("{}", rounded_int as i64);
+    }
+    if val.abs() >= 1e15 {
+        let sci = format!("{:.10e}", val);
+        if let Some((mantissa, exp)) = sci.split_once('e') {
+            let clean_mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{}e{}", clean_mantissa, exp);
+        }
+        return sci;
     }
     // Round to 10 significant decimal digits to suppress IEEE-754 representation dust (e.g. 0.30000000000000004)
     let s = format!("{:.10}", val);
@@ -4191,6 +4277,9 @@ fn gf_mul(a: u8, b: u8) -> u8 {
 }
 
 fn rs_compute_remainder(data: &[u8], degree: usize) -> Vec<u8> {
+    if degree == 0 {
+        return Vec::new();
+    }
     // Build generator polynomial in descending degree order (monic, omitting leading 1)
     let mut gen = vec![1u8];
     let mut root = 1u8;
@@ -4230,9 +4319,12 @@ pub fn encode_qr_matrix(data: &str, ec_level: QrEcLevel) -> Result<QrMatrix, Omn
             };
             let total_blocks = g1 + g2;
             let data_codewords = spec.total_codewords - ec_per_blk * total_blocks;
-            let count_bits = if spec.version <= 9 { 8 } else { 16 };
-            let required_bits = 4 + count_bits + payload.len() * 8;
-            required_bits <= data_codewords * 8
+            let count_bits = if spec.version <= 9 { 8usize } else { 16usize };
+            payload
+                .len()
+                .checked_mul(8)
+                .and_then(|bits| bits.checked_add(4 + count_bits))
+                .is_some_and(|required_bits| required_bits <= data_codewords * 8)
         })
         .ok_or(OmniboxError::QrPayloadTooLarge(payload.len()))?;
 
@@ -4611,16 +4703,22 @@ fn qr_penalty_score(modules: &[bool], size: usize) -> u32 {
 /// Encodes `data` into a crisp, self-contained, offline SVG QR Code (quiet zone = 4 modules).
 /// Automatically falls back from EC Level M to EC Level L for longer URLs.
 pub fn generate_qr_svg(data: &str) -> String {
-    let matrix = encode_qr_matrix(data, QrEcLevel::M)
+    let matrix = match encode_qr_matrix(data, QrEcLevel::M)
         .or_else(|_| encode_qr_matrix(data, QrEcLevel::L))
-        .unwrap_or_else(|_| {
-            // Safely truncate to max UTF-8 boundary that fits Version 10-L (~271 bytes)
+    {
+        Ok(m) => m,
+        Err(_) => {
+            // Safely truncate to max UTF-8 boundary that fits Version 10-L (271 bytes max)
             let mut end = data.len().min(270);
             while end > 0 && !data.is_char_boundary(end) {
                 end -= 1;
             }
-            encode_qr_matrix(&data[..end], QrEcLevel::L).expect("truncated QR must encode")
-        });
+            match encode_qr_matrix(&data[..end], QrEcLevel::L) {
+                Ok(m) => m,
+                Err(_) => return String::new(),
+            }
+        }
+    };
 
     let quiet = 4usize;
     let dim = matrix.size + quiet * 2;
@@ -7524,5 +7622,46 @@ mod tests {
         assert!(!qr.get(qr.size, 0));
         assert!(!qr.get(0, qr.size));
         assert!(!qr.get(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn test_part15_calculator_edge_cases_and_qr_safety() {
+        // Division and modulo by zero cleanly return None
+        assert_eq!(eval_math_expr("1 / 0"), None);
+        assert_eq!(eval_math_expr("42 / (3 - 3)"), None);
+        assert_eq!(eval_math_expr("10 % 0"), None);
+        assert!(evaluate_instant_answer("1 / 0").is_none());
+
+        // Huge exponents, overflow, intermediate overflow, and NaN/Inf cleanly return None
+        assert_eq!(eval_math_expr("2^10000"), None);
+        assert_eq!(eval_math_expr("10^400"), None);
+        assert_eq!(eval_math_expr("1 / (2^10000)"), None);
+        assert_eq!(eval_math_expr("1e500 + 1"), None);
+        assert_eq!(eval_math_expr("1e308 * 10"), None);
+        assert_eq!(eval_math_expr("0^-1"), None);
+        assert_eq!(eval_math_expr("(-2)^0.5"), None);
+        assert_eq!(eval_math_expr("sqrt(-1)"), None);
+        assert_eq!(eval_math_expr("ln(0)"), None);
+        assert_eq!(eval_math_expr("1e2e3"), None);
+        assert!(evaluate_instant_answer("2^10000").is_none());
+
+        // Valid large finite results format cleanly without 300-char decimal spam
+        let big = evaluate_instant_answer("10^20").expect("10^20 is finite");
+        assert_eq!(big.copy_value, "1e20");
+        let fact170 = evaluate_instant_answer("170!").expect("170! is finite");
+        assert!(fact170.copy_value.contains("e306") && fact170.copy_value.len() < 32);
+
+        // Same-unit large conversion avoids spurious intermediate overflow
+        let same_unit = evaluate_instant_answer("1e300 PB to PB").expect("same-unit PB");
+        assert!(same_unit.result.contains("PB"));
+
+        // Punycode rejects oversized labels cleanly
+        let long_puny = "a".repeat(300);
+        assert!(decode_punycode_label(&long_puny).is_none());
+
+        // Oversized multi-byte UTF-8 QR payload truncates safely without panic
+        let multi = "é".repeat(400);
+        let svg = generate_qr_svg(&multi);
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
     }
 }

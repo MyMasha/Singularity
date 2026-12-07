@@ -24,7 +24,7 @@ use crate::roaming_store::{
     is_valid_language, is_valid_theme_id, is_valid_window_id, unix_now, BookmarkEntry,
     EncryptedAuthTokenRecord, SavedTabEntry, SavedTabGroup, TabHandoffPayload, WindowGeometry,
 };
-use crate::shell::{SingularityBrowserShell, DESKTOP_VAULT_KDF};
+use crate::shell::SingularityBrowserShell;
 use crate::ui_app::SINGULARITY_UI_HTML;
 use rand_core::{OsRng, RngCore};
 #[cfg(target_os = "windows")]
@@ -75,7 +75,7 @@ pub use http::{
     remember_external_protocol_for_origin, sanitize_suggested_filename, url_decode,
     validate_safe_save_output_path, ExternalProtocolVerdict,
 };
-pub(crate) use http::{parse_json_body, require_post_json, HttpResponse, ParsedHttpRequest};
+pub(crate) use http::{require_post_json, HttpResponse, ParsedHttpRequest};
 #[cfg(test)]
 use http::read_http_request;
 use http::{extract_origin_base, generate_unique_cred_id, parse_query_params, HttpThreadPool};
@@ -126,6 +126,11 @@ fn random_hex<const N: usize>() -> String {
 #[inline]
 fn ct_eq_bytes(expected: &[u8], actual: &[u8]) -> bool {
     expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+}
+
+#[inline]
+pub(super) fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(target_os = "windows")]
@@ -228,7 +233,7 @@ pub(crate) struct ServerConfig {
     bootstrap_nonce: Arc<String>,
     bootstrap_consumed: Arc<AtomicBool>,
     bootstrap_file_path: Arc<Mutex<Option<PathBuf>>>,
-    extra_bootstrap_nonces: Arc<Mutex<HashSet<String>>>,
+    extra_bootstrap_nonces: Arc<Mutex<VecDeque<String>>>,
     window_sessions: Arc<Mutex<HashMap<String, WindowTabSession>>>,
     window_sessions_rev: Arc<AtomicU64>,
     rendered_html_template: Arc<String>,
@@ -274,7 +279,7 @@ impl ServerConfig {
             bootstrap_nonce: Arc::new(bootstrap_nonce),
             bootstrap_consumed: Arc::new(AtomicBool::new(false)),
             bootstrap_file_path: Arc::new(Mutex::new(None)),
-            extra_bootstrap_nonces: Arc::new(Mutex::new(HashSet::new())),
+            extra_bootstrap_nonces: Arc::new(Mutex::new(VecDeque::new())),
             window_sessions: Arc::new(Mutex::new(HashMap::new())),
             window_sessions_rev: Arc::new(AtomicU64::new(1)),
             rendered_html_template: Arc::new(rendered_html_template),
@@ -297,26 +302,18 @@ impl ServerConfig {
     }
 
     fn set_bootstrap_file_path(&self, path: PathBuf) {
-        if let Ok(mut guard) = self.bootstrap_file_path.lock() {
-            *guard = Some(path);
-        }
+        *lock_recover(&self.bootstrap_file_path) = Some(path);
     }
 
     fn cleanup_bootstrap_file(&self) {
-        let path = self
-            .bootstrap_file_path
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+        let path = lock_recover(&self.bootstrap_file_path).take();
         if let Some(p) = path {
             let _ = std::fs::remove_file(p);
         }
     }
 
     fn clear_vault_session_cache(&self) {
-        if let Ok(mut guard) = self.vault_session_cache.lock() {
-            *guard = None;
-        }
+        *lock_recover(&self.vault_session_cache) = None;
     }
 
     pub(super) fn set_private_browsing_hint(&self, active: bool) {
@@ -403,7 +400,7 @@ impl ServerConfig {
         mullvad_pc_detected: bool,
         mullvad_pc_path: Option<&str>,
     ) -> Option<Arc<[u8]>> {
-        let guard = self.state_json_cache.lock().ok()?;
+        let guard = lock_recover(&self.state_json_cache);
         guard
             .iter()
             .find(|e| {
@@ -419,24 +416,22 @@ impl ServerConfig {
     }
 
     pub(super) fn put_cached_state_json(&self, entry: CachedStateJson) {
-        if let Ok(mut guard) = self.state_json_cache.lock() {
-            guard.retain(|e| {
-                e.rev == entry.rev
-                    && e.sessions_rev == entry.sessions_rev
-                    && e.wid != entry.wid
-            });
-            if guard.len() >= MAX_STATE_JSON_CACHE_ENTRIES {
-                guard.remove(0);
-            }
-            guard.push(entry);
+        let mut guard = lock_recover(&self.state_json_cache);
+        guard.retain(|e| {
+            e.rev == entry.rev
+                && e.sessions_rev == entry.sessions_rev
+                && e.wid != entry.wid
+        });
+        if guard.len() >= MAX_STATE_JSON_CACHE_ENTRIES {
+            guard.remove(0);
         }
+        guard.push(entry);
     }
 
     pub(crate) fn cached_vault_master(&self) -> Option<Zeroizing<Vec<u8>>> {
-        self.vault_session_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|c| Zeroizing::new(c.master.as_slice().to_vec())))
+        lock_recover(&self.vault_session_cache)
+            .as_ref()
+            .map(|c| Zeroizing::new(c.master.as_slice().to_vec()))
     }
 
     fn render_index_html_with_nonce(&self, csp_nonce: &str) -> Vec<u8> {
@@ -446,12 +441,11 @@ impl ServerConfig {
     #[cfg(target_os = "windows")]
     fn mint_bootstrap_nonce(&self) -> String {
         let fresh = random_hex::<24>();
-        if let Ok(mut guard) = self.extra_bootstrap_nonces.lock() {
-            if guard.len() > 64 {
-                guard.clear();
-            }
-            guard.insert(fresh.clone());
+        let mut guard = lock_recover(&self.extra_bootstrap_nonces);
+        while guard.len() >= 64 {
+            guard.pop_front();
         }
+        guard.push_back(fresh.clone());
         fresh
     }
 
@@ -460,17 +454,14 @@ impl ServerConfig {
     where
         F: Fn(TabHandoffPayload) + Send + Sync + 'static,
     {
-        if let Ok(mut guard) = self.adopt_tab_tx.lock() {
-            *guard = Some(Box::new(handler));
-        }
+        *lock_recover(&self.adopt_tab_tx) = Some(Box::new(handler));
     }
 
     fn dispatch_adopt_tab(&self, payload: TabHandoffPayload) -> bool {
-        if let Ok(guard) = self.adopt_tab_tx.lock() {
-            if let Some(ref f) = *guard {
-                f(payload);
-                return true;
-            }
+        let guard = lock_recover(&self.adopt_tab_tx);
+        if let Some(ref f) = *guard {
+            f(payload);
+            return true;
         }
         false
     }
@@ -480,17 +471,14 @@ impl ServerConfig {
     where
         F: Fn(bool) + Send + Sync + 'static,
     {
-        if let Ok(mut guard) = self.private_mode_tx.lock() {
-            *guard = Some(Box::new(handler));
-        }
+        *lock_recover(&self.private_mode_tx) = Some(Box::new(handler));
     }
 
     fn dispatch_private_mode(&self, enabled: bool) {
         self.set_private_browsing_hint(enabled);
-        if let Ok(guard) = self.private_mode_tx.lock() {
-            if let Some(ref f) = *guard {
-                f(enabled);
-            }
+        let guard = lock_recover(&self.private_mode_tx);
+        if let Some(ref f) = *guard {
+            f(enabled);
         }
     }
 
@@ -506,17 +494,20 @@ impl ServerConfig {
             }
             return ok;
         }
-        let matched_extra = self
-            .extra_bootstrap_nonces
-            .lock()
-            .ok()
-            .is_some_and(|mut guard| {
-                let found = guard
-                    .iter()
-                    .find(|n| ct_eq_bytes(n.as_bytes(), actual))
-                    .cloned();
-                found.is_some_and(|f| guard.remove(&f))
-            });
+        let matched_extra = {
+            let mut guard = lock_recover(&self.extra_bootstrap_nonces);
+            let mut matched_idx: Option<usize> = None;
+            for (idx, candidate) in guard.iter().enumerate() {
+                if ct_eq_bytes(candidate.as_bytes(), actual) {
+                    matched_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = matched_idx {
+                guard.remove(idx).is_some()
+            } else {
+                false
+            }
+        };
         if matched_extra {
             self.cleanup_bootstrap_file();
             return true;
@@ -587,7 +578,10 @@ pub fn run_interactive_browser_app_with_smoke(
     let cfg = ServerConfig::new(local_addr.port());
     let initial_private = shell.private_browsing_active
         || (smoke.is_none()
-            && std::env::args().any(|a| a == "--private" || a == "--incognito"));
+            && std::env::args()
+                .skip(1)
+                .take_while(|a| a != "--")
+                .any(|a| a == "--private" || a == "--incognito"));
     cfg.set_private_browsing_hint(initial_private);
     let _ = cfg.favicons_dir_cache.set(shell.roaming.favicons_dir());
     let _ = cfg.vault_file_path_cache.set(shell.roaming.vault_file_path());
@@ -613,9 +607,8 @@ pub fn run_interactive_browser_app_with_smoke(
             .stack_size(512 * 1024)
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(15));
-                if let Ok(mut shell) = guard_shell.lock() {
-                    enforce_vault_auto_lock_and_sync(&mut shell, &guard_cfg);
-                }
+                let mut shell = lock_recover(&guard_shell);
+                enforce_vault_auto_lock_and_sync(&mut shell, &guard_cfg);
             });
     }
 
@@ -917,7 +910,7 @@ pub(super) fn validate_safe_local_path(
                     if is_symlink_or_reparse_point(&meta) {
                         return Err("Symbolic links and reparse points are not permitted.");
                     }
-                    if anc == candidate && !meta.is_dir() {
+                    if !meta.is_dir() {
                         return Err("Target path exists and is not a directory.");
                     }
                 }
@@ -1070,32 +1063,7 @@ fn extract_validated_window_id(req: &ParsedHttpRequest) -> Result<Option<String>
 }
 
 pub(crate) fn extract_vault_kdf_config(shell: &SingularityBrowserShell) -> Argon2idConfig {
-    if let Some(mem) = shell
-        .core
-        .settings
-        .get("vault.kdf.argon2id_memory_kib")
-        .and_then(|e| e.current_value.as_int())
-    {
-        let iters = shell
-            .core
-            .settings
-            .get("vault.kdf.argon2id_iterations")
-            .and_then(|e| e.current_value.as_int())
-            .unwrap_or(DESKTOP_VAULT_KDF.iterations as i64);
-        let par = shell
-            .core
-            .settings
-            .get("vault.kdf.argon2id_parallelism")
-            .and_then(|e| e.current_value.as_int())
-            .unwrap_or(DESKTOP_VAULT_KDF.parallelism as i64);
-        Argon2idConfig {
-            memory_kib: mem.clamp(4_096, 1_048_576) as u32,
-            iterations: iters.clamp(1, 64) as u32,
-            parallelism: par.clamp(1, 16) as u32,
-        }
-    } else {
-        DESKTOP_VAULT_KDF
-    }
+    shell.effective_vault_kdf_config()
 }
 
 /// Enforces vault inactivity auto-lock, bumps `STATE_REVISION` on transition to locked,
@@ -1296,6 +1264,11 @@ fn create_ephemeral_bootstrap_file(
     let boot_dir = crate::roaming_store::resolve_roaming_singularity_dir().join("bootstrap");
     std::fs::create_dir_all(&boot_dir)
         .map_err(|e| format!("Failed creating bootstrap directory: {}", e))?;
+    let boot_meta = std::fs::symlink_metadata(&boot_dir)
+        .map_err(|e| format!("Failed inspecting bootstrap directory: {}", e))?;
+    if is_symlink_or_reparse_point(&boot_meta) || !boot_meta.is_dir() {
+        return Err("Refusing symlink or non-directory bootstrap path.".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1324,8 +1297,10 @@ fn create_ephemeral_bootstrap_file(
     let mut file = opts
         .open(&html_path)
         .map_err(|e| format!("Failed creating bootstrap file: {}", e))?;
-    file.write_all(html_content.as_bytes())
-        .map_err(|e| format!("Failed writing bootstrap file: {}", e))?;
+    if let Err(e) = file.write_all(html_content.as_bytes()) {
+        let _ = std::fs::remove_file(&html_path);
+        return Err(format!("Failed writing bootstrap file: {}", e));
+    }
     let _ = file.flush();
     html_content.zeroize();
     Ok(html_path)

@@ -1,19 +1,26 @@
 use super::{
-    err_json, jbool, jstr, jstr_opt, jstr_or, jstr_vec, lock_shell, ok_json, ok_true, param_str,
-    parse_body, post_body, require_post,
+    deserialize_field, deserialize_json, err_json, has_control_chars, j_opt_finite_f64, jbool,
+    jstr, jstr_opt, jstr_or, jstr_vec_bounded, ok_json, ok_true, try_resp, validate_bounded_str,
+    validate_http_url, validate_nonempty_str, validate_slug_id, ApiRouteModule, RouteContext,
 };
 use crate::keybinds::{CommandChain, KeymapPreset};
 use crate::profiles::{
     ContainerTabProfile, CustomThemeManifest, SiteBoostRule, WebPanelConfig, WorkspaceRecord,
 };
 use crate::roaming_store::{is_valid_theme_id, unix_now, PersistedSyncChainRecord};
-use crate::server::{HttpResponse, ParsedHttpRequest, ServerConfig};
+use crate::server::HttpResponse;
 use crate::shell::SingularityBrowserShell;
 use singularity_sync::{SingularitySyncEngine, SyncCollectionKind};
 use singularity_translate::TranslationPrefs;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use zeroize::Zeroizing;
+
+const MAX_TRANSLATE_TEXT_BYTES: usize = 256 * 1024;
+const MAX_TRANSLATE_SEGMENTS: usize = 500;
+const MAX_SAVED_THEMES: usize = 64;
+const MAX_SITE_BOOSTS: usize = 256;
+const MAX_WEB_PANELS: usize = 64;
 
 fn effective_bindings_map(shell: &SingularityBrowserShell) -> HashMap<String, String> {
     shell
@@ -45,45 +52,71 @@ fn store_sync_chain(
     Ok(())
 }
 
-pub(super) fn handle(
-    path: &str,
-    req: &ParsedHttpRequest,
-    params: &HashMap<String, String>,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    _cfg: Option<&ServerConfig>,
-) -> Option<HttpResponse> {
-    let resp = match path {
+pub(super) struct WorkspaceSyncRoutes;
+
+impl ApiRouteModule for WorkspaceSyncRoutes {
+    fn name(&self) -> &'static str {
+        "workspace_sync"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[
+            "/api/profiles/",
+            "/api/containers/",
+            "/api/workspaces/",
+            "/api/palette/",
+            "/api/keybinds/",
+            "/api/command_chains/",
+            "/api/gestures/",
+            "/api/customization/",
+            "/api/translate/",
+            "/api/sync/",
+        ]
+    }
+
+    fn handle(&self, ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+        handle(ctx)
+    }
+}
+
+fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
+    let resp = match ctx.path {
         // DOMAIN 10: PROFILES, CONTAINERS, WORKSPACES, PALETTE, KEYBINDS, CHAINS,
         // GESTURES, CUSTOMIZATION, OFFLINE TRANSLATE & ZERO-KNOWLEDGE P2P SYNC
         // ====================================================================
-        "/api/profiles/list" => ok_json(&lock_shell(shell_mutex).profiles),
+        "/api/profiles/list" => ok_json(&ctx.lock_shell().profiles),
         "/api/profiles/create" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
+            let id = match jstr_opt(&body, "id").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw_id) => Some(try_resp!(validate_slug_id(raw_id, "id", 64, false))),
+                None => None,
+            };
+            let name = try_resp!(validate_bounded_str(
+                jstr_or(&body, "name", "Profile").trim(),
+                "name",
+                64,
+                false,
+            ));
+            let name = if name.is_empty() { "Profile" } else { name };
+            let avatar = try_resp!(validate_bounded_str(
+                jstr_or(&body, "avatar", "cosmic-orb"),
+                "avatar",
+                64,
+                false,
+            ));
+            let color = try_resp!(validate_bounded_str(
+                jstr_or(&body, "color", "#7C3AED"),
+                "color",
+                32,
+                false,
+            ));
             let theme = jstr_opt(&body, "theme_id")
                 .filter(|t| is_valid_theme_id(t))
                 .unwrap_or("singularity");
-            let mut shell = lock_shell(shell_mutex);
-            match shell.profiles.create_profile(
-                jstr_opt(&body, "id"),
-                jstr_or(&body, "name", "Profile"),
-                jstr_or(&body, "avatar", "cosmic-orb"),
-                jstr_or(&body, "color", "#7C3AED"),
-                theme,
-            ) {
-                Ok(prof) => {
-                    let _ = shell.save_profiles();
-                    ok_json(&serde_json::json!({ "ok": true, "profile": prof }))
-                }
-                Err(e) => err_json("400 Bad Request", e.to_string()),
-            }
-        }
-        "/api/profiles/switch" => {
-            let body = post_body!(req);
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             match shell
                 .profiles
-                .switch_profile(jstr_or(&body, "id", "default"))
-                .cloned()
+                .create_profile(id, name, avatar, color, theme)
             {
                 Ok(prof) => {
                     let _ = shell.save_profiles();
@@ -92,14 +125,30 @@ pub(super) fn handle(
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
-        "/api/containers/list" => ok_json(&lock_shell(shell_mutex).containers),
+        "/api/profiles/switch" => {
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(
+                jstr_or(&body, "id", "default"),
+                "id",
+                64
+            ));
+            let mut shell = ctx.lock_shell();
+            match shell.profiles.switch_profile(id).cloned() {
+                Ok(prof) => {
+                    let _ = shell.save_profiles();
+                    ok_json(&serde_json::json!({ "ok": true, "profile": prof }))
+                }
+                Err(e) => err_json("400 Bad Request", e.to_string()),
+            }
+        }
+        "/api/containers/list" => ok_json(&ctx.lock_shell().containers),
         "/api/containers/upsert" => {
-            let body = post_body!(req);
-            let Ok(container) = serde_json::from_value::<ContainerTabProfile>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid ContainerTabProfile"));
-            };
-            let mut shell = lock_shell(shell_mutex);
-            match shell.containers.add_custom(container) {
+            let body = try_resp!(ctx.post_json());
+            let container: ContainerTabProfile =
+                try_resp!(deserialize_json(body, "Invalid ContainerTabProfile"));
+            try_resp!(validate_nonempty_str(&container.id, "id", 128));
+            let mut shell = ctx.lock_shell();
+            match shell.containers.upsert_custom(container) {
                 Ok(()) => {
                     let _ = shell.save_containers();
                     ok_true()
@@ -107,13 +156,32 @@ pub(super) fn handle(
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
-        "/api/workspaces/list" => ok_json(&lock_shell(shell_mutex).workspaces),
+        "/api/workspaces/list" => ok_json(&ctx.lock_shell().workspaces),
         "/api/workspaces/upsert" => {
-            let body = post_body!(req);
-            let Ok(ws) = serde_json::from_value::<WorkspaceRecord>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid WorkspaceRecord"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let ws: WorkspaceRecord = try_resp!(deserialize_json(body, "Invalid WorkspaceRecord"));
+            try_resp!(validate_nonempty_str(&ws.id, "id", 128));
+            for tab in &ws.tabs {
+                let turl = tab.url.trim();
+                if turl.is_empty() || turl.eq_ignore_ascii_case("about:blank") {
+                    continue;
+                }
+                let is_internal = turl
+                    .get(..14)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("singularity://"))
+                    && !has_control_chars(turl)
+                    && turl.len() <= 2048;
+                let is_http = turl.len() <= 4096
+                    && !has_control_chars(turl)
+                    && crate::server::parse_http_url_authority(turl).is_ok();
+                if !is_internal && !is_http {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Invalid workspace tab URL: only http://, https://, singularity://, or about:blank URLs are allowed",
+                    ));
+                }
+            }
+            let mut shell = ctx.lock_shell();
             match shell.workspaces.upsert_workspace(ws) {
                 Ok(()) => {
                     let _ = shell.save_workspaces();
@@ -123,20 +191,19 @@ pub(super) fn handle(
             }
         }
         "/api/workspaces/closed_stack" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "entries": shell.workspaces.closed_stack.as_slice()
             }))
         }
         "/api/palette/query" => {
-            let q = param_str(params, "q");
-            let limit = params
-                .get("limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(20)
-                .clamp(1, 200);
+            let q = ctx.param("q");
+            if q.len() > 512 || has_control_chars(q) {
+                return Some(err_json("400 Bad Request", "Invalid command palette query"));
+            }
+            let limit = ctx.param_usize_clamped("limit", 20, 1, 200);
             let cmds: Vec<_> = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 shell
                     .commands
                     .search_commands(q)
@@ -163,7 +230,7 @@ pub(super) fn handle(
         }
         "/api/keybinds/list" => {
             let (preset, bindings, commands, overrides, conflicts) = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 let mut bindings = effective_bindings_map(&shell);
 
                 // Extra desktop actions supported by the UI shell alongside CommandRegistry builtins
@@ -306,19 +373,21 @@ pub(super) fn handle(
             }))
         }
         "/api/keybinds/set" => {
-            let body = post_body!(req);
-            let cmd_id = jstr(&body, "command_id").trim();
-            if cmd_id.is_empty()
-                || cmd_id.len() > 80
-                || !cmd_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            {
-                return Some(err_json("400 Bad Request", "Invalid command_id."));
-            }
+            let body = try_resp!(ctx.post_json());
+            let cmd_id = try_resp!(validate_slug_id(
+                jstr(&body, "command_id"),
+                "command_id",
+                80,
+                true
+            ));
             let reset_flag = jbool(&body, "reset", false);
-            let seq = jstr(&body, "sequence").trim();
-            let mut shell = lock_shell(shell_mutex);
+            let seq = try_resp!(validate_bounded_str(
+                jstr(&body, "sequence").trim(),
+                "sequence",
+                128,
+                false,
+            ));
+            let mut shell = ctx.lock_shell();
             let res = if reset_flag {
                 shell.keybinds.reset_override(cmd_id);
                 Ok(())
@@ -345,12 +414,16 @@ pub(super) fn handle(
             }
         }
         "/api/keybinds/reset" => {
-            let body = post_body!(req);
-            let cmd_id = jstr_opt(&body, "command_id")
+            let body = try_resp!(ctx.post_json());
+            let cmd_id = match jstr_opt(&body, "command_id")
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(try_resp!(validate_slug_id(raw, "command_id", 80, true))),
+                None => None,
+            };
             let reset_all = jbool(&body, "all", false);
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             if reset_all || cmd_id.is_none() {
                 shell.keybinds.reset_all_overrides();
             } else if let Some(cid) = cmd_id {
@@ -367,29 +440,34 @@ pub(super) fn handle(
             }))
         }
         "/api/keybinds/preset" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let preset = match jstr_or(&body, "preset", "chrome_edge") {
+                "chrome_edge" => KeymapPreset::ChromeEdge,
                 "vivaldi" => KeymapPreset::Vivaldi,
                 "arc" => KeymapPreset::Arc,
                 "vim" => KeymapPreset::VimModal,
-                _ => KeymapPreset::ChromeEdge,
+                _ => {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Unsupported keymap preset (expected 'chrome_edge', 'vivaldi', 'arc', or 'vim')",
+                    ));
+                }
             };
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             shell.keybinds = crate::keybinds::KeymapTable::from_preset(preset);
             shell.sync_keybind_snapshot();
             let _ = shell.save_keybinds();
             ok_json(&serde_json::json!({ "ok": true, "preset": preset }))
         }
         "/api/command_chains/list" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({ "chains": shell.command_chains.list() }))
         }
         "/api/command_chains/upsert" => {
-            let body = post_body!(req);
-            let Ok(chain) = serde_json::from_value::<CommandChain>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid CommandChain"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let chain: CommandChain = try_resp!(deserialize_json(body, "Invalid CommandChain"));
+            try_resp!(validate_nonempty_str(&chain.id, "id", 128));
+            let mut shell = ctx.lock_shell();
             match shell.command_chains.upsert(chain) {
                 Ok(()) => {
                     let _ = shell.save_command_chains();
@@ -399,102 +477,184 @@ pub(super) fn handle(
             }
         }
         "/api/gestures/recognize" => {
-            let body = post_body!(req);
+            let body = try_resp!(ctx.post_json());
             let pts: Vec<(f64, f64)> = body
                 .get("points")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
                         .take(2048)
-                        .filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
+                        .filter_map(|p| {
+                            let x = p.get(0)?.as_f64()?;
+                            let y = p.get(1)?.as_f64()?;
+                            (x.is_finite() && y.is_finite()).then_some((x, y))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
                 "code": shell.gestures.gesture_code_from_points(&pts),
                 "command_id": shell.gestures.recognize(&pts),
             }))
         }
-        "/api/customization/state" => ok_json(&lock_shell(shell_mutex).customization),
+        "/api/customization/state" => ok_json(&ctx.lock_shell().customization),
         "/api/customization/theme" => {
-            let body = post_body!(req);
-            let Ok(theme) = serde_json::from_value::<CustomThemeManifest>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid CustomThemeManifest"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let theme: CustomThemeManifest =
+                try_resp!(deserialize_json(body, "Invalid CustomThemeManifest"));
+            try_resp!(validate_nonempty_str(&theme.id, "id", 64));
             let contrast = theme.primary_text_contrast();
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
+            let exists = shell.customization.saved_themes.iter().any(|t| t.id == theme.id);
+            if !exists && shell.customization.saved_themes.len() >= MAX_SAVED_THEMES {
+                return Some(err_json("400 Bad Request", "Maximum number of saved themes reached"));
+            }
             shell.customization.saved_themes.retain(|t| t.id != theme.id);
             shell.customization.saved_themes.push(theme);
             let _ = shell.save_customization();
             ok_json(&serde_json::json!({ "ok": true, "primary_contrast_ratio": contrast }))
         }
         "/api/customization/boost" => {
-            let body = post_body!(req);
-            let Ok(rule) = serde_json::from_value::<SiteBoostRule>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid SiteBoostRule"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let rule: SiteBoostRule = try_resp!(deserialize_json(body, "Invalid SiteBoostRule"));
+            try_resp!(validate_nonempty_str(&rule.id, "id", 64));
             let compiled = rule.compile_css();
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
+            let exists = shell.customization.site_boosts.iter().any(|r| r.id == rule.id);
+            if !exists && shell.customization.site_boosts.len() >= MAX_SITE_BOOSTS {
+                return Some(err_json("400 Bad Request", "Maximum number of site boosts reached"));
+            }
             shell.customization.site_boosts.retain(|r| r.id != rule.id);
             shell.customization.site_boosts.push(rule);
             let _ = shell.save_customization();
             ok_json(&serde_json::json!({ "ok": true, "compiled_css": compiled }))
         }
         "/api/customization/web_panel" => {
-            let body = post_body!(req);
-            let Ok(panel) = serde_json::from_value::<WebPanelConfig>(body) else {
-                return Some(err_json("400 Bad Request", "Invalid WebPanelConfig"));
-            };
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let mut panel: WebPanelConfig =
+                try_resp!(deserialize_json(body, "Invalid WebPanelConfig"));
+            try_resp!(validate_nonempty_str(&panel.id, "id", 64));
+            try_resp!(validate_bounded_str(&panel.title, "title", 128, false));
+            panel.url = try_resp!(validate_http_url(
+                &panel.url,
+                2048,
+                "Invalid web panel URL: only http:// and https:// URLs are allowed",
+            ))
+            .to_string();
+            panel.width_px = panel.width_px.clamp(160, 1600);
+            let mut shell = ctx.lock_shell();
+            let exists = shell.customization.web_panels.iter().any(|p| p.id == panel.id);
+            if !exists && shell.customization.web_panels.len() >= MAX_WEB_PANELS {
+                return Some(err_json("400 Bad Request", "Maximum number of web panels reached"));
+            }
             shell.customization.web_panels.retain(|p| p.id != panel.id);
             shell.customization.web_panels.push(panel);
             let _ = shell.save_customization();
             ok_true()
         }
         "/api/customization/zoom" => {
-            let body = post_body!(req);
-            let origin = jstr(&body, "origin");
-            let factor = {
-                let mut shell = lock_shell(shell_mutex);
-                let (factor, mutated) = match jstr_or(&body, "action", "get") {
-                    "in" => (shell.customization.zoom.zoom_in(origin), true),
-                    "out" => (shell.customization.zoom.zoom_out(origin), true),
-                    "reset" => (shell.customization.zoom.reset(origin), true),
-                    "set" => {
-                        let f = body.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                        (shell.customization.zoom.set(origin, f), true)
-                    }
-                    _ => (shell.customization.zoom.get(origin), false),
-                };
-                if mutated {
-                    shell.schedule_save_customization();
+            let body = try_resp!(ctx.post_json());
+            let origin = try_resp!(validate_nonempty_str(jstr(&body, "origin"), "origin", 512));
+            let action = jstr_or(&body, "action", "get").trim();
+            let set_factor = if action == "set" {
+                let f = try_resp!(j_opt_finite_f64(&body, "factor", "Invalid zoom factor"))
+                    .unwrap_or(1.0);
+                if !(0.25..=5.0).contains(&f) {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Zoom factor must be between 0.25 and 5.0",
+                    ));
                 }
-                factor
+                Some(f)
+            } else {
+                None
+            };
+            let factor = {
+                let mut shell = ctx.lock_shell();
+                if shell.private_browsing_active {
+                    match action {
+                        "in" => (shell.customization.zoom.get(origin) + 0.1).clamp(0.25, 5.0),
+                        "out" => (shell.customization.zoom.get(origin) - 0.1).clamp(0.25, 5.0),
+                        "reset" => 1.0,
+                        "set" => set_factor.unwrap_or(1.0),
+                        "get" => shell.customization.zoom.get(origin),
+                        _ => {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Unsupported zoom action (expected 'get', 'in', 'out', 'reset', or 'set')",
+                            ));
+                        }
+                    }
+                } else {
+                    let (factor, mutated) = match action {
+                        "in" => (shell.customization.zoom.zoom_in(origin), true),
+                        "out" => (shell.customization.zoom.zoom_out(origin), true),
+                        "reset" => (shell.customization.zoom.reset(origin), true),
+                        "set" => (
+                            shell.customization.zoom.set(origin, set_factor.unwrap_or(1.0)),
+                            true,
+                        ),
+                        "get" => (shell.customization.zoom.get(origin), false),
+                        _ => {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Unsupported zoom action (expected 'get', 'in', 'out', 'reset', or 'set')",
+                            ));
+                        }
+                    };
+                    if mutated {
+                        shell.schedule_save_customization();
+                    }
+                    factor
+                }
             };
             ok_json(&serde_json::json!({ "ok": true, "origin": origin, "factor": factor }))
         }
         "/api/translate/detect" => {
-            let body = post_body!(req);
-            let translate_engine = Arc::clone(&lock_shell(shell_mutex).translate_engine);
+            let body = try_resp!(ctx.post_json());
+            let text = jstr(&body, "text");
+            if text.len() > MAX_TRANSLATE_TEXT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Translation text exceeds maximum size limit",
+                ));
+            }
+            let translate_engine = Arc::clone(&ctx.lock_shell().translate_engine);
             let detected = translate_engine
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .detect_language(jstr(&body, "text"));
+                .detect_language(text);
             ok_json(&detected)
         }
         "/api/translate/batch" => {
-            let body = post_body!(req);
-            let segments = jstr_vec(&body, "segments");
-            let translate_engine = Arc::clone(&lock_shell(shell_mutex).translate_engine);
+            let body = try_resp!(ctx.post_json());
+            let source_lang = try_resp!(validate_slug_id(
+                jstr_or(&body, "source_lang", "en"),
+                "source_lang",
+                16,
+                false,
+            ));
+            let target_lang = try_resp!(validate_slug_id(
+                jstr_or(&body, "target_lang", "fr"),
+                "target_lang",
+                16,
+                false,
+            ));
+            let segments =
+                jstr_vec_bounded(&body, "segments", MAX_TRANSLATE_SEGMENTS, 8 * 1024);
+            let total_bytes: usize = segments.iter().map(|s| s.len()).sum();
+            if total_bytes > MAX_TRANSLATE_TEXT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Translation batch exceeds maximum size limit",
+                ));
+            }
+            let translate_engine = Arc::clone(&ctx.lock_shell().translate_engine);
             let translated_res = translate_engine
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .translate_batch(
-                    jstr_or(&body, "source_lang", "en"),
-                    jstr_or(&body, "target_lang", "fr"),
-                    &segments,
-                );
+                .translate_batch(source_lang, target_lang, &segments);
             match translated_res {
                 Ok(translated) => {
                     ok_json(&serde_json::json!({ "ok": true, "segments": translated }))
@@ -503,11 +663,11 @@ pub(super) fn handle(
             }
         }
         "/api/translate/prefs" => {
-            let translate_engine = Arc::clone(&lock_shell(shell_mutex).translate_engine);
-            if req.method == "POST" {
-                let Ok(prefs) = serde_json::from_value::<TranslationPrefs>(parse_body(req)) else {
-                    return Some(err_json("400 Bad Request", "Invalid TranslationPrefs"));
-                };
+            let translate_engine = Arc::clone(&ctx.lock_shell().translate_engine);
+            if ctx.is_post() {
+                let body = try_resp!(ctx.parse_json_strict());
+                let prefs: TranslationPrefs =
+                    try_resp!(deserialize_json(body, "Invalid TranslationPrefs"));
                 *translate_engine
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -523,7 +683,7 @@ pub(super) fn handle(
             }
         }
         "/api/sync/status" => {
-            let shell = lock_shell(shell_mutex);
+            let shell = ctx.lock_shell();
             if let Some(ref sync) = shell.sync_engine {
                 // Never expose the secret 25-word daily sync phrase on GET (use POST /api/sync/daily_phrase).
                 ok_json(&serde_json::json!({
@@ -539,11 +699,9 @@ pub(super) fn handle(
             }
         }
         "/api/sync/daily_phrase" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
-            }
+            try_resp!(ctx.require_post());
             let phrase = {
-                let shell = lock_shell(shell_mutex);
+                let shell = ctx.lock_shell();
                 let Some(ref sync) = shell.sync_engine else {
                     return Some(err_json("400 Bad Request", "Sync chain not initialized"));
                 };
@@ -560,8 +718,13 @@ pub(super) fn handle(
             })
         }
         "/api/sync/create_chain" => {
-            let body = post_body!(req);
-            let device_name = jstr_or(&body, "device_name", "Singularity Desktop");
+            let body = try_resp!(ctx.post_json());
+            let raw_name = jstr_or(&body, "device_name", "Singularity Desktop").trim();
+            let device_name = if raw_name.is_empty() {
+                "Singularity Desktop"
+            } else {
+                try_resp!(validate_bounded_str(raw_name, "device_name", 128, false))
+            };
             let now = unix_now();
             let (engine, permanent_24, daily_25) =
                 SingularitySyncEngine::create_new_chain(device_name, std::env::consts::OS, now);
@@ -570,7 +733,7 @@ pub(super) fn handle(
             let chain_id = engine.chain_id().to_string();
             let device_id = engine.local_device_id().to_string();
             if let Err(err) = store_sync_chain(
-                &mut lock_shell(shell_mutex),
+                &mut ctx.lock_shell(),
                 engine,
                 &permanent_words,
                 device_name,
@@ -595,12 +758,7 @@ pub(super) fn handle(
             })
         }
         "/api/sync/join_chain" => {
-            if req.method != "POST" {
-                return Some(HttpResponse::json_bytes(
-                    "405 Method Not Allowed",
-                    b"{\"error\":\"POST method required.\"}",
-                ));
-            }
+            try_resp!(ctx.require_post());
             #[derive(Default, serde::Deserialize)]
             struct JoinChainReq {
                 #[serde(default)]
@@ -613,11 +771,20 @@ pub(super) fn handle(
                     zeroize::Zeroize::zeroize(&mut self.phrase);
                 }
             }
-            let join_req: JoinChainReq = serde_json::from_slice(&req.body).unwrap_or_default();
-            let device_name = join_req
+            let join_req: JoinChainReq = match serde_json::from_slice(&ctx.req.body) {
+                Ok(v) => v,
+                Err(_) => return Some(err_json("400 Bad Request", "Invalid JSON request body")),
+            };
+            if join_req.phrase.trim().is_empty() || join_req.phrase.len() > 2048 {
+                return Some(err_json("400 Bad Request", "Missing or invalid sync phrase"));
+            }
+            let raw_dev = join_req
                 .device_name
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("Singularity Desktop");
+            let device_name = try_resp!(validate_bounded_str(raw_dev, "device_name", 128, false));
             let now = unix_now();
             let res = if join_req.phrase.split_whitespace().count() == 25 {
                 SingularitySyncEngine::join_from_25_words(
@@ -640,7 +807,7 @@ pub(super) fn handle(
                     let device_id = engine.local_device_id().to_string();
                     let permanent_words = Zeroizing::new(engine.permanent_24_word_phrase());
                     if let Err(err) = store_sync_chain(
-                        &mut lock_shell(shell_mutex),
+                        &mut ctx.lock_shell(),
                         engine,
                         &permanent_words,
                         device_name,
@@ -658,10 +825,14 @@ pub(super) fn handle(
             }
         }
         "/api/sync/leave_chain" => {
-            if let Err(r) = require_post(req) {
-                return Some(r);
+            try_resp!(ctx.require_post());
+            let mut shell = ctx.lock_shell();
+            if shell.private_browsing_active {
+                return Some(err_json(
+                    "403 Forbidden",
+                    "Sync chain cannot be modified in private browsing mode",
+                ));
             }
-            let mut shell = lock_shell(shell_mutex);
             shell.sync_engine = None;
             if let Err(err) = shell.roaming.delete_sync_chain() {
                 return Some(err_json("500 Internal Server Error", err));
@@ -669,16 +840,14 @@ pub(super) fn handle(
             ok_json(&serde_json::json!({ "ok": true, "linked": false }))
         }
         "/api/sync/types" => {
-            let body = post_body!(req);
-            let Ok(kind) = serde_json::from_value::<SyncCollectionKind>(
-                body.get("collection")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null),
-            ) else {
-                return Some(err_json("400 Bad Request", "Invalid SyncCollectionKind"));
-            };
+            let body = try_resp!(ctx.post_json());
+            let kind: SyncCollectionKind = try_resp!(deserialize_field(
+                &body,
+                "collection",
+                "Invalid SyncCollectionKind"
+            ));
             let enabled = jbool(&body, "enabled", true);
-            let mut shell = lock_shell(shell_mutex);
+            let mut shell = ctx.lock_shell();
             let effective_enabled = {
                 let Some(ref mut sync) = shell.sync_engine else {
                     return Some(err_json("400 Bad Request", "Sync chain not initialized"));
@@ -693,12 +862,37 @@ pub(super) fn handle(
             }))
         }
         "/api/sync/send_tab" => {
-            let body = post_body!(req);
-            let url = jstr(&body, "url");
-            let title = jstr_or(&body, "title", url);
-            let target_device_id = jstr_or(&body, "target_device_id", "*");
-            let media_time_sec = body.get("media_time_sec").and_then(|v| v.as_f64());
-            let mut shell = lock_shell(shell_mutex);
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_http_url(
+                jstr(&body, "url"),
+                4096,
+                "Invalid tab URL: only http:// and https:// URLs are allowed",
+            ));
+            let title = try_resp!(validate_bounded_str(
+                jstr_or(&body, "title", url),
+                "title",
+                512,
+                false,
+            ));
+            let target_device_id = try_resp!(validate_nonempty_str(
+                jstr_or(&body, "target_device_id", "*"),
+                "target_device_id",
+                128,
+            ));
+            let media_time_sec = try_resp!(j_opt_finite_f64(
+                &body,
+                "media_time_sec",
+                "Invalid media_time_sec"
+            ));
+            if let Some(t) = media_time_sec {
+                if t < 0.0 {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "media_time_sec must be non-negative",
+                    ));
+                }
+            }
+            let mut shell = ctx.lock_shell();
             let envelope_res = {
                 let Some(ref mut sync) = shell.sync_engine else {
                     return Some(err_json("400 Bad Request", "Sync chain not initialized"));

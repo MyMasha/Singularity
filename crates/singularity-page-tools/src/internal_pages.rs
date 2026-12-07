@@ -934,6 +934,16 @@ fn tr<'a>(is_fr: bool, fr: &'a str, en: &'a str) -> &'a str {
     if is_fr { fr } else { en }
 }
 
+#[inline]
+fn finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// Renders a complete, self-contained, OLED Pure Black (`#000000`) interactive HTML document
 /// for any of the 27 supported diagnostic, management, and security-interstitial internal pages.
 ///
@@ -1004,9 +1014,18 @@ fn wrap_oled_shell(
     let description = tr(is_fr, spec.description_fr, spec.description_en);
     let lang = tr(is_fr, "fr", "en");
     let filter_ph = tr(is_fr, "Filtrer cette page...", "Filter this page...");
+    let back_nav_lbl = tr(is_fr, "← Retour", "← Back");
+    let home_nav_lbl = tr(is_fr, "Accueil", "Start Page");
     let copy_lbl = tr(is_fr, "Copier JSON", "Copy JSON");
     let export_lbl = tr(is_fr, "Exporter JSON", "Export JSON");
     let all_urls_lbl = tr(is_fr, "Toutes les URLs", "All URLs");
+    let dismiss_lbl = tr(is_fr, "Fermer", "Dismiss");
+    let no_filter_match_lbl = tr(
+        is_fr,
+        "Aucun élément ne correspond au filtre actuel.",
+        "No items match the current filter.",
+    );
+    let clear_filter_lbl = tr(is_fr, "Effacer le filtre", "Clear filter");
     let token_to_embed = if ctx.sandboxed_iframe_relay {
         ""
     } else {
@@ -1132,6 +1151,17 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 .sg-kv {{ display: grid; grid-template-columns: 220px 1fr; gap: 8px 16px; }}
 .sg-kv dt {{ color: var(--muted); font-weight: 600; }}
 .sg-kv dd {{ margin: 0; word-break: break-all; }}
+.sg-error-banner {{
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 11px 14px; margin-bottom: 16px; border-radius: 10px;
+  background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.42);
+  color: var(--text); font-size: 13px;
+}}
+.sg-error-banner[hidden], .sg-filter-empty[hidden] {{ display: none; }}
+.sg-filter-empty {{
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 16px;
+}}
 </style>
 </head>
 <body data-page="{slug}">
@@ -1142,13 +1172,23 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       <h1>{title}</h1>
       <p class="sg-desc">{description}</p>
     </div>
-    <div class="sg-toolbar">
+    <nav class="sg-toolbar" aria-label="Internal page controls">
+      <button id="sg-nav-back" class="sg-btn" type="button" data-action="history-back">{back_nav_lbl}</button>
+      <button id="sg-nav-home" class="sg-btn" type="button" data-action="go-start">{home_nav_lbl}</button>
       <input id="sg-filter" class="sg-input" type="search" placeholder="{filter_ph}" autocomplete="off">
       <button id="sg-copy-json" class="sg-btn" type="button">{copy_lbl}</button>
       <button id="sg-export-json" class="sg-btn" type="button">{export_lbl}</button>
       <a class="sg-btn" href="browser://urls">{all_urls_lbl}</a>
-    </div>
+    </nav>
   </header>
+  <div id="sg-error-banner" class="sg-error-banner" role="alert" hidden>
+    <span id="sg-error-text"></span>
+    <button class="sg-btn" type="button" data-action="dismiss-error">{dismiss_lbl}</button>
+  </div>
+  <div id="sg-filter-empty" class="sg-card sg-muted sg-filter-empty" role="status" hidden>
+    <span>{no_filter_match_lbl}</span>
+    <button class="sg-btn" type="button" data-action="clear-filter">{clear_filter_lbl}</button>
+  </div>
   <main id="sg-main">
     {body_html}
   </main>
@@ -1180,6 +1220,29 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     el.__t = setTimeout(() => {{ el.style.display = "none"; }}, 2600);
   }}
 
+  function showErrorBanner(msg) {{
+    const banner = document.getElementById("sg-error-banner");
+    const textEl = document.getElementById("sg-error-text");
+    if (!banner || !textEl) return;
+    textEl.textContent = String(msg || "");
+    banner.hidden = !msg;
+  }}
+
+  function clearErrorBanner() {{
+    const banner = document.getElementById("sg-error-banner");
+    if (banner) banner.hidden = true;
+  }}
+
+  function navigateInternalSlug(slug) {{
+    const clean = String(slug || "").replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
+    if (!clean) return;
+    if (window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
+      window.parent.postMessage({{ type: "sg-open-internal", slug: clean }}, SG_API_ORIGIN || "*");
+    }} else {{
+      window.location.href = "browser://" + clean;
+    }}
+  }}
+
   const __sgPendingReqs = new Map();
   let __sgReqSeq = 0;
 
@@ -1209,7 +1272,10 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       return new Promise((resolve) => {{
         const timer = setTimeout(() => {{
           __sgPendingReqs.delete(reqId);
-          if (!quiet) showToast("API timeout: " + path);
+          if (!quiet) {{
+            showToast("API timeout: " + path);
+            showErrorBanner("API timeout: " + path);
+          }}
           resolve({{ ok: false, status: 504, text: "Request timed out", data: null }});
         }}, 15000);
         __sgPendingReqs.set(reqId, {{
@@ -1227,7 +1293,13 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
             }} else if (data !== undefined) {{
               txt = JSON.stringify(data);
             }}
-            if (!quiet && !ok) showToast("HTTP " + status + ": " + txt.slice(0, 120));
+            if (ok) {{
+              clearErrorBanner();
+            }} else if (!quiet) {{
+              const errMsg = "HTTP " + status + ": " + txt.slice(0, 120);
+              showToast(errMsg);
+              showErrorBanner(errMsg);
+            }}
             resolve({{ ok, status, text: txt, data }});
           }},
         }});
@@ -1249,10 +1321,20 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       const txt = await res.text();
       let data = null;
       try {{ data = txt ? JSON.parse(txt) : null; }} catch (_) {{ data = null; }}
-      if (!quiet && !res.ok) showToast("HTTP " + res.status + ": " + txt.slice(0, 120));
+      if (res.ok) {{
+        clearErrorBanner();
+      }} else if (!quiet) {{
+        const errMsg = "HTTP " + res.status + ": " + txt.slice(0, 120);
+        showToast(errMsg);
+        showErrorBanner(errMsg);
+      }}
       return {{ ok: res.ok, status: res.status, text: txt, data }};
     }} catch (err) {{
-      if (!quiet) showToast("API error: " + String(err));
+      if (!quiet) {{
+        const errMsg = "API error: " + String(err);
+        showToast(errMsg);
+        showErrorBanner(errMsg);
+      }}
       return {{ ok: false, status: 0, text: String(err), data: null }};
     }}
   }};
@@ -1285,13 +1367,29 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   }})();
 
   const filterEl = document.getElementById("sg-filter");
+  const filterEmptyEl = document.getElementById("sg-filter-empty");
+  function applyPageFilter() {{
+    if (!filterEl) return;
+    const q = filterEl.value.trim().toLowerCase();
+    const nodes = document.querySelectorAll("[data-filterable]");
+    let visibleCount = 0;
+    nodes.forEach((node) => {{
+      const hay = (node.getAttribute("data-filterable") || node.textContent || "").toLowerCase();
+      const show = !q || hay.includes(q);
+      node.style.display = show ? "" : "none";
+      if (show) visibleCount += 1;
+    }});
+    if (filterEmptyEl) {{
+      filterEmptyEl.hidden = !(q && nodes.length > 0 && visibleCount === 0);
+    }}
+  }}
   if (filterEl) {{
-    filterEl.addEventListener("input", () => {{
-      const q = filterEl.value.trim().toLowerCase();
-      document.querySelectorAll("[data-filterable]").forEach((node) => {{
-        const hay = (node.getAttribute("data-filterable") || node.textContent || "").toLowerCase();
-        node.style.display = !q || hay.includes(q) ? "" : "none";
-      }});
+    filterEl.addEventListener("input", applyPageFilter);
+    filterEl.addEventListener("keydown", (ev) => {{
+      if (ev.key === "Escape" && filterEl.value) {{
+        filterEl.value = "";
+        applyPageFilter();
+      }}
     }});
   }}
 
@@ -1328,17 +1426,40 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     const internalLink = targetEl.closest("a[href^=\"browser://\"], a[href^=\"singularity://\"], a[href^=\"chrome://\"]");
     if (internalLink && window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
       ev.preventDefault();
-      const rawHref = internalLink.getAttribute("href") || "";
-      const slug = rawHref.replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
-      if (slug) {{
-        window.parent.postMessage({{ type: "sg-open-internal", slug }}, SG_API_ORIGIN || "*");
-      }}
+      navigateInternalSlug(internalLink.getAttribute("href") || "");
       return;
     }}
-    const backBtn = targetEl.closest("[data-action=\"history-back\"]");
-    if (backBtn) {{
-      history.back();
-      return;
+    const actionEl = targetEl.closest("[data-action]");
+    if (actionEl) {{
+      const act = actionEl.getAttribute("data-action");
+      if (act === "history-back") {{
+        if (window.history.length > 1) {{
+          history.back();
+        }} else {{
+          navigateInternalSlug("urls");
+        }}
+        return;
+      }}
+      if (act === "go-start") {{
+        if (window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
+          window.parent.postMessage({{ type: "sg-open-internal", slug: "start" }}, SG_API_ORIGIN || "*");
+        }} else {{
+          navigateInternalSlug("urls");
+        }}
+        return;
+      }}
+      if (act === "dismiss-error") {{
+        clearErrorBanner();
+        return;
+      }}
+      if (act === "clear-filter") {{
+        if (filterEl) {{
+          filterEl.value = "";
+          applyPageFilter();
+          filterEl.focus();
+        }}
+        return;
+      }}
     }}
     const btn = targetEl.closest("[data-api-action]");
     if (!btn) return;
@@ -1362,10 +1483,15 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
         slug = HtmlEscaped(slug),
         title = HtmlEscaped(title),
         description = HtmlEscaped(description),
+        back_nav_lbl = HtmlEscaped(back_nav_lbl),
+        home_nav_lbl = HtmlEscaped(home_nav_lbl),
         filter_ph = HtmlEscaped(filter_ph),
         copy_lbl = HtmlEscaped(copy_lbl),
         export_lbl = HtmlEscaped(export_lbl),
         all_urls_lbl = HtmlEscaped(all_urls_lbl),
+        dismiss_lbl = HtmlEscaped(dismiss_lbl),
+        no_filter_match_lbl = HtmlEscaped(no_filter_match_lbl),
+        clear_filter_lbl = HtmlEscaped(clear_filter_lbl),
         body_html = safe_body_html,
         csp_nonce = csp_nonce,
         token_json = token_json,
@@ -1379,8 +1505,9 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 // --- Per-page Body Builders ---
 
 fn json_str_kv(key: &str, val: &str) -> String {
+    let encoded_key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
     let encoded_val = serde_json::to_string(val).unwrap_or_else(|_| "\"\"".into());
-    format!("{{\"{}\":{}}}", key, encoded_val)
+    format!("{{{}:{}}}", encoded_key, encoded_val)
 }
 
 fn render_urls_body(is_fr: bool) -> (String, String, String) {
@@ -1506,6 +1633,9 @@ fn render_flags_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String,
             toggle_lbl = HtmlEscaped(toggle_lbl),
         );
     }
+    if ctx.flags.is_empty() {
+        html.push_str("<div class=\"sg-card sg-muted\">No experimental flags registered.</div>");
+    }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.flags).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
@@ -1570,9 +1700,9 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
             pid = p.pid,
             kind = HtmlEscaped(&p.kind),
             title = HtmlEscaped(&p.title),
-            cpu = p.cpu_percent,
-            ram = p.memory_mb,
-            gpu = p.gpu_mb,
+            cpu = finite_f32(p.cpu_percent),
+            ram = finite_f64(p.memory_mb),
+            gpu = finite_f64(p.gpu_mb),
             sleep_lbl = HtmlEscaped(sleep_lbl),
             kill_lbl = HtmlEscaped(kill_lbl),
         );
@@ -1679,6 +1809,9 @@ fn render_components_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
             status = HtmlEscaped(&c.status),
         );
     }
+    if ctx.components.is_empty() {
+        html.push_str("<div class=\"sg-card sg-muted\">No managed browser components reported.</div>");
+    }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.components).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
@@ -1701,6 +1834,9 @@ fn render_sandbox_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
             layer = HtmlEscaped(&s.layer),
             detail = HtmlEscaped(&s.detail),
         );
+    }
+    if ctx.sandbox_layers.is_empty() {
+        html.push_str("<div class=\"sg-card sg-muted\">No sandbox layer diagnostics reported.</div>");
     }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.sandbox_layers).unwrap_or_else(|_| "[]".into());
@@ -1760,6 +1896,9 @@ fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
             enf = enf,
         );
     }
+    if ctx.policies.is_empty() {
+        html.push_str("<tr><td colspan=\"4\" class=\"sg-muted\">No active enterprise or hardening policies reported.</td></tr>");
+    }
     html.push_str("</tbody></table>");
     let export = serde_json::to_string(&ctx.policies).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
@@ -1786,7 +1925,7 @@ fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
             "<tr data-filterable=\"{n} {c}\"><td>{n}</td><td>{c}</td><td>{d:.3}</td><td><code>{ts}</code></td></tr>",
             n = HtmlEscaped(&t.name),
             c = HtmlEscaped(&t.category),
-            d = t.duration_ms,
+            d = finite_f64(t.duration_ms),
             ts = t.ts_us,
         );
     }
@@ -1811,9 +1950,9 @@ fn render_histograms_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
             "<tr data-filterable=\"{n}\"><td><code>{n}</code></td><td>{s}</td><td>{m:.2}</td><td>{p95:.2}</td><td>{max:.2}</td></tr>",
             n = HtmlEscaped(&h.name),
             s = h.samples,
-            m = h.mean_ms,
-            p95 = h.p95_ms,
-            max = h.max_ms,
+            m = finite_f64(h.mean_ms),
+            p95 = finite_f64(h.p95_ms),
+            max = finite_f64(h.max_ms),
         );
     }
     if ctx.histograms.is_empty() {
@@ -1847,7 +1986,7 @@ fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Stri
              <td><button class=\"sg-btn\" data-api-action=\"/api/tabs/discard\" data-api-payload=\"{payload}\">{lbl}</button></td></tr>",
             t = HtmlEscaped(&d.title),
             u = HtmlEscaped(&d.url),
-            mem = d.memory_mb,
+            mem = finite_f64(d.memory_mb),
             idle = d.idle_seconds,
             badge = badge,
             payload = HtmlEscaped(&payload),
@@ -1872,6 +2011,9 @@ fn render_system_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
             k = HtmlEscaped(k),
             v = HtmlEscaped(v),
         );
+    }
+    if ctx.system_kv.is_empty() {
+        html.push_str("<dt class=\"sg-muted\">Status</dt><dd class=\"sg-muted\">No system diagnostic fields reported.</dd>");
     }
     html.push_str("</dl></div>");
     let export = serde_json::to_string(&ctx.system_kv).unwrap_or_else(|_| "[]".into());
@@ -1976,10 +2118,10 @@ fn render_performance_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, 
          <h2 style=\"font-size:28px;margin-top:10px\">{blk}</h2>\
          <p class=\"sg-desc\">Trackers & ads neutralized in current session</p></div>\
          </div>",
-        fps = m.fps_current,
+        fps = finite_f32(m.fps_current),
         target = m.fps_target,
-        ft = m.frame_time_ms,
-        rss = m.total_rss_mb,
+        ft = finite_f32(m.frame_time_ms),
+        rss = finite_f64(m.total_rss_mb),
         act = m.active_tabs,
         hib = m.hibernated_tabs,
         blk = m.shield_blocked_session,
@@ -5205,5 +5347,54 @@ mod tests {
             !dl_html.contains("ev.target.closest("),
             "browser://downloads must guard ev.target before calling closest()"
         );
+    }
+
+    #[test]
+    fn test_part15_navigation_error_states_and_nan_safety() {
+        let mut ctx = InternalPageContext {
+            language: "en".into(),
+            api_token: "tok_p15".into(),
+            perf_metrics: PerformanceSnapshot {
+                fps_current: f32::NAN,
+                fps_target: 200,
+                frame_time_ms: f32::INFINITY,
+                total_rss_mb: f64::NEG_INFINITY,
+                active_tabs: 2,
+                hibernated_tabs: 1,
+                shield_blocked_session: 42,
+            },
+            ..Default::default()
+        };
+        ctx.flags.clear();
+        ctx.components.clear();
+        ctx.sandbox_layers.clear();
+        ctx.policies.clear();
+        ctx.system_kv.clear();
+
+        let perf_html = render_internal_page_html("performance", &ctx).unwrap();
+        assert!(perf_html.contains("id=\"sg-nav-back\""));
+        assert!(perf_html.contains("id=\"sg-nav-home\""));
+        assert!(perf_html.contains("data-action=\"go-start\""));
+        assert!(perf_html.contains("id=\"sg-error-banner\""));
+        assert!(perf_html.contains("id=\"sg-filter-empty\""));
+        assert!(!perf_html.contains("NaN FPS"));
+        assert!(!perf_html.contains("inf ms"));
+
+        // Empty-state notices render cleanly when diagnostic lists are empty
+        assert!(render_internal_page_html("flags", &ctx)
+            .unwrap()
+            .contains("No experimental flags registered."));
+        assert!(render_internal_page_html("components", &ctx)
+            .unwrap()
+            .contains("No managed browser components reported."));
+        assert!(render_internal_page_html("sandbox", &ctx)
+            .unwrap()
+            .contains("No sandbox layer diagnostics reported."));
+        assert!(render_internal_page_html("policy", &ctx)
+            .unwrap()
+            .contains("No active enterprise or hardening policies reported."));
+        assert!(render_internal_page_html("system", &ctx)
+            .unwrap()
+            .contains("No system diagnostic fields reported."));
     }
 }

@@ -2547,7 +2547,6 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "hex",
- "hmac",
  "rand_core",
  "serde",
  "serde_json",

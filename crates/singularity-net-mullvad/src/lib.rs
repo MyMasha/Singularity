@@ -64,8 +64,7 @@ impl Default for MullvadVpnController {
 impl MullvadVpnController {
     pub fn new() -> Self {
         let relays = builtin_mullvad_relays();
-        let entry_relay = relays[0].clone(); // se-got-wg-001
-        let exit_relay = relays[2].clone(); // ch-zrh-wg-001
+        let (entry_relay, exit_relay) = relays::default_entry_exit_relays();
         let mut proxy_configs = HashMap::new();
         proxy_configs.insert("default".to_string(), ProxyProfileConfig::direct());
 
@@ -196,16 +195,24 @@ impl MullvadVpnController {
             .ok_or_else(|| format!("Exit relay '{}' not found in Mullvad catalog", exit_hostname))?
             .clone();
 
-        self.active_route = RelayRouteSelection {
-            multihop_enabled: multihop,
-            entry_relay: entry,
-            exit_relay: exit,
-        };
+        let prev_route = std::mem::replace(
+            &mut self.active_route,
+            RelayRouteSelection {
+                multihop_enabled: multihop,
+                entry_relay: entry,
+                exit_relay: exit,
+            },
+        );
 
         if let Some(t) = &self.tunnel {
             let pq = t.is_quantum_resistant();
             let daita = t.is_daita_enabled();
-            self.connect_tunnel(pq, daita)?;
+            if let Err(e) = self.connect_tunnel(pq, daita) {
+                self.active_route = prev_route;
+                self.kill_switch.set_tunnel_established(false);
+                self.real_os_tunnel_active = false;
+                return Err(e);
+            }
         }
 
         Ok(&self.active_route)
@@ -385,6 +392,11 @@ impl MullvadVpnController {
         }
 
         let parsed = ParsedHost::parse(host);
+        if parsed.clean_host.is_empty() {
+            return RouteDecision::Blocked {
+                reason: "Empty destination host (fail-closed)".into(),
+            };
+        }
 
         // 1. Strict `.onion` hidden-service isolation (RFC 7686 — fail-closed by default)
         if parsed.is_onion() {
@@ -578,16 +590,20 @@ pub mod account {
                     continue;
                 }
                 if !ch.is_ascii_digit() {
+                    cleaned.zeroize();
                     return Err(MullvadAccountError::NonNumericCharacter(ch));
                 }
                 cleaned.push(ch);
             }
 
             if cleaned.len() != 16 {
-                return Err(MullvadAccountError::InvalidDigitLength(cleaned.len()));
+                let len = cleaned.len();
+                cleaned.zeroize();
+                return Err(MullvadAccountError::InvalidDigitLength(len));
             }
 
             if cleaned.chars().all(|c| c == '0') {
+                cleaned.zeroize();
                 return Err(MullvadAccountError::AllZeroAccountNumber);
             }
 
@@ -596,7 +612,7 @@ pub mod account {
 
         /// Returns masked display string for the UI toolbar (`•••• •••• •••• 3456`).
         pub fn masked_display(&self) -> String {
-            let tail = &self.digits[12..16];
+            let tail = self.digits.get(12..16).unwrap_or("••••");
             format!("•••• •••• •••• {}", tail)
         }
 

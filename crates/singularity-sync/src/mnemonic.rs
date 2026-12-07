@@ -3,7 +3,6 @@
 //! domain-separated key hierarchy.
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -11,8 +10,6 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Number of permanent seed words (24 × 11 bits = 264 bits = 256-bit entropy + 8-bit SHA-256 checksum).
 pub const PERMANENT_WORD_COUNT: usize = 24;
@@ -131,9 +128,7 @@ impl SyncMasterKeys {
 
     /// Derives an additional 32-byte domain-separated subkey from the HKDF PRK.
     pub fn derive_custom_subkey(&self, domain_info: &[u8]) -> SecretKey32 {
-        let mut out = Zeroizing::new([0u8; 32]);
-        hkdf_sha256_expand(self.hkdf_prk.as_bytes(), domain_info, out.as_mut())
-            .expect("32-byte HKDF output is always within RFC 5869 bounds");
+        let out = hkdf_sha256_expand_32(self.hkdf_prk.as_bytes(), domain_info);
         SecretKey32::from_bytes(*out)
     }
 }
@@ -190,7 +185,7 @@ impl SyncMnemonic {
 
     /// Encodes the 256-bit entropy + 8-bit SHA-256 checksum into 24 words from `WORDLIST`.
     pub fn to_24_words(&self) -> [&'static str; PERMANENT_WORD_COUNT] {
-        let mut digest = Sha256::digest(self.entropy);
+        let mut digest = Sha256::digest(&self.entropy);
         let checksum_byte = digest[0];
         digest.as_mut_slice().zeroize();
 
@@ -200,7 +195,7 @@ impl SyncMnemonic {
 
         let mut words = [""; PERMANENT_WORD_COUNT];
         for (i, slot) in words.iter_mut().enumerate() {
-            let idx = extract_11_bits(bits_264.as_ref(), i * 11) as usize;
+            let idx = (extract_11_bits(&bits_264, i * 11) & 0x07FF) as usize;
             *slot = WORDLIST[idx];
         }
         words
@@ -225,20 +220,26 @@ impl SyncMnemonic {
     }
 
     fn from_24_tokens(tokens: &[String]) -> Result<Self, MnemonicError> {
+        if tokens.len() != PERMANENT_WORD_COUNT {
+            return Err(MnemonicError::InvalidWordCount {
+                expected: PERMANENT_WORD_COUNT,
+                actual: tokens.len(),
+            });
+        }
         let mut bits_264 = Zeroizing::new([0u8; 33]);
         for (i, token) in tokens.iter().enumerate() {
             let idx = lookup_word_index(token).ok_or_else(|| MnemonicError::UnknownWord {
                 index: i,
                 word: token.clone(),
             })?;
-            write_11_bits(bits_264.as_mut(), i * 11, idx as u16);
+            write_11_bits(&mut bits_264, i * 11, idx as u16);
         }
 
         let mut entropy = Zeroizing::new([0u8; 32]);
         entropy.copy_from_slice(&bits_264[..32]);
         let provided_checksum = bits_264[32];
 
-        let mut digest = Sha256::digest(*entropy);
+        let mut digest = Sha256::digest(&*entropy);
         let expected_checksum = digest[0];
         digest.as_mut_slice().zeroize();
         if !bool::from(provided_checksum.ct_eq(&expected_checksum)) {
@@ -250,18 +251,19 @@ impl SyncMnemonic {
 
     /// Parses and validates a permanent 24-word mnemonic phrase (verifying the 8-bit SHA-256 checksum).
     pub fn from_24_words(phrase: &str) -> Result<Self, MnemonicError> {
+        let count = phrase.split_whitespace().count();
+        if count != PERMANENT_WORD_COUNT {
+            return Err(MnemonicError::InvalidWordCount {
+                expected: PERMANENT_WORD_COUNT,
+                actual: count,
+            });
+        }
         let tokens = ZeroizingWords(
             phrase
                 .split_whitespace()
                 .map(|w| w.trim().to_ascii_lowercase())
                 .collect(),
         );
-        if tokens.len() != PERMANENT_WORD_COUNT {
-            return Err(MnemonicError::InvalidWordCount {
-                expected: PERMANENT_WORD_COUNT,
-                actual: tokens.len(),
-            });
-        }
         Self::from_24_tokens(&tokens)
     }
 
@@ -278,18 +280,20 @@ impl SyncMnemonic {
         utc_unix_secs: u64,
         tolerance_days: u64,
     ) -> Result<Self, MnemonicError> {
+        const MAX_DAY_TOLERANCE: u64 = 366;
+        let count = phrase.split_whitespace().count();
+        if count != ENROLLMENT_WORD_COUNT {
+            return Err(MnemonicError::InvalidWordCount {
+                expected: ENROLLMENT_WORD_COUNT,
+                actual: count,
+            });
+        }
         let tokens = ZeroizingWords(
             phrase
                 .split_whitespace()
                 .map(|w| w.trim().to_ascii_lowercase())
                 .collect(),
         );
-        if tokens.len() != ENROLLMENT_WORD_COUNT {
-            return Err(MnemonicError::InvalidWordCount {
-                expected: ENROLLMENT_WORD_COUNT,
-                actual: tokens.len(),
-            });
-        }
 
         let mnemonic = Self::from_24_tokens(&tokens[..PERMANENT_WORD_COUNT])?;
 
@@ -301,9 +305,10 @@ impl SyncMnemonic {
             }
         })? as u16;
 
+        let effective_tolerance = tolerance_days.min(MAX_DAY_TOLERANCE);
         let today = utc_day_number(utc_unix_secs);
-        let min_day = today.saturating_sub(tolerance_days);
-        let max_day = today.saturating_add(tolerance_days);
+        let min_day = today.saturating_sub(effective_tolerance);
+        let max_day = today.saturating_add(effective_tolerance);
 
         let mut matched = subtle::Choice::from(0u8);
         for day in min_day..=max_day {
@@ -339,17 +344,11 @@ impl SyncMnemonic {
         let prk = Zeroizing::new(hkdf_sha256_extract(&salt, &self.entropy));
         drop(salt);
 
-        let expand32 = |domain: &[u8]| -> Zeroizing<[u8; 32]> {
-            let mut out = Zeroizing::new([0u8; 32]);
-            hkdf_sha256_expand(&prk, domain, out.as_mut()).expect("32-byte HKDF output");
-            out
-        };
-
-        let chain_id_bytes = expand32(DOMAIN_CHAIN_ID);
-        let identity_seed = expand32(DOMAIN_ED25519_IDENTITY);
-        let content_key = expand32(DOMAIN_CONTENT_KEY);
-        let vault_subkey = expand32(DOMAIN_VAULT_SUBKEY);
-        let x25519_seed = expand32(DOMAIN_X25519_P2P);
+        let chain_id_bytes = hkdf_sha256_expand_32(&prk, DOMAIN_CHAIN_ID);
+        let identity_seed = hkdf_sha256_expand_32(&prk, DOMAIN_ED25519_IDENTITY);
+        let content_key = hkdf_sha256_expand_32(&prk, DOMAIN_CONTENT_KEY);
+        let vault_subkey = hkdf_sha256_expand_32(&prk, DOMAIN_VAULT_SUBKEY);
+        let x25519_seed = hkdf_sha256_expand_32(&prk, DOMAIN_X25519_P2P);
 
         let chain_id = hex::encode(*chain_id_bytes);
 
@@ -385,20 +384,63 @@ pub fn format_utc_date(utc_unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+/// Infallible RFC 2104 HMAC-SHA256 with guaranteed zeroization of key blocks and intermediate digests.
+fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
+    if key.len() > BLOCK_SIZE {
+        let mut hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+        hashed.as_mut_slice().zeroize();
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    drop(k_block);
+
+    let mut inner = Sha256::new();
+    inner.update(&*ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_hash = inner.finalize();
+    drop(ipad);
+
+    let mut outer = Sha256::new();
+    outer.update(&*opad);
+    outer.update(&inner_hash);
+    inner_hash.as_mut_slice().zeroize();
+    drop(opad);
+
+    let mut digest = outer.finalize();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&digest);
+    digest.as_mut_slice().zeroize();
+    out
+}
+
+/// Infallible single-block RFC 5869 HKDF-Expand for 32-byte subkeys (`T(1) = HMAC(PRK, info || 0x01)`).
+fn hkdf_sha256_expand_32(prk: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    hmac_sha256_parts(prk, &[info, &[1u8]])
+}
+
 /// Computes the 25th daily rotating word bound to the sync chain entropy and the UTC calendar day.
 pub fn compute_daily_25th_word(entropy: &[u8; 32], utc_unix_secs: u64) -> &'static str {
-    let idx = compute_daily_25th_word_index(entropy, utc_day_number(utc_unix_secs)) as usize;
+    let idx = (compute_daily_25th_word_index(entropy, utc_day_number(utc_unix_secs)) & 0x07FF)
+        as usize;
     WORDLIST[idx]
 }
 
 fn compute_daily_25th_word_index(entropy: &[u8; 32], utc_day: u64) -> u16 {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(entropy)
-        .expect("HMAC-SHA256 accepts any key length");
-    mac.update(DOMAIN_DAILY_WORD);
-    mac.update(&utc_day.to_be_bytes());
-    let mut tag = mac.finalize().into_bytes();
+    let day_bytes = utc_day.to_be_bytes();
+    let tag = hmac_sha256_parts(entropy, &[DOMAIN_DAILY_WORD, &day_bytes]);
     let raw = u16::from_be_bytes([tag[0], tag[1]]);
-    tag.as_mut_slice().zeroize();
     raw & 0x07FF // 11 bits -> 0..2048
 }
 
@@ -410,14 +452,7 @@ pub fn lookup_word_index(word: &str) -> Option<usize> {
 /// RFC 5869 HKDF-Extract using HMAC-SHA256.
 pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
     let effective_salt = if salt.is_empty() { &[0u8; 32][..] } else { salt };
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(effective_salt)
-        .expect("HMAC-SHA256 accepts any key length");
-    mac.update(ikm);
-    let mut result = mac.finalize().into_bytes();
-    let mut prk = [0u8; 32];
-    prk.copy_from_slice(&result);
-    result.as_mut_slice().zeroize();
-    prk
+    *hmac_sha256_parts(effective_salt, &[ikm])
 }
 
 /// RFC 5869 HKDF-Expand using HMAC-SHA256.
@@ -437,16 +472,13 @@ pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], okm: &mut [u8]) -> Result
     let mut counter: u8 = 1;
 
     while offset < okm.len() {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(prk)
-            .expect("HMAC-SHA256 accepts 32-byte PRK");
-        if has_prev {
-            mac.update(prev.as_ref());
-        }
-        mac.update(info);
-        mac.update(&[counter]);
-        let mut block = mac.finalize().into_bytes();
-        prev.copy_from_slice(&block);
-        block.as_mut_slice().zeroize();
+        let counter_byte = [counter];
+        let block = if has_prev {
+            hmac_sha256_parts(prk, &[prev.as_ref(), info, &counter_byte])
+        } else {
+            hmac_sha256_parts(prk, &[info, &counter_byte])
+        };
+        prev.copy_from_slice(block.as_ref());
         has_prev = true;
 
         let take = (okm.len() - offset).min(HASH_LEN);
@@ -457,23 +489,25 @@ pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], okm: &mut [u8]) -> Result
     Ok(())
 }
 
-fn extract_11_bits(data: &[u8], bit_offset: usize) -> u16 {
+fn extract_11_bits(data: &[u8; 33], bit_offset: usize) -> u16 {
     let mut value: u16 = 0;
     for i in 0..11 {
         let pos = bit_offset + i;
-        let byte = data[pos / 8];
+        let byte = data.get(pos / 8).copied().unwrap_or(0);
         let bit = (byte >> (7 - (pos % 8))) & 1;
         value = (value << 1) | u16::from(bit);
     }
     value
 }
 
-fn write_11_bits(data: &mut [u8], bit_offset: usize, value: u16) {
+fn write_11_bits(data: &mut [u8; 33], bit_offset: usize, value: u16) {
     for i in 0..11 {
         let pos = bit_offset + i;
         let bit = ((value >> (10 - i)) & 1) as u8;
         if bit == 1 {
-            data[pos / 8] |= 1 << (7 - (pos % 8));
+            if let Some(slot) = data.get_mut(pos / 8) {
+                *slot |= 1 << (7 - (pos % 8));
+            }
         }
     }
 }
@@ -822,5 +856,50 @@ mod tests {
         let dbg = format!("{k1:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains(&hex::encode(k1.content_encryption_key().as_bytes())));
+    }
+
+    #[test]
+    fn rfc5869_hkdf_sha256_test_vectors_and_bounded_day_tolerance() {
+        // RFC 5869 Appendix A.1 (Test Case 1)
+        let ikm = [0x0bu8; 22];
+        let salt: [u8; 13] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let info: [u8; 10] = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let prk = hkdf_sha256_extract(&salt, &ikm);
+        assert_eq!(
+            hex::encode(prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+        let mut okm = [0u8; 42];
+        hkdf_sha256_expand(&prk, &info, &mut okm).unwrap();
+        assert_eq!(
+            hex::encode(okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+
+        // RFC 5869 Appendix A.2 (Test Case 2 — salt > 64-byte SHA-256 block size)
+        let ikm2: Vec<u8> = (0x00u8..=0x4f).collect();
+        let salt2: Vec<u8> = (0x60u8..=0xaf).collect();
+        let info2: Vec<u8> = (0xb0u8..=0xff).collect();
+        let prk2 = hkdf_sha256_extract(&salt2, &ikm2);
+        assert_eq!(
+            hex::encode(prk2),
+            "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
+        );
+        let mut okm2 = [0u8; 82];
+        hkdf_sha256_expand(&prk2, &info2, &mut okm2).unwrap();
+        assert_eq!(
+            hex::encode(okm2),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
+             59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
+             cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        );
+
+        // Huge tolerance_days must terminate quickly without CPU DoS
+        let m = SyncMnemonic::from_entropy([0x11u8; 32]);
+        let day = 1_795_651_200u64;
+        let phrase_25 = m.to_25_word_phrase(day);
+        assert!(SyncMnemonic::from_25_words_with_day_tolerance(&phrase_25, day, u64::MAX).is_ok());
     }
 }

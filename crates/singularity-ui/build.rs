@@ -7,6 +7,10 @@ fn main() {
     if let Ok(pubkey) = std::env::var("SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX") {
         let trimmed = pubkey.trim();
         if !trimmed.is_empty() {
+            assert!(
+                trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: expected 64 ASCII hex characters (32-byte Ed25519 public key)."
+            );
             println!("cargo:rustc-env=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX={trimmed}");
         }
     }
@@ -16,6 +20,9 @@ fn main() {
         println!("cargo:rerun-if-env-changed=CEF_PATH");
         println!("cargo:rerun-if-env-changed=CEF_SANDBOX_LIB");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+        println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MAJOR");
+        println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MINOR");
+        println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PATCH");
         println!("cargo:rerun-if-changed=../../assets/singularity.ico");
         configure_windows_cef_sandbox();
         embed_windows_exe_resources();
@@ -60,6 +67,17 @@ fn is_output_fresh(output: &Path, inputs: &[&Path]) -> bool {
     true
 }
 
+fn has_cargo_directive_newlines(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains('\n') || s.contains('\r')
+}
+
+fn escape_rc_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\"\"")
+}
+
 fn find_windows_cef_sandbox_lib() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("CEF_SANDBOX_LIB") {
         let trimmed = raw.trim();
@@ -74,6 +92,10 @@ fn find_windows_cef_sandbox_lib() -> Option<PathBuf> {
                     return Some(cand);
                 }
             }
+            println!(
+                "cargo:warning=CEF_SANDBOX_LIB='{}' does not point to an existing file or directory containing cef_sandbox.lib; falling back to CEF_PATH.",
+                trimmed.replace(['\r', '\n'], " ")
+            );
         }
     }
 
@@ -115,6 +137,11 @@ fn configure_windows_cef_sandbox() {
     }
 
     if let Some(sandbox_lib) = find_windows_cef_sandbox_lib() {
+        assert!(
+            !has_cargo_directive_newlines(&sandbox_lib),
+            "Invalid CEF sandbox library path containing newline characters: {}",
+            sandbox_lib.display()
+        );
         println!("cargo:rerun-if-changed={}", sandbox_lib.display());
         if let Some(parent) = sandbox_lib.parent() {
             println!("cargo:rustc-link-search=native={}", parent.display());
@@ -140,10 +167,26 @@ fn configure_windows_cef_sandbox() {
     }
 }
 
+fn parse_version_part(var_name: &str) -> u16 {
+    match std::env::var(var_name) {
+        Ok(raw) => match raw.trim().parse::<u16>() {
+            Ok(v) => v,
+            Err(_) => {
+                println!(
+                    "cargo:warning={var_name}='{}' is not a valid u16 for Windows VERSIONINFO; defaulting to 0.",
+                    raw.replace(['\r', '\n'], " ")
+                );
+                0
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
 fn pkg_version_quad() -> (String, String) {
-    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
-    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".to_string());
-    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_string());
+    let major = parse_version_part("CARGO_PKG_VERSION_MAJOR");
+    let minor = parse_version_part("CARGO_PKG_VERSION_MINOR");
+    let patch = parse_version_part("CARGO_PKG_VERSION_PATCH");
     (
         format!("{major},{minor},{patch},0"),
         format!("{major}.{minor}.{patch}.0"),
@@ -152,9 +195,11 @@ fn pkg_version_quad() -> (String, String) {
 
 fn embed_windows_exe_resources() {
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") else {
+        println!("cargo:warning=CARGO_MANIFEST_DIR is unset; skipping Windows exe resource embedding.");
         return;
     };
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        println!("cargo:warning=OUT_DIR is unset; skipping Windows exe resource embedding.");
         return;
     };
 
@@ -163,10 +208,14 @@ fn embed_windows_exe_resources() {
         .join("..")
         .join("assets")
         .join("singularity.ico");
-    let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
+    let ico_escaped = escape_rc_path(&ico_path);
     let icon_line = if ico_path.is_file() {
         format!("1 ICON \"{ico_escaped}\"\r\n")
     } else {
+        println!(
+            "cargo:warning=Windows icon not found at {}; building without embedded app icon.",
+            ico_path.display()
+        );
         String::new()
     };
 
@@ -194,8 +243,14 @@ fn embed_windows_exe_resources() {
   </asmv3:application>
 </assembly>
 "#;
-    let manifest_changed = write_if_changed(&manifest_path, manifest_xml.as_bytes()).unwrap_or(true);
-    let manifest_escaped = manifest_path.to_string_lossy().replace('\\', "/");
+    let manifest_changed = write_if_changed(&manifest_path, manifest_xml.as_bytes())
+        .unwrap_or_else(|e| {
+            panic!(
+                "Failed to write Windows application manifest {}: {e}",
+                manifest_path.display()
+            )
+        });
+    let manifest_escaped = escape_rc_path(&manifest_path);
 
     let (ver_comma, ver_dot) = pkg_version_quad();
     let rc_path = out_path.join("singularity_res.rc");
@@ -231,7 +286,12 @@ fn embed_windows_exe_resources() {
            END\r\n\
          END\r\n"
     );
-    let rc_changed = write_if_changed(&rc_path, rc_content.as_bytes()).unwrap_or(true);
+    let rc_changed = write_if_changed(&rc_path, rc_content.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "Failed to write Windows resource script {}: {e}",
+            rc_path.display()
+        )
+    });
 
     let inputs: [&Path; 3] = [&rc_path, &manifest_path, &ico_path];
     let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
@@ -256,24 +316,21 @@ fn embed_windows_exe_resources() {
             return;
         }
 
+        let _ = std::fs::remove_file(&res_path);
         let compiled_rc = find_msvc_rc_exe()
             .is_some_and(|rc_exe| {
                 Command::new(rc_exe)
-                    .args([
-                        "/nologo",
-                        "/fo",
-                        res_path.to_string_lossy().as_ref(),
-                        rc_path.to_string_lossy().as_ref(),
-                    ])
+                    .arg("/nologo")
+                    .arg("/fo")
+                    .arg(&res_path)
+                    .arg(&rc_path)
                     .status()
                     .is_ok_and(|s| s.success())
             })
             || Command::new("llvm-rc")
-                .args([
-                    rc_path.to_string_lossy().as_ref(),
-                    "/fo",
-                    res_path.to_string_lossy().as_ref(),
-                ])
+                .arg("/fo")
+                .arg(&res_path)
+                .arg(&rc_path)
                 .status()
                 .is_ok_and(|s| s.success());
         if compiled_rc && res_path.is_file() {
@@ -293,7 +350,8 @@ fn embed_windows_exe_resources() {
     }
 
     if let Some(windres) = find_windres_exe() {
-        let compiled = Command::new(&windres)
+        let _ = std::fs::remove_file(&obj_output);
+        let mut compiled = Command::new(&windres)
             .arg("-i")
             .arg(&rc_path)
             .arg("-o")
@@ -302,22 +360,42 @@ fn embed_windows_exe_resources() {
             .is_ok_and(|s| s.success());
 
         if (!compiled || !obj_output.is_file()) && !icon_line.is_empty() {
-            let _ = write_if_changed(&rc_path, icon_line.as_bytes());
-            let _ = Command::new(&windres)
-                .arg("-i")
-                .arg(&rc_path)
-                .arg("-o")
-                .arg(&obj_output)
-                .status();
+            let icon_rc_path = out_path.join("singularity_icon_only.rc");
+            if write_if_changed(&icon_rc_path, icon_line.as_bytes()).is_ok() {
+                let _ = std::fs::remove_file(&obj_output);
+                compiled = Command::new(&windres)
+                    .arg("-i")
+                    .arg(&icon_rc_path)
+                    .arg("-o")
+                    .arg(&obj_output)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            }
         }
 
-        if obj_output.is_file() {
+        if compiled && obj_output.is_file() {
             println!(
                 "cargo:rustc-link-arg-bin=singularity={}",
                 obj_output.display()
             );
+            return;
         }
     }
+
+    println!(
+        "cargo:warning=Could not compile Windows exe resources (rc.exe, llvm-rc, and windres unavailable or failed); singularity.exe will lack embedded icon, manifest, and version metadata."
+    );
+}
+
+fn parse_sdk_version_key(path: &Path) -> Vec<u32> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| {
+            name.split('.')
+                .map(|part| part.parse::<u32>().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn find_msvc_rc_exe() -> Option<PathBuf> {
@@ -329,19 +407,46 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
             }
         }
     }
-    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    versions.sort();
-    versions.reverse();
-    for ver in versions {
-        let cand = ver.join("x64").join("rc.exe");
-        if cand.is_file() {
-            return Some(cand);
+
+    let arch_subdir = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
+    };
+
+    let mut kit_bins = Vec::new();
+    if let Ok(sdk_dir) = std::env::var("WindowsSdkDir") {
+        let trimmed = sdk_dir.trim();
+        if !trimmed.is_empty() {
+            kit_bins.push(PathBuf::from(trimmed).join("bin"));
+        }
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        let trimmed = pf86.trim();
+        if !trimmed.is_empty() {
+            kit_bins.push(PathBuf::from(trimmed).join("Windows Kits").join("10").join("bin"));
+        }
+    }
+    kit_bins.push(PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin"));
+
+    for kits in kit_bins {
+        let Ok(read_dir) = std::fs::read_dir(&kits) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort_by_key(|p| parse_sdk_version_key(p));
+        versions.reverse();
+        for ver in versions {
+            for arch in [arch_subdir, "x64"] {
+                let cand = ver.join(arch).join("rc.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
         }
     }
     None
@@ -353,16 +458,22 @@ fn find_windres_exe() -> Option<PathBuf> {
         PathBuf::from("llvm-windres"),
     ];
     if let Ok(home) = std::env::var("HOME") {
-        candidates.insert(
-            0,
-            Path::new(&home)
-                .join(".cache")
-                .join("llvm-mingw")
-                .join("bin")
-                .join("x86_64-w64-mingw32-windres"),
-        );
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            candidates.insert(
+                0,
+                Path::new(trimmed)
+                    .join(".cache")
+                    .join("llvm-mingw")
+                    .join("bin")
+                    .join("x86_64-w64-mingw32-windres"),
+            );
+        }
     }
-    candidates
-        .into_iter()
-        .find(|cand| Command::new(cand).arg("--version").output().is_ok())
+    candidates.into_iter().find(|cand| {
+        Command::new(cand)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }

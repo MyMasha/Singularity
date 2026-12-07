@@ -5,6 +5,7 @@
 //! representations (HKLM/HKCU), or command-line overrides, and enforces `Mandatory` locks
 //! inside [`SettingsRegistry`].
 
+use crate::ascii_util::starts_with_ignore_ascii_case;
 use crate::schema::SettingValue;
 use crate::{FlagsStore, SettingsRegistry};
 use serde::{Deserialize, Serialize};
@@ -249,13 +250,6 @@ fn parse_source(raw: &str) -> Result<PolicySource, String> {
     }
 }
 
-#[inline]
-fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    let sb = s.as_bytes();
-    let pb = prefix.as_bytes();
-    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
-}
-
 /// Clamps a JSON-derived [`ManagedPolicyEntry`] so untrusted or lower-privilege JSON inputs
 /// cannot self-elevate `enforcement` (e.g. `Recommended` -> `Mandatory`) or `source` priority
 /// above the caller-supplied `(max_source, max_enforcement)` ceiling.
@@ -420,16 +414,25 @@ impl PolicyEngine {
         let parsed: JsonValue =
             serde_json::from_str(json).map_err(|e| format!("Invalid policy JSON: {}", e))?;
 
-        let mut loaded = 0usize;
+        // Stage and validate all entries before mutating `self.entries` so malformed policy files
+        // never leave the PolicyEngine in a partially-applied state.
+        let mut staged: Vec<ManagedPolicyEntry> = Vec::new();
 
         let mut obj = match parsed {
             JsonValue::Array(arr) => {
+                staged.reserve(arr.len());
                 for item in arr {
                     let entry: ManagedPolicyEntry = serde_json::from_value(item)
                         .map_err(|e| format!("Invalid ManagedPolicyEntry in array: {}", e))?;
-                    let clamped =
-                        clamp_policy_entry_privileges(entry, source, default_enforcement);
-                    if self.insert_policy(clamped) {
+                    staged.push(clamp_policy_entry_privileges(
+                        entry,
+                        source,
+                        default_enforcement,
+                    ));
+                }
+                let mut loaded = 0usize;
+                for entry in staged {
+                    if self.insert_policy(entry) {
                         loaded += 1;
                     }
                 }
@@ -444,9 +447,17 @@ impl PolicyEngine {
             if let Some(policies_val) = obj.remove("policies") {
                 let entries: Vec<ManagedPolicyEntry> = serde_json::from_value(policies_val)
                     .map_err(|e| format!("Invalid 'policies' array in snapshot: {}", e))?;
+                staged.reserve(entries.len());
                 for entry in entries {
-                    let clamped = clamp_policy_entry_privileges(entry, source, default_enforcement);
-                    if self.insert_policy(clamped) {
+                    staged.push(clamp_policy_entry_privileges(
+                        entry,
+                        source,
+                        default_enforcement,
+                    ));
+                }
+                let mut loaded = 0usize;
+                for entry in staged {
+                    if self.insert_policy(entry) {
                         loaded += 1;
                     }
                 }
@@ -454,6 +465,7 @@ impl PolicyEngine {
             }
         }
 
+        staged.reserve(obj.len());
         for (key, val) in obj {
             if key.is_empty() || key.starts_with('_') || key == "$schema" {
                 continue;
@@ -474,12 +486,28 @@ impl PolicyEngine {
                     }
                 } else if let Some(inner_val) = sub.get("value") {
                     let typed_val = json_value_to_setting_value(inner_val)?;
-                    let enforcement = match sub.get("enforcement").and_then(JsonValue::as_str) {
-                        Some(raw_enf) => parse_enforcement(raw_enf)?,
+                    let enforcement = match sub.get("enforcement") {
+                        Some(v) => match v.as_str() {
+                            Some(raw_enf) => parse_enforcement(raw_enf)?,
+                            None => {
+                                return Err(format!(
+                                    "Policy '{}' field 'enforcement' must be a string",
+                                    key
+                                ));
+                            }
+                        },
                         None => default_enforcement,
                     };
-                    let entry_source = match sub.get("source").and_then(JsonValue::as_str) {
-                        Some(raw_src) => parse_source(raw_src)?,
+                    let entry_source = match sub.get("source") {
+                        Some(v) => match v.as_str() {
+                            Some(raw_src) => parse_source(raw_src)?,
+                            None => {
+                                return Err(format!(
+                                    "Policy '{}' field 'source' must be a string",
+                                    key
+                                ));
+                            }
+                        },
                         None => source,
                     };
                     let scope = sub
@@ -515,6 +543,11 @@ impl PolicyEngine {
                 }
             };
 
+            staged.push(entry);
+        }
+
+        let mut loaded = 0usize;
+        for entry in staged {
             if self.insert_policy(entry) {
                 loaded += 1;
             }
@@ -524,10 +557,19 @@ impl PolicyEngine {
     }
 
     /// Inserts or merges a [`ManagedPolicyEntry`] while honoring enforcement and source precedence:
+    /// - Rejects empty keys or keys containing control characters or whitespace.
     /// - A `Recommended` policy never overwrites an existing `Mandatory` policy.
     /// - A `Mandatory` policy always overrides a `Recommended` policy.
     /// - At equal enforcement, equal or higher source priority overwrites the previous entry.
     pub fn insert_policy(&mut self, entry: ManagedPolicyEntry) -> bool {
+        if entry.key.is_empty()
+            || entry
+                .key
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return false;
+        }
         if let Some(existing) = self.entries.get(&entry.key) {
             match (existing.enforcement, entry.enforcement) {
                 (PolicyEnforcement::Mandatory, PolicyEnforcement::Recommended) => return false,
@@ -618,6 +660,7 @@ impl PolicyEngine {
             "block-insecure-private-network-requests" => {
                 self.is_mandatory_locked("security.sandbox.level")
                     || self.is_mandatory_locked("security.site_isolation.strict_origin_keyed_processes")
+                    || self.is_mandatory_locked("security.cors.strict_preflight_enforcement")
             }
             "extension-manifest-v2" => {
                 self.is_mandatory_locked("extensions.runtime.manifest_v2_support")
@@ -749,6 +792,20 @@ impl PolicyEngine {
                         } else {
                             current_idx
                         }
+                    }
+                } else if flag.id == "extension-manifest-v2" {
+                    let mv2_disabled = self
+                        .get("extensions.runtime.manifest_v2_support")
+                        .filter(|e| e.enforcement == PolicyEnforcement::Mandatory)
+                        .and_then(|e| e.value.as_bool())
+                        .is_some_and(|v| !v);
+                    if mv2_disabled {
+                        options
+                            .iter()
+                            .position(|o| o.eq_ignore_ascii_case("disabled"))
+                            .unwrap_or(default_idx)
+                    } else {
+                        default_idx
                     }
                 } else {
                     default_idx
@@ -1144,5 +1201,57 @@ mod tests {
             flags.get("smooth-scrolling").unwrap().current_option(),
             "Default"
         );
+    }
+
+    #[test]
+    fn test_policy_load_json_str_is_atomic_and_rejects_invalid_keys() {
+        let mut engine = PolicyEngine::new();
+        // Second entry has invalid enforcement -> first entry must NOT be committed
+        let err = engine
+            .load_json_str(
+                r#"{
+                    "security.sandbox.level": 4,
+                    "ui.sidebar.position": {
+                        "value": "right",
+                        "enforcement": "bogus_level"
+                    }
+                }"#,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect_err("malformed enforcement must fail");
+        assert!(err.contains("Unknown policy enforcement"));
+        assert!(
+            engine.is_empty(),
+            "Atomic load_json_str must not partially mutate PolicyEngine on error"
+        );
+
+        // Empty or control-char keys must be rejected even via array/direct insert
+        let loaded = engine
+            .load_json_str(
+                r#"[
+                    {
+                        "key": "",
+                        "value": {"type": "Int", "value": 4},
+                        "source": "LinuxManagedJson",
+                        "enforcement": "Mandatory",
+                        "scope": "machine"
+                    },
+                    {
+                        "key": "bad\nkey",
+                        "value": {"type": "Int", "value": 4},
+                        "source": "LinuxManagedJson",
+                        "enforcement": "Mandatory",
+                        "scope": "machine"
+                    }
+                ]"#,
+                PolicySource::LinuxManagedJson,
+                PolicyEnforcement::Mandatory,
+                "machine",
+            )
+            .expect("parse array");
+        assert_eq!(loaded, 0);
+        assert!(engine.is_empty());
     }
 }

@@ -23,42 +23,42 @@
       <div class="tab-strip-row" id="tab-strip-row">
         <!-- Three Colored Apple Traffic Lights -->
         <div class="traffic-lights" role="group" aria-label="Window controls" data-i18n-aria="win_controls">
-          <button type="button" class="tl-dot tl-close" title="Close" data-i18n-title="win_close" data-win-action="close">
-            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <button type="button" class="tl-dot tl-close" title="Close" data-i18n-title="win_close" aria-label="Close" data-i18n-aria="win_close" data-win-action="close">
+            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
               <path d="M2.2 2.2l5.6 5.6M7.8 2.2L2.2 7.8"/>
             </svg>
           </button>
-          <button type="button" class="tl-dot tl-min" title="Minimize" data-i18n-title="win_min" data-win-action="minimize">
-            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <button type="button" class="tl-dot tl-min" title="Minimize" data-i18n-title="win_min" aria-label="Minimize" data-i18n-aria="win_min" data-win-action="minimize">
+            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
               <path d="M1.8 5h6.4"/>
             </svg>
           </button>
-          <button type="button" class="tl-dot tl-max" title="Maximize" data-i18n-title="win_max" data-win-action="toggle_maximize">
-            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="tl-dot tl-max" title="Maximize" data-i18n-title="win_max" aria-label="Maximize" data-i18n-aria="win_max" data-win-action="toggle_maximize">
+            <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M2.2 5.8V7.8h2M7.8 4.2V2.2h-2"/>
             </svg>
           </button>
         </div>
 
-        <button type="button" class="brand-home-btn" id="btn-brand-home" title="Singularity Home" data-i18n-title="nav_home">
+        <button type="button" class="brand-home-btn" id="btn-brand-home" title="Singularity Home" data-i18n-title="nav_home" aria-label="Singularity Home" data-i18n-aria="nav_home">
           <img src="/api/logo.png" alt="Singularity" />
         </button>
 
         <!-- Full-Width Overflow-Proof Multi-Tab Bar -->
         <div class="tabs-bar-wrap">
-          <button type="button" class="tabs-scroll-btn" id="tabs-scroll-left" title="Scroll tabs left" data-i18n-title="tabs_scroll_left">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="tabs-scroll-btn" id="tabs-scroll-left" title="Scroll tabs left" data-i18n-title="tabs_scroll_left" aria-label="Scroll tabs left" data-i18n-aria="tabs_scroll_left">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="15 18 9 12 15 6"/>
             </svg>
           </button>
           <div class="tabs-strip" id="tabs-strip"></div>
-          <button type="button" class="tabs-scroll-btn" id="tabs-scroll-right" title="Scroll tabs right" data-i18n-title="tabs_scroll_right">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="tabs-scroll-btn" id="tabs-scroll-right" title="Scroll tabs right" data-i18n-title="tabs_scroll_right" aria-label="Scroll tabs right" data-i18n-aria="tabs_scroll_right">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="9 18 15 12 9 6"/>
             </svg>
           </button>
-          <button type="button" class="icon-btn" id="btn-new-tab" title="New tab (Ctrl+T)" data-i18n-title="nav_new_tab">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+          <button type="button" class="icon-btn" id="btn-new-tab" title="New tab (Ctrl+T)" data-i18n-title="nav_new_tab" aria-label="New tab (Ctrl+T)" data-i18n-aria="nav_new_tab">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
               <line x1="12" y1="5" x2="12" y2="19"/>
               <line x1="5" y1="12" x2="19" y2="12"/>
             </svg>
@@ -66,8 +66,8 @@
         </div>
 
         <div class="tab-strip-right">
-          <button type="button" class="icon-btn" id="btn-tab-search-chevron" title="Search open tabs (Ctrl+Shift+A)">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="icon-btn" id="btn-tab-search-chevron" title="Search open tabs (Ctrl+Shift+A)" aria-label="Search open tabs (Ctrl+Shift+A)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="6 9 12 15 18 9"/>
             </svg>
           </button>
@@ -79,29 +79,29 @@
         <!-- Left Cluster: Back / Forward / Reload + Sidebar & Vertical Tabs -->
         <div class="nav-left-group toolbar-left">
           <div class="safari-nav-group">
-            <button type="button" class="icon-btn" id="btn-nav-back" title="Back" data-i18n-title="nav_back">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="icon-btn" id="btn-nav-back" title="Back" data-i18n-title="nav_back" aria-label="Back" data-i18n-aria="nav_back">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="15 18 9 12 15 6"/>
               </svg>
             </button>
-            <button type="button" class="icon-btn" id="btn-nav-fwd" title="Forward" data-i18n-title="nav_forward">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="icon-btn" id="btn-nav-fwd" title="Forward" data-i18n-title="nav_forward" aria-label="Forward" data-i18n-aria="nav_forward">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="9 18 15 12 9 6"/>
               </svg>
             </button>
-            <button type="button" class="icon-btn" id="btn-reload-page" title="Reload (Ctrl+R)" data-i18n-title="nav_reload">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="icon-btn" id="btn-reload-page" title="Reload (Ctrl+R)" data-i18n-title="nav_reload" aria-label="Reload (Ctrl+R)" data-i18n-aria="nav_reload">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
                 <polyline points="21 3 21 9 15 9"/>
               </svg>
             </button>
           </div>
           <span class="toolbar-sep" aria-hidden="true"></span>
-          <button type="button" class="icon-btn" id="btn-v3-sidebar" title="Sidebar Panels (F4)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+          <button type="button" class="icon-btn" id="btn-v3-sidebar" title="Sidebar Panels (F4)" aria-label="Sidebar Panels (F4)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
           </button>
-          <button type="button" class="icon-btn" id="btn-v3-vertical-tabs" title="Vertical Tabs &amp; Workspaces">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="14" y2="18"/></svg>
+          <button type="button" class="icon-btn" id="btn-v3-vertical-tabs" title="Vertical Tabs &amp; Workspaces" aria-label="Vertical Tabs &amp; Workspaces">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="14" y2="18"/></svg>
           </button>
         </div>
 
@@ -119,30 +119,31 @@
               <span class="site-info-label" id="site-info-label"></span>
             </button>
             <input id="omnibar-input" class="omnibar-input" type="text" spellcheck="false"
+                   aria-label="Address and search bar"
                    placeholder="Search or enter website address"
                    data-i18n-placeholder="omnibar_placeholder" />
             <button type="button" class="omnibar-drm-pill" id="btn-drm-mode" style="display:none" title="DRM Protected Playback Mode (PlayReady / Widevine VMP)">DRM</button>
             <button type="button" class="omnibar-act-btn omnibar-zoom-pill" id="btn-addr-zoom" style="display:none" title="Page zoom">100%</button>
-            <button type="button" class="omnibar-act-btn" id="btn-reader-mode" title="Reader Mode (F9)">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <button type="button" class="omnibar-act-btn" id="btn-reader-mode" title="Reader Mode (F9)" aria-label="Reader Mode (F9)">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             </button>
-            <button type="button" class="omnibar-act-btn" id="btn-qr-share" title="Share QR Code">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3z"/></svg>
+            <button type="button" class="omnibar-act-btn" id="btn-qr-share" title="Share QR Code" aria-label="Share QR Code">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3z"/></svg>
             </button>
-            <button type="button" class="omnibar-act-btn addr-adblock-btn" id="btn-addr-adblock" title="Singularity Adblock Shield" data-i18n-title="addr_adblock_title">
+            <button type="button" class="omnibar-act-btn addr-adblock-btn" id="btn-addr-adblock" title="Singularity Adblock Shield" data-i18n-title="addr_adblock_title" aria-label="Singularity Adblock Shield" data-i18n-aria="addr_adblock_title">
               <img src="/api/logo.png" class="addr-adblock-logo" alt="Shield" />
               <span class="addr-adblock-badge" id="addr-adblock-badge"></span>
             </button>
-            <button type="button" class="omnibar-act-btn addr-vault-key-btn" id="btn-addr-vault-key" style="display:none" title="Save or manage password for this site" data-i18n-title="addr_vault_key_title">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="omnibar-act-btn addr-vault-key-btn" id="btn-addr-vault-key" style="display:none" title="Save or manage password for this site" data-i18n-title="addr_vault_key_title" aria-label="Save or manage password for this site" data-i18n-aria="addr_vault_key_title">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="7.5" cy="15.5" r="4.5"/>
                 <path d="M10.7 12.3 19 4"/>
                 <path d="M16 7l3 3"/>
               </svg>
               <span class="addr-key-dot" id="addr-vault-key-dot"></span>
             </button>
-            <button type="button" class="omnibar-act-btn" id="btn-bookmark-star" title="Bookmark this page (Ctrl+D)" data-i18n-title="nav_bookmark">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="omnibar-act-btn" id="btn-bookmark-star" title="Bookmark this page (Ctrl+D)" data-i18n-title="nav_bookmark" aria-label="Bookmark this page (Ctrl+D)" data-i18n-aria="nav_bookmark">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
               </svg>
             </button>
@@ -156,33 +157,33 @@
 
             <div class="ext-toolbar-pill" id="ext-toolbar-pill">
               <div class="ext-toolbar-strip" id="ext-toolbar-strip"></div>
-              <button type="button" class="icon-btn ext-puzzle-btn" id="btn-v3-extensions-menu" title="Extensions" data-i18n-title="nav_extensions">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <button type="button" class="icon-btn ext-puzzle-btn" id="btn-v3-extensions-menu" title="Extensions" data-i18n-title="nav_extensions" aria-label="Extensions" data-i18n-aria="nav_extensions">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>
                 </svg>
                 <span class="mini-badge" id="ext-count-badge">0</span>
               </button>
             </div>
 
-            <button type="button" class="icon-btn dl-toolbar-btn" id="btn-v3-downloads" title="Downloads (Ctrl+J)" data-i18n-title="nav_downloads">
+            <button type="button" class="icon-btn dl-toolbar-btn" id="btn-v3-downloads" title="Downloads (Ctrl+J)" data-i18n-title="nav_downloads" aria-label="Downloads (Ctrl+J)" data-i18n-aria="nav_downloads">
               <svg class="dl-progress-ring" width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
                 <circle class="dl-ring-track" cx="13" cy="13" r="11" fill="none" stroke-width="1.8"/>
                 <circle class="dl-ring-fill" id="dl-ring-circle" cx="13" cy="13" r="11" fill="none" stroke-width="1.9" stroke-dasharray="69.115" stroke-dashoffset="69.115"/>
               </svg>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span class="mini-badge" id="dl-active-badge">0</span>
             </button>
 
-            <button type="button" class="icon-btn" id="btn-v3-media" title="Media Hub (Playing Audio &amp; Video)" data-i18n-title="nav_media">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <button type="button" class="icon-btn" id="btn-v3-media" title="Media Hub (Playing Audio &amp; Video)" data-i18n-title="nav_media" aria-label="Media Hub (Playing Audio &amp; Video)" data-i18n-aria="nav_media">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
             </button>
 
-            <button type="button" class="icon-btn" id="btn-v3-split-view" title="Split View (Side-by-Side)" data-i18n-title="nav_split_view">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+            <button type="button" class="icon-btn" id="btn-v3-split-view" title="Split View (Side-by-Side)" data-i18n-title="nav_split_view" aria-label="Split View (Side-by-Side)" data-i18n-aria="nav_split_view">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
             </button>
 
-            <button type="button" class="icon-btn" id="btn-v3-power-saver" title="Power Saver Mode (Laptop Battery)" data-i18n-title="nav_power_saver">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <button type="button" class="icon-btn" id="btn-v3-power-saver" title="Power Saver Mode (Laptop Battery)" data-i18n-title="nav_power_saver" aria-label="Power Saver Mode (Laptop Battery)" data-i18n-aria="nav_power_saver">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="7" width="17" height="10" rx="2"/>
                 <line x1="22" y1="10" x2="22" y2="14"/>
                 <path d="M11 9.5L8.5 12h3l-1 2.5"/>
@@ -196,8 +197,8 @@
               <span id="vpn-label">Shield</span>
             </button>
 
-            <button type="button" class="icon-btn main-menu-btn" id="btn-main-menu" title="Menu" data-i18n-title="nav_main_menu" aria-haspopup="menu">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <button type="button" class="icon-btn main-menu-btn" id="btn-main-menu" title="Menu" data-i18n-title="nav_main_menu" aria-label="Menu" data-i18n-aria="nav_main_menu" aria-haspopup="menu">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
                 <line x1="4" y1="6" x2="20" y2="6"/>
                 <line x1="4" y1="12" x2="20" y2="12"/>
                 <line x1="4" y1="18" x2="20" y2="18"/>
@@ -215,20 +216,20 @@
     <nav id="chrome-bookmarks-bar" aria-label="Bookmarks bar" data-i18n-aria="bm_bar_aria">
       <div class="ntp-bm-scroll chrome-bm-scroll" id="chrome-bookmarks-strip"></div>
       <div class="ntp-bm-actions chrome-bm-actions">
-        <button type="button" class="ntp-bm-action-btn ntp-bm-overflow-btn" id="btn-chrome-bm-overflow" style="display:none;" title="More bookmarks" data-i18n-title="bm_bar_more">»</button>
+        <button type="button" class="ntp-bm-action-btn ntp-bm-overflow-btn" id="btn-chrome-bm-overflow" style="display:none;" title="More bookmarks" data-i18n-title="bm_bar_more" aria-label="More bookmarks" data-i18n-aria="bm_bar_more">»</button>
       </div>
     </nav>
 
     <!-- SPLIT VIEW CONTROL BAR (34px, only visible when Split View is active) -->
-    <div id="v3-split-bar" aria-label="Split View controls">
+    <div id="v3-split-bar" role="toolbar" aria-label="Split View controls">
       <div class="split-pane-ctrl" id="split-left-ctrl" data-split-side="left">
         <span class="split-side-tag" data-i18n="split_left_tag">Left</span>
         <select id="split-left-select" class="engine-pill-select split-tab-select" aria-label="Left pane tab"></select>
       </div>
       <div class="split-bar-center">
-        <button type="button" class="split-bar-btn" id="btn-split-new-right" title="New tab in right pane">+</button>
-        <button type="button" class="split-bar-btn" id="btn-split-swap" title="Swap left and right panes">⇄</button>
-        <button type="button" class="split-bar-btn danger" id="btn-split-close" title="Close Split View">✕</button>
+        <button type="button" class="split-bar-btn" id="btn-split-new-right" title="New tab in right pane" aria-label="New tab in right pane">+</button>
+        <button type="button" class="split-bar-btn" id="btn-split-swap" title="Swap left and right panes" aria-label="Swap left and right panes">⇄</button>
+        <button type="button" class="split-bar-btn danger" id="btn-split-close" title="Close Split View" aria-label="Close Split View">✕</button>
       </div>
       <div class="split-pane-ctrl" id="split-right-ctrl" data-split-side="right">
         <span class="split-side-tag" data-i18n="split_right_tag">Right</span>
@@ -244,9 +245,9 @@
         <nav id="ntp-bookmarks-bar" aria-label="Bookmarks bar" data-i18n-aria="bm_bar_aria">
           <div class="ntp-bm-scroll" id="ntp-bookmarks-strip"></div>
           <div class="ntp-bm-actions">
-            <button type="button" class="ntp-bm-action-btn ntp-bm-overflow-btn" id="btn-ntp-bm-overflow" style="display:none;" title="More bookmarks" data-i18n-title="bm_bar_more">»</button>
+            <button type="button" class="ntp-bm-action-btn ntp-bm-overflow-btn" id="btn-ntp-bm-overflow" style="display:none;" title="More bookmarks" data-i18n-title="bm_bar_more" aria-label="More bookmarks" data-i18n-aria="bm_bar_more">»</button>
             <button type="button" class="ntp-bm-action-btn" id="btn-ntp-bm-import" data-open-sheet="bookmarks" data-i18n="bm_bar_import">Import</button>
-            <button type="button" class="ntp-bm-action-btn" id="btn-ntp-bm-add" data-open-sheet="bookmarks" title="Add or manage bookmarks" data-i18n-title="bm_bar_add_title">+</button>
+            <button type="button" class="ntp-bm-action-btn" id="btn-ntp-bm-add" data-open-sheet="bookmarks" title="Add or manage bookmarks" data-i18n-title="bm_bar_add_title" aria-label="Add or manage bookmarks" data-i18n-aria="bm_bar_add_title">+</button>
           </div>
         </nav>
 
@@ -262,11 +263,12 @@
             <div class="ntp-search-wrap">
               <div id="ntp-omnibox-dropdown" class="ntp-ac-dropdown" role="listbox" aria-label="Suggestions"></div>
               <div class="ntp-search-bar" id="ntp-search-bar">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-muted);flex-shrink:0;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-muted);flex-shrink:0;" aria-hidden="true">
                   <circle cx="11" cy="11" r="7.5"/>
                   <line x1="20" y1="20" x2="16.35" y2="16.35"/>
                 </svg>
                 <input id="ntp-search-input" class="ntp-search-input" type="text" spellcheck="false" autocomplete="off"
+                       aria-label="Search the web or enter a URL"
                        placeholder="Search the web or enter a URL..."
                        data-i18n-placeholder="ntp_placeholder" />
                 <select id="search-engine" class="engine-pill-select" aria-label="Search engine" data-i18n-aria="search_engine_aria">
@@ -305,34 +307,34 @@
             <span class="imgv-meta" id="image-viewer-meta"></span>
           </div>
           <span class="imgv-sep" aria-hidden="true"></span>
-          <button type="button" class="imgv-btn" id="btn-imgv-zoom-out" title="Zoom out (-)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+          <button type="button" class="imgv-btn" id="btn-imgv-zoom-out" title="Zoom out (-)" aria-label="Zoom out (-)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
           </button>
           <span class="imgv-zoom-pct" id="image-viewer-zoom-label">Fit</span>
-          <button type="button" class="imgv-btn" id="btn-imgv-zoom-in" title="Zoom in (+)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+          <button type="button" class="imgv-btn" id="btn-imgv-zoom-in" title="Zoom in (+)" aria-label="Zoom in (+)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
           </button>
           <button type="button" class="imgv-btn" id="btn-imgv-fit" title="Fit to window (0)">Fit</button>
           <button type="button" class="imgv-btn" id="btn-imgv-actual" title="Actual size (1:1)">100%</button>
           <span class="imgv-sep" aria-hidden="true"></span>
-          <button type="button" class="imgv-btn" id="btn-imgv-rotate" title="Rotate 90 degrees (R)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          <button type="button" class="imgv-btn" id="btn-imgv-rotate" title="Rotate 90 degrees (R)" aria-label="Rotate 90 degrees (R)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-checker" title="Toggle transparency grid">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
+          <button type="button" class="imgv-btn" id="btn-imgv-checker" title="Toggle transparency grid" aria-label="Toggle transparency grid">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-download" title="Save copy">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <button type="button" class="imgv-btn" id="btn-imgv-download" title="Save copy" aria-label="Save copy">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-close" title="Close viewer (Esc)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          <button type="button" class="imgv-btn" id="btn-imgv-close" title="Close viewer (Esc)" aria-label="Close viewer (Esc)" data-i18n-aria="btn_close">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
       </section>
 
       <!-- FALLBACK WEB VIEWPORT (NON-NATIVE MODE — STRICT OPAQUE SANDBOX) -->
       <section id="web-view">
-        <iframe id="web-frame" src="about:blank" sandbox="allow-scripts allow-forms allow-popups allow-modals allow-presentation allow-downloads"></iframe>
+        <iframe id="web-frame" title="Web page viewport" src="about:blank" sandbox="allow-scripts allow-forms allow-popups allow-modals allow-presentation allow-downloads"></iframe>
       </section>
 
       <!-- SPLIT VIEW INTERACTIVE RIGHT-PANE PICKER (when right pane has no page yet — zero black screen!) -->
@@ -360,7 +362,7 @@
   </div>
 
   <!-- FIRST-LAUNCH INTERACTIVE ONBOARDING WIZARD (STEP 1 MANDATORY: LANGUAGE & COLOR THEME) -->
-  <div id="onboarding-overlay" data-mandatory="true">
+  <div id="onboarding-overlay" data-mandatory="true" role="dialog" aria-modal="true" aria-label="Welcome to Singularity">
     <div class="welcome-card">
       <div class="tuto-top-row">
         <div class="tuto-step-dots" id="tuto-step-dots">
@@ -479,7 +481,7 @@
           <button type="button" class="eng-choice" data-eng="google">Google</button>
           <button type="button" class="eng-choice" data-eng="brave">Brave</button>
           <button type="button" class="eng-choice" data-eng="bing">Bing (Edge)</button>
-          <button type="button" class="eng-choice eng-more-btn" id="btn-onboard-more-engines" title="More search engines">+</button>
+          <button type="button" class="eng-choice eng-more-btn" id="btn-onboard-more-engines" title="More search engines" aria-label="More search engines">+</button>
         </div>
         <div id="onboard-engines-more" class="eng-more-drawer" style="display:none;">
           <input id="onboard-engine-search" class="text-field" type="search" placeholder="Search engines (DuckDuckGo, Qwant, Kagi, Perplexity...)" data-i18n-placeholder="tuto2_engine_search_ph" />
@@ -538,7 +540,7 @@
   </div>
 
   <!-- FULL-PAGE SETTINGS TAB (`singularity://settings` — COSMIC OLED CRAFT / BRAVE 2-COLUMN LAYOUT) -->
-  <div id="settings-modal">
+  <div id="settings-modal" role="region" aria-label="Settings" data-i18n-aria="settings_brand">
     <div class="glass-sheet">
       <aside class="settings-sidebar">
         <div class="settings-brand-head">
@@ -783,9 +785,9 @@
                 <div class="sg-row-desc" data-i18n="gen_custom_engines_desc">Type a keyword followed by a space in the address bar (e.g. mdn fetch) to search directly with any engine.</div>
                 <div id="sg-custom-engines-list" style="display:flex;flex-direction:column;gap:6px;"></div>
                 <div class="sg-inline-form" style="flex-wrap:wrap;gap:8px;margin-top:4px;">
-                  <input id="sg-se-name" class="text-field" style="flex:1;min-width:130px;" type="text" placeholder="Name (e.g. MDN)" data-i18n-ph="gen_se_name_ph" />
-                  <input id="sg-se-keyword" class="text-field" style="width:110px;" type="text" placeholder="Keyword (mdn)" data-i18n-ph="gen_se_kw_ph" />
-                  <input id="sg-se-url" class="text-field" style="flex:2;min-width:220px;" type="url" placeholder="https://example.com/search?q=%s" data-i18n-ph="gen_se_url_ph" />
+                  <input id="sg-se-name" class="text-field" style="flex:1;min-width:130px;" type="text" placeholder="Name (e.g. MDN)" data-i18n-placeholder="gen_se_name_ph" />
+                  <input id="sg-se-keyword" class="text-field" style="width:110px;" type="text" placeholder="Keyword (mdn)" data-i18n-placeholder="gen_se_kw_ph" />
+                  <input id="sg-se-url" class="text-field" style="flex:2;min-width:220px;" type="url" placeholder="https://example.com/search?q=%s" data-i18n-placeholder="gen_se_url_ph" />
                   <button type="button" id="btn-se-add" class="btn-gold sg-btn-sm" data-i18n="btn_se_add">Add engine</button>
                 </div>
               </div>
@@ -1303,7 +1305,7 @@
                     <button type="button" id="btn-bm-add-sheet" class="btn-subtle" data-i18n="btn_add">Add</button>
                   </div>
 
-                  <div id="bm-edit-panel" class="bm-edit-panel" style="display:none;">
+                  <div id="bm-edit-panel" class="bm-edit-panel" role="region" aria-labelledby="bm-edit-panel-title" style="display:none;">
                     <div class="bm-edit-panel-head">
                       <span id="bm-edit-panel-title" class="bm-pane-label">Edit bookmark</span>
                       <button type="button" id="btn-bm-edit-cancel" class="btn-subtle sg-btn-sm" data-i18n="btn_cancel">Cancel</button>
@@ -2018,32 +2020,38 @@
       <button type="button" class="v3-sb-tab" data-sb="reading">Read Later</button>
       <button type="button" class="v3-sb-tab" data-sb="notes">Notes</button>
       <button type="button" class="v3-sb-tab" data-sb="collections">Collections</button>
-      <button type="button" class="v3-sb-tab" id="btn-v3-sb-close" style="margin-left:auto;">✕</button>
+      <button type="button" class="v3-sb-tab" id="btn-v3-sb-close" style="margin-left:auto;" aria-label="Close sidebar" data-i18n-aria="btn_close" title="Close (Esc)">✕</button>
     </div>
     <div class="v3-sb-body" id="v3-sb-body"></div>
   </aside>
 
   <div id="command-palette-modal" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="v3-modal-card">
-      <input id="command-palette-input" class="v3-modal-input" type="text" placeholder="Type a command (Ctrl+K / F2)..." />
-      <div id="command-palette-list" class="v3-modal-list"></div>
+      <div class="v3-modal-input-row">
+        <input id="command-palette-input" class="v3-modal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Type a command" placeholder="Type a command (Ctrl+K / F2)..." />
+        <button type="button" id="btn-command-palette-close" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
+      </div>
+      <div id="command-palette-list" class="v3-modal-list" role="listbox" aria-label="Commands"></div>
     </div>
   </div>
 
   <div id="tab-search-modal" role="dialog" aria-modal="true" aria-label="Search Open Tabs">
     <div class="v3-modal-card">
-      <input id="tab-search-input" class="v3-modal-input" type="text" placeholder="Search open &amp; recently closed tabs (Ctrl+Shift+A)..." />
-      <div id="tab-search-list" class="v3-modal-list"></div>
+      <div class="v3-modal-input-row">
+        <input id="tab-search-input" class="v3-modal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Search open and recently closed tabs" placeholder="Search open &amp; recently closed tabs (Ctrl+Shift+A)..." />
+        <button type="button" id="btn-tab-search-close" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
+      </div>
+      <div id="tab-search-list" class="v3-modal-list" role="listbox" aria-label="Open and recently closed tabs"></div>
     </div>
   </div>
 
   <div id="find-in-page-bar" role="search" aria-label="Find in page">
-    <input id="find-in-page-input" type="text" placeholder="Find in page (Ctrl+F)..." />
+    <input id="find-in-page-input" type="text" aria-label="Find in page" placeholder="Find in page (Ctrl+F)..." />
     <span id="find-in-page-count" class="find-count-badge"></span>
     <button type="button" id="btn-find-case" class="v3-chip-btn" aria-pressed="false" title="Match case">Aa</button>
-    <button type="button" class="v3-chip-btn" id="btn-find-prev">↑</button>
-    <button type="button" class="v3-chip-btn" id="btn-find-next">↓</button>
-    <button type="button" class="v3-chip-btn" id="btn-find-close">✕</button>
+    <button type="button" class="v3-chip-btn" id="btn-find-prev" aria-label="Previous match" title="Previous match (Shift+Enter)">↑</button>
+    <button type="button" class="v3-chip-btn" id="btn-find-next" aria-label="Next match" title="Next match (Enter)">↓</button>
+    <button type="button" class="v3-chip-btn" id="btn-find-close" aria-label="Close find bar" data-i18n-aria="btn_close" title="Close (Esc)">✕</button>
   </div>
 
   <div id="v3-popover-panel" role="dialog" aria-label="Singularity Quick Popover"></div>
@@ -2052,22 +2060,23 @@
     <div class="v3-modal-card" style="width:min(1080px,95vw);height:82vh;max-height:86vh;">
       <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.12);">
         <span id="v3-internal-frame-title" style="font-family:var(--font-mono);font-size:12.5px;color:var(--gold-bright);">browser://urls</span>
-        <button type="button" class="v3-chip-btn" id="btn-v3-internal-close">Close</button>
+        <button type="button" class="v3-chip-btn" id="btn-v3-internal-close" title="Close (Esc)">Close</button>
       </div>
-      <iframe id="v3-internal-iframe" sandbox="" style="flex:1;width:100%;border:none;background:#000;"></iframe>
+      <iframe id="v3-internal-iframe" title="Internal page content" sandbox="" style="flex:1;width:100%;border:none;background:#000;"></iframe>
     </div>
   </div>
 
-  <div id="v3-status-bubble"></div>
+  <div id="v3-status-bubble" role="status" aria-live="polite"></div>
 
   <div id="group-editor-bar" role="dialog" aria-label="Edit tab group" data-i18n-aria="grp_edit_aria">
-    <input id="group-editor-name" class="grp-ed-input" type="text" maxlength="40" placeholder="Group name..." data-i18n-placeholder="grp_name_ph" />
-    <div id="group-editor-colors" class="grp-ed-colors"></div>
+    <input id="group-editor-name" class="grp-ed-input" type="text" maxlength="40" aria-label="Group name" placeholder="Group name..." data-i18n-placeholder="grp_name_ph" />
+    <div id="group-editor-colors" class="grp-ed-colors" role="radiogroup" aria-label="Group color"></div>
     <button type="button" id="btn-grp-ed-ok" class="grp-ed-btn primary">OK</button>
     <button type="button" id="btn-grp-ed-ungroup" class="grp-ed-btn" data-i18n="btn_ungroup">Ungroup</button>
+    <button type="button" id="btn-grp-ed-close" class="grp-ed-btn grp-ed-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
   </div>
 
-  <div id="tab-context-menu" role="menu"></div>
+  <div id="tab-context-menu" role="menu" aria-label="Tab actions"></div>
 
   <div id="crash-report-modal" role="dialog" aria-modal="true" aria-labelledby="crash-modal-title">
     <div class="crash-card">
@@ -2077,11 +2086,12 @@
           <h2 class="crash-title" id="crash-modal-title">Singularity recovered from a crash</h2>
           <p class="crash-sub" id="crash-modal-sub">Your open windows, tabs, and video positions were automatically restored. Copy the error report below and share it with us so we can fix the issue.</p>
         </div>
+        <button type="button" id="btn-crash-x" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
       </div>
-      <textarea id="crash-report-text" readonly spellcheck="false"></textarea>
+      <textarea id="crash-report-text" aria-label="Crash error report" readonly spellcheck="false"></textarea>
       <div class="crash-actions">
         <button type="button" class="crash-btn-copy" id="btn-crash-copy">Copy Error Report</button>
-        <button type="button" class="crash-btn-close" id="btn-crash-close">Close</button>
+        <button type="button" class="crash-btn-close" id="btn-crash-close" title="Close (Esc)">Close</button>
       </div>
     </div>
   </div>
@@ -2093,7 +2103,7 @@
           <h2 class="clear-data-title" id="clear-data-modal-title" data-i18n="cd_title">Clear Browsing Data</h2>
           <p class="sg-row-desc" id="clear-data-modal-sub" data-i18n="cd_sub">Choose the time range and data categories to delete from Singularity.</p>
         </div>
-        <button type="button" class="icon-btn" id="btn-clear-data-close" title="Close" aria-label="Close">×</button>
+        <button type="button" class="icon-btn" id="btn-clear-data-close" title="Close (Esc)" aria-label="Close" data-i18n-aria="btn_close">×</button>
       </div>
       <div class="clear-data-body">
         <div class="sg-row clear-data-range-row">
@@ -2166,7 +2176,8 @@
   <div id="update-floating-bar" role="status" aria-live="polite">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
       <span id="update-floating-phase" style="font-size:12px;font-weight:600;color:var(--gold-bright);">Downloading update...</span>
-      <span id="update-floating-pct" style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-primary);">0%</span>
+      <span id="update-floating-pct" style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-primary);margin-left:auto;">0%</span>
+      <button type="button" id="btn-update-floating-close" class="update-floating-close-btn" aria-label="Dismiss" data-i18n-aria="btn_close" title="Dismiss">&times;</button>
     </div>
     <div class="update-progress-track">
       <div id="update-floating-fill" class="update-progress-fill"></div>
@@ -2176,6 +2187,6 @@
 
   <div id="floating-popover-root" role="dialog" aria-label="Singularity Floating Popover"></div>
 
-  <div id="toast" role="status" aria-live="polite"><span class="toast-msg" id="toast-msg"></span><span class="toast-progress-track"><span class="toast-progress-fill" id="toast-progress-fill"></span></span></div>
+  <div id="toast" role="status" aria-live="polite" aria-atomic="true"><span class="toast-msg" id="toast-msg"></span><button type="button" id="toast-close" class="toast-close-btn" aria-label="Dismiss notification" data-i18n-aria="btn_close" title="Dismiss (Esc)">&times;</button><span class="toast-progress-track"><span class="toast-progress-fill" id="toast-progress-fill"></span></span></div>
 
 <script>

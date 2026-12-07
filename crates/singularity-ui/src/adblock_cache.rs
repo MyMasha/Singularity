@@ -6,17 +6,25 @@
 //! network stack behind UI IPC, tab persistence, history writes, and downloads. This mirror serves
 //! rule evaluations under a shared `RwLock::read()` and refreshes only when adblock policies change.
 
-use crate::common::{is_same_platform_ecosystem_normalized, normalize_domain_label};
-use crate::shell::SingularityBrowserShell;
-use rand_core::{OsRng, RngCore};
-use sha2::{Digest, Sha256};
-use singularity_core::{
-    extract_etld_plus_one, AdblockLevel, CookieBlockingLevel, FilterDecision,
-    FingerprintProtectionLevel, NetworkResourceType, SiteShieldsPolicy, UBlockNetworkEngine,
+#[cfg(any(target_os = "windows", test))]
+use crate::common::{
+    host_matches_domain_ci, is_same_platform_ecosystem_normalized, normalize_domain_label,
 };
+use crate::shell::SingularityBrowserShell;
+#[cfg(any(target_os = "windows", test))]
+use rand_core::{OsRng, RngCore};
+#[cfg(any(target_os = "windows", test))]
+use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "windows", test))]
+use singularity_core::{
+    extract_etld_plus_one, AdblockLevel, CookieBlockingLevel, FingerprintProtectionLevel,
+    SiteShieldsPolicy,
+};
+use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
+#[cfg(any(target_os = "windows", test))]
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 struct AdblockMirror {
     shell_key: usize,
@@ -28,6 +36,7 @@ static ADBLOCK_GENERATION: AtomicU64 = AtomicU64::new(1);
 static LOGGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MIRROR_BLOCKED_DELTA: AtomicU64 = AtomicU64::new(0);
 static ADBLOCK_MIRROR: OnceLock<RwLock<Option<AdblockMirror>>> = OnceLock::new();
+#[cfg(any(target_os = "windows", test))]
 static FP_SESSION_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
 
 #[inline]
@@ -35,15 +44,32 @@ fn mirror_lock() -> &'static RwLock<Option<AdblockMirror>> {
     ADBLOCK_MIRROR.get_or_init(|| RwLock::new(None))
 }
 
+#[inline]
+fn read_mirror() -> RwLockReadGuard<'static, Option<AdblockMirror>> {
+    let lock = mirror_lock();
+    lock.read().unwrap_or_else(|e| {
+        lock.clear_poison();
+        e.into_inner()
+    })
+}
+
+#[inline]
+fn write_mirror() -> RwLockWriteGuard<'static, Option<AdblockMirror>> {
+    let lock = mirror_lock();
+    lock.write().unwrap_or_else(|e| {
+        lock.clear_poison();
+        e.into_inner()
+    })
+}
+
 fn publish_mirror(shell_key: usize, generation: u64, engine: Arc<UBlockNetworkEngine>) {
-    if let Ok(mut guard) = mirror_lock().write() {
-        if guard.as_ref().is_none_or(|m| m.generation <= generation) {
-            *guard = Some(AdblockMirror {
-                shell_key,
-                generation,
-                engine,
-            });
-        }
+    let mut guard = write_mirror();
+    if guard.as_ref().is_none_or(|m| m.generation <= generation) {
+        *guard = Some(AdblockMirror {
+            shell_key,
+            generation,
+            engine,
+        });
     }
 }
 
@@ -57,7 +83,7 @@ fn record_decision_delta(decision: &FilterDecision) {
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 const COOKIE_CONSENT_COSMETIC_SELECTORS: &[&str] = &[
     "#onetrust-consent-sdk",
     "#CybotCookiebotDialog",
@@ -95,12 +121,13 @@ pub(crate) fn sync_from_engine(engine: &UBlockNetworkEngine) {
 
 /// Ensures the RwLock mirror reflects the latest generation for `shared_shell` using a fast
 /// shared read lock on the steady-state path.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn ensure_synced(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) {
     let shell_key = Arc::as_ptr(shared_shell) as usize;
     let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
 
-    if let Ok(guard) = mirror_lock().read() {
+    {
+        let guard = read_mirror();
         if let Some(ref m) = *guard {
             if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
                 return;
@@ -131,32 +158,43 @@ pub(crate) fn mirror_blocked_count() -> u64 {
 }
 
 /// Increments the mirror blocked counter for non-`evaluate_request` cancellations (e.g. script block).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn record_blocked_delta() {
     MIRROR_BLOCKED_DELTA.fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn with_mirrored_engine<R>(f: impl FnOnce(&UBlockNetworkEngine) -> R) -> Option<R> {
-    mirror_lock()
-        .read()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|m| f(&m.engine)))
+    let guard = read_mirror();
+    guard.as_ref().map(|m| f(&m.engine))
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn is_localhost_or_loopback(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let hb = h.as_bytes();
-    h.eq_ignore_ascii_case("localhost")
-        || (hb.len() > 10 && hb[hb.len() - 10..].eq_ignore_ascii_case(b".localhost"))
-        || h == "127.0.0.1"
-        || h == "::1"
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_matches('.');
+    if h.is_empty() {
+        return false;
+    }
+    if host_matches_domain_ci(h, "localhost") {
+        return true;
+    }
+    if h.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_digit() || *b == b':')
+        || h.contains(':')
+    {
+        return h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    false
 }
 
 /// Lock-free/RwLock check for whether JavaScript execution should be blocked on `doc_host`
 /// according to the active global or per-site [`SiteShieldsPolicy`].
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn should_block_scripts_for_host(doc_host: &str) -> bool {
     let host = normalize_domain_label(doc_host);
     if host.is_empty() || is_localhost_or_loopback(&host) {
@@ -171,7 +209,7 @@ pub(crate) fn should_block_scripts_for_host(doc_host: &str) -> bool {
 ///
 /// Applies `AllowAll` / `BlockThirdParty` (via eTLD+1 & [`crate::common::is_same_platform_ecosystem`]) / `BlockAll`
 /// according to the effective per-site or global [`SiteShieldsPolicy`].
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {
     let doc = normalize_domain_label(doc_host);
     let cookie_dom = normalize_domain_label(cookie_domain);
@@ -193,7 +231,7 @@ pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {
 
 /// Computes the cosmetic hiding CSS stylesheet (including cookie consent banner rules when enabled),
 /// the anti-fingerprinting protection level, and whether Singularity Shields are active for `doc_host`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn cosmetic_css_and_fp_level_for_host(
     doc_host: &str,
 ) -> (String, FingerprintProtectionLevel, bool) {
@@ -260,13 +298,15 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
     (css, policy.fingerprint_level, true)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn deterministic_fp_seed_for_host(doc_host: &str) -> u32 {
     let nonce = FP_SESSION_NONCE.get_or_init(|| {
         let mut buf = [0u8; 16];
         OsRng.fill_bytes(&mut buf);
         buf
     });
-    let etld = extract_etld_plus_one(doc_host);
+    let norm = normalize_domain_label(doc_host);
+    let etld = extract_etld_plus_one(&norm);
     let mut hasher = Sha256::new();
     hasher.update(nonce);
     hasher.update(b":");
@@ -278,7 +318,7 @@ fn deterministic_fp_seed_for_host(doc_host: &str) -> u32 {
 /// Builds the self-contained main-frame injection script for cosmetic CSS (`<style id="__sg_cosmetic">`)
 /// and anti-fingerprinting (`Standard` vs `Strict`: Canvas 2D deterministic per-session/eTLD+1 noise,
 /// normalized WebGL vendor/renderer, AudioBuffer micro-jitter, bounded hardwareConcurrency/deviceMemory).
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn build_shields_injection_script(
     doc_host: &str,
     cosmetic_css: &str,
@@ -288,7 +328,11 @@ pub(crate) fn build_shields_injection_script(
         return None;
     }
 
-    let css_json = serde_json::to_string(cosmetic_css).unwrap_or_else(|_| "\"\"".to_string());
+    let css_json = serde_json::to_string(cosmetic_css)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     let (fp_mode, seed) = match fp_level {
         FingerprintProtectionLevel::Off => (0u8, 0u32),
         FingerprintProtectionLevel::Standard => (1u8, deterministic_fp_seed_for_host(doc_host)),
@@ -333,7 +377,7 @@ pub(crate) fn build_shields_injection_script(
     return (h & 1) ? mag : -mag;
   }}
   try {{
-    var origGetImageData = CanvasRenderingContext2D && CanvasRenderingContext2D.prototype.getImageData;
+    var origGetImageData = typeof CanvasRenderingContext2D !== "undefined" && CanvasRenderingContext2D.prototype && CanvasRenderingContext2D.prototype.getImageData;
     if (typeof origGetImageData === "function") {{
       CanvasRenderingContext2D.prototype.getImageData = function() {{
         var img = origGetImageData.apply(this, arguments);
@@ -368,9 +412,10 @@ pub(crate) fn build_shields_injection_script(
       c2.putImageData(img, 0, 0);
       return clone;
     }};
-    var origToDataURL = HTMLCanvasElement && HTMLCanvasElement.prototype.toDataURL;
+    var canvasProto = typeof HTMLCanvasElement !== "undefined" ? HTMLCanvasElement.prototype : null;
+    var origToDataURL = canvasProto && canvasProto.toDataURL;
     if (typeof origToDataURL === "function") {{
-      HTMLCanvasElement.prototype.toDataURL = function() {{
+      canvasProto.toDataURL = function() {{
         try {{
           var c = perturbCanvasClone(this);
           if (c) return origToDataURL.apply(c, arguments);
@@ -378,9 +423,9 @@ pub(crate) fn build_shields_injection_script(
         return origToDataURL.apply(this, arguments);
       }};
     }}
-    var origToBlob = HTMLCanvasElement && HTMLCanvasElement.prototype.toBlob;
+    var origToBlob = canvasProto && canvasProto.toBlob;
     if (typeof origToBlob === "function") {{
-      HTMLCanvasElement.prototype.toBlob = function() {{
+      canvasProto.toBlob = function() {{
         try {{
           var c = perturbCanvasClone(this);
           if (c) return origToBlob.apply(c, arguments);
@@ -461,6 +506,9 @@ pub(crate) fn evaluate_request(
         return shared_shell
             .lock()
             .map(|shell| {
+                if !shell.core.adblocker.is_logger_enabled() {
+                    LOGGER_ACTIVE.store(false, Ordering::Release);
+                }
                 shell.core.adblocker.evaluate_request(
                     request_url,
                     request_host,
@@ -474,7 +522,8 @@ pub(crate) fn evaluate_request(
     let shell_key = Arc::as_ptr(shared_shell) as usize;
     let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
 
-    if let Ok(guard) = mirror_lock().read() {
+    {
+        let guard = read_mirror();
         if let Some(ref m) = *guard {
             if m.shell_key == shell_key && m.generation == gen {
                 let decision = m.engine.evaluate_request(
@@ -675,6 +724,65 @@ mod tests {
         assert!(!enabled3);
         assert_eq!(fp_lvl3, FingerprintProtectionLevel::Off);
         assert!(css3.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_adblock_cache_ensure_synced_loopback_seed_and_delta_helpers() {
+        let _guard = TEST_MIRROR_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(is_localhost_or_loopback("localhost"));
+        assert!(is_localhost_or_loopback("LOCALHOST."));
+        assert!(is_localhost_or_loopback("app.localhost."));
+        assert!(is_localhost_or_loopback("127.0.0.1"));
+        assert!(is_localhost_or_loopback("127.42.0.9"));
+        assert!(is_localhost_or_loopback("[::1]"));
+        assert!(is_localhost_or_loopback("[0:0:0:0:0:0:0:1]"));
+        assert!(!is_localhost_or_loopback("notlocalhost.com"));
+        assert!(!is_localhost_or_loopback(""));
+
+        assert_eq!(
+            deterministic_fp_seed_for_host("WWW.Example.COM."),
+            deterministic_fp_seed_for_host("example.com")
+        );
+
+        let before = mirror_blocked_count();
+        record_blocked_delta();
+        assert_eq!(mirror_blocked_count(), before + 1);
+
+        let script = build_shields_injection_script(
+            "example.com",
+            "div { content: '</script>'; }",
+            FingerprintProtectionLevel::Off,
+        )
+        .expect("script with css");
+        assert!(script.contains("<\\/script>"));
+        assert!(!script.contains("</script>"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-adblock-ensure-synced-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        invalidate();
+        ensure_synced(&shell);
+        assert!(with_mirrored_engine(|_| true).unwrap_or(false));
+
+        // Poison the mirror RwLock from a panicking thread and verify automatic recovery.
+        let poison_res = std::thread::spawn(|| {
+            let _w = mirror_lock().write().unwrap();
+            panic!("simulated mirror writer panic");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(mirror_lock().is_poisoned());
+        invalidate();
+        ensure_synced(&shell);
+        assert!(!mirror_lock().is_poisoned());
+        assert!(with_mirrored_engine(|_| true).unwrap_or(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

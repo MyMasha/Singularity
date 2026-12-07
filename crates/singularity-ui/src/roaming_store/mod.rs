@@ -115,8 +115,7 @@ pub fn ensure_roaming_dir_initialized() -> Result<PathBuf, String> {
     let _ = std::fs::create_dir_all(&engine_dir);
     tighten_private_dirs(&[&dir, &engine_dir]);
 
-    let mut key = load_or_create_master_key(&dir)?;
-    key.zeroize();
+    let _key = Zeroizing::new(load_or_create_master_key(&dir)?);
     Ok(dir)
 }
 
@@ -444,6 +443,12 @@ impl fmt::Debug for LiveWindowDescriptor {
     }
 }
 
+impl Drop for LiveWindowDescriptor {
+    fn drop(&mut self) {
+        self.transfer_token.zeroize();
+    }
+}
+
 /// Single-use tab detach handoff payload written under `%APPDATA%\.singularity\handoff\<id>.json`
 /// so tearing a tab out into a brand-new window never exposes URLs on OS command lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,16 +533,27 @@ pub fn apply_media_timestamp_to_url(url: &str, time_sec: u64) -> String {
     if time_sec < 3 {
         return url.to_string();
     }
-    let lower = to_ascii_lowercase_cow(url);
-    let is_youtube_watch = (lower.contains("://www.youtube.com/watch")
-        || lower.contains("://youtube.com/watch")
-        || lower.contains("://m.youtube.com/watch")
-        || lower.contains("://music.youtube.com/watch")
-        || lower.contains("://youtu.be/"))
-        && !lower.contains("/live");
-    let is_twitch_vod = lower.contains("://www.twitch.tv/videos/")
-        || lower.contains("://twitch.tv/videos/")
-        || lower.contains("://m.twitch.tv/videos/");
+    let lower = to_ascii_lowercase_cow(url.trim());
+    let after_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let Some(after_scheme) = after_scheme else {
+        return url.to_string();
+    };
+    let has_yt_watch_path = |prefix: &str| {
+        after_scheme
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '#', '/']))
+    };
+    let is_youtube_watch = (has_yt_watch_path("www.youtube.com/watch")
+        || has_yt_watch_path("youtube.com/watch")
+        || has_yt_watch_path("m.youtube.com/watch")
+        || has_yt_watch_path("music.youtube.com/watch")
+        || after_scheme.starts_with("youtu.be/"))
+        && !after_scheme.contains("/live");
+    let is_twitch_vod = after_scheme.starts_with("www.twitch.tv/videos/")
+        || after_scheme.starts_with("twitch.tv/videos/")
+        || after_scheme.starts_with("m.twitch.tv/videos/");
 
     if !is_youtube_watch && !is_twitch_vod {
         return url.to_string();
@@ -580,8 +596,20 @@ pub fn apply_media_timestamp_to_url(url: &str, time_sec: u64) -> String {
         let _ = std::fmt::Write::write_fmt(&mut rebuilt, format_args!("t={}h{}m{}s", h, m, s));
     }
     if let Some(h) = hash {
-        rebuilt.push('#');
-        rebuilt.push_str(h);
+        let mut kept_hash = String::new();
+        for part in h.split('&') {
+            if is_media_time_param(part.split('=').next().unwrap_or("")) {
+                continue;
+            }
+            if !kept_hash.is_empty() {
+                kept_hash.push('&');
+            }
+            kept_hash.push_str(part);
+        }
+        if !kept_hash.is_empty() {
+            rebuilt.push('#');
+            rebuilt.push_str(&kept_hash);
+        }
     }
     rebuilt
 }
@@ -669,8 +697,22 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn default_search_engine_id() -> String {
+    "ddg".to_string()
+}
+fn default_mullvad_entry_relay() -> String {
+    "se-got-wg-001".to_string()
+}
+fn default_mullvad_exit_relay() -> String {
+    "ch-zrh-wg-001".to_string()
+}
+fn default_mullvad_multihop() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
+    #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
     pub tutorial_v1_completed: bool,
@@ -682,6 +724,7 @@ pub struct UserProfile {
     pub surface_mode: String,
     #[serde(default)]
     pub power_saver_mode: bool,
+    #[serde(default = "default_search_engine_id")]
     pub default_search_engine: String,
     #[serde(default, deserialize_with = "deserialize_null_default_string")]
     pub private_search_engine: String,
@@ -727,7 +770,9 @@ pub struct UserProfile {
     pub developer_mode: bool,
     #[serde(default)]
     pub pinned_extensions: Vec<String>,
+    #[serde(default)]
     pub strict_mullvad_killswitch: bool,
+    #[serde(default)]
     pub mullvad_auto_connect: bool,
     #[serde(default)]
     pub mullvad_linked: bool,
@@ -741,11 +786,17 @@ pub struct UserProfile {
     pub password_never_save_domains: Vec<String>,
     #[serde(default)]
     pub password_dismiss_counts: HashMap<String, u32>,
+    #[serde(default = "default_mullvad_entry_relay")]
     pub mullvad_entry_relay: String,
+    #[serde(default = "default_mullvad_exit_relay")]
     pub mullvad_exit_relay: String,
+    #[serde(default = "default_mullvad_multihop")]
     pub mullvad_multihop: bool,
+    #[serde(default = "default_bookmarks")]
     pub bookmarks: Vec<BookmarkEntry>,
+    #[serde(default)]
     pub history: Vec<HistoryItem>,
+    #[serde(default)]
     pub saved_tabs: Vec<SavedTabEntry>,
     #[serde(default)]
     pub saved_tab_groups: Vec<SavedTabGroup>,
@@ -850,9 +901,51 @@ fn generate_window_id() -> String {
     format!("win-{}-{}", std::process::id(), hex::encode(rnd))
 }
 
+#[inline]
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing non-regular or symlink file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "File exceeds maximum allowed size",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "File exceeds maximum allowed size",
+        ));
+    }
+    let mut out = Vec::with_capacity((fmeta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "File exceeds maximum allowed size",
+        ));
+    }
+    Ok(out)
+}
+
 fn load_json_with_bak<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    const MAX_SESSION_JSON_BYTES: u64 = 32 * 1024 * 1024;
     for candidate in [path.to_path_buf(), path.with_extension("json.bak")] {
-        if let Ok(raw) = std::fs::read(&candidate) {
+        if let Ok(raw) = read_regular_file_bounded(&candidate, MAX_SESSION_JSON_BYTES) {
             if let Ok(parsed) = serde_json::from_slice::<T>(&raw) {
                 return Some(parsed);
             }
@@ -953,6 +1046,7 @@ impl RoamingSingularityStore {
         restore_session_id: Option<&str>,
         force_new_window: bool,
     ) -> Result<Self, String> {
+        let root_dir: PathBuf = root_dir.components().collect();
         std::fs::create_dir_all(&root_dir)
             .map_err(|e| format!("Cannot create {}: {}", root_dir.display(), e))?;
         let engine_dir = root_dir.join("browser-engine");
@@ -978,7 +1072,7 @@ impl RoamingSingularityStore {
             &handoff_dir,
         ]);
 
-        let master_key = load_or_create_master_key(&root_dir)?;
+        let master_key = Zeroizing::new(load_or_create_master_key(&root_dir)?);
         let mut profile = load_profile(&root_dir)?;
         let mut migrated_profile = false;
         if !profile.session_restore_v2_migrated {
@@ -1174,7 +1268,7 @@ impl RoamingSingularityStore {
             merged_windows_count,
             is_secondary_live_window,
             startup_handoff,
-            master_key,
+            master_key: *master_key,
             profile,
             tokens,
             deleted_token_ids: HashMap::new(),
@@ -1273,6 +1367,7 @@ impl RoamingSingularityStore {
             updated_unix: unix_now(),
         };
         if let Ok(bytes) = serde_json::to_vec(&desc) {
+            let bytes = Zeroizing::new(bytes);
             let _ = atomic_write(&self.live_window_file_path(), &bytes);
         }
     }
@@ -1287,6 +1382,7 @@ impl RoamingSingularityStore {
 
     /// Lists all other currently alive Singularity windows (pruning stale descriptors from dead PIDs).
     pub fn list_other_live_windows(&self) -> Vec<LiveWindowDescriptor> {
+        const MAX_LIVE_WINDOW_DESC_BYTES: u64 = 1024 * 1024;
         let current_pid = std::process::id();
         let Ok(entries) = std::fs::read_dir(self.windows_dir()) else {
             return Vec::new();
@@ -1297,10 +1393,11 @@ impl RoamingSingularityStore {
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(raw) = std::fs::read_to_string(&p) else {
+            let Ok(raw_bytes) = read_regular_file_bounded(&p, MAX_LIVE_WINDOW_DESC_BYTES) else {
                 continue;
             };
-            let Ok(desc) = serde_json::from_str::<LiveWindowDescriptor>(&raw) else {
+            let raw_bytes = Zeroizing::new(raw_bytes);
+            let Ok(desc) = serde_json::from_slice::<LiveWindowDescriptor>(&raw_bytes) else {
                 let _ = std::fs::remove_file(&p);
                 continue;
             };
@@ -1342,10 +1439,11 @@ impl RoamingSingularityStore {
         if !is_valid_handoff_id(handoff_id) {
             return None;
         }
+        const MAX_HANDOFF_BYTES: u64 = 1024 * 1024;
         let path = root_dir
             .join("handoff")
             .join(format!("{}{}.json", prefix, handoff_id));
-        let raw = std::fs::read(&path).ok()?;
+        let raw = read_regular_file_bounded(&path, MAX_HANDOFF_BYTES).ok()?;
         let _ = std::fs::remove_file(&path);
         serde_json::from_slice::<T>(&raw).ok()
     }
@@ -1459,8 +1557,9 @@ impl RoamingSingularityStore {
 
     /// Loads the rolling multi-window crash-recovery checkpoint if present.
     pub fn load_crash_checkpoint_at(root_dir: &Path) -> Vec<WindowSessionFile> {
+        const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
         let p = root_dir.join("sessions").join("crash_checkpoint.json");
-        let Ok(bytes) = std::fs::read(&p) else {
+        let Ok(bytes) = read_regular_file_bounded(&p, MAX_CHECKPOINT_BYTES) else {
             return Vec::new();
         };
         serde_json::from_slice::<Vec<WindowSessionFile>>(&bytes).unwrap_or_default()
@@ -1638,11 +1737,14 @@ impl RoamingSingularityStore {
     }
 
     pub fn has_encrypted_vault_on_disk(&self) -> bool {
-        self.vault_file_path().is_file()
+        is_regular_non_symlink_file(&self.vault_file_path())
     }
 
     pub fn read_vault_envelope_from_disk(&self) -> Result<String, String> {
-        std::fs::read_to_string(self.vault_file_path())
+        const MAX_VAULT_ENVELOPE_BYTES: u64 = 32 * 1024 * 1024;
+        let bytes = read_regular_file_bounded(&self.vault_file_path(), MAX_VAULT_ENVELOPE_BYTES)
+            .map_err(|e| format!("Impossible de lire le coffre-fort: {}", e))?;
+        String::from_utf8(bytes)
             .map_err(|e| format!("Impossible de lire le coffre-fort: {}", e))
     }
 
@@ -1759,9 +1861,14 @@ impl RoamingSingularityStore {
         if !file_bytes_equal(&profile_path, &json) {
             atomic_write(&profile_path, &json)?;
         }
-        if write_backup && has_saved_tabs {
+        if write_backup {
             let bak_path = root_dir.join("profile.json.bak");
-            if !file_bytes_equal(&bak_path, &json) {
+            let would_clobber_saved_tabs = !has_saved_tabs
+                && read_regular_file_bounded(&bak_path, 32 * 1024 * 1024)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<UserProfile>(&raw).ok())
+                    .is_some_and(|p| !p.saved_tabs.is_empty());
+            if !would_clobber_saved_tabs && !file_bytes_equal(&bak_path, &json) {
                 let _ = atomic_write(&bak_path, &json);
             }
         }
@@ -1941,7 +2048,10 @@ impl RoamingSingularityStore {
     }
 
     pub fn load_settings_toml(&self) -> Option<String> {
-        std::fs::read_to_string(self.settings_file_path()).ok()
+        const MAX_SETTINGS_TOML_BYTES: u64 = 4 * 1024 * 1024;
+        let bytes =
+            read_regular_file_bounded(&self.settings_file_path(), MAX_SETTINGS_TOML_BYTES).ok()?;
+        String::from_utf8(bytes).ok()
     }
 
     fn write_tokens_unlocked(&self) -> Result<(), String> {
@@ -2006,13 +2116,13 @@ impl RoamingSingularityStore {
         let new_key = derive_hybrid_dynamic_master_key();
         let encoded_new = encode_tokens_envelope(&self.tokens, &new_key)?;
         let pre_update_path = self.tokens_pre_update_backup_file_path();
-        let encoded_pre_update = if pre_update_path.is_file() {
+        let encoded_pre_update = if is_regular_non_symlink_file(&pre_update_path) {
             Some(encode_tokens_envelope(&self.tokens, &new_key)?)
         } else {
             None
         };
         let sync_chain_path = self.sync_chain_file_path();
-        let encoded_sync_chain = if sync_chain_path.is_file() {
+        let encoded_sync_chain = if std::fs::symlink_metadata(&sync_chain_path).is_ok() {
             let record = load_encrypted_sync_chain_from_path(&sync_chain_path, &self.master_key)?;
             Some(encode_sync_chain_envelope(&record, &new_key)?)
         } else {
@@ -2057,6 +2167,8 @@ impl RoamingSingularityStore {
             if let Err(err) = commit_reencrypted() {
                 if let Some(old_bytes) = old_dpapi_bytes {
                     let _ = atomic_write(&dpapi_path, &old_bytes);
+                } else if let Ok(re_sealed) = dpapi_protect(self.master_key.as_ref()) {
+                    let _ = atomic_write(&dpapi_path, &re_sealed);
                 }
                 return Err(format!(
                     "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
@@ -2084,6 +2196,10 @@ impl RoamingSingularityStore {
                 if let Err(err) = commit_reencrypted() {
                     if let Some(old_bytes) = old_key_bytes {
                         let _ = atomic_write(&key_path, &old_bytes);
+                    } else if let Ok(re_encoded) =
+                        encode_unix_sealed_master_key(&self.root_dir, &self.master_key)
+                    {
+                        let _ = atomic_write(&key_path, &re_encoded);
                     }
                     return Err(format!(
                         "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
@@ -2136,12 +2252,15 @@ impl RoamingSingularityStore {
     /// Loads lightweight persisted download history from `%APPDATA%\.singularity\downloads_history.json`
     /// (with `.bak` fallback). Returns an empty vector if missing or corrupt.
     pub fn load_downloads_history(&self) -> Vec<singularity_core::DownloadRecord> {
+        const MAX_DOWNLOADS_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
         for path in [
             self.downloads_history_file_path(),
             self.root_dir.join("downloads_history.json.bak"),
         ] {
-            if let Ok(raw) = std::fs::read(&path) {
-                if let Ok(parsed) = serde_json::from_slice::<Vec<singularity_core::DownloadRecord>>(&raw) {
+            if let Ok(raw) = read_regular_file_bounded(&path, MAX_DOWNLOADS_HISTORY_BYTES) {
+                if let Ok(parsed) =
+                    serde_json::from_slice::<Vec<singularity_core::DownloadRecord>>(&raw)
+                {
                     return parsed;
                 }
             }
@@ -2597,6 +2716,14 @@ impl InterProcessFileLock {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
+        if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing non-regular lock file {}",
+                    lock_path.display()
+                ));
+            }
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2997,11 +3124,65 @@ impl Drop for InterProcessFileLock {
 }
 
 fn load_profile_unlocked(root_dir: &Path) -> UserProfile {
+    const MAX_PROFILE_JSON_BYTES: u64 = 32 * 1024 * 1024;
+    const KNOWN_PROFILE_KEYS: &[&str] = &[
+        "onboarding_completed",
+        "tutorial_v1_completed",
+        "language",
+        "theme_id",
+        "surface_mode",
+        "power_saver_mode",
+        "default_search_engine",
+        "private_search_engine",
+        "startup_mode",
+        "startup_urls",
+        "startup_custom_urls",
+        "restore_session",
+        "session_restore_v2_migrated",
+        "active_tab_index",
+        "tab_unload_mode",
+        "tab_unload_custom_minutes",
+        "bookmarks_bar_visibility",
+        "tab_bar_placement",
+        "sidebar_width_px",
+        "ui_density",
+        "corner_radius_px",
+        "download_dir",
+        "ask_where_to_save",
+        "auto_open_safe_extensions",
+        "default_zoom_percent",
+        "text_only_zoom",
+        "muted_origins",
+        "extension_blocked_sites",
+        "developer_mode",
+        "pinned_extensions",
+        "strict_mullvad_killswitch",
+        "mullvad_auto_connect",
+        "mullvad_linked",
+        "mullvad_bypass_domains",
+        "adblock_disabled_domains",
+        "ignored_update_version",
+        "password_never_save_domains",
+        "password_dismiss_counts",
+        "mullvad_entry_relay",
+        "mullvad_exit_relay",
+        "mullvad_multihop",
+        "bookmarks",
+        "history",
+        "saved_tabs",
+        "saved_tab_groups",
+    ];
     for candidate in ["profile.json", "profile.json.bak"] {
         let path = root_dir.join(candidate);
-        if let Ok(raw) = std::fs::read(&path) {
-            if let Ok(parsed) = serde_json::from_slice::<UserProfile>(&raw) {
-                return parsed;
+        if let Ok(raw) = read_regular_file_bounded(&path, MAX_PROFILE_JSON_BYTES) {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                if val.as_object().is_some_and(|obj| {
+                    obj.keys().any(|k| KNOWN_PROFILE_KEYS.contains(&k.as_str()))
+                }) {
+                    if let Ok(parsed) = serde_json::from_value::<UserProfile>(val) {
+                        return parsed;
+                    }
+                }
             }
         }
     }
@@ -3046,7 +3227,7 @@ fn file_bytes_equal(path: &Path, expected: &[u8]) -> bool {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected.len() as u64 {
         return false;
     }
-    std::fs::read(path)
+    read_regular_file_bounded(path, expected.len() as u64)
         .map(|existing| existing.as_slice() == expected)
         .unwrap_or(false)
 }
@@ -3116,7 +3297,7 @@ fn load_encrypted_tokens(
 /// stale pre-update token ciphertexts from lingering on disk indefinitely.
 pub fn purge_stale_pre_update_tokens_backup_at(root_dir: &Path) {
     let pre_path = root_dir.join("tokens.pre-update.enc");
-    if !pre_path.is_file() {
+    if !is_regular_non_symlink_file(&pre_path) {
         return;
     }
     // Load the master key before acquiring `.tokens.lock` so we never invert the lock order
@@ -3130,14 +3311,16 @@ pub fn purge_stale_pre_update_tokens_backup_at(root_dir: &Path) {
     let Ok(_lock) = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock")) else {
         return;
     };
-    if !pre_path.is_file() {
+    if !is_regular_non_symlink_file(&pre_path) {
         return;
     }
-    let primary_ok = root_dir.join("tokens.enc").is_file()
-        && load_encrypted_tokens_from_path(&root_dir.join("tokens.enc"), &master_key).is_ok();
+    let primary_path = root_dir.join("tokens.enc");
+    let backup_path = root_dir.join("tokens.enc.bak");
+    let primary_ok = is_regular_non_symlink_file(&primary_path)
+        && load_encrypted_tokens_from_path(&primary_path, &master_key).is_ok();
     let backup_ok = !primary_ok
-        && root_dir.join("tokens.enc.bak").is_file()
-        && load_encrypted_tokens_from_path(&root_dir.join("tokens.enc.bak"), &master_key).is_ok();
+        && is_regular_non_symlink_file(&backup_path)
+        && load_encrypted_tokens_from_path(&backup_path, &master_key).is_ok();
     if primary_ok || backup_ok {
         let _ = std::fs::remove_file(&pre_path);
     }
