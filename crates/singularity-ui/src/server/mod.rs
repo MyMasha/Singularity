@@ -566,6 +566,38 @@ pub fn run_interactive_browser_app(shell: SingularityBrowserShell) -> Result<(),
     run_interactive_browser_app_with_smoke(shell, None)
 }
 
+/// Boots a headless Singularity Rust HTTP/1.1 IPC server on an ephemeral loopback port without
+/// launching a GUI window or OS event loop, returning `(bind_port, bootstrap_nonce)`.
+pub fn spawn_headless_ipc_server(shell: SingularityBrowserShell) -> Result<(u16, String), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to bind local IPC server: {}", e))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let cfg = ServerConfig::new(port);
+    let initial_private = shell.private_browsing_active;
+    cfg.set_private_browsing_hint(initial_private);
+    let _ = cfg.favicons_dir_cache.set(shell.roaming.favicons_dir());
+    let _ = cfg.vault_file_path_cache.set(shell.roaming.vault_file_path());
+    cfg.sync_vault_hints_from_shell(&shell);
+    let bootstrap_nonce = (*cfg.bootstrap_nonce).clone();
+    let shared_shell = Arc::new(Mutex::new(shell));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let pool = HttpThreadPool::new(
+        HTTP_WORKER_THREADS,
+        Arc::clone(&shared_shell),
+        cfg,
+        Arc::clone(&active_conns),
+    );
+    std::thread::Builder::new()
+        .name("singularity-headless-http".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                pool.submit(stream, &active_conns);
+            }
+        })
+        .map_err(|e| format!("Failed spawning headless HTTP accept thread: {}", e))?;
+    Ok((port, bootstrap_nonce))
+}
+
 /// Boots the Singularity Rust IPC server and optional real-window CEF smoke-test verifier.
 pub fn run_interactive_browser_app_with_smoke(
     shell: SingularityBrowserShell,

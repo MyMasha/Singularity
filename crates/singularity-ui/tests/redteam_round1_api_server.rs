@@ -23,46 +23,24 @@ use singularity_ui::roaming_store::{
     EncryptedAuthTokenRecord, RoamingSingularityStore,
 };
 use singularity_ui::server::{
-    classify_external_protocol_url, parse_http_url_authority, run_interactive_browser_app,
-    sanitize_suggested_filename, ExternalProtocolVerdict,
+    classify_external_protocol_url, parse_http_url_authority, sanitize_suggested_filename,
+    spawn_headless_ipc_server, ExternalProtocolVerdict,
 };
 use singularity_ui::SingularityBrowserShell;
 use singularity_vault::{LoginPayload, VaultItem, VaultItemKind, VaultUriEntry};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once};
-use std::time::{Duration, Instant};
+use std::sync::Once;
+use std::time::Duration;
 
-/// Configures headless local keyfile fallback (for Linux CI without D-Bus Secret Service)
-/// and prepends a no-op `chromium` shim onto `PATH` so `run_interactive_browser_app` never
-/// launches a real external GUI browser during headless integration testing.
+/// Configures headless local keyfile fallback (for Linux CI without D-Bus Secret Service).
 fn init_test_env() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         std::env::set_var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK", "1");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let shim_dir = unique_temp_dir("singularity_rt_bin_shim");
-            let shim = shim_dir.join("chromium");
-            std::fs::write(&shim, "#!/bin/sh\nexit 0\n").expect("write chromium shim");
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod chromium shim");
-            let orig_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut new_path = std::ffi::OsString::from(shim_dir.as_os_str());
-            if !orig_path.is_empty() {
-                new_path.push(":");
-                new_path.push(&orig_path);
-            }
-            std::env::set_var("PATH", new_path);
-        }
     });
 }
-
-/// Serializes the short bootstrap window where `SINGULARITY_ROAMING_DIR` is set while
-/// `run_interactive_browser_app` emits its ephemeral `bootstrap/boot-*.html` file.
-static SERVER_BOOT_LOCK: Mutex<()> = Mutex::new(());
 
 struct LiveTestServer {
     port: u16,
@@ -89,7 +67,7 @@ impl LiveTestServer {
     {
         init_test_env();
         let mut shell =
-            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch isolated shell");
+            SingularityBrowserShell::launch_at_dir(dir).expect("launch isolated shell");
         // Use fast (4 MiB, 1 iter) real Argon2id parameters so vault HTTP tests remain snappy.
         let _ = shell
             .core
@@ -106,42 +84,8 @@ impl LiveTestServer {
         shell.sync_runtime_from_settings();
         setup(&mut shell);
 
-        let boot_dir = dir.join("bootstrap");
-        let _ = std::fs::remove_dir_all(&boot_dir);
-
-        let (port, bootstrap_nonce) = {
-            let _env_guard = SERVER_BOOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("SINGULARITY_ROAMING_DIR", &dir);
-            std::thread::Builder::new()
-                .name("singularity-rt-http-server".into())
-                .spawn(move || {
-                    let _ = run_interactive_browser_app(shell);
-                })
-                .expect("spawn live server thread");
-
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut found = None;
-            while Instant::now() < deadline {
-                if let Ok(entries) = std::fs::read_dir(&boot_dir) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.extension().and_then(|e| e.to_str()) == Some("html") {
-                            if let Ok(html) = std::fs::read_to_string(&p) {
-                                if let Some(parsed) = parse_bootstrap_html(&html) {
-                                    found = Some(parsed);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            found.expect("timed out waiting for server bootstrap HTML file")
-        };
+        let (port, bootstrap_nonce) =
+            spawn_headless_ipc_server(shell).expect("spawn headless IPC server");
 
         // Exchange one-time bootstrap nonce for the live `X-Singularity-Token` via real HTTP POST /.
         let form_body = format!("boot={}", bootstrap_nonce);
@@ -204,22 +148,6 @@ impl LiveTestServer {
         let (st, val) = self.post_json("/api/vault/unlock", &serde_json::json!({ "master": master }));
         assert_eq!(st, "200 OK", "vault unlock failed: {}", val);
     }
-}
-
-fn parse_bootstrap_html(html: &str) -> Option<(u16, String)> {
-    let action_marker = "action=\"http://127.0.0.1:";
-    let a_start = html.find(action_marker)? + action_marker.len();
-    let a_end = html[a_start..].find('/')?;
-    let port: u16 = html[a_start..a_start + a_end].parse().ok()?;
-
-    let val_marker = "name=\"boot\" value=\"";
-    let v_start = html.find(val_marker)? + val_marker.len();
-    let v_end = html[v_start..].find('"')?;
-    let nonce = html[v_start..v_start + v_end].to_string();
-    if nonce.is_empty() {
-        return None;
-    }
-    Some((port, nonce))
 }
 
 fn raw_http_request(
