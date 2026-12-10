@@ -45,6 +45,24 @@ const PW_FORM_MESSAGE_NAME: &str = "sg_pw_form_submit";
 const AUDIO_STATE_MESSAGE_NAME: &str = "sg_audio_state";
 const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = "sg_page_html_snapshot";
 const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+/// OLED Pure Black (`#000000`) base canvas strictly for Singularity's own UI chrome & DevTools.
+const CEF_UI_BACKGROUND_COLOR: u32 = 0xFF00_0000;
+/// Standard W3C/Chromium opaque white (`#FFFFFF`) base canvas for web content, web popups,
+/// OAuth dialogs, and Chrome extension popups. Using `#000000` on web documents makes sites
+/// without an explicit `html`/`body` `background-color` render dark/black text on a pure black
+/// canvas (appearing completely black until overridden by Dark Reader). With `#FFFFFF`, light
+/// pages remain readable while dark-aware pages (`prefers-color-scheme: dark` / `color-scheme: dark`)
+/// still render their native dark canvas cleanly.
+const CEF_WEB_BACKGROUND_COLOR: u32 = 0xFFFF_FFFF;
+
+#[inline]
+const fn cef_browser_background_color(is_ui: bool) -> u32 {
+    if is_ui {
+        CEF_UI_BACKGROUND_COLOR
+    } else {
+        CEF_WEB_BACKGROUND_COLOR
+    }
+}
 
 fn monotonic_millis() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -3240,7 +3258,7 @@ impl CefRuntimeGuard {
             persist_session_cookies: 0,
             cookieable_schemes_list: CefString::from("chrome-extension"),
             cookieable_schemes_exclude_defaults: 0,
-            background_color: 0xFF00_0000, // OLED Pure Black (#000000) — zero white flash
+            background_color: CEF_WEB_BACKGROUND_COLOR, // Standard #FFFFFF web canvas (UI/DevTools explicitly set #000000)
             log_file: CefString::from(resolved_log.to_string_lossy().as_ref()),
             log_severity: if verbose_logging {
                 LogSeverity::INFO
@@ -4059,7 +4077,7 @@ wrap_life_span_handler! {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
                     if let Some(s) = settings {
-                        s.background_color = 0xFF00_0000;
+                        s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     if let Some(client_slot) = client {
                         let ext_popup_cfg = self.cfg.for_standalone_popup(true, monotonic_millis());
@@ -4074,7 +4092,7 @@ wrap_life_span_handler! {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
                     if let Some(s) = settings {
-                        s.background_color = 0xFF00_0000;
+                        s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     if let Some(client_slot) = client {
                         let popup_cfg = self.cfg.for_standalone_popup(false, monotonic_millis());
@@ -4091,7 +4109,7 @@ wrap_life_span_handler! {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
                     if let Some(s) = settings {
-                        s.background_color = 0xFF00_0000;
+                        s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     // SECURITY (N3 #27): Allow OAuth/SSO popup dialogs opened from Chrome extension
                     // popups so `window.opener` handoffs complete cleanly, BUT attach a fresh client
@@ -4130,7 +4148,7 @@ wrap_life_span_handler! {
                     wi.runtime_style = RuntimeStyle::ALLOY;
                 }
                 if let Some(s) = settings {
-                    s.background_color = 0xFF00_0000;
+                    s.background_color = CEF_WEB_BACKGROUND_COLOR;
                 }
                 if let Some(client_slot) = client {
                     let pip_cfg = self.cfg.for_standalone_popup(false, monotonic_millis());
@@ -4170,7 +4188,7 @@ wrap_life_span_handler! {
                     wi.runtime_style = RuntimeStyle::ALLOY;
                 }
                 if let Some(s) = settings {
-                    s.background_color = 0xFF00_0000;
+                    s.background_color = CEF_WEB_BACKGROUND_COLOR;
                 }
                 if let Some(client_slot) = client {
                     let oauth_popup_cfg = self.cfg.for_standalone_popup(
@@ -7419,7 +7437,7 @@ fn spawn_cef_child_browser_inner(
     }
 
     let settings = BrowserSettings {
-        background_color: 0xFF00_0000,
+        background_color: cef_browser_background_color(is_ui),
         ..Default::default()
     };
 

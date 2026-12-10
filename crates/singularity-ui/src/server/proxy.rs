@@ -418,7 +418,6 @@ pub(super) fn fetch_and_rewrite_external_page(
         let base_injection = format!(
             "<base href=\"{}\" target=\"_self\">\
              <style>\
-               html {{ color-scheme: dark; }}\
                ::-webkit-scrollbar {{ width: 8px; height: 8px; }}\
                ::-webkit-scrollbar-track {{ background: #050508; }}\
                ::-webkit-scrollbar-thumb {{ background: #262632; border-radius: 4px; }}\
