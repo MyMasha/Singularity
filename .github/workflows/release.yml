@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   prepare-signing-key:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       pubkey_hex: ${{ steps.derive.outputs.pubkey_hex }}
     steps:
@@ -61,7 +61,7 @@ jobs:
 
   build-linux:
     needs: [prepare-signing-key]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       CARGO_INCREMENTAL: "0"
     outputs:
@@ -374,7 +374,7 @@ jobs:
   publish-release:
     needs: [build-linux, sign-windows-sfx]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
