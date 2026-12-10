@@ -10476,7 +10476,11 @@
         currentBookmarks = st.bookmarks;
       }
       if (typeof window.__sgSyncExtendedState === "function") {
-        window.__sgSyncExtendedState(st);
+        try {
+          window.__sgSyncExtendedState(st);
+        } catch (err) {
+          console.error("[singularity-ui] __sgSyncExtendedState failed:", err);
+        }
       }
 
       if (Array.isArray(st.extensions)) {
@@ -16654,15 +16658,15 @@
       const box = byId("v3-power-saver-summary");
       if (!box) return;
       box.textContent = "";
-      const head = mk("div", "eco-summary-head");
+      const head = el("div", "eco-summary-head");
       const statusText = powerSaverMode
         ? L("Energy Saver ACTIVE", "Économie d'énergie ACTIVE")
         : L("Standard Performance", "Performances standard");
-      head.appendChild(mk("strong", "", statusText));
-      head.appendChild(mk("span", "", formatPowerSourceLabel()));
+      head.appendChild(el("strong", "", statusText));
+      head.appendChild(el("span", "", formatPowerSourceLabel()));
       box.appendChild(head);
 
-      const pills = mk("div", "eco-summary-pills");
+      const pills = el("div", "eco-summary-pills");
       const features = [
         [L("Windows EcoQoS", "EcoQoS Windows"), powerSaverMode],
         [L("0% Idle GPU Shader", "Shader GPU 0 % en pause"), powerSaverMode],
@@ -16673,7 +16677,7 @@
         [L("No Speculative Preload", "Préchargement coupé"), powerSaverMode],
       ];
       features.forEach(([label, on]) => {
-        pills.appendChild(mk("span", on ? "eco-pill active" : "eco-pill", (on ? "✓ " : "○ ") + label));
+        pills.appendChild(el("span", on ? "eco-pill active" : "eco-pill", (on ? "✓ " : "○ ") + label));
       });
       box.appendChild(pills);
     }
@@ -16708,7 +16712,7 @@
     async function applyPowerSaverPolicy(policyKey) {
       const normalized = String(policyKey || "below_20").trim().toLowerCase();
       powerSaverPolicy = normalized;
-      const resp = await apiJson("/api/performance/power_policy", "POST", { policy: normalized }).catch(() => null);
+      const resp = await apiPostJson("/api/performance/power_policy", { policy: normalized }, null);
       if (resp && typeof resp.policy === "string") powerSaverPolicy = resp.policy;
       if (resp && resp.telemetry && typeof resp.telemetry === "object") livePowerTelemetry = resp.telemetry;
       if (resp && resp.decision && typeof resp.decision.energy_saver_engaged === "boolean") {

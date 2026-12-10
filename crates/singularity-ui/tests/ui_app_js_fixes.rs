@@ -8945,4 +8945,144 @@ console.log("POWER_SAVER_FRONTEND_OK");
     );
 }
 
+#[test]
+fn test_power_saver_phase3_scope_and_boot_isolation() {
+    let js = app_js();
+
+    // 1. initSingularityPhase3Controller must NEVER call out-of-scope `mk(` or `apiJson(`
+    //    (those only exist inside initSingularityV3Shell; Phase 3 defines `el(` and top-level `apiPostJson(`).
+    let phase3_start = js
+        .find("(function initSingularityPhase3Controller()")
+        .expect("initSingularityPhase3Controller must exist");
+    let phase3 = &js[phase3_start..];
+    assert!(
+        !phase3.contains("mk(\"") && !phase3.contains("mk('"),
+        "initSingularityPhase3Controller must use el(), not out-of-scope mk()"
+    );
+    assert!(
+        !phase3.contains("apiJson("),
+        "initSingularityPhase3Controller must use apiPostJson()/apiJsonGet(), not out-of-scope apiJson()"
+    );
+
+    // 2. refreshHeaderState must isolate __sgSyncExtendedState(st) in try/catch so boot settings/tab restore cannot abort
+    let refresh_fn = slice_between(
+        &js,
+        "async function refreshHeaderState(forceFull)",
+        "if (!bootInitialized) {",
+    );
+    assert!(
+        refresh_fn.contains("try {\n          window.__sgSyncExtendedState(st);\n        } catch"),
+        "refreshHeaderState must isolate window.__sgSyncExtendedState(st) in try/catch before !bootInitialized"
+    );
+
+    // 3. Execute the real Power Saver Phase 3 functions in a strict Node sandbox WITHOUT `mk` or `apiJson`
+    let ps_block = slice_between(
+        phase3,
+        "function formatPowerSourceLabel()",
+        "window.__sgTogglePowerSaver = togglePowerSaverMode;",
+    );
+    let script = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+// Intentionally DO NOT define `mk` or `apiJson` — must mirror initSingularityPhase3Controller scope!
+const elements = new Map();
+function makeNode(tag) {{
+  return {{
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    title: "",
+    value: "",
+    children: [],
+    attrs: {{}},
+    classList: {{
+      _s: new Set(),
+      toggle(c, force) {{
+        if (force === undefined) {{ if (this._s.has(c)) this._s.delete(c); else this._s.add(c); }}
+        else if (force) this._s.add(c); else this._s.delete(c);
+      }},
+      contains(c) {{ return this._s.has(c); }}
+    }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    appendChild(child) {{ this.children.push(child); return child; }}
+  }};
+}}
+const document = {{
+  body: makeNode("body"),
+  createElement: (tag) => makeNode(tag),
+  getElementById: (id) => elements.get(id) || null
+}};
+const window = {{}};
+const byId = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {{
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}};
+const L = (en, fr) => en;
+let powerSaverMode = false;
+let powerSaverPolicy = "below_20";
+let livePowerTelemetry = {{ on_ac_power: false, battery_percent: 42, is_charging: false, os_battery_saver: false }};
+let bhPowerSaverChangeFn = () => {{ bhChanged++; }};
+let bhChanged = 0;
+let sweeps = 0;
+const ipcCalls = [];
+const postCalls = [];
+const toasts = [];
+function sendNativeIpc(p) {{ ipcCalls.push(p); }}
+function showToast(m) {{ toasts.push(m); }}
+function sweepInactiveTabsForRam() {{ sweeps++; }}
+async function apiPost(u, body) {{ postCalls.push({{ u, body }}); return {{ ok: true }}; }}
+async function apiPostJson(u, body) {{
+  postCalls.push({{ u, body }});
+  return {{ ok: true, policy: body.policy, telemetry: livePowerTelemetry, decision: {{ energy_saver_engaged: body.policy === "always" }} }};
+}}
+
+elements.set("btn-v3-power-saver", makeNode("button"));
+elements.set("btn-perf-power-saver", makeNode("button"));
+elements.set("sel-perf-power-policy", makeNode("select"));
+elements.set("v3-power-saver-summary", makeNode("div"));
+
+{ps_block}
+window.__sgTogglePowerSaver = togglePowerSaverMode;
+
+(async () => {{
+  syncPowerSaverUI();
+  assert.strictEqual(document.body.classList.contains("power-saver-active"), false);
+  assert.strictEqual(elements.get("v3-power-saver-summary").children.length, 2);
+  assert.ok(elements.get("btn-v3-power-saver").title.includes("42%"));
+
+  await togglePowerSaverMode();
+  assert.strictEqual(powerSaverMode, true);
+  assert.strictEqual(document.body.classList.contains("power-saver-active"), true);
+  assert.strictEqual(elements.get("btn-perf-power-saver").textContent, "ON");
+  assert.strictEqual(sweeps, 1);
+  assert.ok(bhChanged >= 2);
+  assert.ok(ipcCalls.some(c => c.cmd === "set_power_saver" && c.enabled === true));
+
+  await applyPowerSaverPolicy("below_30");
+  assert.strictEqual(powerSaverPolicy, "below_30");
+  assert.ok(postCalls.some(p => p.u === "/api/performance/power_policy" && p.body.policy === "below_30"));
+  console.log("PHASE3_POWER_SAVER_SCOPE_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#
+    );
+
+    let out = run_node_script(&script).expect("node execution for phase3 power saver scope");
+    assert!(
+        out.status.success(),
+        "node script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("PHASE3_POWER_SAVER_SCOPE_OK"),
+        "Phase 3 power saver scope check failed"
+    );
+}
+
+
 
