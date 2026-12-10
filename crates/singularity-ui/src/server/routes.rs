@@ -869,8 +869,19 @@ fn apply_extended_profile_prefs(
             shell.roaming.profile.surface_mode = sm.to_string();
         }
     }
+    let mut power_pref_changed = false;
     if let Some(ps) = body.get("power_saver_mode").and_then(|v| v.as_bool()) {
         shell.roaming.profile.power_saver_mode = ps;
+        power_pref_changed = true;
+    }
+    if let Some(pol_raw) = body.get("power_saver_policy").and_then(|v| v.as_str()) {
+        if let Some(pol) = singularity_core::EnergySaverActivationPolicy::from_key(pol_raw) {
+            shell.roaming.profile.power_saver_policy = pol.as_key();
+            power_pref_changed = true;
+        }
+    }
+    if power_pref_changed {
+        shell.sync_power_saver_runtime();
     }
     if let Some(ml) = body.get("mullvad_linked").and_then(|v| v.as_bool()) {
         shell.roaming.profile.mullvad_linked = ml;
@@ -1548,6 +1559,7 @@ fn dispatch_state_and_profile_routes(
                 theme_id: &'a str,
                 surface_mode: &'a str,
                 power_saver_mode: bool,
+                power_saver_policy: &'a str,
                 download_dir: Option<&'a str>,
                 effective_download_dir: std::borrow::Cow<'a, str>,
                 ask_where_to_save: bool,
@@ -1733,6 +1745,7 @@ fn dispatch_state_and_profile_routes(
                                 theme_id: shell.roaming.profile.theme_id.as_str(),
                                 surface_mode: shell.roaming.profile.surface_mode.as_str(),
                                 power_saver_mode: shell.roaming.profile.power_saver_mode,
+                                power_saver_policy: shell.roaming.profile.power_saver_policy.as_str(),
                                 download_dir: shell.roaming.profile.download_dir.as_deref(),
                                 effective_download_dir: eff_download_dir,
                                 ask_where_to_save: shell.roaming.profile.ask_where_to_save,
@@ -1958,6 +1971,7 @@ fn dispatch_state_and_profile_routes(
                     "theme_id": shell.roaming.profile.theme_id,
                     "surface_mode": shell.roaming.profile.surface_mode,
                     "power_saver_mode": shell.roaming.profile.power_saver_mode,
+                    "power_saver_policy": shell.roaming.profile.power_saver_policy,
                     "default_search_engine": shell.roaming.profile.default_search_engine,
                     "private_search_engine": shell.roaming.profile.private_search_engine,
                     "startup_mode": shell.roaming.profile.startup_mode,

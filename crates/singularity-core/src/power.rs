@@ -28,7 +28,8 @@ impl Default for PowerTelemetry {
 
 impl PowerTelemetry {
     /// Samples current host AC / battery / OS power-saver status.
-    /// On Linux reads `/sys/class/power_supply/*` and `/sys/firmware/acpi/platform_profile`.
+    /// - On Linux: reads `/sys/class/power_supply/*` and `/sys/firmware/acpi/platform_profile`.
+    /// - On Windows: queries Win32 `GetSystemPowerStatus` (AC line, battery %, charging, Windows Battery Saver).
     pub fn sample() -> Self {
         #[cfg(target_os = "linux")]
         {
@@ -41,9 +42,81 @@ impl PowerTelemetry {
             telemetry
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            #[repr(C)]
+            struct SystemPowerStatus {
+                ac_line_status: u8,
+                battery_flag: u8,
+                battery_life_percent: u8,
+                system_status_flag: u8,
+                battery_life_time: u32,
+                battery_full_life_time: u32,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+            }
+            let mut status = SystemPowerStatus {
+                ac_line_status: 255,
+                battery_flag: 255,
+                battery_life_percent: 255,
+                system_status_flag: 0,
+                battery_life_time: u32::MAX,
+                battery_full_life_time: u32::MAX,
+            };
+            let ok = unsafe { GetSystemPowerStatus(&mut status) };
+            if ok != 0 {
+                Self::from_windows_power_status(
+                    status.ac_line_status,
+                    status.battery_flag,
+                    status.battery_life_percent,
+                    status.system_status_flag,
+                )
+            } else {
+                Self::default()
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             Self::default()
+        }
+    }
+
+    /// Parses raw Win32 `SYSTEM_POWER_STATUS` byte fields into [`PowerTelemetry`]
+    /// (also used for deterministic cross-platform unit tests).
+    pub fn from_windows_power_status(
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+    ) -> Self {
+        const BATTERY_FLAG_CHARGING: u8 = 0x08;
+        const BATTERY_FLAG_NO_BATTERY: u8 = 0x80;
+        const UNKNOWN_BYTE: u8 = 0xFF;
+
+        let no_battery = battery_flag != UNKNOWN_BYTE && (battery_flag & BATTERY_FLAG_NO_BATTERY) != 0;
+        let is_charging = !no_battery
+            && battery_flag != UNKNOWN_BYTE
+            && (battery_flag & BATTERY_FLAG_CHARGING) != 0;
+        let battery_percent = if no_battery || battery_life_percent == UNKNOWN_BYTE {
+            None
+        } else {
+            Some(battery_life_percent.min(100))
+        };
+        let on_ac_power = match ac_line_status {
+            0 => false,
+            1 => true,
+            _ => is_charging || battery_percent.is_none(),
+        };
+        let os_battery_saver = (system_status_flag & 0x01) != 0;
+
+        Self {
+            on_ac_power,
+            battery_percent,
+            is_charging,
+            os_battery_saver,
         }
     }
 
@@ -131,6 +204,45 @@ pub enum EnergySaverActivationPolicy {
     OnBatteryOnly,
     BelowBatteryPercent(u8),
     FollowOsBatterySaver,
+}
+
+impl EnergySaverActivationPolicy {
+    /// Parses a persisted policy key (e.g. `"off"`, `"on_battery"`, `"below_20"`,
+    /// `"below_30"`, `"follow_os"`, `"always"`, or `"threshold:25"`).
+    pub fn from_key(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "off" | "never" | "manual" => Some(Self::Off),
+            "always" | "always_on" => Some(Self::AlwaysOn),
+            "on_battery" | "unplugged" | "battery" => Some(Self::OnBatteryOnly),
+            "follow_os" | "os" => Some(Self::FollowOsBatterySaver),
+            "below_20" | "threshold" => Some(Self::BelowBatteryPercent(20)),
+            "below_30" => Some(Self::BelowBatteryPercent(30)),
+            "below_50" => Some(Self::BelowBatteryPercent(50)),
+            _ => {
+                let pct_str = s
+                    .strip_prefix("threshold:")
+                    .or_else(|| s.strip_prefix("below_"))?;
+                let pct = pct_str.parse::<u8>().ok()?;
+                if pct <= 100 {
+                    Some(Self::BelowBatteryPercent(pct))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Canonical persisted key for UI & profile serialization.
+    pub fn as_key(&self) -> String {
+        match *self {
+            Self::Off => "off".to_string(),
+            Self::AlwaysOn => "always".to_string(),
+            Self::OnBatteryOnly => "on_battery".to_string(),
+            Self::FollowOsBatterySaver => "follow_os".to_string(),
+            Self::BelowBatteryPercent(p) => format!("below_{}", p.min(100)),
+        }
+    }
 }
 
 /// GPU shader rendering tier adapted to power state.
@@ -439,5 +551,61 @@ mod tests {
         assert!(safe_decision.target_frame_rate_hz >= 15);
         assert_eq!(bad_orch.last_telemetry().battery_percent, Some(100));
         assert_eq!(bad_orch.health_snapshot().subsystem, "power_policy_orchestrator");
+    }
+
+    #[test]
+    fn test_windows_power_status_parsing_and_policy_keys() {
+        // Desktop PC on AC with no battery (BATTERY_FLAG_NO_BATTERY = 0x80, pct = 255)
+        let desktop = PowerTelemetry::from_windows_power_status(1, 0x80, 255, 0);
+        assert!(desktop.on_ac_power);
+        assert_eq!(desktop.battery_percent, None);
+        assert!(!desktop.is_charging);
+        assert!(!desktop.os_battery_saver);
+
+        // Laptop on battery at 18% with Windows Battery Saver active
+        let laptop_eco = PowerTelemetry::from_windows_power_status(0, 0x02, 18, 1);
+        assert!(!laptop_eco.on_ac_power);
+        assert_eq!(laptop_eco.battery_percent, Some(18));
+        assert!(!laptop_eco.is_charging);
+        assert!(laptop_eco.os_battery_saver);
+
+        // Laptop charging on AC at 72% (BATTERY_FLAG_CHARGING = 0x08)
+        let laptop_charging = PowerTelemetry::from_windows_power_status(1, 0x09, 72, 0);
+        assert!(laptop_charging.on_ac_power);
+        assert_eq!(laptop_charging.battery_percent, Some(72));
+        assert!(laptop_charging.is_charging);
+        assert!(!laptop_charging.os_battery_saver);
+
+        // Clamping out-of-range battery percentage & unknown AC fallback
+        let clamped = PowerTelemetry::from_windows_power_status(255, 0x00, 140, 0);
+        assert!(!clamped.on_ac_power);
+        assert_eq!(clamped.battery_percent, Some(100));
+
+        // Policy key round-trips
+        assert_eq!(
+            EnergySaverActivationPolicy::from_key("on_battery"),
+            Some(EnergySaverActivationPolicy::OnBatteryOnly)
+        );
+        assert_eq!(
+            EnergySaverActivationPolicy::from_key("below_20"),
+            Some(EnergySaverActivationPolicy::BelowBatteryPercent(20))
+        );
+        assert_eq!(
+            EnergySaverActivationPolicy::from_key("threshold:35"),
+            Some(EnergySaverActivationPolicy::BelowBatteryPercent(35))
+        );
+        assert_eq!(
+            EnergySaverActivationPolicy::from_key("follow_os"),
+            Some(EnergySaverActivationPolicy::FollowOsBatterySaver)
+        );
+        assert_eq!(
+            EnergySaverActivationPolicy::from_key("manual"),
+            Some(EnergySaverActivationPolicy::Off)
+        );
+        assert_eq!(EnergySaverActivationPolicy::from_key("below_101"), None);
+        assert_eq!(
+            EnergySaverActivationPolicy::BelowBatteryPercent(20).as_key(),
+            "below_20"
+        );
     }
 }

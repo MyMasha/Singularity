@@ -1831,12 +1831,29 @@
               <div class="sg-row">
                 <div class="sg-row-text">
                   <div class="sg-row-title" data-i18n="perf_powersaver_title">Laptop Power Saver Mode</div>
-                  <div class="sg-row-desc" data-i18n="perf_powersaver_desc">Reduces background timer wakeups and shader frame rate to extend laptop battery life.</div>
+                  <div class="sg-row-desc" data-i18n="perf_powersaver_desc">Engages Windows EcoQoS, pauses idle 3D shaders &amp; blur effects, hides background tabs, and sleeps inactive tabs after 2 min.</div>
                 </div>
                 <div class="sg-row-ctrl">
                   <button type="button" class="toggle-pill" id="btn-perf-power-saver">OFF</button>
                 </div>
               </div>
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="perf_powersaver_policy_title">Automatic activation policy</div>
+                  <div class="sg-row-desc" data-i18n="perf_powersaver_policy_desc">Automatically engage Power Saver when unplugged, at low battery, or when Windows Battery Saver is active.</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <select id="sel-perf-power-policy" class="sg-select" aria-label="Power Saver activation policy">
+                    <option value="below_20" data-i18n="perf_policy_below_20">Battery &le; 20% or OS Saver</option>
+                    <option value="below_30" data-i18n="perf_policy_below_30">Battery &le; 30% or OS Saver</option>
+                    <option value="on_battery" data-i18n="perf_policy_on_battery">Always on Battery</option>
+                    <option value="follow_os" data-i18n="perf_policy_follow_os">Follow Windows Battery Saver</option>
+                    <option value="off" data-i18n="perf_policy_off">Manual Only</option>
+                    <option value="always" data-i18n="perf_policy_always">Always On</option>
+                  </select>
+                </div>
+              </div>
+              <div class="sg-row-col eco-summary-row" id="v3-power-saver-summary"></div>
               <div class="sg-row">
                 <div class="sg-row-text">
                   <div class="sg-row-title" data-i18n="perf_exc_audio_title">Never freeze tabs playing audio or calls</div>

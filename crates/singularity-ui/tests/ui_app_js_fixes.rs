@@ -8838,3 +8838,111 @@ console.log("UNIFIED_MODALS_OK");
     );
 }
 
+#[test]
+fn test_enhanced_power_saver_frontend_behavior() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let html = read_ui_asset("assets/ui/body.html");
+
+    // 1. UI & CSS invariants for Power Saver mode
+    assert!(
+        html.contains("id=\"sel-perf-power-policy\"")
+            && html.contains("id=\"v3-power-saver-summary\""),
+        "body.html must expose #sel-perf-power-policy and #v3-power-saver-summary"
+    );
+    assert!(
+        css.contains("body.power-saver-active")
+            && css.contains("backdrop-filter: none !important")
+            && css.contains("animation-duration: 0.01ms !important"),
+        "styles.css must disable GPU backdrop blur and continuous animations under body.power-saver-active"
+    );
+
+    // 2. Behavioral Node test for power-saver tab sweep + audible protection + static shader pause
+    let sweep_fn = slice_between(
+        &js,
+        "function maxActiveBackgroundTabsForMode()",
+        "function unloadInactiveTabsNow()",
+    );
+    let shader_pause_fn = slice_between(
+        &js,
+        "function isShaderStaticEcoPaused()",
+        "function scheduleNextFrame()",
+    );
+
+    let script = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+let tabUnloadMode = "medium";
+let tabUnloadEffectiveSeconds = 900; // 15 min normal
+let powerSaverMode = false;
+let activeTabId = 1;
+let visualRegistryState = {{
+  "performance.tabs.freeze_exceptions_pinned": true,
+  "performance.tabs.freeze_exceptions_audible": true,
+  "performance.energy.throttle_shaders_on_battery": true,
+}};
+const unloadedIpc = [];
+let renderCalls = 0;
+function isInternalUiUrl(u) {{ return !u || u.startsWith("singularity://"); }}
+function sendNativeIpc(msg) {{ if (msg.cmd === "unload_tab") unloadedIpc.push(msg.tab_id); }}
+function renderTabs() {{ renderCalls++; }}
+
+{sweep_fn}
+{shader_pause_fn}
+
+// Normal mode: medium allows 6 background tabs, shader NOT static-paused
+assert.strictEqual(maxActiveBackgroundTabsForMode(), 6);
+assert.strictEqual(isShaderStaticEcoPaused(), false);
+
+// Power Saver mode: caps background tabs to 2 and static-pauses WebGL2 shader
+powerSaverMode = true;
+assert.strictEqual(maxActiveBackgroundTabsForMode(), 2);
+assert.strictEqual(isShaderStaticEcoPaused(), true);
+
+// Respects user disabling shader throttling
+visualRegistryState["performance.energy.throttle_shaders_on_battery"] = false;
+assert.strictEqual(isShaderStaticEcoPaused(), false);
+visualRegistryState["performance.energy.throttle_shaders_on_battery"] = true;
+
+// Sweep in Power Saver mode: 3 min old tab (> 2 min eco cap) unloads, pinned & audible survive, excess > 2 oldest unload
+const now = Date.now();
+var tabs = [
+  {{ id: 1, url: "https://active.example", lastActiveAt: now, unloaded: false }},
+  {{ id: 2, url: "https://pinned.example", lastActiveAt: now - 600000, pinned: true, unloaded: false }},
+  {{ id: 3, url: "https://music.example", lastActiveAt: now - 600000, audible: true, unloaded: false }},
+  {{ id: 4, url: "https://old-idle.example", lastActiveAt: now - 180000, unloaded: false }},
+  {{ id: 5, url: "https://recent-a.example", lastActiveAt: now - 50000, unloaded: false }},
+  {{ id: 6, url: "https://recent-b.example", lastActiveAt: now - 30000, unloaded: false }},
+  {{ id: 7, url: "https://recent-c.example", lastActiveAt: now - 10000, unloaded: false }},
+];
+sweepInactiveTabsForRam();
+
+assert.strictEqual(tabs.find(t => t.id === 1).unloaded, false, "active tab must stay live");
+assert.strictEqual(tabs.find(t => t.id === 2).unloaded, false, "pinned tab must be protected");
+assert.strictEqual(tabs.find(t => t.id === 3).unloaded, false, "audible tab must be protected");
+assert.strictEqual(tabs.find(t => t.id === 4).unloaded, true, "3m idle tab must unload under 2m power saver timeout");
+assert.strictEqual(tabs.find(t => t.id === 5).unloaded, true, "oldest excess background tab must unload under max-2 eco cap");
+assert.strictEqual(tabs.find(t => t.id === 6).unloaded, false, "2nd newest recent tab stays live");
+assert.strictEqual(tabs.find(t => t.id === 7).unloaded, false, "newest recent tab stays live");
+assert.ok(unloadedIpc.includes(4) && unloadedIpc.includes(5));
+assert.ok(renderCalls >= 1);
+console.log("POWER_SAVER_FRONTEND_OK");
+"#
+    );
+
+    let out = run_node_script(&script).expect("node execution for enhanced power saver");
+    assert!(
+        out.status.success(),
+        "node script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("POWER_SAVER_FRONTEND_OK"),
+        "power saver frontend behavioral verification failed"
+    );
+}
+
+

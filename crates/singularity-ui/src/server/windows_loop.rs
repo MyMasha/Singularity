@@ -30,12 +30,15 @@ fn sanitize_url_for_crash_or_log(url: &str, is_private: bool) -> String {
 }
 
 const LOADING_CEF_PUMP_MS: u64 = 8;
+const POWER_SAVER_LOADING_CEF_PUMP_MS: u64 = 16;
 const ACTIVE_CEF_PUMP_MS: u64 = 16;
 const POPUP_CEF_PUMP_MS: u64 = 50;
 const IDLE_CEF_PUMP_MS: u64 = 600;
 const POWER_SAVER_IDLE_CEF_PUMP_MS: u64 = 1000;
 const MINIMIZED_CEF_PUMP_MS: u64 = 1000;
+const POWER_SAVER_MINIMIZED_CEF_PUMP_MS: u64 = 2000;
 const ACTIVITY_BURST_WINDOW: Duration = Duration::from_millis(1000);
+const POWER_SAVER_ACTIVITY_BURST_WINDOW: Duration = Duration::from_millis(350);
 
 fn compute_cef_pump_ceiling_ms(
     all_minimized: bool,
@@ -46,17 +49,30 @@ fn compute_cef_pump_ceiling_ms(
     last_activity_elapsed: Duration,
     smoke_active: bool,
 ) -> u64 {
+    let burst_window = if power_saver_mode {
+        POWER_SAVER_ACTIVITY_BURST_WINDOW
+    } else {
+        ACTIVITY_BURST_WINDOW
+    };
     if smoke_active {
         ACTIVE_CEF_PUMP_MS
     } else if all_minimized {
-        MINIMIZED_CEF_PUMP_MS
+        if power_saver_mode {
+            POWER_SAVER_MINIMIZED_CEF_PUMP_MS
+        } else {
+            MINIMIZED_CEF_PUMP_MS
+        }
     } else if has_loading_tab {
-        LOADING_CEF_PUMP_MS
+        if power_saver_mode {
+            POWER_SAVER_LOADING_CEF_PUMP_MS
+        } else {
+            LOADING_CEF_PUMP_MS
+        }
     } else if has_active_toast {
         ACTIVE_CEF_PUMP_MS
     } else if has_auto_popup {
         POPUP_CEF_PUMP_MS
-    } else if last_activity_elapsed < ACTIVITY_BURST_WINDOW {
+    } else if last_activity_elapsed < burst_window {
         ACTIVE_CEF_PUMP_MS
     } else if power_saver_mode {
         POWER_SAVER_IDLE_CEF_PUMP_MS
@@ -1163,6 +1179,12 @@ pub(super) fn run_windows_frameless_browser(
         .map(|s| s.private_browsing_active)
         .unwrap_or(false);
     let mut power_saver_mode = initial_power_saver;
+    let _ = set_win32_process_eco_qos(power_saver_mode);
+    let mut last_power_poll_at = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(25))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut last_auto_power_saver: Option<bool> = None;
+    let mut last_emitted_power_telemetry: Option<singularity_core::PowerTelemetry> = None;
     let mut prev_xbtn1_down = false;
     let mut prev_xbtn2_down = false;
     let mut last_activity_at = std::time::Instant::now();
@@ -1245,6 +1267,65 @@ pub(super) fn run_windows_frameless_browser(
                 }
                 if has_active_toast {
                     tick_window_toasts(&mut windows, &shared_shell);
+                }
+                // Poll host AC / battery / Windows Battery Saver status every 30 s so laptop
+                // auto-activation policies engage and disengage cleanly without busy polling.
+                if now.saturating_duration_since(last_power_poll_at) >= Duration::from_secs(30) {
+                    last_power_poll_at = now;
+                    let telemetry = singularity_core::PowerTelemetry::sample();
+                    let auto_eval = shared_shell.lock().ok().map(|mut shell| {
+                        let policy = singularity_core::EnergySaverActivationPolicy::from_key(
+                            &shell.roaming.profile.power_saver_policy,
+                        )
+                        .unwrap_or(
+                            singularity_core::EnergySaverActivationPolicy::BelowBatteryPercent(20),
+                        );
+                        shell.core.power_orchestrator.set_policy(policy);
+                        let decision = shell.core.apply_power_telemetry(telemetry);
+                        (policy, decision.energy_saver_engaged)
+                    });
+                    let mut auto_toggled_to: Option<bool> = None;
+                    if let Some((policy, auto_engaged)) = auto_eval {
+                        let prev = last_auto_power_saver;
+                        last_auto_power_saver = Some(auto_engaged);
+                        if policy != singularity_core::EnergySaverActivationPolicy::Off {
+                            let should_apply = match prev {
+                                None => auto_engaged && !power_saver_mode,
+                                Some(p) => p != auto_engaged && auto_engaged != power_saver_mode,
+                            };
+                            if should_apply {
+                                power_saver_mode = auto_engaged;
+                                auto_toggled_to = Some(auto_engaged);
+                                let _ = set_win32_process_eco_qos(auto_engaged);
+                                if let Ok(mut shell) = shared_shell.lock() {
+                                    shell.roaming.profile.power_saver_mode = auto_engaged;
+                                    shell.sync_power_saver_runtime();
+                                    shell.roaming.schedule_save_profile();
+                                }
+                                for st in windows.values_mut() {
+                                    st.power_saver_mode = auto_engaged;
+                                    st.sync_layout();
+                                }
+                                if auto_engaged {
+                                    cef_runtime::trim_process_working_set();
+                                }
+                            }
+                        }
+                    }
+                    let telemetry_changed = last_emitted_power_telemetry != Some(telemetry);
+                    if telemetry_changed || auto_toggled_to.is_some() {
+                        last_emitted_power_telemetry = Some(telemetry);
+                        let mut payload = serde_json::json!({
+                            "power_telemetry": telemetry,
+                        });
+                        if let Some(enabled) = auto_toggled_to {
+                            payload["power_saver_mode"] = serde_json::Value::Bool(enabled);
+                            payload["power_saver_auto"] = serde_json::Value::Bool(true);
+                        }
+                        for st in windows.values() {
+                            emit_ui_sync(&st.ui_browser, &payload);
+                        }
+                    }
                 }
                 let check_xbtn = woke_for_os_event
                     || (!all_minimized
@@ -7157,9 +7238,24 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::SetPowerSaver { enabled } => {
                                 power_saver_mode = enabled;
+                                let _ = set_win32_process_eco_qos(enabled);
                                 if let Ok(mut shell) = shared_shell.lock() {
                                     shell.roaming.profile.power_saver_mode = enabled;
+                                    shell.sync_power_saver_runtime();
                                     shell.roaming.schedule_save_profile();
+                                }
+                                for (&other_wid, st) in windows.iter_mut() {
+                                    st.power_saver_mode = enabled;
+                                    st.sync_layout();
+                                    if other_wid != wid {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &serde_json::json!({ "power_saver_mode": enabled }),
+                                        );
+                                    }
+                                }
+                                if enabled {
+                                    cef_runtime::trim_process_working_set();
                                 }
                             }
                             UiIpcCmd::OpenPrivateWindow => {
@@ -7490,7 +7586,8 @@ mod tests {
     use super::{
         compute_cef_pump_ceiling_ms, sanitize_url_for_crash_or_log, ACTIVE_CEF_PUMP_MS,
         ACTIVITY_BURST_WINDOW, IDLE_CEF_PUMP_MS, LOADING_CEF_PUMP_MS, MINIMIZED_CEF_PUMP_MS,
-        POPUP_CEF_PUMP_MS, POWER_SAVER_IDLE_CEF_PUMP_MS,
+        POPUP_CEF_PUMP_MS, POWER_SAVER_ACTIVITY_BURST_WINDOW, POWER_SAVER_IDLE_CEF_PUMP_MS,
+        POWER_SAVER_LOADING_CEF_PUMP_MS, POWER_SAVER_MINIMIZED_CEF_PUMP_MS,
     };
     use std::time::Duration;
 
@@ -7571,7 +7668,8 @@ mod tests {
         );
         assert_eq!(idle_ms, IDLE_CEF_PUMP_MS);
         assert!(idle_ms >= 500, "idle ceiling must be < 2 Hz (>= 500 ms)");
-        // Power saver mode slows idle pumping to 1000 ms (1 Hz)
+        // Power saver mode slows idle pumping to 1000 ms (1 Hz), cools burst faster (350 ms),
+        // caps loading pump to 60 Hz (16 ms), and drops minimized pump to 0.5 Hz (2000 ms).
         assert_eq!(
             compute_cef_pump_ceiling_ms(
                 false,
@@ -7583,6 +7681,42 @@ mod tests {
                 false
             ),
             POWER_SAVER_IDLE_CEF_PUMP_MS
+        );
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(
+                false,
+                false,
+                false,
+                false,
+                true,
+                POWER_SAVER_ACTIVITY_BURST_WINDOW,
+                false
+            ),
+            POWER_SAVER_IDLE_CEF_PUMP_MS
+        );
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(
+                false,
+                true,
+                false,
+                false,
+                true,
+                Duration::from_secs(10),
+                false
+            ),
+            POWER_SAVER_LOADING_CEF_PUMP_MS
+        );
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(
+                true,
+                true,
+                false,
+                false,
+                true,
+                Duration::from_secs(10),
+                false
+            ),
+            POWER_SAVER_MINIMIZED_CEF_PUMP_MS
         );
         // Minimized windows drop to 1 Hz even if a background tab reports loading
         assert_eq!(

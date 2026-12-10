@@ -709,6 +709,9 @@ fn default_mullvad_exit_relay() -> String {
 fn default_mullvad_multihop() -> bool {
     true
 }
+fn default_power_saver_policy() -> String {
+    "below_20".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
@@ -724,6 +727,8 @@ pub struct UserProfile {
     pub surface_mode: String,
     #[serde(default)]
     pub power_saver_mode: bool,
+    #[serde(default = "default_power_saver_policy")]
+    pub power_saver_policy: String,
     #[serde(default = "default_search_engine_id")]
     pub default_search_engine: String,
     #[serde(default, deserialize_with = "deserialize_null_default_string")]
@@ -811,6 +816,7 @@ impl Default for UserProfile {
             theme_id: default_theme_id(),
             surface_mode: default_surface_mode(),
             power_saver_mode: false,
+            power_saver_policy: default_power_saver_policy(),
             default_search_engine: "ddg".to_string(),
             private_search_engine: "ddg".to_string(),
             startup_mode: default_startup_mode(),
@@ -3132,6 +3138,7 @@ fn load_profile_unlocked(root_dir: &Path) -> UserProfile {
         "theme_id",
         "surface_mode",
         "power_saver_mode",
+        "power_saver_policy",
         "default_search_engine",
         "private_search_engine",
         "startup_mode",

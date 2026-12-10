@@ -387,14 +387,27 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/performance/status" => {
             let mem = SystemMemorySnapshot::capture();
-            let (limiter, power, health, reclaimed_ram_bytes, cache_bytes) = {
+            let (
+                limiter,
+                power,
+                telemetry,
+                power_saver_mode,
+                power_saver_policy,
+                health,
+                reclaimed_ram_bytes,
+                cache_bytes,
+            ) = {
                 let mut shell = ctx.lock_shell();
-                let power = shell.core.power_orchestrator.refresh_and_evaluate();
+                let power = shell.sync_power_saver_runtime();
+                let telemetry = shell.core.power_orchestrator.last_telemetry();
                 let health = shell.core.health_detector.evaluate_health();
                 let (_, _, cache_bytes) = shell.core.asset_cache.stats();
                 (
                     shell.core.resource_limiter.config().clone(),
                     power,
+                    telemetry,
+                    shell.roaming.profile.power_saver_mode,
+                    shell.roaming.profile.power_saver_policy.clone(),
                     health,
                     shell.core.tab_manager.total_reclaimed_ram_bytes(),
                     cache_bytes,
@@ -403,6 +416,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             ok_json(&serde_json::json!({
                 "limiter": limiter,
                 "power": power,
+                "telemetry": telemetry,
+                "power_saver_mode": power_saver_mode,
+                "power_saver_policy": power_saver_policy,
                 "memory": mem,
                 "health": health,
                 "reclaimed_ram_bytes": reclaimed_ram_bytes,
@@ -425,9 +441,23 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             let mut shell = ctx.lock_shell();
             shell.core.resource_limiter.apply_preset(preset);
+            match preset {
+                PerformanceProfilePreset::EcoEfficiency => {
+                    shell.roaming.profile.power_saver_mode = true;
+                }
+                PerformanceProfilePreset::GamingMode
+                | PerformanceProfilePreset::MaxPerformance200Hz => {
+                    shell.roaming.profile.power_saver_mode = false;
+                }
+                PerformanceProfilePreset::Balanced | PerformanceProfilePreset::Custom => {}
+            }
+            let power = shell.sync_power_saver_runtime();
+            shell.roaming.schedule_save_profile();
             ok_json(&serde_json::json!({
                 "ok": true,
                 "limiter": shell.core.resource_limiter.config(),
+                "power_saver_mode": shell.roaming.profile.power_saver_mode,
+                "power": power,
             }))
         }
         "/api/performance/limiter" => {
@@ -439,29 +469,33 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/performance/power_policy" => {
             let body = try_resp!(ctx.post_json());
-            let pol = match jstr_or(&body, "policy", "unplugged") {
-                "unplugged" | "on_battery" => EnergySaverActivationPolicy::OnBatteryOnly,
-                "always" => EnergySaverActivationPolicy::AlwaysOn,
-                "never" | "off" => EnergySaverActivationPolicy::Off,
-                "threshold" => {
-                    let pct = try_resp!(j_opt_u8_max(
-                        &body,
-                        "percent",
-                        20,
-                        100,
-                        "Battery threshold percent must be an integer between 0 and 100",
-                    ));
-                    EnergySaverActivationPolicy::BelowBatteryPercent(pct)
-                }
-                "follow_os" => EnergySaverActivationPolicy::FollowOsBatterySaver,
-                _ => {
-                    return Some(err_json("400 Bad Request", "Unsupported power policy"));
-                }
+            let pol_raw = jstr_or(&body, "policy", "unplugged");
+            let pol = if pol_raw == "threshold" {
+                let pct = try_resp!(j_opt_u8_max(
+                    &body,
+                    "percent",
+                    20,
+                    100,
+                    "Battery threshold percent must be an integer between 0 and 100",
+                ));
+                EnergySaverActivationPolicy::BelowBatteryPercent(pct)
+            } else if let Some(parsed) = EnergySaverActivationPolicy::from_key(pol_raw) {
+                parsed
+            } else {
+                return Some(err_json("400 Bad Request", "Unsupported power policy"));
             };
             let mut shell = ctx.lock_shell();
+            shell.roaming.profile.power_saver_policy = pol.as_key();
             shell.core.power_orchestrator.set_policy(pol);
-            let decision = shell.core.power_orchestrator.refresh_and_evaluate();
-            ok_json(&serde_json::json!({ "ok": true, "decision": decision }))
+            let decision = shell.sync_power_saver_runtime();
+            let telemetry = shell.core.power_orchestrator.last_telemetry();
+            shell.roaming.schedule_save_profile();
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "policy": shell.roaming.profile.power_saver_policy,
+                "decision": decision,
+                "telemetry": telemetry,
+            }))
         }
         "/api/mullvad/relays_filtered" => {
             let shell = ctx.lock_shell();

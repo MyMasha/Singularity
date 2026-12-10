@@ -118,6 +118,53 @@ pub(super) fn enable_win32_dark_menus() {
     }
 }
 
+/// Engages or releases Windows 10/11 Process EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`).
+/// When enabled, Windows schedules browser threads on efficiency cores (E-cores) and lower clock
+/// states, measurably reducing laptop battery draw; disabling restores OS default QoS.
+pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn SetProcessInformation(
+            h_process: *mut core::ffi::c_void,
+            process_information_class: i32,
+            process_information: *mut core::ffi::c_void,
+            process_information_size: u32,
+        ) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    let mut state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: if enabled {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+        state_mask: if enabled {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING_CLASS,
+            (&mut state as *mut ProcessPowerThrottlingState).cast(),
+            core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0
+    }
+}
+
 pub(super) fn apply_win32_black_class_brush(hwnd: *mut core::ffi::c_void) {
     if hwnd.is_null() {
         return;

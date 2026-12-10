@@ -657,9 +657,57 @@ impl SingularityBrowserShell {
         };
         shell.load_persisted_adblock_lists_and_rules();
         shell.sync_runtime_from_settings();
+        shell.sync_power_saver_runtime();
         #[cfg(not(test))]
         shell.sync_keybind_snapshot();
         Ok(shell)
+    }
+
+    /// Synchronizes `power_orchestrator`, speculative preloading, tab freezing timeout, and
+    /// `resource_limiter` from `roaming.profile.{power_saver_mode, power_saver_policy}` plus
+    /// live host battery/AC telemetry.
+    pub fn sync_power_saver_runtime(&mut self) -> singularity_core::PowerAdaptationDecision {
+        use singularity_core::{
+            EnergySaverActivationPolicy, PerformanceProfilePreset, PowerPolicyReactor,
+            PowerTelemetry, ShaderBatteryMode,
+        };
+        let policy =
+            EnergySaverActivationPolicy::from_key(&self.roaming.profile.power_saver_policy)
+                .unwrap_or(EnergySaverActivationPolicy::BelowBatteryPercent(20));
+        self.core.power_orchestrator.set_policy(policy);
+        let telemetry = PowerTelemetry::sample();
+        let mut decision = self.core.apply_power_telemetry(telemetry);
+        if self.roaming.profile.power_saver_mode {
+            decision.energy_saver_engaged = true;
+            decision.target_frame_rate_hz = self.core.power_orchestrator.target_fps_tiers().2;
+            decision.shader_mode = ShaderBatteryMode::StaticPaused;
+            decision.background_timer_throttle_ms = decision.background_timer_throttle_ms.max(1_000);
+            decision.disable_speculative_preload = true;
+            decision.freeze_timeout_seconds = decision.freeze_timeout_seconds.min(120);
+            decision.prefer_low_power_gpu = true;
+            if decision.reason.is_empty() || !decision.reason.to_ascii_lowercase().contains("battery")
+            {
+                decision.reason = "Power Saver mode enabled by user".to_string();
+            }
+            self.core.speculation_gate.apply_power_decision(&decision);
+            self.core.preconnect_pool.apply_power_decision(&decision);
+            self.core.tab_manager.apply_power_decision(&decision);
+            if self.core.resource_limiter.config().active_profile
+                != PerformanceProfilePreset::EcoEfficiency
+            {
+                self.core
+                    .resource_limiter
+                    .apply_preset(PerformanceProfilePreset::EcoEfficiency);
+            }
+        } else if !decision.energy_saver_engaged
+            && self.core.resource_limiter.config().active_profile
+                == PerformanceProfilePreset::EcoEfficiency
+        {
+            self.core
+                .resource_limiter
+                .apply_preset(PerformanceProfilePreset::Balanced);
+        }
+        decision
     }
 
     /// Registers an extensible observer invoked after every `sync_runtime_from_settings()` call.

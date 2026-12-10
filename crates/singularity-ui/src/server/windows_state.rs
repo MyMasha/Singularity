@@ -1074,6 +1074,7 @@ pub(super) struct BrowserWindowState {
     pub(super) bottom_bar_logical_px: u32,
     pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
     pub(super) recent_hot_tabs: VecDeque<u64>,
+    pub(super) power_saver_mode: bool,
     pub(super) pending_page_html_saves: HashMap<u64, (String, PathBuf)>,
     pub(super) pending_external_protocol: Option<PendingExternalProtocolPrompt>,
     pub(super) last_external_protocol_launch: Option<(String, std::time::Instant)>,
@@ -1418,8 +1419,13 @@ impl BrowserWindowState {
                     if tid == self.active_tab_id {
                         continue;
                     }
-                    let keep_hot =
-                        active_is_cef && !b.is_drm() && self.recent_hot_tabs.contains(&tid);
+                    // In Power Saver mode, hide ALL background tabs (`SW_HIDE`) so Chromium
+                    // natively applies `document.hidden = true`, intensive 1Hz JS timer throttling,
+                    // zero background GPU compositing, and pauses hidden video frame decoding.
+                    let keep_hot = !self.power_saver_mode
+                        && active_is_cef
+                        && !b.is_drm()
+                        && self.recent_hot_tabs.contains(&tid);
                     if keep_hot {
                         let was_vis = self
                             .layout_cache
@@ -2301,6 +2307,10 @@ pub(super) fn create_browser_window(
         bottom_bar_logical_px: 0,
         split_layout: None,
         recent_hot_tabs: VecDeque::with_capacity(HOT_TAB_ZORDER_POOL_LIMIT),
+        power_saver_mode: shared_shell
+            .lock()
+            .map(|s| s.roaming.profile.power_saver_mode)
+            .unwrap_or(false),
         pending_page_html_saves: HashMap::new(),
         pending_external_protocol: None,
         last_external_protocol_launch: None,

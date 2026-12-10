@@ -3397,7 +3397,75 @@ mod bug21_sync_persistence_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_enhanced_power_saver_api_routes_and_core_reactors() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-power-saver-api-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shell = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell"),
+        ));
+        let params = HashMap::new();
+
+        // 1. Update power_policy to "below_30" and verify persistence + telemetry payload
+        let req_pol = make_req(
+            "POST",
+            "/api/performance/power_policy",
+            Some(serde_json::json!({ "policy": "below_30" })),
+        );
+        let resp_pol = try_handle_v3_route(&req_pol, &params, &shell).expect("power_policy routed");
+        assert_eq!(resp_pol.status, "200 OK");
+        let j_pol: serde_json::Value = serde_json::from_slice(&resp_pol.body).unwrap();
+        assert_eq!(j_pol["policy"], "below_30");
+        assert!(j_pol["telemetry"].is_object());
+
+        // 2. Switch performance preset to "eco" -> engages power_saver_mode + pauses speculative preload
+        let req_eco = make_req(
+            "POST",
+            "/api/performance/profile",
+            Some(serde_json::json!({ "preset": "eco" })),
+        );
+        let resp_eco = try_handle_v3_route(&req_eco, &params, &shell).expect("profile routed");
+        assert_eq!(resp_eco.status, "200 OK");
+        let j_eco: serde_json::Value = serde_json::from_slice(&resp_eco.body).unwrap();
+        assert_eq!(j_eco["power_saver_mode"], true);
+        assert_eq!(j_eco["power"]["energy_saver_engaged"], true);
+        assert_eq!(j_eco["power"]["shader_mode"], "StaticPaused");
+        assert_eq!(j_eco["power"]["disable_speculative_preload"], true);
+        {
+            let s = shell.lock().unwrap();
+            assert!(s.core.speculation_gate.energy_saver_active);
+            assert_eq!(s.roaming.profile.power_saver_policy, "below_30");
+            assert!(s.roaming.profile.power_saver_mode);
+        }
+
+        // 3. GET /api/performance/status reflects live telemetry, policy, and active eco mode
+        let req_st = make_req("GET", "/api/performance/status", None);
+        let resp_st = try_handle_v3_route(&req_st, &params, &shell).expect("status routed");
+        assert_eq!(resp_st.status, "200 OK");
+        let j_st: serde_json::Value = serde_json::from_slice(&resp_st.body).unwrap();
+        assert_eq!(j_st["power_saver_mode"], true);
+        assert_eq!(j_st["power_saver_policy"], "below_30");
+        assert!(j_st["telemetry"].is_object());
+
+        // 4. Switch to "ultra" -> disengages power_saver_mode
+        let req_ultra = make_req(
+            "POST",
+            "/api/performance/profile",
+            Some(serde_json::json!({ "preset": "ultra" })),
+        );
+        let resp_ultra = try_handle_v3_route(&req_ultra, &params, &shell).expect("ultra routed");
+        assert_eq!(resp_ultra.status, "200 OK");
+        let j_ultra: serde_json::Value = serde_json::from_slice(&resp_ultra.body).unwrap();
+        assert_eq!(j_ultra["power_saver_mode"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
 
 
 

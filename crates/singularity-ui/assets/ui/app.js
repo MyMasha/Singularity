@@ -691,7 +691,15 @@
     mv_bypass_desc: "Les sites listés ici contournent le tunnel Mullvad (ex. netflix.com, banques).",
     mv_bypass_ph: "Domaine à exclure du VPN (ex. netflix.com)",
     perf_powersaver_title: "Mode Économie d'énergie (PC portable)",
-    perf_powersaver_desc: "Réduit les réveils en arrière-plan et la cadence des shaders pour prolonger l'autonomie.",
+    perf_powersaver_desc: "Active EcoQoS Windows, met en pause les shaders 3D et flous GPU, masque les onglets en arrière-plan et met en veille après 2 min.",
+    perf_powersaver_policy_title: "Politique d'activation automatique",
+    perf_powersaver_policy_desc: "Active automatiquement l'économie d'énergie sur batterie, batterie faible ou avec l'Économiseur Windows.",
+    perf_policy_below_20: "Batterie ≤ 20 % ou Économiseur Windows",
+    perf_policy_below_30: "Batterie ≤ 30 % ou Économiseur Windows",
+    perf_policy_on_battery: "Toujours sur batterie",
+    perf_policy_follow_os: "Suivre l'Économiseur Windows",
+    perf_policy_off: "Manuel uniquement",
+    perf_policy_always: "Toujours actif",
     btn_kb_reset_all: "Tout réinitialiser",
     kb_filter_ph: "Filtrer les raccourcis (ex. onglet, split, téléchargements, privé)...",
     btn_close: "Fermer"
@@ -947,6 +955,8 @@
     faviconLoadCache.set(key, status);
   }
   let powerSaverMode = false;
+  let powerSaverPolicy = "below_20";
+  let livePowerTelemetry = null;
   let currentZoomPct = 100;
   let activeMuted = false;
   let bhCanvasSizeDirty = true;
@@ -954,6 +964,7 @@
   let nextTabId = 2;
   let bhSuspended = false;
   let bhResumeFn = null;
+  let bhPowerSaverChangeFn = null;
   let activeSettingsCat = "";
   let currentBookmarks = [];
   let installedExtensions = [];
@@ -5100,9 +5111,11 @@
   }
 
   function maxActiveBackgroundTabsForMode() {
-    if (tabUnloadMode === "hard") return 3;
-    if (tabUnloadMode === "medium") return 6;
-    return 12;
+    let base = 12;
+    if (tabUnloadMode === "hard") base = 3;
+    else if (tabUnloadMode === "medium") base = 6;
+    const eco = typeof powerSaverMode !== "undefined" && !!powerSaverMode;
+    return eco ? Math.min(base, 2) : base;
   }
 
   function isPinnedFreezeExceptionEnabled() {
@@ -5117,15 +5130,31 @@
     return true;
   }
 
+  function isAudibleFreezeExceptionEnabled() {
+    if (typeof visualRegistryState === "object" && visualRegistryState
+        && Object.prototype.hasOwnProperty.call(visualRegistryState, "performance.tabs.freeze_exceptions_audible")) {
+      const raw = visualRegistryState["performance.tabs.freeze_exceptions_audible"];
+      if (typeof raw === "boolean") return raw;
+      if (raw !== undefined && raw !== null && raw !== "") {
+        return String(raw).toLowerCase() !== "false";
+      }
+    }
+    return true;
+  }
+
   function sweepInactiveTabsForRam() {
-    const thresholdMs = Math.max(60, tabUnloadEffectiveSeconds) * 1000;
+    const baseThresholdMs = Math.max(60, tabUnloadEffectiveSeconds) * 1000;
+    const eco = typeof powerSaverMode !== "undefined" && !!powerSaverMode;
+    const thresholdMs = eco ? Math.min(baseThresholdMs, 120000) : baseThresholdMs;
     const now = Date.now();
     const protectPinned = isPinnedFreezeExceptionEnabled();
+    const protectAudible = isAudibleFreezeExceptionEnabled();
     let unloadedNow = 0;
     const liveBackground = [];
     for (const t of tabs) {
       if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
       if (protectPinned && t.pinned) continue;
+      if (protectAudible && t.audible) continue;
       if (now - (t.lastActiveAt || now) >= thresholdMs) {
         t.unloaded = true;
         sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
@@ -5134,7 +5163,7 @@
         liveBackground.push(t);
       }
     }
-    // Hard cap on concurrent background Chromium renderers so RAM never balloons with 15+ tabs
+    // Hard cap on concurrent background Chromium renderers so RAM/battery never balloon
     const maxBg = maxActiveBackgroundTabsForMode();
     if (liveBackground.length > maxBg) {
       liveBackground.sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
@@ -6010,6 +6039,26 @@
     if (typeof msg.ram_active_count === "number") {
       nativeRamActiveCount = msg.ram_active_count;
       updateRamStatusUI();
+    }
+    if (msg.power_telemetry && typeof msg.power_telemetry === "object") {
+      livePowerTelemetry = msg.power_telemetry;
+      if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
+    }
+    if (typeof msg.power_saver_mode === "boolean") {
+      const changed = powerSaverMode !== msg.power_saver_mode;
+      powerSaverMode = msg.power_saver_mode;
+      if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
+      if (changed && powerSaverMode && typeof sweepInactiveTabsForRam === "function") {
+        sweepInactiveTabsForRam();
+      }
+      if (changed && msg.power_saver_auto) {
+        const pct = livePowerTelemetry && typeof livePowerTelemetry.battery_percent === "number"
+          ? ` (${livePowerTelemetry.battery_percent}%)`
+          : "";
+        showToast(powerSaverMode
+          ? L(`Power Saver auto-enabled${pct}`, `Mode Économie d'énergie activé automatiquement${pct}`)
+          : L(`Power Saver auto-disabled (AC power)`, `Mode Économie d'énergie désactivé automatiquement (secteur)`));
+      }
     }
     if (msg.shortcut) {
       handleBrowserShortcut(msg.shortcut, msg.shortcut_index || 0);
@@ -11229,7 +11278,18 @@
       canvas.style.opacity = "1";
     }
 
+    function isShaderStaticEcoPaused() {
+      if (!powerSaverMode) return false;
+      if (typeof visualRegistryState === "object" && visualRegistryState
+          && Object.prototype.hasOwnProperty.call(visualRegistryState, "performance.energy.throttle_shaders_on_battery")) {
+        const raw = visualRegistryState["performance.energy.throttle_shaders_on_battery"];
+        if (raw === false || String(raw).toLowerCase() === "false") return false;
+      }
+      return true;
+    }
+
     function scheduleNextFrame() {
+      if (isShaderStaticEcoPaused() && !bhCanvasSizeDirty) return;
       if (!rafPending && !bhSuspended && !document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
         rafPending = true;
         requestAnimationFrame(frame);
@@ -11266,6 +11326,15 @@
     function frame(nowMs) {
       rafPending = false;
       if (bhSuspended || document.hidden || document.body.classList.contains("bar-only") || window.innerHeight < 160) return;
+      if (isShaderStaticEcoPaused()) {
+        if (bhCanvasSizeDirty) syncCanvasSize();
+        drawScene(nowMs);
+        if (canvas.style.visibility === "hidden" || canvas.style.opacity === "0") {
+          canvas.style.visibility = "visible";
+          canvas.style.opacity = "1";
+        }
+        return;
+      }
       const targetFrameMs = powerSaverMode ? 32.5 : MIN_FRAME_MS;
       if (lastDrawMs > 0 && (nowMs - lastDrawMs) < targetFrameMs) {
         scheduleNextFrame();
@@ -11279,6 +11348,10 @@
       }
       scheduleNextFrame();
     }
+
+    bhPowerSaverChangeFn = function() {
+      if (!bhSuspended && typeof bhResumeFn === "function") bhResumeFn();
+    };
 
     syncCanvasSize();
     frame(bootMs);
@@ -11691,12 +11764,24 @@
     updateDrmBadge(getActiveTab());
     initBlackHoleRenderer();
     refreshHeaderState();
+    let lastHeaderPollMs = Date.now();
+    let lastTabUrlSyncMs = Date.now();
     setInterval(() => {
-      if (!document.hidden) refreshHeaderState(false);
+      if (document.hidden) return;
+      const nowMs = Date.now();
+      const intervalMs = powerSaverMode ? 30000 : 10000;
+      if (nowMs - lastHeaderPollMs >= intervalMs) {
+        lastHeaderPollMs = nowMs;
+        refreshHeaderState(false);
+      }
     }, 10000);
     // Keep exact SPA URLs (YouTube watch?v=..., Twitch, Discord) synced with minimal IPC overhead
     setInterval(() => {
       if (document.hidden) return;
+      const nowMs = Date.now();
+      const intervalMs = powerSaverMode ? 24000 : 8000;
+      if (nowMs - lastTabUrlSyncMs < intervalMs) return;
+      lastTabUrlSyncMs = nowMs;
       const t = getActiveTab();
       if (t && t.url && !isInternalUiUrl(t.url) && !anyModalOpen()) {
         sendNativeIpc({ cmd: "sync_tab_url", tab_id: t.id });
@@ -14610,6 +14695,10 @@
         }
       } else if (sec === "performance") {
         const [st, dns] = await Promise.all([apiJson("/api/performance/status"), apiJson("/api/dns/presets")]);
+        if (st && st.telemetry && typeof st.telemetry === "object") livePowerTelemetry = st.telemetry;
+        if (st && typeof st.power_saver_policy === "string" && st.power_saver_policy) powerSaverPolicy = st.power_saver_policy;
+        if (st && typeof st.power_saver_mode === "boolean") powerSaverMode = st.power_saver_mode;
+        if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
         const out = byId("v3-perf-status");
         if (out) out.textContent = JSON.stringify(st, null, 2);
         const dp = byId("v3-dns-presets");
@@ -14940,9 +15029,15 @@
     });
     document.querySelectorAll(".v3-sb-tab[data-sb]").forEach((b) => b.addEventListener("click", () => renderSidebarPanel(b.dataset.sb)));
     document.querySelectorAll("[data-perf-preset]").forEach((b) => b.addEventListener("click", async () => {
-      await apiJson("/api/performance/profile", "POST", { preset: b.dataset.perfPreset });
+      const resp = await apiJson("/api/performance/profile", "POST", { preset: b.dataset.perfPreset });
+      if (resp && typeof resp.power_saver_mode === "boolean") {
+        powerSaverMode = resp.power_saver_mode;
+        sendNativeIpc({ cmd: "set_power_saver", enabled: powerSaverMode });
+        if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
+        if (powerSaverMode && typeof sweepInactiveTabsForRam === "function") sweepInactiveTabsForRam();
+      }
       loadSettingsPane("performance");
-      showToast("Performance profile: " + b.dataset.perfPreset);
+      showToast(L("Performance profile: ", "Profil de performance : ") + b.dataset.perfPreset);
     }));
     document.querySelectorAll("[data-kb-preset]").forEach((b) => b.addEventListener("click", async () => {
       await apiJson("/api/keybinds/preset", "POST", { preset: b.dataset.kbPreset });
@@ -16533,16 +16628,99 @@
     };
 
     // ------------------------------------------------------------------------
-    // 3. POWER SAVER TOGGLE
+    // 3. POWER SAVER TOGGLE, POLICY & LIVE ENERGY TELEMETRY
     // ------------------------------------------------------------------------
+    function formatPowerSourceLabel() {
+      const t = livePowerTelemetry;
+      if (!t || typeof t !== "object") {
+        return L("Host power: AC / Desktop", "Alimentation : Secteur / Bureau");
+      }
+      if (typeof t.battery_percent === "number") {
+        const pct = Math.max(0, Math.min(100, Math.round(t.battery_percent)));
+        if (t.on_ac_power) {
+          return t.is_charging
+            ? L(`Charging · ${pct}%`, `En charge · ${pct} %`)
+            : L(`AC Power · ${pct}%`, `Sur secteur · ${pct} %`);
+        }
+        const osTag = t.os_battery_saver ? L(" · Windows Saver", " · Économiseur Windows") : "";
+        return L(`On Battery · ${pct}%${osTag}`, `Sur batterie · ${pct} %${osTag}`);
+      }
+      return t.on_ac_power
+        ? L("AC Power (Desktop)", "Sur secteur (PC fixe)")
+        : L("On Battery", "Sur batterie");
+    }
+
+    function renderPowerSaverSummary() {
+      const box = byId("v3-power-saver-summary");
+      if (!box) return;
+      box.textContent = "";
+      const head = mk("div", "eco-summary-head");
+      const statusText = powerSaverMode
+        ? L("Energy Saver ACTIVE", "Économie d'énergie ACTIVE")
+        : L("Standard Performance", "Performances standard");
+      head.appendChild(mk("strong", "", statusText));
+      head.appendChild(mk("span", "", formatPowerSourceLabel()));
+      box.appendChild(head);
+
+      const pills = mk("div", "eco-summary-pills");
+      const features = [
+        [L("Windows EcoQoS", "EcoQoS Windows"), powerSaverMode],
+        [L("0% Idle GPU Shader", "Shader GPU 0 % en pause"), powerSaverMode],
+        [L("No Blur / FX", "Sans flou / effets"), powerSaverMode],
+        [L("Hide BG Tabs", "Onglets masqués"), powerSaverMode],
+        [L("2m Sleep · Max 2 BG", "Veille 2 min · Max 2"), powerSaverMode],
+        [L("1Hz Idle · 0.5Hz Min", "1 Hz repos · 0,5 Hz min"), powerSaverMode],
+        [L("No Speculative Preload", "Préchargement coupé"), powerSaverMode],
+      ];
+      features.forEach(([label, on]) => {
+        pills.appendChild(mk("span", on ? "eco-pill active" : "eco-pill", (on ? "✓ " : "○ ") + label));
+      });
+      box.appendChild(pills);
+    }
+
     function syncPowerSaverUI() {
+      document.body.classList.toggle("power-saver-active", !!powerSaverMode);
       const tb = byId("btn-v3-power-saver");
-      if (tb) tb.classList.toggle("active-eco", !!powerSaverMode);
+      if (tb) {
+        tb.classList.toggle("active-eco", !!powerSaverMode);
+        const srcLabel = formatPowerSourceLabel();
+        const tip = powerSaverMode
+          ? L(`Power Saver: ON (${srcLabel}) — EcoQoS, paused shaders & fast tab sleep`, `Économie d'énergie : ACTIF (${srcLabel}) — EcoQoS, shaders en pause et veille rapide`)
+          : L(`Power Saver: OFF (${srcLabel})`, `Économie d'énergie : INACTIF (${srcLabel})`);
+        tb.title = tip;
+        tb.setAttribute("aria-label", tip);
+      }
       const sb = byId("btn-perf-power-saver");
       if (sb) {
         sb.classList.toggle("on", !!powerSaverMode);
         sb.textContent = powerSaverMode ? "ON" : "OFF";
       }
+      const polSel = byId("sel-perf-power-policy");
+      if (polSel && powerSaverPolicy && polSel.value !== powerSaverPolicy) {
+        polSel.value = powerSaverPolicy;
+        if (window.__sgRefreshSelect) window.__sgRefreshSelect(polSel);
+      }
+      renderPowerSaverSummary();
+      if (typeof bhPowerSaverChangeFn === "function") bhPowerSaverChangeFn();
+    }
+    window.__sgSyncPowerSaverUI = syncPowerSaverUI;
+
+    async function applyPowerSaverPolicy(policyKey) {
+      const normalized = String(policyKey || "below_20").trim().toLowerCase();
+      powerSaverPolicy = normalized;
+      const resp = await apiJson("/api/performance/power_policy", "POST", { policy: normalized }).catch(() => null);
+      if (resp && typeof resp.policy === "string") powerSaverPolicy = resp.policy;
+      if (resp && resp.telemetry && typeof resp.telemetry === "object") livePowerTelemetry = resp.telemetry;
+      if (resp && resp.decision && typeof resp.decision.energy_saver_engaged === "boolean") {
+        if (normalized === "always" && !powerSaverMode) {
+          powerSaverMode = true;
+          sendNativeIpc({ cmd: "set_power_saver", enabled: true });
+        } else if (normalized === "off" && powerSaverMode) {
+          // Keep user's manual toggle when switching to manual-only mode
+        }
+      }
+      syncPowerSaverUI();
+      showToast(L("Power Saver auto-policy updated", "Politique automatique d'économie d'énergie mise à jour"));
     }
 
     async function togglePowerSaverMode() {
@@ -16550,9 +16728,12 @@
       syncPowerSaverUI();
       sendNativeIpc({ cmd: "set_power_saver", enabled: powerSaverMode });
       await apiPost("/api/profile/update_prefs", { power_saver_mode: powerSaverMode }).catch(() => {});
+      if (powerSaverMode && typeof sweepInactiveTabsForRam === "function") {
+        sweepInactiveTabsForRam();
+      }
       showToast(powerSaverMode
-        ? L("Power Saver enabled (battery optimization active)", "Mode Économie d'énergie activé")
-        : L("Power Saver disabled (full performance)", "Mode Économie d'énergie désactivé"));
+        ? L("Power Saver ON (EcoQoS, static shaders, fast 2m tab sleep)", "Mode Économie d'énergie activé (EcoQoS, shaders en pause, veille 2 min)")
+        : L("Power Saver OFF (full performance restored)", "Mode Économie d'énergie désactivé (performances complètes)"));
     }
     window.__sgTogglePowerSaver = togglePowerSaverMode;
 
@@ -20581,8 +20762,13 @@
     window.__sgSyncExtendedState = (st) => {
       if (!st) return;
       if (typeof st.surface_mode === "string") applySurfaceMode(st.surface_mode);
+      if (typeof st.power_saver_policy === "string" && st.power_saver_policy) {
+        powerSaverPolicy = st.power_saver_policy;
+      }
       if (typeof st.power_saver_mode === "boolean") {
         powerSaverMode = st.power_saver_mode;
+        syncPowerSaverUI();
+      } else if (typeof st.power_saver_policy === "string") {
         syncPowerSaverUI();
       }
       if (typeof st.mullvad_linked === "boolean") mullvadLinked = st.mullvad_linked;
@@ -20710,6 +20896,9 @@
 
       byId("btn-v3-power-saver")?.addEventListener("click", togglePowerSaverMode);
       byId("btn-perf-power-saver")?.addEventListener("click", togglePowerSaverMode);
+      byId("sel-perf-power-policy")?.addEventListener("change", (e) => {
+        applyPowerSaverPolicy(e.target.value);
+      });
 
       byId("btn-v3-vpn-shield")?.addEventListener("click", (e) => {
         openFloatingPopover(e.currentTarget, "mullvad", 350, 390, { domain: activeTabHost() });

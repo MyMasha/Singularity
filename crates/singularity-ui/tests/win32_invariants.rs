@@ -1331,3 +1331,76 @@ fn test_cef_oauth_and_google_gsi_subresources_not_blocked() {
     );
 }
 
+#[test]
+fn test_web_canvas_background_prevents_black_sites() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let drm_src = read_crate_file("src/drm_webview.rs");
+    let proxy_src = read_crate_file("src/server/proxy.rs");
+
+    // 1. CEF must keep pure black ONLY for Singularity's own UI chrome & DevTools,
+    //    and use standard opaque white (0xFFFF_FFFF) for CefSettings, web tabs, and popups
+    //    so sites omitting `html`/`body` background-color never render black text on #000000.
+    assert!(
+        cef_src.contains("const CEF_UI_BACKGROUND_COLOR: u32 = 0xFF00_0000;")
+            && cef_src.contains("const CEF_WEB_BACKGROUND_COLOR: u32 = 0xFFFF_FFFF;")
+            && cef_src.contains("background_color: CEF_WEB_BACKGROUND_COLOR,")
+            && cef_src.contains("background_color: cef_browser_background_color(is_ui),"),
+        "cef_runtime.rs must use CEF_WEB_BACKGROUND_COLOR (0xFFFF_FFFF) for web tabs and CEF_UI_BACKGROUND_COLOR only for is_ui"
+    );
+    assert!(
+        !cef_src.contains("s.background_color = 0xFF00_0000;"),
+        "on_before_popup must never force 0xFF00_0000 on web/OAuth/extension popups"
+    );
+    assert!(
+        cef_src.matches("s.background_color = CEF_WEB_BACKGROUND_COLOR;").count() >= 5,
+        "all popup creation paths in on_before_popup must set CEF_WEB_BACKGROUND_COLOR"
+    );
+
+    // 2. DRM WebView2 must also use standard white base canvas while keeping Theme::Dark
+    assert!(
+        drm_src.contains(".with_background_color((255, 255, 255, 255))")
+            && !drm_src.contains(".with_background_color((0, 0, 0, 255))"),
+        "drm_webview.rs must use white default canvas to prevent black-on-black on unstyled pages"
+    );
+
+    // 3. Fallback proxy must not inject `html { color-scheme: dark; }` into arbitrary light sites
+    assert!(
+        !proxy_src.contains("html {{ color-scheme: dark; }}"),
+        "proxy.rs must not force color-scheme: dark on arbitrary light websites"
+    );
+}
+
+#[test]
+fn test_enhanced_power_saver_win32_invariants() {
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. Windows EcoQoS (Efficiency Mode) FFI helper
+    assert!(
+        win32_src.contains("pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool")
+            && win32_src.contains("SetProcessInformation")
+            && win32_src.contains("PROCESS_POWER_THROTTLING_EXECUTION_SPEED"),
+        "win32_native.rs must implement Windows EcoQoS via SetProcessInformation(ProcessPowerThrottling)"
+    );
+
+    // 2. Hot background tab Z-order pool must be disabled in Power Saver mode so Chromium hides/throttles them
+    assert!(
+        state_src.contains("pub(super) power_saver_mode: bool")
+            && state_src.contains("let keep_hot = !self.power_saver_mode"),
+        "windows_state.rs must disable keep_hot Z-order pool when power_saver_mode is active"
+    );
+
+    // 3. Event loop must engage EcoQoS, trim working set, sync all windows, tighten pump timings, and poll battery
+    assert!(
+        loop_src.contains("POWER_SAVER_LOADING_CEF_PUMP_MS")
+            && loop_src.contains("POWER_SAVER_MINIMIZED_CEF_PUMP_MS")
+            && loop_src.contains("POWER_SAVER_ACTIVITY_BURST_WINDOW")
+            && loop_src.contains("set_win32_process_eco_qos")
+            && loop_src.contains("singularity_core::PowerTelemetry::sample()")
+            && loop_src.contains("cef_runtime::trim_process_working_set()"),
+        "windows_loop.rs must wire EcoQoS, tightened pump ceilings, working-set trim, and live battery polling"
+    );
+}
+
+
