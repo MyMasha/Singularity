@@ -821,9 +821,15 @@ mod tests {
         // Tolerance of 1 day accepts midnight boundary skew
         assert!(SyncMnemonic::from_25_words_with_day_tolerance(&phrase_25, day_1 + 86_400, 1).is_ok());
 
-        // Tampering with one word fails checksum
+        // Tampering with the checksum word (word 23, flipping its LSB via `idx ^ 1`) keeps all
+        // 256 entropy bits identical while changing the 8-bit SHA-256 checksum, guaranteeing a
+        // deterministic `ChecksumMismatch` with zero 1/256 random checksum collision probability.
         let mut tampered: Vec<&str> = phrase_24.split_whitespace().collect();
-        tampered[0] = if tampered[0] == WORDLIST[0] { WORDLIST[1] } else { WORDLIST[0] };
+        let last_idx = WORDLIST
+            .iter()
+            .position(|&w| w == tampered[23])
+            .expect("valid BIP-39 word");
+        tampered[23] = WORDLIST[last_idx ^ 1];
         assert!(matches!(
             SyncMnemonic::from_24_words(&tampered.join(" ")),
             Err(MnemonicError::ChecksumMismatch)

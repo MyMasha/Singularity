@@ -171,10 +171,11 @@ pub fn is_safe_cli_launch_url(raw: &str) -> bool {
 }
 
 fn has_allowed_local_browser_file_extension(path_str: &str) -> bool {
-    let clean = path_str
+    let stripped = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
+    let clean = stripped
         .split(['?', '#'])
         .next()
-        .unwrap_or(path_str)
+        .unwrap_or(stripped)
         .trim_end_matches(['/', '\\']);
     let file_name = clean.rsplit(['/', '\\']).next().unwrap_or("");
     let Some(dot_idx) = file_name.rfind('.') else {
@@ -1538,6 +1539,9 @@ mod tests {
             validate_local_os_path_syntax(r"\\?\C:\Users\Alice\Desktop\page.html").as_deref(),
             Some("C:/Users/Alice/Desktop/page.html")
         );
+        assert!(has_allowed_local_browser_file_extension(
+            r"\\?\C:\Users\Alice\Desktop\page.html"
+        ));
         assert!(validate_local_os_path_syntax(r"\\?\UNC\server\share\page.html").is_none());
         assert!(validate_local_os_path_syntax(r"\\?\C:\Users\Alice\bad?.html").is_none());
     }
