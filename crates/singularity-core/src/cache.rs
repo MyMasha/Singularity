@@ -56,14 +56,21 @@ pub fn is_compressible_mime(mime_type: &str) -> bool {
 }
 
 /// Pure-Rust lossless RLE + LZ77-compact compressor tuned for HTML/CSS/JS/JSON/SVG cache assets.
-pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
+/// Returns an error if `input.len()` exceeds the 32-bit SLZ1 header limit (`u32::MAX`).
+pub fn compress_lossless(input: &[u8]) -> Result<Vec<u8>, String> {
+    let header_len = u32::try_from(input.len()).map_err(|_| {
+        format!(
+            "Input length {} exceeds maximum SLZ1 compressible length ({})",
+            input.len(),
+            u32::MAX
+        )
+    })?;
     let mut out = Vec::with_capacity(8usize.saturating_add(input.len() / 2));
     out.extend_from_slice(&COMPRESSED_MAGIC);
-    let header_len = u32::try_from(input.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&header_len.to_le_bytes());
 
     if input.is_empty() {
-        return out;
+        return Ok(out);
     }
 
     const HASH_BITS: usize = 12;
@@ -148,7 +155,7 @@ pub fn compress_lossless(input: &[u8]) -> Vec<u8> {
     }
 
     flush_literals(&literals, &mut lit_len, &mut out);
-    out
+    Ok(out)
 }
 
 /// Decompresses a payload produced by [`compress_lossless`], verifying length and bounds.
@@ -450,11 +457,9 @@ impl BTreeRamAssetCache {
         }
 
         let (compressed_candidate, compressed) = if will_attempt_compress {
-            let candidate = compress_lossless(&payload);
-            if candidate.len() < uncompressed_len {
-                (Some(candidate), true)
-            } else {
-                (None, false)
+            match compress_lossless(&payload) {
+                Ok(candidate) if candidate.len() < uncompressed_len => (Some(candidate), true),
+                _ => (None, false),
             }
         } else {
             (None, false)
@@ -844,7 +849,7 @@ mod tests {
         let html = "<html><body><div class=\"card\">Singularity Browser Fast Engine</div>"
             .repeat(40)
             .into_bytes();
-        let compressed = compress_lossless(&html);
+        let compressed = compress_lossless(&html).expect("compress");
         assert!(compressed.len() < html.len() / 2);
         let roundtrip = decompress_lossless(&compressed).expect("decompress");
         assert_eq!(roundtrip, html);
@@ -1095,7 +1100,7 @@ mod tests {
         mixed.extend_from_slice(&b"123".repeat(30));
         mixed.extend_from_slice(b"Singularity-LZ77-Test-Pattern-");
         mixed.extend_from_slice(b"Singularity-LZ77-Test-Pattern-");
-        let encoded = compress_lossless(&mixed);
+        let encoded = compress_lossless(&mixed).expect("compress");
         assert_eq!(decompress_lossless(&encoded).unwrap(), mixed);
     }
 

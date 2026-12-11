@@ -1228,16 +1228,19 @@ impl SingularitySyncEngine {
         }
     }
 
-    /// Sends a sealed envelope over LAN TCP while strictly respecting `respect_mullvad_killswitch`.
+    /// Sends a sealed envelope over LAN TCP encrypted with ephemeral-static X25519 + HKDF-SHA256
+    /// + XChaCha20-Poly1305 while strictly respecting `respect_mullvad_killswitch`.
     pub fn send_envelope_over_lan(
         &self,
         peer_addr: SocketAddr,
         envelope: &SealedSyncEnvelope,
         timeout: Duration,
     ) -> Result<(), SyncError> {
-        LanSyncTransport::send_envelope_tcp(
+        let peer_pub = self.master_keys.p2p_x25519_public();
+        LanSyncTransport::send_encrypted_envelope_tcp(
             peer_addr,
             envelope,
+            &peer_pub,
             timeout,
             self.transport_config.respect_mullvad_killswitch,
             self.mullvad_killswitch_active,
@@ -1245,15 +1248,18 @@ impl SingularitySyncEngine {
         Ok(())
     }
 
-    /// Receives and ingests one sealed envelope over LAN TCP while strictly respecting `respect_mullvad_killswitch`.
+    /// Receives, decrypts (X25519 + HKDF-SHA256 + XChaCha20-Poly1305), and ingests one sealed
+    /// envelope over LAN TCP while strictly respecting `respect_mullvad_killswitch`.
     pub fn receive_and_ingest_over_lan(
         &mut self,
         listener: &TcpListener,
         timeout: Duration,
         now_ms: u64,
     ) -> Result<(IngestOutcome, SocketAddr), SyncError> {
-        let (envelope, peer) = LanSyncTransport::receive_envelope_tcp(
+        let local_secret = self.master_keys.p2p_x25519_secret();
+        let (envelope, peer) = LanSyncTransport::receive_encrypted_envelope_tcp(
             listener,
+            &local_secret,
             timeout,
             self.transport_config.respect_mullvad_killswitch,
             self.mullvad_killswitch_active,

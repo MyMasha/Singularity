@@ -50,10 +50,13 @@ const EMBEDDED_SINGULARITY_ICO: &[u8] =
 const EMBEDDED_LOGO_128_RGBA: &[u8] =
     include_bytes!("../../singularity-ui/assets/logo_128.rgba");
 
-/// Zero-dependency pure-Rust cryptographic verification primitives (FIPS 180-4 SHA-256/SHA-512
-/// and RFC 8032 Ed25519 verification) used to authenticate the `SGX1` SFX ZIP overlay before
-/// extracting a single byte to disk.
+/// Audited cryptographic verification wrappers (`sha2` FIPS 180-4 SHA-256/SHA-512 and
+/// `ed25519-dalek` strict RFC 8032 Ed25519 verification) used to authenticate the `SGX1` SFX ZIP
+/// overlay before extracting a single byte to disk.
 mod crypto_verify {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    use sha2::Digest;
+
     pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         if a.len() != b.len() {
             return false;
@@ -94,726 +97,48 @@ mod crypto_verify {
         }
     }
 
-    // ---- FIPS 180-4 SHA-256 ----
-
-    pub struct Sha256 {
-        state: [u32; 8],
-        buf: [u8; 64],
-        buf_len: usize,
-        total_len: u64,
-    }
+    pub struct Sha256(sha2::Sha256);
 
     impl Sha256 {
         pub fn new() -> Self {
-            Self {
-                state: [
-                    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-                ],
-                buf: [0u8; 64],
-                buf_len: 0,
-                total_len: 0,
-            }
+            Self(sha2::Sha256::new())
         }
 
-        pub fn update(&mut self, mut data: &[u8]) {
-            self.total_len = self.total_len.wrapping_add(data.len() as u64);
-            if self.buf_len > 0 {
-                let take = (64 - self.buf_len).min(data.len());
-                self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-                self.buf_len += take;
-                data = &data[take..];
-                if self.buf_len == 64 {
-                    let block = self.buf;
-                    self.compress(&block);
-                    self.buf_len = 0;
-                }
-            }
-            while let Some((block, rest)) = data.split_first_chunk::<64>() {
-                self.compress(block);
-                data = rest;
-            }
-            if !data.is_empty() {
-                self.buf[..data.len()].copy_from_slice(data);
-                self.buf_len = data.len();
-            }
+        pub fn update(&mut self, data: &[u8]) {
+            self.0.update(data);
         }
 
-        pub fn finalize(mut self) -> [u8; 32] {
-            let bit_len = self.total_len.wrapping_mul(8);
-            self.buf[self.buf_len] = 0x80;
-            self.buf_len += 1;
-            if self.buf_len > 56 {
-                self.buf[self.buf_len..64].fill(0);
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-            self.buf[self.buf_len..56].fill(0);
-            self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-            let block = self.buf;
-            self.compress(&block);
-
-            let mut out = [0u8; 32];
-            for (i, &w) in self.state.iter().enumerate() {
-                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-            }
-            out
-        }
-
-        fn compress(&mut self, block: &[u8; 64]) {
-            const K: [u32; 64] = [
-                0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-                0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-                0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-                0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-                0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-                0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-                0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-                0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-            ];
-            let mut w = [0u32; 64];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    block[i * 4],
-                    block[i * 4 + 1],
-                    block[i * 4 + 2],
-                    block[i * 4 + 3],
-                ]);
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-            for i in 0..64 {
-                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-                let ch = (e & f) ^ ((!e) & g);
-                let t1 = h
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let t2 = s0.wrapping_add(maj);
-
-                h = g;
-                g = f;
-                f = e;
-                e = d.wrapping_add(t1);
-                d = c;
-                c = b;
-                b = a;
-                a = t1.wrapping_add(t2);
-            }
-            self.state[0] = self.state[0].wrapping_add(a);
-            self.state[1] = self.state[1].wrapping_add(b);
-            self.state[2] = self.state[2].wrapping_add(c);
-            self.state[3] = self.state[3].wrapping_add(d);
-            self.state[4] = self.state[4].wrapping_add(e);
-            self.state[5] = self.state[5].wrapping_add(f);
-            self.state[6] = self.state[6].wrapping_add(g);
-            self.state[7] = self.state[7].wrapping_add(h);
+        pub fn finalize(self) -> [u8; 32] {
+            self.0.finalize().into()
         }
     }
 
-    // ---- FIPS 180-4 SHA-512 (for RFC 8032 Ed25519) ----
+    #[cfg(test)]
+    pub struct Sha512(sha2::Sha512);
 
-    pub struct Sha512 {
-        state: [u64; 8],
-        buf: [u8; 128],
-        buf_len: usize,
-        total_len: u128,
-    }
-
+    #[cfg(test)]
     impl Sha512 {
         pub fn new() -> Self {
-            Self {
-                state: [
-                    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-                    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
-                ],
-                buf: [0u8; 128],
-                buf_len: 0,
-                total_len: 0,
-            }
+            Self(sha2::Sha512::new())
         }
 
-        pub fn update(&mut self, mut data: &[u8]) {
-            self.total_len = self.total_len.wrapping_add(data.len() as u128);
-            if self.buf_len > 0 {
-                let take = (128 - self.buf_len).min(data.len());
-                self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-                self.buf_len += take;
-                data = &data[take..];
-                if self.buf_len == 128 {
-                    let block = self.buf;
-                    self.compress(&block);
-                    self.buf_len = 0;
-                }
-            }
-            while let Some((block, rest)) = data.split_first_chunk::<128>() {
-                self.compress(block);
-                data = rest;
-            }
-            if !data.is_empty() {
-                self.buf[..data.len()].copy_from_slice(data);
-                self.buf_len = data.len();
-            }
+        pub fn update(&mut self, data: &[u8]) {
+            self.0.update(data);
         }
 
-        pub fn finalize(mut self) -> [u8; 64] {
-            let bit_len = self.total_len.wrapping_mul(8);
-            self.buf[self.buf_len] = 0x80;
-            self.buf_len += 1;
-            if self.buf_len > 112 {
-                self.buf[self.buf_len..128].fill(0);
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-            self.buf[self.buf_len..112].fill(0);
-            self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
-            let block = self.buf;
-            self.compress(&block);
-
-            let mut out = [0u8; 64];
-            for (i, &w) in self.state.iter().enumerate() {
-                out[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
-            }
-            out
-        }
-
-        fn compress(&mut self, block: &[u8; 128]) {
-            const K: [u64; 80] = [
-                0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
-                0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
-                0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
-                0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
-                0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
-                0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
-                0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
-                0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
-                0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
-                0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
-                0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
-                0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
-                0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
-                0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
-                0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
-                0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
-                0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
-                0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
-                0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
-                0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
-            ];
-            let mut w = [0u64; 80];
-            for i in 0..16 {
-                w[i] = u64::from_be_bytes([
-                    block[i * 8],
-                    block[i * 8 + 1],
-                    block[i * 8 + 2],
-                    block[i * 8 + 3],
-                    block[i * 8 + 4],
-                    block[i * 8 + 5],
-                    block[i * 8 + 6],
-                    block[i * 8 + 7],
-                ]);
-            }
-            for i in 16..80 {
-                let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-                let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-            for i in 0..80 {
-                let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-                let ch = (e & f) ^ ((!e) & g);
-                let t1 = h
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let t2 = s0.wrapping_add(maj);
-
-                h = g;
-                g = f;
-                f = e;
-                e = d.wrapping_add(t1);
-                d = c;
-                c = b;
-                b = a;
-                a = t1.wrapping_add(t2);
-            }
-            self.state[0] = self.state[0].wrapping_add(a);
-            self.state[1] = self.state[1].wrapping_add(b);
-            self.state[2] = self.state[2].wrapping_add(c);
-            self.state[3] = self.state[3].wrapping_add(d);
-            self.state[4] = self.state[4].wrapping_add(e);
-            self.state[5] = self.state[5].wrapping_add(f);
-            self.state[6] = self.state[6].wrapping_add(g);
-            self.state[7] = self.state[7].wrapping_add(h);
+        pub fn finalize(self) -> [u8; 64] {
+            self.0.finalize().into()
         }
     }
 
-    // ---- RFC 8032 Ed25519 Verification over GF(2^255 - 19) ----
-
-    const MASK51: u64 = (1u64 << 51) - 1;
-    // Group order L = 2^252 + 27742317777372353535851937790883648493 (little-endian u64 limbs)
-    const L_LIMBS: [u64; 4] = [
-        0x5812_631a_5cf5_d3ed,
-        0x14de_f9de_a2f7_9cd6,
-        0x0000_0000_0000_0000,
-        0x1000_0000_0000_0000,
-    ];
-    // d = -121665 / 121666 mod p
-    const FE_D: Fe = Fe([
-        0x34dca135978a3,
-        0x1a8283b156ebd,
-        0x5e7a26001c029,
-        0x739c663a03cbb,
-        0x52036cee2b6ff,
-    ]);
-    // 2 * d mod p
-    const FE_D2: Fe = Fe([
-        0x69b9426b2f159,
-        0x35050762add7a,
-        0x3cf44c0038052,
-        0x6738cc7407977,
-        0x2406d9dc56dff,
-    ]);
-    // sqrt(-1) = 2^((p - 1) / 4) mod p
-    const FE_SQRT_M1: Fe = Fe([
-        0x61b274a0ea0b0,
-        0x0d5a5fc8f189d,
-        0x7ef5e9cbd0c60,
-        0x78595a6804c9e,
-        0x2b8324804fc1d,
-    ]);
-
-    #[derive(Clone, Copy)]
-    struct Fe([u64; 5]);
-
-    impl Fe {
-        const ZERO: Fe = Fe([0, 0, 0, 0, 0]);
-        const ONE: Fe = Fe([1, 0, 0, 0, 0]);
-
-        fn reduce(mut h: [u64; 5]) -> Fe {
-            let mut c = h[0] >> 51;
-            h[0] &= MASK51;
-            h[1] += c;
-            c = h[1] >> 51;
-            h[1] &= MASK51;
-            h[2] += c;
-            c = h[2] >> 51;
-            h[2] &= MASK51;
-            h[3] += c;
-            c = h[3] >> 51;
-            h[3] &= MASK51;
-            h[4] += c;
-            c = h[4] >> 51;
-            h[4] &= MASK51;
-            h[0] += c * 19;
-            c = h[0] >> 51;
-            h[0] &= MASK51;
-            h[1] += c;
-            Fe(h)
-        }
-
-        fn add(self, rhs: Fe) -> Fe {
-            Fe::reduce([
-                self.0[0] + rhs.0[0],
-                self.0[1] + rhs.0[1],
-                self.0[2] + rhs.0[2],
-                self.0[3] + rhs.0[3],
-                self.0[4] + rhs.0[4],
-            ])
-        }
-
-        fn sub(self, rhs: Fe) -> Fe {
-            // Add 2*p to avoid underflow before reducing
-            const P2_0: u64 = 0x000f_ffff_ffff_ffda; // 2 * (2^51 - 19)
-            const P2_I: u64 = 0x000f_ffff_ffff_fffe; // 2 * (2^51 - 1)
-            Fe::reduce([
-                self.0[0] + P2_0 - rhs.0[0],
-                self.0[1] + P2_I - rhs.0[1],
-                self.0[2] + P2_I - rhs.0[2],
-                self.0[3] + P2_I - rhs.0[3],
-                self.0[4] + P2_I - rhs.0[4],
-            ])
-        }
-
-        fn neg(self) -> Fe {
-            Fe::ZERO.sub(self)
-        }
-
-        fn mul(self, rhs: Fe) -> Fe {
-            let a = self.0;
-            let b = rhs.0;
-            let a0 = a[0] as u128;
-            let a1 = a[1] as u128;
-            let a2 = a[2] as u128;
-            let a3 = a[3] as u128;
-            let a4 = a[4] as u128;
-            let b0 = b[0] as u128;
-            let b1 = b[1] as u128;
-            let b2 = b[2] as u128;
-            let b3 = b[3] as u128;
-            let b4 = b[4] as u128;
-            let b1_19 = b1 * 19;
-            let b2_19 = b2 * 19;
-            let b3_19 = b3 * 19;
-            let b4_19 = b4 * 19;
-
-            let mut t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-            let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-            let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-            let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-            let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-
-            let m = MASK51 as u128;
-            t1 += t0 >> 51;
-            let h0 = (t0 & m) as u64;
-            t2 += t1 >> 51;
-            let h1 = (t1 & m) as u64;
-            t3 += t2 >> 51;
-            let h2 = (t2 & m) as u64;
-            t4 += t3 >> 51;
-            let h3 = (t3 & m) as u64;
-            let c4 = t4 >> 51;
-            let h4 = (t4 & m) as u64;
-            t0 = (h0 as u128) + c4 * 19;
-            let h0 = (t0 & m) as u64;
-            let h1 = h1 + (t0 >> 51) as u64;
-            Fe::reduce([h0, h1, h2, h3, h4])
-        }
-
-        fn sq(self) -> Fe {
-            self.mul(self)
-        }
-
-        fn pow_sq_n(mut self, n: usize) -> Fe {
-            for _ in 0..n {
-                self = self.sq();
-            }
-            self
-        }
-
-        /// Computes `(self^(2^250 - 1), self^11)` via the shared addition chain used by
-        /// both `pow22523` and `invert`.
-        fn pow22501(self) -> (Fe, Fe) {
-            let t0 = self.sq();
-            let t1 = t0.pow_sq_n(2);
-            let t1 = self.mul(t1);
-            let t0 = t0.mul(t1);
-            let t2 = t0.sq();
-            let t1 = t1.mul(t2);
-            let t2 = t1.pow_sq_n(5);
-            let t1 = t2.mul(t1);
-            let t2 = t1.pow_sq_n(10);
-            let t2 = t2.mul(t1);
-            let t3 = t2.pow_sq_n(20);
-            let t2 = t3.mul(t2);
-            let t2 = t2.pow_sq_n(10);
-            let t1 = t2.mul(t1);
-            let t2 = t1.pow_sq_n(50);
-            let t2 = t2.mul(t1);
-            let t3 = t2.pow_sq_n(100);
-            let t2 = t3.mul(t2);
-            let t2 = t2.pow_sq_n(50);
-            let t1 = t2.mul(t1);
-            (t1, t0)
-        }
-
-        fn pow22523(self) -> Fe {
-            // self^((p - 5) / 8) = self^(2^252 - 3)
-            self.pow22501().0.pow_sq_n(2).mul(self)
-        }
-
-        fn invert(self) -> Fe {
-            // self^(p - 2) = self^(2^255 - 21)
-            let (t1, t0) = self.pow22501();
-            t1.pow_sq_n(5).mul(t0)
-        }
-
-        fn to_bytes(self) -> [u8; 32] {
-            let mut h = Fe::reduce(self.0).0;
-            // Conditional subtraction of p = 2^255 - 19
-            let mut q = (h[0] + 19) >> 51;
-            q = (h[1] + q) >> 51;
-            q = (h[2] + q) >> 51;
-            q = (h[3] + q) >> 51;
-            q = (h[4] + q) >> 51;
-
-            h[0] += 19 * q;
-            let mut c = h[0] >> 51;
-            h[0] &= MASK51;
-            h[1] += c;
-            c = h[1] >> 51;
-            h[1] &= MASK51;
-            h[2] += c;
-            c = h[2] >> 51;
-            h[2] &= MASK51;
-            h[3] += c;
-            c = h[3] >> 51;
-            h[3] &= MASK51;
-            h[4] += c;
-            h[4] &= MASK51;
-
-            let mut out = [0u8; 32];
-            let w0 = h[0] | (h[1] << 51);
-            let w1 = (h[1] >> 13) | (h[2] << 38);
-            let w2 = (h[2] >> 26) | (h[3] << 25);
-            let w3 = (h[3] >> 39) | (h[4] << 12);
-            out[0..8].copy_from_slice(&w0.to_le_bytes());
-            out[8..16].copy_from_slice(&w1.to_le_bytes());
-            out[16..24].copy_from_slice(&w2.to_le_bytes());
-            out[24..32].copy_from_slice(&w3.to_le_bytes());
-            out
-        }
-
-        fn from_canonical_y_bytes(b: &[u8; 32]) -> Result<(Fe, u8), String> {
-            let sign = (b[31] >> 7) & 1;
-            let mut clamped = *b;
-            clamped[31] &= 0x7F;
-            let [w0, w1, w2, w3] = bytes32_to_u64x4_le(&clamped);
-            // Reject non-canonical y >= 2^255 - 19
-            let ge_p = w3 == 0x7fff_ffff_ffff_ffff
-                && w2 == u64::MAX
-                && w1 == u64::MAX
-                && w0 >= 0xffff_ffff_ffff_ffed;
-            if ge_p {
-                return Err("Non-canonical Ed25519 coordinate y >= p.".to_string());
-            }
-            let h0 = w0 & MASK51;
-            let h1 = ((w0 >> 51) | (w1 << 13)) & MASK51;
-            let h2 = ((w1 >> 38) | (w2 << 26)) & MASK51;
-            let h3 = ((w2 >> 25) | (w3 << 39)) & MASK51;
-            let h4 = (w3 >> 12) & MASK51;
-            Ok((Fe([h0, h1, h2, h3, h4]), sign))
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct ExtPoint {
-        x: Fe,
-        y: Fe,
-        z: Fe,
-        t: Fe,
-    }
-
-    impl ExtPoint {
-        const IDENTITY: ExtPoint = ExtPoint {
-            x: Fe::ZERO,
-            y: Fe::ONE,
-            z: Fe::ONE,
-            t: Fe::ZERO,
-        };
-
-        const BASE: ExtPoint = ExtPoint {
-            x: Fe([
-                0x62d608f25d51a,
-                0x412a4b4f6592a,
-                0x75b7171a4b31d,
-                0x1ff60527118fe,
-                0x216936d3cd6e5,
-            ]),
-            y: Fe([
-                0x6666666666658,
-                0x4cccccccccccc,
-                0x1999999999999,
-                0x3333333333333,
-                0x6666666666666,
-            ]),
-            z: Fe::ONE,
-            t: Fe([
-                0x68ab3a5b7dda3,
-                0x00eea2a5eadbb,
-                0x2af8df483c27e,
-                0x332b375274732,
-                0x67875f0fd78b7,
-            ]),
-        };
-
-        fn add(self, q: ExtPoint) -> ExtPoint {
-            let a = self.y.sub(self.x).mul(q.y.sub(q.x));
-            let b = self.y.add(self.x).mul(q.y.add(q.x));
-            let c = self.t.mul(FE_D2).mul(q.t);
-            let d = self.z.mul(q.z);
-            let d = d.add(d);
-            let e = b.sub(a);
-            let f = d.sub(c);
-            let g = d.add(c);
-            let h = b.add(a);
-            ExtPoint {
-                x: e.mul(f),
-                y: g.mul(h),
-                z: f.mul(g),
-                t: e.mul(h),
-            }
-        }
-
-        fn double(self) -> ExtPoint {
-            self.add(self)
-        }
-
-        fn scalar_mul(self, s: &[u64; 4]) -> ExtPoint {
-            let mut acc = ExtPoint::IDENTITY;
-            let mut base = self;
-            for &limb in s {
-                for bit in 0..64 {
-                    if ((limb >> bit) & 1) == 1 {
-                        acc = acc.add(base);
-                    }
-                    base = base.double();
-                }
-            }
-            acc
-        }
-
-        fn compress(self) -> [u8; 32] {
-            let zi = self.z.invert();
-            let x = self.x.mul(zi);
-            let y = self.y.mul(zi);
-            let mut out = y.to_bytes();
-            let x_bytes = x.to_bytes();
-            out[31] |= (x_bytes[0] & 1) << 7;
-            out
-        }
-
-        fn decompress(bytes: &[u8; 32]) -> Result<ExtPoint, String> {
-            let (y, sign) = Fe::from_canonical_y_bytes(bytes)?;
-            let y2 = y.sq();
-            let u = y2.sub(Fe::ONE);
-            let v = FE_D.mul(y2).add(Fe::ONE);
-            let v3 = v.sq().mul(v);
-            let v7 = v3.sq().mul(v);
-            let mut x = u.mul(v3).mul(u.mul(v7).pow22523());
-
-            let vx2 = v.mul(x.sq());
-            let vx2_bytes = vx2.to_bytes();
-            let u_bytes = u.to_bytes();
-            let neg_u_bytes = u.neg().to_bytes();
-            if ct_eq(&vx2_bytes, &u_bytes) {
-                // valid root
-            } else if ct_eq(&vx2_bytes, &neg_u_bytes) {
-                x = x.mul(FE_SQRT_M1);
-            } else {
-                return Err("Encoded Ed25519 point does not lie on curve.".to_string());
-            }
-
-            let x_bytes = x.to_bytes();
-            let is_zero = x_bytes.iter().all(|&b| b == 0);
-            if is_zero && sign == 1 {
-                return Err("Non-canonical Ed25519 zero x-coordinate with sign bit set.".to_string());
-            }
-            if (x_bytes[0] & 1) != sign {
-                x = x.neg();
-            }
-            Ok(ExtPoint {
-                x,
-                y,
-                z: Fe::ONE,
-                t: x.mul(y),
-            })
-        }
-    }
-
-    fn u256_ge(a: &[u64; 4], b: &[u64; 4]) -> bool {
-        for i in (0..4).rev() {
-            if a[i] > b[i] {
-                return true;
-            }
-            if a[i] < b[i] {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn u256_sub_assign(a: &mut [u64; 4], b: &[u64; 4]) {
-        let mut borrow = 0u128;
-        for i in 0..4 {
-            let ai = a[i] as u128;
-            let bi = (b[i] as u128) + borrow;
-            if ai >= bi {
-                a[i] = (ai - bi) as u64;
-                borrow = 0;
-            } else {
-                a[i] = ((1u128 << 64) + ai - bi) as u64;
-                borrow = 1;
-            }
-        }
-    }
-
-    fn bytes32_to_u64x4_le(b: &[u8; 32]) -> [u64; 4] {
-        [
-            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
-            u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
-        ]
-    }
-
-    fn scalar_from_canonical_bytes(s_bytes: &[u8; 32]) -> Result<[u64; 4], String> {
-        let s = bytes32_to_u64x4_le(s_bytes);
-        if u256_ge(&s, &L_LIMBS) {
-            return Err("Non-canonical Ed25519 signature scalar S >= L.".to_string());
-        }
-        Ok(s)
-    }
-
-    fn scalar_reduce_512(hash: &[u8; 64]) -> [u64; 4] {
-        let mut rem = [0u64; 4];
-        for byte_idx in (0..64).rev() {
-            let b = hash[byte_idx];
-            for bit_idx in (0..8).rev() {
-                let carry_bit = ((b >> bit_idx) & 1) as u64;
-                rem[3] = (rem[3] << 1) | (rem[2] >> 63);
-                rem[2] = (rem[2] << 1) | (rem[1] >> 63);
-                rem[1] = (rem[1] << 1) | (rem[0] >> 63);
-                rem[0] = (rem[0] << 1) | carry_bit;
-                if u256_ge(&rem, &L_LIMBS) {
-                    u256_sub_assign(&mut rem, &L_LIMBS);
-                }
-            }
-        }
-        rem
-    }
-
-    /// Verifies an RFC 8032 Ed25519 signature over `msg` using a 32-byte public key.
+    /// Verifies an RFC 8032 Ed25519 signature over `msg` using `ed25519-dalek::VerifyingKey::verify_strict`
+    /// (rejecting small-order keys, non-canonical S, and malleable signatures).
     pub fn ed25519_verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), String> {
-        let mut r_bytes = [0u8; 32];
-        let mut s_bytes = [0u8; 32];
-        r_bytes.copy_from_slice(&sig[0..32]);
-        s_bytes.copy_from_slice(&sig[32..64]);
-
-        let s = scalar_from_canonical_bytes(&s_bytes)?;
-        let a_pt = ExtPoint::decompress(pubkey)?;
-        let r_pt = ExtPoint::decompress(&r_bytes)?;
-
-        let mut h = Sha512::new();
-        h.update(&r_bytes);
-        h.update(pubkey);
-        h.update(msg);
-        let k = scalar_reduce_512(&h.finalize());
-
-        let lhs = ExtPoint::BASE.scalar_mul(&s).compress();
-        let rhs = r_pt.add(a_pt.scalar_mul(&k)).compress();
-        if !ct_eq(&lhs, &rhs) {
-            return Err("Ed25519 cryptographic signature verification failed.".to_string());
-        }
-        Ok(())
+        let vk = VerifyingKey::from_bytes(pubkey)
+            .map_err(|_| "Invalid Ed25519 public key encoding.".to_string())?;
+        let signature = Signature::from_bytes(sig);
+        vk.verify_strict(msg, &signature)
+            .map_err(|_| "Ed25519 cryptographic signature verification failed.".to_string())
     }
 }
 
@@ -1355,11 +680,10 @@ impl InstallRollback {
                 RollbackOp::RestoreFile { dest, backup } => {
                     if reject_symlink_or_reparse(&backup).is_ok()
                         && reject_symlink_or_reparse(&dest).is_ok()
+                        && std::fs::rename(&backup, &dest).is_err()
                     {
-                        if std::fs::rename(&backup, &dest).is_err() {
-                            remove_file_best_effort(&dest);
-                            let _ = std::fs::rename(&backup, &dest);
-                        }
+                        remove_file_best_effort(&dest);
+                        let _ = std::fs::rename(&backup, &dest);
                     }
                 }
                 RollbackOp::RemoveDir(dir) => {
@@ -2396,7 +1720,7 @@ fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Res
         ));
     }
     if let Some(after_ext) = slash_lower.strip_prefix(r"\\?\") {
-        let is_drive = after_ext.as_bytes().len() >= 3
+        let is_drive = after_ext.len() >= 3
             && after_ext.as_bytes()[0].is_ascii_alphabetic()
             && after_ext.as_bytes()[1] == b':'
             && after_ext.as_bytes()[2] == b'\\';

@@ -11,7 +11,9 @@ name = "Singularity-Setup"
 path = "src/main.rs"
 
 [dependencies]
+ed25519-dalek.workspace = true
 flate2.workspace = true
+sha2.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]

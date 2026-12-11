@@ -419,8 +419,10 @@ mod tests {
         // Bare schemes rejected; FQDN trailing dot normalized; NaN motion samples ignored
         assert!(!CustomCursorEngine::is_safe_cursor_uri("https://"));
         assert!(!CustomCursorEngine::is_safe_cursor_uri("singularity://"));
-        let mut eng = CustomCursorEngine::default();
-        eng.global_override_website_css = false;
+        let mut eng = CustomCursorEngine {
+            global_override_website_css: false,
+            ..Default::default()
+        };
         eng.set_domain_cursor_override("Example.COM.", "https://cdn.example.com/p.cur");
         assert!(eng.generate_css_cursor_override_sheet("example.com").is_some());
         assert!(eng.remove_domain_cursor_override("example.com."));

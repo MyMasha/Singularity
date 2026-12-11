@@ -1173,7 +1173,7 @@ mod tests {
             revision: 1,
             updated_at_unix: 100,
         });
-        let pk = StoredPasskeyCredential::enroll_new("github.com", "alice");
+        let pk = StoredPasskeyCredential::enroll_new("github.com", "alice").expect("enroll");
         let mut lp = LoginPayload::default();
         lp.username = "alice@example.com".into();
         lp.password = "CxfSecret!Password#99".into();
@@ -1281,15 +1281,15 @@ mod tests {
         // 3) linked via passkey_ids only -> must be emitted on login-2
         // 4) standalone active passkey -> must become standalone CxfItem
         // 5) trashed passkey -> must be excluded
-        let mut pk_dual = StoredPasskeyCredential::enroll_new("dual.example", "dual-user");
+        let mut pk_dual = StoredPasskeyCredential::enroll_new("dual.example", "dual-user").expect("enroll");
         pk_dual.linked_item_id = Some("login-0".into());
 
-        let mut pk_by_link = StoredPasskeyCredential::enroll_new("link.example", "link-user");
+        let mut pk_by_link = StoredPasskeyCredential::enroll_new("link.example", "link-user").expect("enroll");
         pk_by_link.linked_item_id = Some("login-1".into());
 
-        let pk_by_id = StoredPasskeyCredential::enroll_new("id.example", "id-user");
-        let pk_standalone = StoredPasskeyCredential::enroll_new("solo.example", "solo-user");
-        let mut pk_trashed = StoredPasskeyCredential::enroll_new("trash.example", "trash-user");
+        let pk_by_id = StoredPasskeyCredential::enroll_new("id.example", "id-user").expect("enroll");
+        let pk_standalone = StoredPasskeyCredential::enroll_new("solo.example", "solo-user").expect("enroll");
+        let mut pk_trashed = StoredPasskeyCredential::enroll_new("trash.example", "trash-user").expect("enroll");
         pk_trashed.trashed_at = Some(500);
 
         let dual_id = pk_dual.credential_id_hex.clone();
@@ -1401,7 +1401,7 @@ mod tests {
     #[test]
     fn test_cxf_standalone_passkey_unlinked_bom_and_cxp_version_check() {
         let mut payload = VaultPlaintextPayloadV2::default();
-        let solo_pk = StoredPasskeyCredential::enroll_new("solo.example", "alice");
+        let solo_pk = StoredPasskeyCredential::enroll_new("solo.example", "alice").expect("enroll");
         payload.passkeys.push(solo_pk);
 
         let doc = export_vault_to_cxf(&payload, "alice@solo.example", 1_000);

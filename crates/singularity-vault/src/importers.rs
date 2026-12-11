@@ -2344,8 +2344,9 @@ Proton,https://proton.me,alice@proton.me,proton-secret,mail";
                 it.folder_id = Some(format!("ex-f-{}", i % 10));
                 v.items.push(it);
             }
-            v.passkeys
-                .push(StoredPasskeyCredential::enroll_new("svc0.example.com", "user0"));
+            v.passkeys.push(
+                StoredPasskeyCredential::enroll_new("svc0.example.com", "user0").expect("enroll"),
+            );
             v
         };
 
@@ -2599,7 +2600,7 @@ Proton,https://proton.me,alice@proton.me,proton-secret,mail";
         inc_lp.username = "alice".into();
         inc_lp.password = "NewPw!2".into();
         inc_lp.uris = vec![VaultUriEntry::base_domain("https://github.com")];
-        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice");
+        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice").expect("enroll");
         pk.linked_item_id = Some("incoming-gh".into());
         inc_lp.passkey_ids.push(pk.credential_id_hex.clone());
         let inc_item = VaultItem::new("incoming-gh", "GitHub", VaultItemKind::Login(inc_lp), 2_000);

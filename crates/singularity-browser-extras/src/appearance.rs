@@ -429,13 +429,15 @@ mod tests {
         assert!(!is_valid_hex_color("#000000; background:url(x)"));
         assert!(!is_valid_hex_color("#GGGGGG"));
 
-        let mut manifest = SingularityThemeManifest::default();
-        manifest.background_oled_hex = "red; } body { display:none".into();
-        manifest.target_refresh_rate_hz = 0;
-        manifest.corner_radius_px = 250;
-        manifest.acrylic_opacity_percent = 250;
-        manifest.black_hole_schwarzschild_radius = f32::NAN;
-        manifest.black_hole_kerr_spin = 5.0;
+        let mut manifest = SingularityThemeManifest {
+            background_oled_hex: "red; } body { display:none".into(),
+            target_refresh_rate_hz: 0,
+            corner_radius_px: 250,
+            acrylic_opacity_percent: 250,
+            black_hole_schwarzschild_radius: f32::NAN,
+            black_hole_kerr_spin: 5.0,
+            ..Default::default()
+        };
         manifest
             .custom_tokens
             .insert("valid-token".into(), "#123456".into());

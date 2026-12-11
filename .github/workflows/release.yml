@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       pubkey_hex: ${{ steps.derive.outputs.pubkey_hex }}
+      ephemeral_dry_run: ${{ steps.derive.outputs.ephemeral_dry_run }}
     steps:
       - name: Derive Ed25519 release signing public key (hex)
         id: derive
@@ -41,8 +42,21 @@ jobs:
               echo "[ERROR] SINGULARITY_RELEASE_SIGNING_KEY secret is required when publishing a release." >&2
               exit 1
             fi
-            echo "pubkey_hex=" >> "${GITHUB_OUTPUT}"
-            echo "[INFO] SINGULARITY_RELEASE_SIGNING_KEY not configured (non-publishing dry-run); building without embedded Ed25519 public key."
+            umask 077
+            EPHEM_DIR="${RUNNER_TEMP}/dry-run-ephemeral-key"
+            mkdir -p "${EPHEM_DIR}"
+            EPHEM_KEY="${EPHEM_DIR}/dry-run-ephemeral.pem"
+            openssl genpkey -algorithm ED25519 -out "${EPHEM_KEY}"
+            chmod 600 "${EPHEM_KEY}"
+            PUBKEY_HEX="$(openssl pkey -in "${EPHEM_KEY}" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+            if [[ ! "${PUBKEY_HEX}" =~ ^[0-9a-f]{64}$ ]]; then
+              rm -rf "${EPHEM_DIR}"
+              echo "[ERROR] Failed to generate ephemeral dry-run Ed25519 public key." >&2
+              exit 1
+            fi
+            echo "pubkey_hex=${PUBKEY_HEX}" >> "${GITHUB_OUTPUT}"
+            echo "ephemeral_dry_run=true" >> "${GITHUB_OUTPUT}"
+            echo "[INFO] SINGULARITY_RELEASE_SIGNING_KEY not configured (non-publishing dry-run); generated ephemeral Ed25519 test keypair (${PUBKEY_HEX})."
             exit 0
           fi
           umask 077
@@ -57,7 +71,24 @@ jobs:
             exit 1
           fi
           echo "pubkey_hex=${PUBKEY_HEX}" >> "${GITHUB_OUTPUT}"
+          echo "ephemeral_dry_run=false" >> "${GITHUB_OUTPUT}"
           echo "[OK] Derived Ed25519 release public key (${PUBKEY_HEX})."
+
+      - name: Upload ephemeral dry-run signing key (non-publishing dry-run only)
+        if: steps.derive.outputs.ephemeral_dry_run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-run-ephemeral-signing-key
+          path: ${{ runner.temp }}/dry-run-ephemeral-key/dry-run-ephemeral.pem
+          retention-days: 1
+
+      - name: Scrub local ephemeral dry-run key
+        if: always() && steps.derive.outputs.ephemeral_dry_run == 'true'
+        run: |
+          if [ -f "${RUNNER_TEMP}/dry-run-ephemeral-key/dry-run-ephemeral.pem" ]; then
+            shred -u "${RUNNER_TEMP}/dry-run-ephemeral-key/dry-run-ephemeral.pem" 2>/dev/null || rm -f "${RUNNER_TEMP}/dry-run-ephemeral-key/dry-run-ephemeral.pem"
+          fi
+          rm -rf "${RUNNER_TEMP}/dry-run-ephemeral-key"
 
   build-linux:
     needs: [prepare-signing-key]
@@ -68,7 +99,7 @@ jobs:
       cargo_version: ${{ steps.pkg.outputs.cargo_version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust stable toolchain (with static musl target)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -76,7 +107,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -128,7 +159,7 @@ jobs:
           ls -lh release-artifacts
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-x86_64
           path: release-artifacts/*
@@ -140,7 +171,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify Cargo.toml version matches release tag
         shell: pwsh
@@ -169,7 +200,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -180,7 +211,7 @@ jobs:
           restore-keys: ${{ runner.os }}-win64-cef150-v1-
 
       - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/share/cef
           key: cef-win64-obs-7871-54cd191a
@@ -304,7 +335,7 @@ jobs:
           Copy-Item target\release\singularity.exe unsigned-artifacts\singularity.exe -Force
 
       - name: Upload unsigned Windows build outputs for isolated signing
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x86_64-unsigned
           path: unsigned-artifacts/*
@@ -316,19 +347,31 @@ jobs:
       contents: read
     steps:
       - name: Checkout signing script only
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            scripts/package-windows-cef.py
+          sparse-checkout-cone-mode: false
 
       - name: Download unsigned Windows build outputs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x86_64-unsigned
           path: unsigned
+
+      - name: Download ephemeral dry-run signing key (non-publishing dry-run only)
+        if: needs.prepare-signing-key.outputs.ephemeral_dry_run == 'true' && !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dry-run-ephemeral-signing-key
+          path: ${{ runner.temp }}/dry-run-key
 
       - name: Seal and sign SGX1 SFX Windows installer overlay (isolated job)
         shell: pwsh
         env:
           SINGULARITY_RELEASE_SIGNING_KEY: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
           SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
+          EPHEMERAL_DRY_RUN: ${{ needs.prepare-signing-key.outputs.ephemeral_dry_run }}
           REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
         run: |
           if ($env:REQUIRE_SIGNING_KEY -eq "true" -and [string]::IsNullOrWhiteSpace($env:SINGULARITY_RELEASE_SIGNING_KEY)) {
@@ -336,8 +379,22 @@ jobs:
             exit 1
           }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ephemKeyFile = Join-Path $env:RUNNER_TEMP "dry-run-key\dry-run-ephemeral.pem"
+          try {
+            if ($env:REQUIRE_SIGNING_KEY -ne "true" -and [string]::IsNullOrWhiteSpace($env:SINGULARITY_RELEASE_SIGNING_KEY) -and $env:EPHEMERAL_DRY_RUN -eq "true") {
+              if (-not (Test-Path $ephemKeyFile)) {
+                Write-Error "Ephemeral dry-run signing key file not found at $ephemKeyFile"
+                exit 1
+              }
+              python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe --signing-key-file $ephemKeyFile
+            } else {
+              python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $ephemKeyFile
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "dry-run-key")
+          }
           Copy-Item unsigned\singularity.exe release-artifacts\singularity.exe -Force
 
       - name: Verify signed SFX integrity and silent extraction (no signing key in env)
@@ -366,7 +423,7 @@ jobs:
           Get-ChildItem release-artifacts | Format-Table Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}}
 
       - name: Upload signed Windows artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x86_64
           path: release-artifacts/*
@@ -379,13 +436,13 @@ jobs:
       contents: write
     steps:
       - name: Download built Linux artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-x86_64
           path: artifacts
 
       - name: Download signed Windows artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x86_64
           path: artifacts

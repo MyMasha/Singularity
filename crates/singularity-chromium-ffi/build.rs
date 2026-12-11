@@ -66,37 +66,37 @@ fn main() {
             .unwrap_or_else(|e| panic!("CARGO_MANIFEST_DIR environment variable is missing: {e}")),
     );
     let args_gn_path = manifest_dir.join("../../chromium/args.gn");
+    println!("cargo:rerun-if-changed=../../chromium/args.gn");
+    if !args_gn_path.is_file() {
+        panic!("Missing chromium/args.gn at {}", args_gn_path.display());
+    }
+    let gn_content = fs::read_to_string(&args_gn_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read Chromium hardening configuration at {}: {e}",
+            args_gn_path.display()
+        )
+    });
+    let gn_flags = parse_gn_assignments(&gn_content);
 
-    if args_gn_path.is_file() {
-        println!("cargo:rerun-if-changed=../../chromium/args.gn");
-        let gn_content = fs::read_to_string(&args_gn_path).unwrap_or_else(|e| {
-            panic!(
-                "Failed to read Chromium hardening configuration at {}: {e}",
+    // Enforce mandatory zero-telemetry & sandbox build invariants at compile time
+    for (flag_key, expected_val) in [
+        ("enable_rlz", "false"),
+        ("enable_reporting", "false"),
+        ("safe_browsing_mode", "0"),
+        ("enable_safe_browsing", "false"),
+        ("use_official_google_api_keys", "false"),
+        ("v8_enable_sandbox", "true"),
+    ] {
+        match gn_flags.get(flag_key).copied() {
+            Some(actual) if actual == expected_val => {}
+            Some(actual) => panic!(
+                "SECURITY VIOLATION: {} sets `{flag_key} = {actual}`, expected mandatory hardening flag `{flag_key} = {expected_val}`",
                 args_gn_path.display()
-            )
-        });
-        let gn_flags = parse_gn_assignments(&gn_content);
-
-        // Enforce mandatory zero-telemetry & sandbox build invariants at compile time
-        for (flag_key, expected_val) in [
-            ("enable_rlz", "false"),
-            ("enable_reporting", "false"),
-            ("safe_browsing_mode", "0"),
-            ("enable_safe_browsing", "false"),
-            ("use_official_google_api_keys", "false"),
-            ("v8_enable_sandbox", "true"),
-        ] {
-            match gn_flags.get(flag_key).copied() {
-                Some(actual) if actual == expected_val => {}
-                Some(actual) => panic!(
-                    "SECURITY VIOLATION: {} sets `{flag_key} = {actual}`, expected mandatory hardening flag `{flag_key} = {expected_val}`",
-                    args_gn_path.display()
-                ),
-                None => panic!(
-                    "SECURITY VIOLATION: {} is missing mandatory hardening flag `{flag_key} = {expected_val}`",
-                    args_gn_path.display()
-                ),
-            }
+            ),
+            None => panic!(
+                "SECURITY VIOLATION: {} is missing mandatory hardening flag `{flag_key} = {expected_val}`",
+                args_gn_path.display()
+            ),
         }
     }
 

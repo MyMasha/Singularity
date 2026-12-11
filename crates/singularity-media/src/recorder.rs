@@ -323,6 +323,11 @@ impl DirectStreamRecorder {
             self.is_recording = false;
             return;
         }
+        if let Some(active_path) = self.disk_sink.as_ref().map(|s| s.path.clone()) {
+            if self.stop_and_finalize_file().is_err() {
+                let _ = std::fs::remove_file(active_path);
+            }
+        }
         self.disk_sink = None;
         self.is_recording = true;
         self.target_format = Some(format);

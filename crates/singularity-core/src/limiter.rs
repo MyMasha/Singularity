@@ -661,8 +661,10 @@ mod tests {
         assert!(policy.has_priority_boost("a.studio.eu.example"));
         assert_eq!(mgr.health_snapshot().subsystem, "resource_limiter_manager");
 
-        let mut bad_cfg = ResourceLimiterConfig::default();
-        bad_cfg.cpu_percent_cap = Some(0);
+        let bad_cfg = ResourceLimiterConfig {
+            cpu_percent_cap: Some(0),
+            ..Default::default()
+        };
         assert!(ResourceLimiterManager::try_new(bad_cfg).is_err());
     }
 }

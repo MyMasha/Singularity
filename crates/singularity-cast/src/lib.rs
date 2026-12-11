@@ -573,7 +573,7 @@ pub fn build_ssdp_msearch_request(search_target: &str, mx_secs: u8) -> Vec<u8> {
          MAN: \"ssdp:discover\"\r\n\
          MX: {mx}\r\n\
          ST: {clean_target}\r\n\
-         USER-AGENT: Singularity/2.0 UPnP/1.1\r\n\
+         USER-AGENT: Singularity/3.0 UPnP/1.1\r\n\
          \r\n"
     )
     .into_bytes()

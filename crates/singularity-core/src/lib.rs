@@ -645,16 +645,17 @@ mod tests {
 
         // 5. Lossless codec edge cases: empty + all 256 byte values + overlapping repeating pattern
         assert_eq!(
-            decompress_lossless(&compress_lossless(&[])).unwrap(),
+            decompress_lossless(&compress_lossless(&[]).expect("compress empty")).unwrap(),
             Vec::<u8>::new()
         );
         let all_bytes: Vec<u8> = (0u8..=255).collect();
         assert_eq!(
-            decompress_lossless(&compress_lossless(&all_bytes)).unwrap(),
+            decompress_lossless(&compress_lossless(&all_bytes).expect("compress all bytes"))
+                .unwrap(),
             all_bytes
         );
         let pattern = b"ab".repeat(500);
-        let comp = compress_lossless(&pattern);
+        let comp = compress_lossless(&pattern).expect("compress pattern");
         assert!(comp.len() < pattern.len() / 5);
         assert_eq!(decompress_lossless(&comp).unwrap(), pattern);
 

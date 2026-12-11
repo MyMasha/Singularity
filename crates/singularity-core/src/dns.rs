@@ -13,9 +13,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const DNS_TYPE_A: u16 = 1;
 pub const DNS_TYPE_CNAME: u16 = 5;
@@ -348,6 +353,7 @@ pub struct EncryptedDnsResolver {
     provider_preset: DnsProviderPreset,
     fallback_policy: DnsFallbackPolicy,
     captive_portal_state: CaptivePortalState,
+    custom_bootstrap_ips: Vec<String>,
     cache: HashMap<String, CachedDnsEntry>,
     cache_order: VecDeque<(String, u64)>,
     cache_insert_seq: u64,
@@ -375,6 +381,7 @@ impl EncryptedDnsResolver {
             provider_preset: DnsProviderPreset::Custom,
             fallback_policy: DnsFallbackPolicy::StrictFailClosed,
             captive_portal_state: CaptivePortalState::None,
+            custom_bootstrap_ips: Vec::new(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             cache_insert_seq: 0,
@@ -403,6 +410,31 @@ impl EncryptedDnsResolver {
         self.custom_transport = Some(transport);
     }
 
+    /// Configures explicit global bootstrap IP addresses for a custom DoH endpoint so
+    /// resolver bootstrap never leaks cleartext OS DNS queries.
+    pub fn set_custom_bootstrap_ips(&mut self, ips: Vec<String>) -> Result<(), String> {
+        let mut validated = Vec::with_capacity(ips.len());
+        for raw in ips {
+            let trimmed = raw.trim();
+            let parsed = trimmed
+                .parse::<IpAddr>()
+                .map_err(|_| format!("Invalid bootstrap IP address '{}'", trimmed))?;
+            if is_disallowed_doh_ip(parsed) {
+                return Err(format!(
+                    "Refusing private/loopback/non-global DoH bootstrap IP '{}'",
+                    parsed
+                ));
+            }
+            push_unique_string(&mut validated, parsed.to_string());
+        }
+        self.custom_bootstrap_ips = validated;
+        Ok(())
+    }
+
+    pub fn custom_bootstrap_ips(&self) -> &[String] {
+        &self.custom_bootstrap_ips
+    }
+
     pub fn set_protocol(&mut self, protocol: EncryptedDnsProtocol) {
         self.protocol = protocol;
     }
@@ -421,6 +453,9 @@ impl EncryptedDnsResolver {
         self.protocol = spec.protocol;
         if !spec.endpoint_url.is_empty() {
             self.primary_doq_endpoint = spec.endpoint_url;
+        }
+        if preset != DnsProviderPreset::Custom {
+            self.custom_bootstrap_ips.clear();
         }
     }
 
@@ -676,6 +711,16 @@ impl EncryptedDnsResolver {
         }
 
         let now = now_unix_sec();
+        // Consult DnsFallbackPolicy: automatically expire lapsed captive-portal bypasses back to StrictFailClosed.
+        if matches!(
+            self.fallback_policy,
+            DnsFallbackPolicy::TemporaryCaptivePortalBypass { expires_unix }
+                if expires_unix <= now
+        ) {
+            self.fallback_policy = DnsFallbackPolicy::StrictFailClosed;
+        }
+        let active_policy = self.fallback_policy;
+
         if self
             .cache
             .get(key.as_ref())
@@ -691,7 +736,7 @@ impl EncryptedDnsResolver {
             self.insert_cached_record(rec.clone());
             rec
         } else {
-            match self.resolve_via_encrypted_doh(key.as_ref()) {
+            match self.resolve_via_encrypted_doh(key.as_ref(), now) {
                 Ok(rec) => {
                     if !rec.ipv4_addresses.is_empty()
                         || !rec.ipv6_addresses.is_empty()
@@ -703,9 +748,22 @@ impl EncryptedDnsResolver {
                     rec
                 }
                 Err(reason) => {
+                    let annotated_reason = match active_policy {
+                        DnsFallbackPolicy::StrictFailClosed => reason,
+                        DnsFallbackPolicy::AutomaticWithAlert => format!(
+                            "{} [fallback_policy=AutomaticWithAlert: encrypted DNS unavailable; alert user before any fallback]",
+                            reason
+                        ),
+                        DnsFallbackPolicy::TemporaryCaptivePortalBypass { expires_unix } => {
+                            format!(
+                                "{} [fallback_policy=TemporaryCaptivePortalBypass active until unix={}]",
+                                reason, expires_unix
+                            )
+                        }
+                    };
                     return DnsResolutionOutcome::ResolutionFailed {
                         hostname: key.into_owned(),
-                        reason,
+                        reason: annotated_reason,
                     };
                 }
             }
@@ -739,7 +797,21 @@ impl EncryptedDnsResolver {
         DnsResolutionOutcome::Resolved(record)
     }
 
-    fn resolve_via_encrypted_doh(&self, hostname: &str) -> Result<EncryptedDnsRecord, String> {
+    fn allows_unbootstrapped_custom_doh(&self, now_unix: u64) -> bool {
+        match self.fallback_policy {
+            DnsFallbackPolicy::StrictFailClosed => false,
+            DnsFallbackPolicy::AutomaticWithAlert => true,
+            DnsFallbackPolicy::TemporaryCaptivePortalBypass { expires_unix } => {
+                expires_unix > now_unix
+            }
+        }
+    }
+
+    fn resolve_via_encrypted_doh(
+        &self,
+        hostname: &str,
+        now_unix: u64,
+    ) -> Result<EncryptedDnsRecord, String> {
         let doh_url = self.doh_endpoint_url()?;
         let query_a = build_dns_wire_query(hostname, DNS_TYPE_A)?;
         let query_aaaa = build_dns_wire_query(hostname, DNS_TYPE_AAAA)?;
@@ -753,6 +825,16 @@ impl EncryptedDnsResolver {
         } else {
             // Compute bootstrap IPs once and execute A + AAAA queries in parallel to halve DoH latency.
             let bootstrap_ips = self.bootstrap_ips_for_endpoint(&doh_url);
+            let endpoint_host = normalize_host_cow(&doh_url);
+            if endpoint_host.parse::<IpAddr>().is_err()
+                && bootstrap_ips.is_empty()
+                && !self.allows_unbootstrapped_custom_doh(now_unix)
+            {
+                return Err(format!(
+                    "Refusing unbootstrapped custom DoH hostname '{}' in StrictFailClosed mode (configure explicit bootstrap IPs or use an IP-literal DoH endpoint)",
+                    endpoint_host
+                ));
+            }
             std::thread::scope(|scope| {
                 let aaaa_handle = scope.spawn(|| {
                     execute_system_https_doh(&doh_url, &query_aaaa, &bootstrap_ips)
@@ -796,6 +878,9 @@ impl EncryptedDnsResolver {
         let target_host = normalize_host_cow(doh_url);
         if target_host.is_empty() || target_host.parse::<IpAddr>().is_ok() {
             return Vec::new();
+        }
+        if !self.custom_bootstrap_ips.is_empty() {
+            return self.custom_bootstrap_ips.clone();
         }
         for def in DNS_PRESET_TABLE {
             if def.doh_host.is_empty() {
@@ -1820,14 +1905,13 @@ fn extract_https_host_and_port(doh_url: &str) -> Option<(String, u16)> {
         let (ipv6, tail) = bracketed.split_once(']')?;
         let port = if tail.is_empty() {
             443
-        } else if let Some(p) = tail.strip_prefix(':') {
+        } else {
+            let p = tail.strip_prefix(':')?;
             if p.is_empty() {
                 443
             } else {
                 p.parse::<u16>().ok().filter(|&v| v > 0)?
             }
-        } else {
-            return None;
         };
         return Some((ipv6.to_ascii_lowercase(), port));
     }
@@ -1908,6 +1992,8 @@ fn execute_curl_https_doh(
     let resolve_args = build_curl_resolve_args(doh_url, bootstrap_ips);
 
     let mut cmd = Command::new(curl_bin);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(CURL_BASE_ARGS)
         .args(&resolve_args)
         .arg("--")
@@ -2122,6 +2208,7 @@ $resp.Close()
 [BitConverter]::ToString($ms.ToArray()).Replace('-', '')
 "#;
     let mut child = Command::new(&ps_bin)
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .env("SINGULARITY_DOH_URL", doh_url)
         .env("SINGULARITY_DOH_QUERY_HEX", &query_hex)
@@ -2807,5 +2894,64 @@ mod tests {
             extract_https_host_and_port("https://[2606:4700:4700::1111]/dns-query"),
             Some(("2606:4700:4700::1111".to_string(), 443))
         );
+    }
+
+    #[test]
+    fn test_custom_doh_bootstrap_enforcement_and_fallback_policy_consultation() {
+        let blocker = UBlockNetworkEngine::default();
+
+        // 1. Custom DoH hostname without bootstrap IPs must be rejected fail-closed in StrictFailClosed mode
+        let mut custom = EncryptedDnsResolver::new("https://custom-doh.example.invalid/dns-query");
+        let outcome = custom.resolve_with_cname_unmasking("example.org", &blocker);
+        assert!(
+            matches!(
+                outcome,
+                DnsResolutionOutcome::ResolutionFailed { ref reason, .. }
+                    if reason.contains("unbootstrapped custom DoH hostname")
+            ),
+            "expected StrictFailClosed rejection for unbootstrapped custom DoH, got {:?}",
+            outcome
+        );
+
+        // 2. Private/loopback bootstrap IPs are rejected; valid global bootstrap IPs are stored & used
+        assert!(custom
+            .set_custom_bootstrap_ips(vec!["127.0.0.1".into()])
+            .is_err());
+        assert!(custom
+            .set_custom_bootstrap_ips(vec!["not-an-ip".into()])
+            .is_err());
+        custom
+            .set_custom_bootstrap_ips(vec!["9.9.9.9".into(), "2620:fe::fe".into()])
+            .expect("valid global bootstrap IPs");
+        assert_eq!(
+            custom.bootstrap_ips_for_endpoint("https://custom-doh.example.invalid/dns-query"),
+            vec!["9.9.9.9".to_string(), "2620:fe::fe".to_string()]
+        );
+
+        // 3. Expired TemporaryCaptivePortalBypass automatically reverts to StrictFailClosed
+        let mut expiring = EncryptedDnsResolver::new("https://custom-doh.example.invalid/dns-query");
+        expiring.set_fallback_policy(DnsFallbackPolicy::TemporaryCaptivePortalBypass {
+            expires_unix: 1,
+        });
+        let expired_outcome = expiring.resolve_with_cname_unmasking("example.org", &blocker);
+        assert_eq!(expiring.fallback_policy(), DnsFallbackPolicy::StrictFailClosed);
+        assert!(matches!(
+            expired_outcome,
+            DnsResolutionOutcome::ResolutionFailed { ref reason, .. }
+                if reason.contains("unbootstrapped custom DoH hostname")
+        ));
+
+        // 4. AutomaticWithAlert annotates resolution failures clearly without leaking cleartext DNS
+        let mut alert_resolver = EncryptedDnsResolver::with_custom_transport(
+            "https://dns.mullvad.net/dns-query",
+            Box::new(|_, _| Err("upstream unreachable".into())),
+        );
+        alert_resolver.set_fallback_policy(DnsFallbackPolicy::AutomaticWithAlert);
+        let alert_outcome = alert_resolver.resolve_with_cname_unmasking("example.org", &blocker);
+        assert!(matches!(
+            alert_outcome,
+            DnsResolutionOutcome::ResolutionFailed { ref reason, .. }
+                if reason.contains("AutomaticWithAlert")
+        ));
     }
 }

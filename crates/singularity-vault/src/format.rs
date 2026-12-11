@@ -1548,7 +1548,7 @@ mod tests {
             totp_period_sec: 30,
             notes: "recovery-code-123456".into(),
         };
-        let pk = StoredPasskeyCredential::enroll_new("example.org", "alice");
+        let pk = StoredPasskeyCredential::enroll_new("example.org", "alice").expect("enroll");
         let seed_copy = pk.secret_seed_hex.clone();
 
         let dbg_entry = format!("{:?}", entry);

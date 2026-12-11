@@ -184,8 +184,8 @@ impl Argon2idConfig {
 impl Default for Argon2idConfig {
     fn default() -> Self {
         Self {
-            memory_kib: 19456, // OWASP recommended minimum Argon2id memory cost (19 MiB fast default; configurable up to 1 GiB)
-            iterations: 2,
+            memory_kib: 65_536, // Hardened Argon2id memory cost (64 MiB default; configurable up to 1 GiB)
+            iterations: 3,
             parallelism: 2,
         }
     }

@@ -48,12 +48,21 @@ pub fn init_chromium_from_registry(registry: &SettingsRegistry) -> Result<Chromi
     };
     let params = CChromiumInitParams {
         sandbox_level: int_or("security.sandbox.level", 4).clamp(1, 4) as u32,
-        strict_site_isolation: bool_or("security.site_isolation.strict_origin_keyed_processes", true),
-        v8_sparkplug_enabled: bool_or("security.v8.jit.sparkplug_baseline_enabled", true),
-        v8_maglev_enabled: bool_or("security.v8.jit.maglev_midtier_enabled", true),
-        v8_turbofan_enabled: bool_or("security.v8.jit.turbofan_optimizing_enabled", true),
-        v8_jitless_mode: bool_or("security.v8.jitless_strict_mode", false),
-        webrtc_disable_non_proxied_udp: true,
+        strict_site_isolation: u8::from(bool_or(
+            "security.site_isolation.strict_origin_keyed_processes",
+            true,
+        )),
+        v8_sparkplug_enabled: u8::from(bool_or(
+            "security.v8.jit.sparkplug_baseline_enabled",
+            true,
+        )),
+        v8_maglev_enabled: u8::from(bool_or("security.v8.jit.maglev_midtier_enabled", true)),
+        v8_turbofan_enabled: u8::from(bool_or(
+            "security.v8.jit.turbofan_optimizing_enabled",
+            true,
+        )),
+        v8_jitless_mode: u8::from(bool_or("security.v8.jitless_strict_mode", false)),
+        webrtc_disable_non_proxied_udp: 1,
         target_frame_rate_hz: int_or("rendering.frame_pacing.target_refresh_rate_hz", 240)
             .clamp(30, 540) as u32,
     };

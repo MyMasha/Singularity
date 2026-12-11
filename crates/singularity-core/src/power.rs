@@ -173,11 +173,9 @@ impl PowerTelemetry {
             }
         }
 
-        let battery_percent = if battery_count == 0 {
-            None
-        } else {
-            Some((battery_sum / battery_count).min(100) as u8)
-        };
+        let battery_percent = battery_sum
+            .checked_div(battery_count)
+            .map(|avg| avg.min(100) as u8);
 
         let on_ac_power = if saw_mains {
             mains_online

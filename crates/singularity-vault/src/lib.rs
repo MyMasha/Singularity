@@ -266,7 +266,7 @@ impl SingularityVault {
     ) -> Result<StoredPasskeyCredential, String> {
         let normalized_rp = passkey::validate_rp_id(rp_id)?;
         let v2 = self.unlocked_v2_mut()?;
-        let pk = StoredPasskeyCredential::enroll_new(&normalized_rp, user_display_name);
+        let pk = StoredPasskeyCredential::enroll_new(&normalized_rp, user_display_name)?;
         v2.passkeys.push(pk.clone());
         v2.revision = v2.revision.saturating_add(1);
         self.invalidate_v1_projection();
@@ -1199,7 +1199,7 @@ mod tests {
 
     #[test]
     fn test_kdf_dos_bounds_and_ed25519_passkey_verification() {
-        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice");
+        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice").expect("enroll");
         let client_data = br#"{"type":"webauthn.get","challenge":"abc"}"#;
         let assertion = pk
             .sign_webauthn_assertion("github.com", client_data)
@@ -1499,19 +1499,17 @@ mod tests {
             )
             .unwrap();
 
-        for alg in [PasskeyAlgorithm::Es256, PasskeyAlgorithm::Rs256] {
-            assert!(vault
-                .enroll_passkey_v2(
-                    "github.com",
-                    "GitHub",
-                    "alice@example.com",
-                    "Alice",
-                    alg,
-                    Some("login-1".into()),
-                    now + 10,
-                )
-                .is_err());
-        }
+        assert!(vault
+            .enroll_passkey_v2(
+                "github.com",
+                "GitHub",
+                "alice@example.com",
+                "Alice",
+                PasskeyAlgorithm::Rs256,
+                Some("login-1".into()),
+                now + 10,
+            )
+            .is_err());
 
         // Neither passkeys nor linked login item should have been mutated
         assert!(vault.passkeys().unwrap().is_empty());

@@ -897,15 +897,11 @@ fn simple_regex_match(pattern: &str, text: &str) -> bool {
 
     // Unanchored substring matching: seed `start_state` at every input position `0..=n`
     // (`StartAnchor` naturally restricts anchored patterns to `pos == 0`).
-    for pos in 0..=n {
+    for (pos, &ch) in t.iter().enumerate() {
         add_epsilon_closure(start_state, pos, n, &states, &mut current, &mut stack);
         if current[0] {
             return true;
         }
-        if pos == n {
-            break;
-        }
-        let ch = t[pos];
         next.fill(false);
         for (idx, &is_active) in current.iter().enumerate() {
             if !is_active {
@@ -919,6 +915,7 @@ fn simple_regex_match(pattern: &str, text: &str) -> bool {
         }
         std::mem::swap(&mut current, &mut next);
     }
+    add_epsilon_closure(start_state, n, n, &states, &mut current, &mut stack);
 
     current[0]
 }

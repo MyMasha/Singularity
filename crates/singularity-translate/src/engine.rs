@@ -48,16 +48,55 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tra
     Ok(buf)
 }
 
-fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), TranslateError> {
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn reject_symlink_or_reparse(path: &Path, expect_dir: bool) -> Result<(), TranslateError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let bad_type = if expect_dir {
+            !meta.file_type().is_dir()
+        } else {
+            !meta.file_type().is_file()
+        };
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || bad_type {
             return Err(TranslateError::InvalidPackJson(
-                "Refused to write to symlink or non-regular file".to_string(),
+                "Refused to write through symlink, reparse point, or non-regular file".to_string(),
             ));
         }
     }
+    Ok(())
+}
+
+fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), TranslateError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        TranslateError::InvalidPackJson("Target pack file path has no parent directory".to_string())
+    })?;
+    reject_symlink_or_reparse(parent, true)?;
+    reject_symlink_or_reparse(path, false)?;
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pack");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
+
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
@@ -76,15 +115,37 @@ fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), Transla
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
     }
-    use std::io::Write;
-    let mut file = opts.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(TranslateError::InvalidPackJson(
-            "Refused to write to non-regular file descriptor".to_string(),
-        ));
+
+    let write_res: Result<(), TranslateError> = (|| {
+        let mut file = opts.open(&tmp_path)?;
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file() || is_windows_reparse_point(&fmeta) {
+            return Err(TranslateError::InvalidPackJson(
+                "Refused to write to non-regular temporary file descriptor".to_string(),
+            ));
+        }
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    file.write_all(data)?;
-    file.sync_all()?;
+
+    // Re-verify target & parent immediately before atomic rename
+    if let Err(err) = reject_symlink_or_reparse(parent, true)
+        .and_then(|()| reject_symlink_or_reparse(path, false))
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(TranslateError::Io(err));
+    }
     Ok(())
 }
 
@@ -284,7 +345,7 @@ impl OfflineLanguagePack {
         let sha256_hex = hex::encode(Sha256::digest(payload_bytes));
         let signer_pubkey_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
-        let msg = canonical_pack_signing_bytes(&src, &dst, &version, size_bytes, &sha256_hex);
+        let msg = canonical_pack_signing_bytes(&src, &dst, &version, size_bytes, &sha256_hex)?;
         let signature: Signature = signing_key.sign(&msg);
 
         Ok(Self {
@@ -367,7 +428,7 @@ impl OfflineLanguagePack {
             &self.version,
             self.size_bytes,
             &computed_hash,
-        );
+        )?;
         verifying_key
             .verify(&msg, &signature)
             .map_err(|e| TranslateError::InvalidSignature(e.to_string()))?;
@@ -451,22 +512,38 @@ fn canonical_pack_signing_bytes(
     version: &str,
     size_bytes: u64,
     sha256_hex: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, TranslateError> {
+    fn push_lp_field(
+        msg: &mut Vec<u8>,
+        label: &str,
+        value: &str,
+    ) -> Result<(), TranslateError> {
+        if value.as_bytes().contains(&0) {
+            return Err(TranslateError::InvalidSignature(format!(
+                "Pack signing field '{label}' must not contain NUL bytes"
+            )));
+        }
+        let len = u32::try_from(value.len()).map_err(|_| {
+            TranslateError::InvalidSignature(format!("Pack signing field '{label}' too large"))
+        })?;
+        msg.extend_from_slice(&len.to_be_bytes());
+        msg.extend_from_slice(value.as_bytes());
+        msg.push(0x00);
+        Ok(())
+    }
+
     let mut msg = Vec::with_capacity(
-        128 + source_lang.len() + target_lang.len() + version.len() + sha256_hex.len(),
+        160 + source_lang.len() + target_lang.len() + version.len() + sha256_hex.len(),
     );
     msg.extend_from_slice(PACK_SIGNING_DOMAIN);
     msg.push(0x00);
-    msg.extend_from_slice(source_lang.as_bytes());
-    msg.push(0x00);
-    msg.extend_from_slice(target_lang.as_bytes());
-    msg.push(0x00);
-    msg.extend_from_slice(version.as_bytes());
-    msg.push(0x00);
+    push_lp_field(&mut msg, "source_lang", source_lang)?;
+    push_lp_field(&mut msg, "target_lang", target_lang)?;
+    push_lp_field(&mut msg, "version", version)?;
     msg.extend_from_slice(&size_bytes.to_be_bytes());
     msg.push(0x00);
-    msg.extend_from_slice(sha256_hex.as_bytes());
-    msg
+    push_lp_field(&mut msg, "sha256_hex", sha256_hex)?;
+    Ok(msg)
 }
 
 /// JSON schema for local offline translation packs loaded from `<root>/models/translate/`.
@@ -1224,28 +1301,26 @@ fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenS
 
         // Preserve `{0}` / `{{var}}` / `{{ var }}` placeholders verbatim
         if ch == '{' {
-            if rest.starts_with("{{") {
-                if let Some(close_rel) = rest[2..].find("}}") {
-                    let inner = &rest[2..2 + close_rel];
-                    if !inner.contains('\n')
-                        && !inner.contains('\r')
-                        && !inner.contains('{')
-                        && inner.len() <= 128
-                    {
-                        let target_end = start + 2 + close_rel + 2;
-                        while let Some(&(idx, _)) = chars.peek() {
-                            if idx >= target_end {
-                                break;
-                            }
-                            chars.next();
+            if let Some(close_rel) = rest.strip_prefix("{{").and_then(|s| s.find("}}")) {
+                let inner = &rest[2..2 + close_rel];
+                if !inner.contains('\n')
+                    && !inner.contains('\r')
+                    && !inner.contains('{')
+                    && inner.len() <= 128
+                {
+                    let target_end = start + 2 + close_rel + 2;
+                    while let Some(&(idx, _)) = chars.peek() {
+                        if idx >= target_end {
+                            break;
                         }
-                        tokens.push(TokenSpan {
-                            start,
-                            end: target_end,
-                            is_word: false,
-                        });
-                        continue;
+                        chars.next();
                     }
+                    tokens.push(TokenSpan {
+                        start,
+                        end: target_end,
+                        is_word: false,
+                    });
+                    continue;
                 }
             }
             let mut end = start;
@@ -1296,14 +1371,14 @@ fn tokenize_text_preserving_punctuation_into(text: &str, tokens: &mut Vec<TokenS
         if ch.is_alphabetic() {
             let mut end = start;
             while let Some(&(idx, c)) = chars.peek() {
-                if c.is_alphabetic() || c == '\'' || c == '’' {
-                    end = idx + c.len_utf8();
-                    chars.next();
-                } else if c == '-'
-                    && text[idx + 1..]
-                        .chars()
-                        .next()
-                        .is_some_and(|next_c| next_c.is_alphabetic())
+                if c.is_alphabetic()
+                    || c == '\''
+                    || c == '’'
+                    || (c == '-'
+                        && text[idx + 1..]
+                            .chars()
+                            .next()
+                            .is_some_and(|next_c| next_c.is_alphabetic()))
                 {
                     end = idx + c.len_utf8();
                     chars.next();
@@ -2450,9 +2525,11 @@ mod tests {
 
     #[test]
     fn pack_signing_bytes_distinguish_hyphenated_language_codes_and_validate_payload_before_write() {
-        let m1 = canonical_pack_signing_bytes("zh-cn", "en", "1.0.0", 42, "abcd");
-        let m2 = canonical_pack_signing_bytes("zh", "cn-en", "1.0.0", 42, "abcd");
+        let m1 = canonical_pack_signing_bytes("zh-cn", "en", "1.0.0", 42, "abcd").unwrap();
+        let m2 = canonical_pack_signing_bytes("zh", "cn-en", "1.0.0", 42, "abcd").unwrap();
         assert_ne!(m1, m2);
+        assert!(canonical_pack_signing_bytes("en", "fr", "1.0\0evil", 42, "abcd").is_err());
+        assert!(canonical_pack_signing_bytes("en\0", "fr", "1.0.0", 42, "abcd").is_err());
 
         let root = unique_temp_root("validate_before_write");
         let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);

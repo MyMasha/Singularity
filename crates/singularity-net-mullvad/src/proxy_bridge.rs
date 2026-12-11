@@ -303,10 +303,7 @@ fn is_valid_proxy_host(host: &str) -> bool {
         return inner.parse::<Ipv6Addr>().is_ok();
     }
     let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.split('.').any(|label| label.is_empty()) {
-        return false;
-    }
-    true
+    !(trimmed.is_empty() || trimmed.split('.').any(|label| label.is_empty()))
 }
 
 fn is_valid_bypass_entry(entry: &str) -> bool {
@@ -1754,7 +1751,8 @@ fn verify_session_credentials(
                 return None;
             }
             ctx.tab_id = Some(tab_str.parse::<u64>().ok()?);
-        } else if let Some(cid) = segment.strip_prefix("c=") {
+        } else {
+            let cid = segment.strip_prefix("c=")?;
             if ctx.container_id.is_some()
                 || cid.is_empty()
                 || cid.chars().any(|c| c.is_control())
@@ -1762,8 +1760,6 @@ fn verify_session_credentials(
                 return None;
             }
             ctx.container_id = Some(cid.to_string());
-        } else {
-            return None;
         }
     }
     Some(ctx)

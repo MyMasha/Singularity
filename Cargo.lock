@@ -2483,7 +2483,9 @@ dependencies = [
 name = "singularity-installer"
 version = "3.0.29"
 dependencies = [
+ "ed25519-dalek",
  "flate2",
+ "sha2",
  "windows",
  "zip",
 ]

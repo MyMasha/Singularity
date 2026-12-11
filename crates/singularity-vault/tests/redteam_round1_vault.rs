@@ -493,7 +493,7 @@ fn rt_b_r1_v1_singularity_plaintext_json_auto_detected() {
             totp_period_sec: 30,
             notes: "Migrated from V1".into(),
         }],
-        passkeys: vec![StoredPasskeyCredential::enroll_new("example.org", "Alice")],
+        passkeys: vec![StoredPasskeyCredential::enroll_new("example.org", "Alice").expect("enroll")],
     };
 
     let v1_json = serde_json::to_string_pretty(&v1_payload).expect("serialize V1 payload");
@@ -704,8 +704,10 @@ fn rt_b_r1_items_content_equal_detects_identity_and_api_secret_changes() {
         now + 10,
     );
 
-    let mut incoming_v2 = VaultPlaintextPayloadV2::default();
-    incoming_v2.items = vec![incoming_id, incoming_api];
+    let incoming_v2 = VaultPlaintextPayloadV2 {
+        items: vec![incoming_id, incoming_api],
+        ..Default::default()
+    };
     let import_json = export_to_plain_json(&incoming_v2).expect("export incoming v2");
 
     let preview = preview_import(

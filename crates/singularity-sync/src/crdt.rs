@@ -38,7 +38,7 @@ pub(crate) fn zeroize_json_value(value: &mut serde_json::Value) {
                 s.zeroize();
             }
             serde_json::Value::Array(mut arr) => {
-                stack.extend(arr.drain(..));
+                stack.append(&mut arr);
             }
             serde_json::Value::Object(mut map) => {
                 let owned = std::mem::take(&mut map);

@@ -1,10 +1,11 @@
-//! FIDO2 / WebAuthn Level 3 Software Passkey Authenticator (Asymmetric Ed25519 / COSE EdDSA -8,
-//! Canonical CTAP2 CBOR/COSE Attestation Encoding, `prf`/`hmac-secret` HKDF Extension,
-//! Strict RP ID Validation, and WebAuthn Signal API Level 3).
+//! FIDO2 / WebAuthn Level 3 Software Passkey Authenticator (Asymmetric Ed25519 / COSE EdDSA -8
+//! and NIST P-256 / COSE ES256 -7 with RFC 6979 Deterministic ECDSA, Canonical CTAP2 CBOR/COSE
+//! Attestation Encoding, `prf`/`hmac-secret` HKDF Extension, Strict RP ID Validation, and WebAuthn Signal API Level 3).
 
 use crate::crypto::hkdf_sha256;
 use crate::matcher::is_public_suffix;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -395,6 +396,698 @@ pub fn encode_cbor_attestation_object(auth_data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Pure-Rust NIST P-256 (secp256r1) + SHA-256 + RFC 6979 deterministic ECDSA (COSE ES256, alg -7)
+/// with strict ASN.1 DER signature encoding/decoding and zero external ECC crate dependencies.
+mod p256_es256 {
+    use super::*;
+
+    type U256 = [u64; 4]; // Little-endian 64-bit limbs: [l0 (LSB), l1, l2, l3 (MSB)]
+
+    /// Field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1
+    const P: U256 = [
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x0000_0000_FFFF_FFFF,
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_0000_0001,
+    ];
+    /// p - 2 for Fermat modular inversion in F_p
+    const P_MINUS_2: U256 = [
+        0xFFFF_FFFF_FFFF_FFFD,
+        0x0000_0000_FFFF_FFFF,
+        0x0000_0000_0000_0000,
+        0xFFFF_FFFF_0000_0001,
+    ];
+    /// Curve parameter b = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+    const B_STD: U256 = [
+        0x3BCE_3C3E_27D2_604B,
+        0x651D_06B0_CC53_B0F6,
+        0xB3EB_BD55_7698_86BC,
+        0x5AC6_35D8_AA3A_93E7,
+    ];
+    /// Generator X coordinate G_x
+    const GX_STD: U256 = [
+        0xF4A1_3945_D898_C296,
+        0x7703_7D81_2DEB_33A0,
+        0xF8BC_E6E5_63A4_40F2,
+        0x6B17_D1F2_E12C_4247,
+    ];
+    /// Generator Y coordinate G_y
+    const GY_STD: U256 = [
+        0xCBB6_4068_37BF_51F5,
+        0x2BCE_3357_6B31_5ECE,
+        0x8EE7_EB4A_7C0F_9E16,
+        0x4FE3_42E2_FE1A_7F9B,
+    ];
+    /// Group order n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    const N: U256 = [
+        0xF3B9_CAC2_FC63_2551,
+        0xBCE6_FAAD_A717_9E84,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    /// n - 2 for Fermat modular inversion in F_n
+    const N_MINUS_2: U256 = [
+        0xF3B9_CAC2_FC63_254F,
+        0xBCE6_FAAD_A717_9E84,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_0000_0000,
+    ];
+    /// (n - 1) / 2 for low-S canonicalization
+    const N_HALF: U256 = [
+        0x79DC_E561_7E31_92A8,
+        0xDE73_7D56_D38B_CF42,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x7FFF_FFFF_8000_0000,
+    ];
+
+    const ZERO: U256 = [0, 0, 0, 0];
+    const ONE: U256 = [1, 0, 0, 0];
+
+    const P_N0: u64 = mont_neg_inv64(P[0]);
+    const P_R: U256 = u256_sub(ZERO, P).0;
+    const P_R2: U256 = compute_r2(P);
+
+    const N_N0: u64 = mont_neg_inv64(N[0]);
+    const N_R: U256 = u256_sub(ZERO, N).0;
+    const N_R2: U256 = compute_r2(N);
+
+    const B_MONT: U256 = fp_to_mont(B_STD);
+    const GX_MONT: U256 = fp_to_mont(GX_STD);
+    const GY_MONT: U256 = fp_to_mont(GY_STD);
+
+    const fn mont_neg_inv64(m0: u64) -> u64 {
+        let mut inv = 1u64;
+        let mut i = 0;
+        while i < 6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
+            i += 1;
+        }
+        inv.wrapping_neg()
+    }
+
+    const fn u256_is_zero(a: U256) -> bool {
+        (a[0] | a[1] | a[2] | a[3]) == 0
+    }
+
+    const fn u256_eq(a: U256, b: U256) -> bool {
+        ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0
+    }
+
+    const fn u256_gte(a: U256, b: U256) -> bool {
+        let (_, borrow) = u256_sub(a, b);
+        !borrow
+    }
+
+    const fn u256_select(cond: bool, a: U256, b: U256) -> U256 {
+        let mask = 0u64.wrapping_sub(cond as u64);
+        let nmask = !mask;
+        [
+            (a[0] & mask) | (b[0] & nmask),
+            (a[1] & mask) | (b[1] & nmask),
+            (a[2] & mask) | (b[2] & nmask),
+            (a[3] & mask) | (b[3] & nmask),
+        ]
+    }
+
+    const fn u256_add(a: U256, b: U256) -> (U256, bool) {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let sum = (a[i] as u128) + (b[i] as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+            i += 1;
+        }
+        (out, carry != 0)
+    }
+
+    const fn u256_sub(a: U256, b: U256) -> (U256, bool) {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u128;
+        let mut i = 0;
+        while i < 4 {
+            let lhs = a[i] as u128;
+            let rhs = (b[i] as u128) + borrow;
+            if lhs >= rhs {
+                out[i] = (lhs - rhs) as u64;
+                borrow = 0;
+            } else {
+                out[i] = ((1u128 << 64) + lhs - rhs) as u64;
+                borrow = 1;
+            }
+            i += 1;
+        }
+        (out, borrow != 0)
+    }
+
+    const fn mod_add(a: U256, b: U256, m: U256) -> U256 {
+        let (sum, carry) = u256_add(a, b);
+        let (sub, borrow) = u256_sub(sum, m);
+        u256_select(carry || !borrow, sub, sum)
+    }
+
+    const fn mod_sub(a: U256, b: U256, m: U256) -> U256 {
+        let (diff, borrow) = u256_sub(a, b);
+        let (wrapped, _) = u256_add(diff, m);
+        u256_select(borrow, wrapped, diff)
+    }
+
+    const fn compute_r2(m: U256) -> U256 {
+        let mut acc = u256_sub(ZERO, m).0; // R mod m = 2^256 - m
+        let mut i = 0;
+        while i < 256 {
+            acc = mod_add(acc, acc, m);
+            i += 1;
+        }
+        acc
+    }
+
+    const fn mont_mul(a: U256, b: U256, m: U256, n0_prime: u64) -> U256 {
+        let mut t = [0u64; 9];
+        let mut i = 0;
+        while i < 4 {
+            let mut carry = 0u128;
+            let mut j = 0;
+            while j < 4 {
+                let prod = (a[i] as u128) * (b[j] as u128) + (t[i + j] as u128) + carry;
+                t[i + j] = prod as u64;
+                carry = prod >> 64;
+                j += 1;
+            }
+            t[i + 4] = carry as u64;
+            i += 1;
+        }
+        let mut i = 0;
+        while i < 4 {
+            let u = t[i].wrapping_mul(n0_prime);
+            let mut carry = 0u128;
+            let mut j = 0;
+            while j < 4 {
+                let acc = (t[i + j] as u128) + (u as u128) * (m[j] as u128) + carry;
+                t[i + j] = acc as u64;
+                carry = acc >> 64;
+                j += 1;
+            }
+            let mut k = i + 4;
+            while carry != 0 && k < 9 {
+                let acc = (t[k] as u128) + carry;
+                t[k] = acc as u64;
+                carry = acc >> 64;
+                k += 1;
+            }
+            i += 1;
+        }
+        let res = [t[4], t[5], t[6], t[7]];
+        let (sub, borrow) = u256_sub(res, m);
+        u256_select(t[8] != 0 || !borrow, sub, res)
+    }
+
+    #[inline]
+    const fn fp_to_mont(a: U256) -> U256 {
+        mont_mul(a, P_R2, P, P_N0)
+    }
+
+    #[inline]
+    const fn fp_from_mont(a: U256) -> U256 {
+        mont_mul(a, ONE, P, P_N0)
+    }
+
+    #[inline]
+    const fn fp_add(a: U256, b: U256) -> U256 {
+        mod_add(a, b, P)
+    }
+
+    #[inline]
+    const fn fp_sub(a: U256, b: U256) -> U256 {
+        mod_sub(a, b, P)
+    }
+
+    #[inline]
+    const fn fp_double(a: U256) -> U256 {
+        mod_add(a, a, P)
+    }
+
+    #[inline]
+    const fn fp_mul(a: U256, b: U256) -> U256 {
+        mont_mul(a, b, P, P_N0)
+    }
+
+    #[inline]
+    const fn fp_sq(a: U256) -> U256 {
+        mont_mul(a, a, P, P_N0)
+    }
+
+    fn fp_inv(a_mont: U256) -> U256 {
+        mont_pow(a_mont, P_MINUS_2, P, P_N0, P_R)
+    }
+
+    #[inline]
+    const fn fn_to_mont(a: U256) -> U256 {
+        mont_mul(a, N_R2, N, N_N0)
+    }
+
+    #[inline]
+    const fn fn_from_mont(a: U256) -> U256 {
+        mont_mul(a, ONE, N, N_N0)
+    }
+
+    #[inline]
+    const fn fn_add(a: U256, b: U256) -> U256 {
+        mod_add(a, b, N)
+    }
+
+    #[inline]
+    const fn fn_mul(a: U256, b: U256) -> U256 {
+        fn_from_mont(mont_mul(fn_to_mont(a), fn_to_mont(b), N, N_N0))
+    }
+
+    fn fn_inv(a: U256) -> U256 {
+        fn_from_mont(mont_pow(fn_to_mont(a), N_MINUS_2, N, N_N0, N_R))
+    }
+
+    fn mont_pow(base_mont: U256, exp: U256, m: U256, n0: u64, one_mont: U256) -> U256 {
+        let mut acc = one_mont;
+        for limb_idx in (0..4).rev() {
+            let limb = exp[limb_idx];
+            for bit_idx in (0..64).rev() {
+                acc = mont_mul(acc, acc, m, n0);
+                let multiplied = mont_mul(acc, base_mont, m, n0);
+                acc = u256_select(((limb >> bit_idx) & 1) == 1, multiplied, acc);
+            }
+        }
+        acc
+    }
+
+    fn u256_from_be_bytes(bytes: &[u8; 32]) -> U256 {
+        [
+            u64::from_be_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]),
+            u64::from_be_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            u64::from_be_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+        ]
+    }
+
+    fn u256_to_be_bytes(a: U256) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&a[3].to_be_bytes());
+        out[8..16].copy_from_slice(&a[2].to_be_bytes());
+        out[16..24].copy_from_slice(&a[1].to_be_bytes());
+        out[24..32].copy_from_slice(&a[0].to_be_bytes());
+        out
+    }
+
+    #[inline]
+    fn reduce_mod_n(a: U256) -> U256 {
+        let (sub, borrow) = u256_sub(a, N);
+        u256_select(!borrow, sub, a)
+    }
+
+    /// Jacobian projective point with coordinates stored in Montgomery form mod P.
+    #[derive(Clone, Copy)]
+    struct JacPoint {
+        x: U256,
+        y: U256,
+        z: U256,
+    }
+
+    impl JacPoint {
+        const INFINITY: Self = Self {
+            x: ZERO,
+            y: P_R,
+            z: ZERO,
+        };
+
+        const GENERATOR: Self = Self {
+            x: GX_MONT,
+            y: GY_MONT,
+            z: P_R,
+        };
+
+        #[inline]
+        fn is_infinity(self) -> bool {
+            u256_is_zero(self.z)
+        }
+
+        fn select(cond: bool, a: Self, b: Self) -> Self {
+            Self {
+                x: u256_select(cond, a.x, b.x),
+                y: u256_select(cond, a.y, b.y),
+                z: u256_select(cond, a.z, b.z),
+            }
+        }
+    }
+
+    /// Point doubling on P-256 (a = -3) in Jacobian coordinates (EFD dbl-2001-b).
+    fn point_double(p: JacPoint) -> JacPoint {
+        if p.is_infinity() || u256_is_zero(p.y) {
+            return JacPoint::INFINITY;
+        }
+        let delta = fp_sq(p.z);
+        let gamma = fp_sq(p.y);
+        let beta = fp_mul(p.x, gamma);
+        let t1 = fp_sub(p.x, delta);
+        let t2 = fp_add(p.x, delta);
+        let t3 = fp_mul(t1, t2);
+        let alpha = fp_add(fp_double(t3), t3); // 3 * (X - Z^2) * (X + Z^2)
+
+        let beta2 = fp_double(beta);
+        let beta4 = fp_double(beta2);
+        let beta8 = fp_double(beta4);
+        let x3 = fp_sub(fp_sq(alpha), beta8);
+        let z3 = fp_sub(fp_sub(fp_sq(fp_add(p.y, p.z)), gamma), delta);
+        let gamma2 = fp_sq(gamma);
+        let g8 = fp_double(fp_double(fp_double(gamma2)));
+        let y3 = fp_sub(fp_mul(alpha, fp_sub(beta4, x3)), g8);
+        JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    /// General Jacobian point addition handling infinity and doubling safely.
+    fn point_add(p1: JacPoint, p2: JacPoint) -> JacPoint {
+        if p1.is_infinity() {
+            return p2;
+        }
+        if p2.is_infinity() {
+            return p1;
+        }
+        let z1z1 = fp_sq(p1.z);
+        let z2z2 = fp_sq(p2.z);
+        let u1 = fp_mul(p1.x, z2z2);
+        let u2 = fp_mul(p2.x, z1z1);
+        let s1 = fp_mul(p1.y, fp_mul(p2.z, z2z2));
+        let s2 = fp_mul(p2.y, fp_mul(p1.z, z1z1));
+        let h = fp_sub(u2, u1);
+        let r = fp_sub(s2, s1);
+        if u256_is_zero(h) {
+            if u256_is_zero(r) {
+                return point_double(p1);
+            }
+            return JacPoint::INFINITY;
+        }
+        let hh = fp_sq(h);
+        let hhh = fp_mul(h, hh);
+        let v = fp_mul(u1, hh);
+        let x3 = fp_sub(fp_sub(fp_sq(r), hhh), fp_double(v));
+        let y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_mul(s1, hhh));
+        let z3 = fp_mul(h, fp_mul(p1.z, p2.z));
+        JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    /// Constant-time-select double-and-add scalar multiplication `scalar * base`.
+    fn scalar_mul(scalar: U256, base: JacPoint) -> JacPoint {
+        let mut acc = JacPoint::INFINITY;
+        for limb_idx in (0..4).rev() {
+            let limb = scalar[limb_idx];
+            for bit_idx in (0..64).rev() {
+                acc = point_double(acc);
+                let added = point_add(acc, base);
+                let bit = ((limb >> bit_idx) & 1) == 1;
+                acc = JacPoint::select(bit, added, acc);
+            }
+        }
+        acc
+    }
+
+    fn to_affine(p: JacPoint) -> Option<(U256, U256)> {
+        if p.is_infinity() {
+            return None;
+        }
+        let z_inv = fp_inv(p.z);
+        let z_inv2 = fp_sq(z_inv);
+        let z_inv3 = fp_mul(z_inv2, z_inv);
+        let x = fp_from_mont(fp_mul(p.x, z_inv2));
+        let y = fp_from_mont(fp_mul(p.y, z_inv3));
+        Some((x, y))
+    }
+
+    fn validate_affine_point(x: U256, y: U256) -> Result<JacPoint, String> {
+        if u256_gte(x, P) || u256_gte(y, P) {
+            return Err("P-256 public key coordinate exceeds field prime".into());
+        }
+        let xm = fp_to_mont(x);
+        let ym = fp_to_mont(y);
+        let lhs = fp_sq(ym);
+        let x2 = fp_sq(xm);
+        let x3 = fp_mul(x2, xm);
+        let three_x = fp_add(fp_double(xm), xm);
+        let rhs = fp_add(fp_sub(x3, three_x), B_MONT);
+        if !u256_eq(lhs, rhs) {
+            return Err("P-256 public key point is not on secp256r1 curve".into());
+        }
+        Ok(JacPoint {
+            x: xm,
+            y: ym,
+            z: P_R,
+        })
+    }
+
+    /// Generates a cryptographically uniform P-256 private scalar `d in [1, n - 1]`.
+    pub(super) fn generate_private_key_bytes() -> Zeroizing<[u8; 32]> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        loop {
+            OsRng.fill_bytes(bytes.as_mut());
+            let d = u256_from_be_bytes(&bytes);
+            if !u256_is_zero(d) && !u256_gte(d, N) {
+                return bytes;
+            }
+        }
+    }
+
+    /// Derives the uncompressed SEC1 P-256 public key `0x04 || x || y` (65 bytes) from `d_bytes`.
+    pub(super) fn derive_public_key_uncompressed(d_bytes: &[u8; 32]) -> Result<[u8; 65], String> {
+        let d = u256_from_be_bytes(d_bytes);
+        if u256_is_zero(d) || u256_gte(d, N) {
+            return Err("Invalid P-256 private scalar (must satisfy 1 <= d < n)".into());
+        }
+        let q = scalar_mul(d, JacPoint::GENERATOR);
+        let (x, y) = to_affine(q).ok_or_else(|| "Derived P-256 point at infinity".to_string())?;
+        let mut out = [0u8; 65];
+        out[0] = 0x04;
+        out[1..33].copy_from_slice(&u256_to_be_bytes(x));
+        out[33..65].copy_from_slice(&u256_to_be_bytes(y));
+        Ok(out)
+    }
+
+    /// Decodes and validates a 65-byte uncompressed SEC1 P-256 public key `0x04 || x || y`.
+    pub(super) fn decode_public_key_uncompressed(
+        sec1_bytes: &[u8],
+    ) -> Result<([u8; 32], [u8; 32]), String> {
+        if sec1_bytes.len() != 65 || sec1_bytes[0] != 0x04 {
+            return Err("Invalid ES256 uncompressed SEC1 public key (expected 65 bytes starting with 0x04)".into());
+        }
+        let mut x_bytes = [0u8; 32];
+        let mut y_bytes = [0u8; 32];
+        x_bytes.copy_from_slice(&sec1_bytes[1..33]);
+        y_bytes.copy_from_slice(&sec1_bytes[33..65]);
+        let x = u256_from_be_bytes(&x_bytes);
+        let y = u256_from_be_bytes(&y_bytes);
+        let _ = validate_affine_point(x, y)?;
+        Ok((x_bytes, y_bytes))
+    }
+
+    fn hmac_sha256(key: &[u8; 32], chunks: &[&[u8]]) -> Result<[u8; 32], String> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key)
+            .map_err(|_| "HMAC-SHA256 initialization failed".to_string())?;
+        for chunk in chunks {
+            mac.update(chunk);
+        }
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    /// RFC 6979 §3.2 deterministic ECDSA (P-256 + SHA-256), returning raw `(r, s)` 32-byte big-endian integers.
+    pub(super) fn sign_rfc6979_raw(
+        d_bytes: &[u8; 32],
+        message: &[u8],
+    ) -> Result<([u8; 32], [u8; 32]), String> {
+        let d = u256_from_be_bytes(d_bytes);
+        if u256_is_zero(d) || u256_gte(d, N) {
+            return Err("Invalid P-256 private scalar (must satisfy 1 <= d < n)".into());
+        }
+
+        let h1: [u8; 32] = Sha256::digest(message).into();
+        let z = reduce_mod_n(u256_from_be_bytes(&h1));
+        let bx_h1 = u256_to_be_bytes(z);
+
+        let mut v = Zeroizing::new([0x01u8; 32]);
+        let mut k_hmac = Zeroizing::new([0x00u8; 32]);
+
+        *k_hmac = hmac_sha256(&k_hmac, &[v.as_slice(), &[0x00], d_bytes.as_slice(), &bx_h1])?;
+        *v = hmac_sha256(&k_hmac, &[v.as_slice()])?;
+        *k_hmac = hmac_sha256(&k_hmac, &[v.as_slice(), &[0x01], d_bytes.as_slice(), &bx_h1])?;
+        *v = hmac_sha256(&k_hmac, &[v.as_slice()])?;
+
+        for _ in 0..1024 {
+            *v = hmac_sha256(&k_hmac, &[v.as_slice()])?;
+            let k = u256_from_be_bytes(&v);
+            if !u256_is_zero(k) && !u256_gte(k, N) {
+                let r_point = scalar_mul(k, JacPoint::GENERATOR);
+                if let Some((rx, _)) = to_affine(r_point) {
+                    let r = reduce_mod_n(rx);
+                    if !u256_is_zero(r) {
+                        let k_inv = fn_inv(k);
+                        let rd = fn_mul(r, d);
+                        let z_plus_rd = fn_add(z, rd);
+                        let s = fn_mul(k_inv, z_plus_rd);
+                        if !u256_is_zero(s) {
+                            return Ok((u256_to_be_bytes(r), u256_to_be_bytes(s)));
+                        }
+                    }
+                }
+            }
+            *k_hmac = hmac_sha256(&k_hmac, &[v.as_slice(), &[0x00]])?;
+            *v = hmac_sha256(&k_hmac, &[v.as_slice()])?;
+        }
+
+        Err("RFC 6979 deterministic nonce generation exceeded safety iteration bound".into())
+    }
+
+    /// Signs `message` with ES256 (P-256 + SHA-256 + RFC 6979), canonicalizing to low-S
+    /// and encoding the result as strict ASN.1 DER (`SEQUENCE { INTEGER r, INTEGER s }`) per W3C WebAuthn.
+    pub(super) fn sign_webauthn_der(d_bytes: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, String> {
+        let (r_bytes, mut s_bytes) = sign_rfc6979_raw(d_bytes, message)?;
+        let s = u256_from_be_bytes(&s_bytes);
+        // Normalize to low-S (`s <= (n - 1) / 2`) to eliminate ECDSA signature malleability.
+        if !u256_gte(N_HALF, s) {
+            let low_s = u256_sub(N, s).0;
+            s_bytes = u256_to_be_bytes(low_s);
+        }
+        Ok(encode_ecdsa_der(&r_bytes, &s_bytes))
+    }
+
+    /// Encodes `(r, s)` as canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+    pub(super) fn encode_ecdsa_der(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
+        fn encode_der_uint(val: &[u8; 32], out: &mut Vec<u8>) {
+            let first_nz = val.iter().position(|&b| b != 0).unwrap_or(31);
+            let slice = &val[first_nz..];
+            let needs_pad = (slice[0] & 0x80) != 0;
+            out.push(0x02);
+            out.push((slice.len() + usize::from(needs_pad)) as u8);
+            if needs_pad {
+                out.push(0x00);
+            }
+            out.extend_from_slice(slice);
+        }
+        let mut body = Vec::with_capacity(70);
+        encode_der_uint(r, &mut body);
+        encode_der_uint(s, &mut body);
+        let mut der = Vec::with_capacity(2 + body.len());
+        der.push(0x30);
+        der.push(body.len() as u8);
+        der.extend_from_slice(&body);
+        der
+    }
+
+    /// Strictly parses canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`,
+    /// rejecting trailing bytes, non-minimal padding, or negative/zero integers.
+    pub(super) fn decode_ecdsa_der(der: &[u8]) -> Result<([u8; 32], [u8; 32]), String> {
+        if der.len() < 8 || der.len() > 72 || der[0] != 0x30 {
+            return Err("Invalid ASN.1 DER ECDSA signature header".into());
+        }
+        let seq_len = der[1] as usize;
+        if seq_len + 2 != der.len() {
+            return Err("Invalid ASN.1 DER ECDSA signature sequence length".into());
+        }
+        let mut pos = 2usize;
+        let parse_int = |buf: &[u8], cursor: &mut usize| -> Result<[u8; 32], String> {
+            if *cursor + 2 > buf.len() || buf[*cursor] != 0x02 {
+                return Err("Invalid ASN.1 DER INTEGER tag in ECDSA signature".into());
+            }
+            let len = buf[*cursor + 1] as usize;
+            *cursor += 2;
+            if len == 0 || *cursor + len > buf.len() {
+                return Err("Invalid ASN.1 DER INTEGER length in ECDSA signature".into());
+            }
+            let raw = &buf[*cursor..*cursor + len];
+            *cursor += len;
+            // Reject negative numbers (MSB set without leading 0x00) and non-canonical leading zeros
+            if (raw[0] & 0x80) != 0 {
+                return Err("Negative ASN.1 DER INTEGER in ECDSA signature".into());
+            }
+            let trimmed = if raw[0] == 0x00 {
+                if raw.len() == 1 || (raw[1] & 0x80) == 0 {
+                    return Err("Non-canonical leading zero in ASN.1 DER ECDSA signature".into());
+                }
+                &raw[1..]
+            } else {
+                raw
+            };
+            if trimmed.is_empty() || trimmed.len() > 32 {
+                return Err("ASN.1 DER ECDSA integer exceeds 256 bits".into());
+            }
+            let mut out = [0u8; 32];
+            out[32 - trimmed.len()..].copy_from_slice(trimmed);
+            Ok(out)
+        };
+        let r = parse_int(der, &mut pos)?;
+        let s = parse_int(der, &mut pos)?;
+        if pos != der.len() {
+            return Err("Trailing bytes in ASN.1 DER ECDSA signature".into());
+        }
+        Ok((r, s))
+    }
+
+    /// Verifies a raw `(r, s)` ECDSA P-256 + SHA-256 signature against uncompressed SEC1 public key `pub_sec1`.
+    pub(super) fn verify_raw(
+        pub_sec1: &[u8],
+        message: &[u8],
+        r_bytes: &[u8; 32],
+        s_bytes: &[u8; 32],
+    ) -> Result<(), String> {
+        let (x_bytes, y_bytes) = decode_public_key_uncompressed(pub_sec1)?;
+        let q = validate_affine_point(u256_from_be_bytes(&x_bytes), u256_from_be_bytes(&y_bytes))?;
+        let r = u256_from_be_bytes(r_bytes);
+        let s = u256_from_be_bytes(s_bytes);
+        if u256_is_zero(r) || u256_gte(r, N) || u256_is_zero(s) || u256_gte(s, N) {
+            return Err("ES256 signature components out of range (1..n)".into());
+        }
+        let h: [u8; 32] = Sha256::digest(message).into();
+        let z = reduce_mod_n(u256_from_be_bytes(&h));
+        let w = fn_inv(s);
+        let u1 = fn_mul(z, w);
+        let u2 = fn_mul(r, w);
+        let p1 = scalar_mul(u1, JacPoint::GENERATOR);
+        let p2 = scalar_mul(u2, q);
+        let sum = point_add(p1, p2);
+        let (x1, _) =
+            to_affine(sum).ok_or_else(|| "ES256 verification resulted in point at infinity".to_string())?;
+        let v = reduce_mod_n(x1);
+        if u256_eq(v, r) {
+            Ok(())
+        } else {
+            Err("ES256 (P-256) WebAuthn signature verification failed".into())
+        }
+    }
+
+    /// Verifies an ASN.1 DER-encoded ES256 (P-256 + SHA-256) signature against uncompressed SEC1 public key.
+    pub(super) fn verify_webauthn_der(
+        pub_sec1: &[u8],
+        message: &[u8],
+        der_sig: &[u8],
+    ) -> Result<(), String> {
+        let (r, s) = decode_ecdsa_der(der_sig)?;
+        verify_raw(pub_sec1, message, &r, &s)
+    }
+}
+
 impl StoredPasskeyCredential {
     fn enroll_ed25519_infallible(
         normalized_rp: String,
@@ -413,7 +1106,7 @@ impl StoredPasskeyCredential {
 
         let signing_key = SigningKey::from_bytes(&secret_seed);
         let pub_hex = hex::encode(signing_key.verifying_key().as_bytes());
-        let seed_hex = hex::encode(&*secret_seed);
+        let seed_hex = hex::encode(*secret_seed);
         drop(secret_seed);
 
         Self {
@@ -441,23 +1134,67 @@ impl StoredPasskeyCredential {
         }
     }
 
-    /// Enrolls a new resident FIDO2/WebAuthn Ed25519 passkey for `rp_id`.
-    pub fn enroll_new(rp_id: &str, user_display_name: &str) -> Self {
-        let normalized_rp =
-            validate_rp_id(rp_id).unwrap_or_else(|_| rp_id.trim().to_ascii_lowercase());
-        Self::enroll_ed25519_infallible(
+    fn enroll_es256(
+        normalized_rp: String,
+        rp_name: &str,
+        user_name: &str,
+        user_display_name: &str,
+        linked_item_id: Option<String>,
+        now_unix: u64,
+    ) -> Result<Self, String> {
+        let mut cred_id = [0u8; 16];
+        let mut user_handle = [0u8; 16];
+        OsRng.fill_bytes(&mut cred_id);
+        OsRng.fill_bytes(&mut user_handle);
+
+        let secret_scalar = p256_es256::generate_private_key_bytes();
+        let pub_sec1 = p256_es256::derive_public_key_uncompressed(&secret_scalar)?;
+        let pub_hex = hex::encode(pub_sec1);
+        let seed_hex = hex::encode(*secret_scalar);
+        drop(secret_scalar);
+
+        Ok(Self {
+            credential_id_hex: hex::encode(cred_id),
+            rp_id: normalized_rp.clone(),
+            user_handle_hex: hex::encode(user_handle),
+            user_display_name: user_display_name.to_string(),
+            public_key_hex: pub_hex,
+            secret_seed_hex: seed_hex,
+            sign_count: 0,
+            algorithm: PasskeyAlgorithm::Es256,
+            rp_name: rp_name.to_string(),
+            user_name: user_name.to_string(),
+            created_at_unix: now_unix,
+            last_used_at_unix: None,
+            linked_item_id,
+            trashed_at: None,
+            audit_log: vec![PasskeyAuditEvent {
+                timestamp_unix: now_unix,
+                action: "enrolled".to_string(),
+                rp_id: normalized_rp,
+                origin: None,
+                user_verified: true,
+            }],
+        })
+    }
+
+    /// Enrolls a new resident FIDO2/WebAuthn Ed25519 passkey for `rp_id`,
+    /// failing closed on invalid WebAuthn `rp_id` values so un-signable passkeys are never created.
+    pub fn enroll_new(rp_id: &str, user_display_name: &str) -> Result<Self, String> {
+        let normalized_rp = validate_rp_id(rp_id)?;
+        Ok(Self::enroll_ed25519_infallible(
             normalized_rp,
             rp_id,
             user_display_name,
             user_display_name,
             None,
             0,
-        )
+        ))
     }
 
     /// Enrolls a new resident passkey with full V2 metadata and initial audit event.
-    /// Currently supports only [`PasskeyAlgorithm::Ed25519`] and fails closed for unsupported algorithms
-    /// or invalid WebAuthn `rp_id` values.
+    /// Supports [`PasskeyAlgorithm::Ed25519`] (COSE `-8`) and [`PasskeyAlgorithm::Es256`] (COSE `-7`, P-256),
+    /// and fails closed for unsupported algorithms (e.g. RS256) or invalid WebAuthn `rp_id` values.
     pub fn enroll_new_with_metadata(
         rp_id: &str,
         rp_name: &str,
@@ -467,21 +1204,29 @@ impl StoredPasskeyCredential {
         linked_item_id: Option<String>,
         now_unix: u64,
     ) -> Result<Self, String> {
-        if algorithm != PasskeyAlgorithm::Ed25519 {
-            return Err(format!(
-                "Unsupported passkey algorithm {:?}: only Ed25519 (COSE -8) is currently supported",
-                algorithm
-            ));
-        }
         let normalized_rp = validate_rp_id(rp_id)?;
-        Ok(Self::enroll_ed25519_infallible(
-            normalized_rp,
-            rp_name,
-            user_name,
-            user_display_name,
-            linked_item_id,
-            now_unix,
-        ))
+        match algorithm {
+            PasskeyAlgorithm::Ed25519 => Ok(Self::enroll_ed25519_infallible(
+                normalized_rp,
+                rp_name,
+                user_name,
+                user_display_name,
+                linked_item_id,
+                now_unix,
+            )),
+            PasskeyAlgorithm::Es256 => Self::enroll_es256(
+                normalized_rp,
+                rp_name,
+                user_name,
+                user_display_name,
+                linked_item_id,
+                now_unix,
+            ),
+            PasskeyAlgorithm::Rs256 => Err(format!(
+                "Unsupported passkey algorithm {:?}: only Ed25519 (COSE -8) and ES256 (COSE -7) are supported",
+                algorithm
+            )),
+        }
     }
 
     /// Returns `true` if this passkey has been moved to trash or revoked via Signal API.
@@ -490,7 +1235,7 @@ impl StoredPasskeyCredential {
     }
 
     /// Produces a WebAuthn registration `attestationObject` (`fmt: "none"`, `AT=0x40`, Singularity AAGUID,
-    /// and canonical CBOR COSE_Key) for this Ed25519 passkey.
+    /// and canonical CBOR COSE_Key) for this Ed25519 or ES256 passkey.
     pub fn build_attestation_object(
         &self,
         user_verified: bool,
@@ -498,17 +1243,28 @@ impl StoredPasskeyCredential {
         if self.is_trashed() {
             return Err("Cannot build attestation object for trashed or revoked passkey".into());
         }
-        if self.algorithm != PasskeyAlgorithm::Ed25519 {
-            return Err(format!(
-                "Unsupported passkey algorithm {:?}: attestation currently supports Ed25519 (COSE -8) only",
-                self.algorithm
-            ));
-        }
-        let mut pub_arr = [0u8; 32];
-        hex::decode_to_slice(&self.public_key_hex, &mut pub_arr)
-            .map_err(|_| "Invalid Ed25519 public key length (expected 32 bytes)".to_string())?;
+        let cose_public_key_cbor = match self.algorithm {
+            PasskeyAlgorithm::Ed25519 => {
+                let mut pub_arr = [0u8; 32];
+                hex::decode_to_slice(&self.public_key_hex, &mut pub_arr).map_err(|_| {
+                    "Invalid Ed25519 public key length (expected 32 bytes)".to_string()
+                })?;
+                encode_cose_ed25519_public_key(&pub_arr)
+            }
+            PasskeyAlgorithm::Es256 => {
+                let pub_bytes = hex::decode(&self.public_key_hex)
+                    .map_err(|_| "Invalid ES256 public key hex encoding".to_string())?;
+                let (x, y) = p256_es256::decode_public_key_uncompressed(&pub_bytes)?;
+                encode_cose_es256_public_key(&x, &y)
+            }
+            PasskeyAlgorithm::Rs256 => {
+                return Err(format!(
+                    "Unsupported passkey algorithm {:?}: attestation supports Ed25519 (COSE -8) and ES256 (COSE -7)",
+                    self.algorithm
+                ));
+            }
+        };
         let cred_id_bytes = hex::decode(&self.credential_id_hex).map_err(|e| e.to_string())?;
-        let cose_public_key_cbor = encode_cose_ed25519_public_key(&pub_arr);
 
         let mut flags = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_BE | WEBAUTHN_FLAG_BS | WEBAUTHN_FLAG_AT;
         if user_verified {
@@ -593,7 +1349,7 @@ impl StoredPasskeyCredential {
         }
     }
 
-    /// Generates an asymmetric Ed25519 WebAuthn CTAP2 assertion over `client_data_json`
+    /// Generates an asymmetric Ed25519 or ES256 WebAuthn CTAP2 assertion over `client_data_json`
     /// verifying strict RP ID binding. Does NOT falsely assert `UV=1` without user verification;
     /// use [`Self::sign_webauthn_assertion_with_uv`] after explicit biometric/PIN verification.
     pub fn sign_webauthn_assertion(
@@ -604,7 +1360,7 @@ impl StoredPasskeyCredential {
         self.sign_webauthn_assertion_with_uv(requesting_rp_id, client_data_json, false)
     }
 
-    /// Generates an asymmetric Ed25519 WebAuthn CTAP2 assertion over `client_data_json`,
+    /// Generates an asymmetric Ed25519 or ES256 WebAuthn CTAP2 assertion over `client_data_json`,
     /// setting the `UV` (User Verified) flag strictly according to `user_verified`.
     pub fn sign_webauthn_assertion_with_uv(
         &mut self,
@@ -615,7 +1371,7 @@ impl StoredPasskeyCredential {
         self.sign_webauthn_assertion_audited(requesting_rp_id, client_data_json, user_verified, 0)
     }
 
-    /// Generates an asymmetric Ed25519 WebAuthn CTAP2 assertion and records an audit event at `now_unix`.
+    /// Generates an asymmetric Ed25519 or ES256 WebAuthn CTAP2 assertion and records an audit event at `now_unix`.
     pub fn sign_webauthn_assertion_audited(
         &mut self,
         requesting_rp_id: &str,
@@ -626,9 +1382,9 @@ impl StoredPasskeyCredential {
         if self.is_trashed() {
             return Err("Cannot assert with a trashed or revoked passkey".into());
         }
-        if self.algorithm != PasskeyAlgorithm::Ed25519 {
+        if self.algorithm == PasskeyAlgorithm::Rs256 {
             return Err(format!(
-                "Unsupported passkey algorithm {:?}: assertion signing currently supports Ed25519 (COSE -8) only",
+                "Unsupported passkey algorithm {:?}: assertion signing supports Ed25519 (COSE -8) and ES256 (COSE -7)",
                 self.algorithm
             ));
         }
@@ -648,20 +1404,7 @@ impl StoredPasskeyCredential {
 
         let mut seed_arr = Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(&self.secret_seed_hex, seed_arr.as_mut())
-            .map_err(|_| "Invalid Ed25519 passkey seed length (expected 32 bytes)".to_string())?;
-
-        let signing_key = SigningKey::from_bytes(&seed_arr);
-        drop(seed_arr);
-
-        let verifying_key = signing_key.verifying_key();
-        let pub_hex = hex::encode(verifying_key.as_bytes());
-        if self.public_key_hex.is_empty() {
-            self.public_key_hex = pub_hex.clone();
-        }
-        self.sign_count = next_count;
-        if now_unix > 0 {
-            self.last_used_at_unix = Some(now_unix);
-        }
+            .map_err(|_| "Invalid passkey private key length (expected 32 bytes)".to_string())?;
 
         let rp_id_hash: [u8; 32] = Sha256::digest(normalized_self.as_bytes()).into();
         let mut flags_byte: u8 = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_BE | WEBAUTHN_FLAG_BS;
@@ -674,10 +1417,45 @@ impl StoredPasskeyCredential {
         let mut signed_payload = [0u8; 69];
         signed_payload[..32].copy_from_slice(&rp_id_hash);
         signed_payload[32] = flags_byte;
-        signed_payload[33..37].copy_from_slice(&self.sign_count.to_be_bytes());
+        signed_payload[33..37].copy_from_slice(&next_count.to_be_bytes());
         signed_payload[37..69].copy_from_slice(&client_data_hash);
 
-        let signature: Signature = signing_key.sign(&signed_payload);
+        let (pub_hex, signature_hex) = match self.algorithm {
+            PasskeyAlgorithm::Ed25519 => {
+                let signing_key = SigningKey::from_bytes(&seed_arr);
+                drop(seed_arr);
+                let verifying_key = signing_key.verifying_key();
+                let derived_pub_hex = hex::encode(verifying_key.as_bytes());
+                let signature: Signature = signing_key.sign(&signed_payload);
+                (derived_pub_hex, hex::encode(signature.to_bytes()))
+            }
+            PasskeyAlgorithm::Es256 => {
+                let derived_pub_sec1 = p256_es256::derive_public_key_uncompressed(&seed_arr)?;
+                let derived_pub_hex = hex::encode(derived_pub_sec1);
+                if !self.public_key_hex.is_empty()
+                    && !self.public_key_hex.eq_ignore_ascii_case(&derived_pub_hex)
+                {
+                    return Err(
+                        "ES256 credential public_key_hex does not match P-256 private scalar"
+                            .into(),
+                    );
+                }
+                let der_sig = p256_es256::sign_webauthn_der(&seed_arr, &signed_payload)?;
+                drop(seed_arr);
+                (derived_pub_hex, hex::encode(der_sig))
+            }
+            PasskeyAlgorithm::Rs256 => {
+                return Err("Unsupported passkey algorithm Rs256".into());
+            }
+        };
+
+        if self.public_key_hex.is_empty() {
+            self.public_key_hex = pub_hex.clone();
+        }
+        self.sign_count = next_count;
+        if now_unix > 0 {
+            self.last_used_at_unix = Some(now_unix);
+        }
 
         #[derive(Deserialize)]
         struct ClientDataOriginProbe<'a> {
@@ -702,14 +1480,14 @@ impl StoredPasskeyCredential {
             flags_byte,
             sign_count: self.sign_count,
             authenticator_data_hex: hex::encode(&signed_payload[..37]),
-            signature_hex: hex::encode(signature.to_bytes()),
+            signature_hex,
         })
     }
 
-    /// Verifies an Ed25519 WebAuthn assertion using only the public key (Relying Party side),
+    /// Verifies an Ed25519 or ES256 (P-256) WebAuthn assertion using only the public key (Relying Party side),
     /// validating RP ID hash, `UP` flag, `authenticatorData` integrity, `clientDataJSON`
     /// (`type == "webauthn.get"`, non-empty `challenge`, and `origin`/`rp_id` coherence when
-    /// present), and the Ed25519 signature.
+    /// present), and the cryptographic signature.
     pub fn verify_webauthn_assertion(
         public_key_hex: &str,
         expected_rp_id: &str,
@@ -731,7 +1509,8 @@ impl StoredPasskeyCredential {
     /// - `UP` flag (always mandatory) and `UV` flag (when `require_user_verification == true`)
     /// - Monotonic `sign_count` (accepting `0 -> 0` or strictly increasing, rejecting rollback/cloning)
     /// - `clientDataJSON` parsing (`type == "webauthn.get"`, non-empty `challenge`, `origin`/`rp_id` coherence)
-    /// - Ed25519 signature over `authenticatorData || SHA-256(clientDataJSON)`.
+    /// - Ed25519 (32-byte pubkey) or ES256 / P-256 (65-byte uncompressed SEC1 pubkey + ASN.1 DER signature)
+    ///   verification over `authenticatorData || SHA-256(clientDataJSON)`.
     pub fn verify_webauthn_assertion_with_policy(
         public_key_hex: &str,
         expected_rp_id: &str,
@@ -742,11 +1521,18 @@ impl StoredPasskeyCredential {
         require_origin: bool,
     ) -> Result<(), String> {
         let normalized_rp = validate_rp_id(expected_rp_id)?;
-        let mut pub_arr = [0u8; 32];
-        hex::decode_to_slice(public_key_hex, &mut pub_arr)
-            .map_err(|_| "Invalid Ed25519 public key length".to_string())?;
-        let verifying_key =
-            VerifyingKey::from_bytes(&pub_arr).map_err(|e| format!("Invalid public key: {}", e))?;
+        let pub_bytes =
+            hex::decode(public_key_hex).map_err(|_| "Invalid passkey public key hex".to_string())?;
+        let is_es256 = match pub_bytes.len() {
+            32 => false,
+            65 if pub_bytes[0] == 0x04 => true,
+            _ => {
+                return Err(
+                    "Invalid passkey public key length (expected 32-byte Ed25519 or 65-byte SEC1 P-256)"
+                        .to_string(),
+                )
+            }
+        };
 
         let expected_rp_hash: [u8; 32] = Sha256::digest(normalized_rp.as_bytes()).into();
         let auth_data = hex::decode(&assertion.authenticator_data_hex).map_err(|e| e.to_string())?;
@@ -793,23 +1579,24 @@ impl StoredPasskeyCredential {
         // Validate clientDataJSON structure, type, challenge, and origin/rp_id coherence
         validate_client_data_json(client_data_json, &normalized_rp, require_origin)?;
 
-        let mut sig_arr = [0u8; 64];
-        hex::decode_to_slice(&assertion.signature_hex, &mut sig_arr)
-            .map_err(|_| "Invalid Ed25519 signature length".to_string())?;
-        let signature = Signature::from_bytes(&sig_arr);
-
         let client_data_hash: [u8; 32] = Sha256::digest(client_data_json).into();
-        if auth_data.len() == 37 {
-            let mut signed_payload = [0u8; 69];
-            signed_payload[..37].copy_from_slice(&auth_data);
-            signed_payload[37..69].copy_from_slice(&client_data_hash);
-            verifying_key
-                .verify(&signed_payload, &signature)
-                .map_err(|_| "Ed25519 WebAuthn signature verification failed".to_string())
+        let mut signed_payload = Vec::with_capacity(auth_data.len().saturating_add(32));
+        signed_payload.extend_from_slice(&auth_data);
+        signed_payload.extend_from_slice(&client_data_hash);
+
+        if is_es256 {
+            let sig_bytes = hex::decode(&assertion.signature_hex)
+                .map_err(|_| "Invalid ES256 signature hex".to_string())?;
+            p256_es256::verify_webauthn_der(&pub_bytes, &signed_payload, &sig_bytes)
         } else {
-            let mut signed_payload = Vec::with_capacity(auth_data.len().saturating_add(32));
-            signed_payload.extend_from_slice(&auth_data);
-            signed_payload.extend_from_slice(&client_data_hash);
+            let mut pub_arr = [0u8; 32];
+            pub_arr.copy_from_slice(&pub_bytes);
+            let verifying_key = VerifyingKey::from_bytes(&pub_arr)
+                .map_err(|e| format!("Invalid public key: {}", e))?;
+            let mut sig_arr = [0u8; 64];
+            hex::decode_to_slice(&assertion.signature_hex, &mut sig_arr)
+                .map_err(|_| "Invalid Ed25519 signature length".to_string())?;
+            let signature = Signature::from_bytes(&sig_arr);
             verifying_key
                 .verify(&signed_payload, &signature)
                 .map_err(|_| "Ed25519 WebAuthn signature verification failed".to_string())
@@ -1058,7 +1845,7 @@ mod tests {
 
     #[test]
     fn test_honest_uv_flag_and_strict_verification_checks() {
-        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice");
+        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice").expect("enroll");
         let client_data =
             br#"{"type":"webauthn.get","challenge":"Y2hhbGxlbmdl","origin":"https://auth.github.com"}"#;
 
@@ -1133,7 +1920,7 @@ mod tests {
 
     #[test]
     fn test_client_data_json_origin_type_challenge_and_up_validation() {
-        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "bob");
+        let mut pk = StoredPasskeyCredential::enroll_new("github.com", "bob").expect("enroll");
 
         // Wrong type ("webauthn.create") must fail even with valid signature
         let bad_type =
@@ -1301,9 +2088,9 @@ mod tests {
         assert!(format!("{:?}", prf_a).contains("[REDACTED]"));
 
         // Signal API Level 3
-        let mut pk2 = StoredPasskeyCredential::enroll_new("github.com", "Alice");
+        let mut pk2 = StoredPasskeyCredential::enroll_new("github.com", "Alice").expect("enroll");
         pk2.user_handle_hex = pk1.user_handle_hex.clone();
-        let mut pk3 = StoredPasskeyCredential::enroll_new("github.com", "Alice");
+        let mut pk3 = StoredPasskeyCredential::enroll_new("github.com", "Alice").expect("enroll");
         pk3.user_handle_hex = pk1.user_handle_hex.clone();
 
         let keep_id = pk1.credential_id_hex.clone();
@@ -1346,7 +2133,7 @@ mod tests {
     #[test]
     fn test_v1_passkey_json_backcompat_and_cose_es256_rs256() {
         // Legacy V1 StoredPasskeyCredential JSON (without V2 fields) must deserialize cleanly
-        let pk_live = StoredPasskeyCredential::enroll_new("example.org", "alice");
+        let pk_live = StoredPasskeyCredential::enroll_new("example.org", "alice").expect("enroll");
         let v1_json = serde_json::json!({
             "credential_id_hex": pk_live.credential_id_hex,
             "rp_id": pk_live.rp_id,
@@ -1379,39 +2166,165 @@ mod tests {
         let client_data =
             br#"{"type":"webauthn.get","challenge":"Y2hhbGxlbmdl","origin":"https://github.com"}"#;
 
-        for alg in [PasskeyAlgorithm::Es256, PasskeyAlgorithm::Rs256] {
-            // Enrollment must fail closed
-            assert!(StoredPasskeyCredential::enroll_new_with_metadata(
-                "github.com",
-                "GitHub",
-                "alice@example.com",
-                "Alice",
-                alg,
-                None,
-                1_000,
-            )
+        // RS256 remains unsupported and must fail closed without mutating credential state
+        assert!(StoredPasskeyCredential::enroll_new_with_metadata(
+            "github.com",
+            "GitHub",
+            "alice@example.com",
+            "Alice",
+            PasskeyAlgorithm::Rs256,
+            None,
+            1_000,
+        )
+        .is_err());
+
+        let mut cred = StoredPasskeyCredential::enroll_new("github.com", "Alice").expect("enroll");
+        cred.algorithm = PasskeyAlgorithm::Rs256;
+        cred.sign_count = 7;
+        let audit_len_before = cred.audit_log.len();
+
+        assert!(cred.build_attestation_object(true).is_err());
+        assert!(cred
+            .sign_webauthn_assertion_audited("github.com", client_data, true, 2_000)
             .is_err());
+        assert_eq!(cred.sign_count, 7);
+        assert_eq!(cred.last_used_at_unix, None);
+        assert_eq!(cred.audit_log.len(), audit_len_before);
 
-            // Pre-existing / imported credential with non-Ed25519 algorithm must fail closed
-            // in attestation and assertion without incrementing sign_count or appending audit_log
-            let mut cred = StoredPasskeyCredential::enroll_new("github.com", "Alice");
-            cred.algorithm = alg;
-            cred.sign_count = 7;
-            let audit_len_before = cred.audit_log.len();
+        // Corrupted ES256 credential (32-byte Ed25519 pubkey relabeled as ES256) must also fail closed
+        let mut bad_es256 =
+            StoredPasskeyCredential::enroll_new("github.com", "Alice").expect("enroll");
+        bad_es256.algorithm = PasskeyAlgorithm::Es256;
+        bad_es256.sign_count = 9;
+        let bad_audit_before = bad_es256.audit_log.len();
+        assert!(bad_es256.build_attestation_object(true).is_err());
+        assert!(bad_es256
+            .sign_webauthn_assertion_audited("github.com", client_data, true, 2_000)
+            .is_err());
+        assert_eq!(bad_es256.sign_count, 9);
+        assert_eq!(bad_es256.audit_log.len(), bad_audit_before);
+    }
 
-            assert!(cred.build_attestation_object(true).is_err());
-            assert!(cred
-                .sign_webauthn_assertion_audited("github.com", client_data, true, 2_000)
-                .is_err());
-            assert_eq!(cred.sign_count, 7);
-            assert_eq!(cred.last_used_at_unix, None);
-            assert_eq!(cred.audit_log.len(), audit_len_before);
-        }
+    #[test]
+    fn test_es256_p256_rfc6979_official_vectors_and_webauthn_roundtrip() {
+        // 1. Official RFC 6979 Appendix A.2.5 (ECDSA, 256 bits, NIST P-256, SHA-256)
+        let mut priv_d = [0u8; 32];
+        hex::decode_to_slice(
+            "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+            &mut priv_d,
+        )
+        .unwrap();
+        let pub_sec1 = p256_es256::derive_public_key_uncompressed(&priv_d).expect("derive P-256 pubkey");
+        assert_eq!(pub_sec1[0], 0x04);
+        assert_eq!(
+            hex::encode(&pub_sec1[1..33]),
+            "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+        );
+        assert_eq!(
+            hex::encode(&pub_sec1[33..65]),
+            "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+        );
+
+        // Vector 1: message = "sample"
+        let (r_sample, s_sample) =
+            p256_es256::sign_rfc6979_raw(&priv_d, b"sample").expect("sign sample");
+        assert_eq!(
+            hex::encode(r_sample),
+            "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+        );
+        assert_eq!(
+            hex::encode(s_sample),
+            "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+        );
+        p256_es256::verify_raw(&pub_sec1, b"sample", &r_sample, &s_sample)
+            .expect("verify RFC 6979 sample");
+        assert!(p256_es256::verify_raw(&pub_sec1, b"Sample", &r_sample, &s_sample).is_err());
+
+        // Vector 2: message = "test"
+        let (r_test, s_test) = p256_es256::sign_rfc6979_raw(&priv_d, b"test").expect("sign test");
+        assert_eq!(
+            hex::encode(r_test),
+            "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"
+        );
+        assert_eq!(
+            hex::encode(s_test),
+            "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"
+        );
+        p256_es256::verify_raw(&pub_sec1, b"test", &r_test, &s_test)
+            .expect("verify RFC 6979 test");
+
+        // 2. Full WebAuthn ES256 (COSE -7) enrollment, attestation, assertion signing, and verification
+        let mut es_pk = StoredPasskeyCredential::enroll_new_with_metadata(
+            "github.com",
+            "GitHub",
+            "alice@example.com",
+            "Alice",
+            PasskeyAlgorithm::Es256,
+            Some("login-es256".into()),
+            100_000,
+        )
+        .expect("enroll ES256 passkey");
+        assert_eq!(es_pk.algorithm, PasskeyAlgorithm::Es256);
+        assert_eq!(es_pk.public_key_hex.len(), 130); // 65-byte SEC1 uncompressed 0x04 || X || Y
+
+        let att = es_pk
+            .build_attestation_object(true)
+            .expect("ES256 COSE -7 attestation");
+        // ES256 COSE_Key: map(5), {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: bstr(32), -3: bstr(32)} = 77 bytes
+        assert_eq!(att.cose_public_key_cbor.len(), 77);
+        assert_eq!(
+            &att.cose_public_key_cbor[..9],
+            &[0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58]
+        );
+
+        let client_data =
+            br#"{"type":"webauthn.get","challenge":"ZXMyNTYtY2hhbGxlbmdl","origin":"https://github.com"}"#;
+        let assertion = es_pk
+            .sign_webauthn_assertion_audited("github.com", client_data, true, 100_005)
+            .expect("ES256 assertion sign");
+        assert_eq!(assertion.sign_count, 1);
+
+        // Verify passes with strict policy
+        StoredPasskeyCredential::verify_webauthn_assertion_with_policy(
+            &es_pk.public_key_hex,
+            "github.com",
+            client_data,
+            &assertion,
+            Some(0),
+            true,
+            true,
+        )
+        .expect("verify ES256 assertion");
+
+        // Tampered signature must fail
+        let mut tampered = assertion.clone();
+        let mut sig_bytes = hex::decode(&tampered.signature_hex).unwrap();
+        let last = sig_bytes.len() - 1;
+        sig_bytes[last] ^= 0x01;
+        tampered.signature_hex = hex::encode(sig_bytes);
+        assert!(StoredPasskeyCredential::verify_webauthn_assertion(
+            &es_pk.public_key_hex,
+            "github.com",
+            client_data,
+            &tampered,
+        )
+        .is_err());
+
+        // Tampered clientDataJSON must fail
+        let wrong_cd =
+            br#"{"type":"webauthn.get","challenge":"d3JvbmctY2hhbGxlbmdl","origin":"https://github.com"}"#;
+        assert!(StoredPasskeyCredential::verify_webauthn_assertion(
+            &es_pk.public_key_hex,
+            "github.com",
+            wrong_cd,
+            &assertion,
+        )
+        .is_err());
     }
 
     #[test]
     fn test_signal_api_audit_log_cap_and_strict_origin_host_port_validation() {
-        let mut list = vec![StoredPasskeyCredential::enroll_new("github.com", "Alice")];
+        let mut list = vec![StoredPasskeyCredential::enroll_new("github.com", "Alice").expect("enroll")];
         let handle = list[0].user_handle_hex.clone();
         for i in 0..150u64 {
             let updated = signal_current_user_details(
@@ -1457,7 +2370,9 @@ mod tests {
             );
         }
 
-        // Direct enroll_new_with_metadata must fail closed on invalid rp_id
+        // Both enroll_new and enroll_new_with_metadata must fail closed on invalid rp_id
+        assert!(StoredPasskeyCredential::enroll_new("com", "Alice").is_err());
+        assert!(StoredPasskeyCredential::enroll_new("https://github.com", "Alice").is_err());
         assert!(StoredPasskeyCredential::enroll_new_with_metadata(
             "com",
             "Bad",

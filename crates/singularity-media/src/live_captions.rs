@@ -326,14 +326,32 @@ pub fn downsample_interleaved_stereo_to_16khz_mono(
     }
 
     // Exact integer downsampling fast path (e.g., 48 kHz -> 16 kHz = 3:1, 32 kHz -> 16 kHz = 2:1)
+    // with a symmetric triangular (Bartlett) anti-aliasing low-pass FIR filter before decimation
+    // so energy above the 8 kHz Nyquist limit does not alias into the speech band.
     if src_sample_rate_hz.is_multiple_of(VAD_SAMPLE_RATE_HZ) {
         let step = (src_sample_rate_hz / VAD_SAMPLE_RATE_HZ) as usize;
         let out_len = (stereo_frames / step).min(MAX_DOWNSAMPLED_MONO_FRAMES);
         let mut out = Vec::with_capacity(out_len);
-        let mut src_idx = 0usize;
-        for _ in 0..out_len {
-            out.push(stereo_frame_to_mono(chunks[src_idx]));
-            src_idx += step;
+        let radius = step.saturating_sub(1);
+        for i in 0..out_len {
+            let center = i * step + step / 2;
+            let win_start = center.saturating_sub(radius);
+            let win_end = (center + radius).min(stereo_frames - 1);
+            let mut acc = 0.0f64;
+            let mut weight_sum = 0.0f64;
+            for (idx, &frame) in chunks[win_start..=win_end].iter().enumerate() {
+                let abs_idx = win_start + idx;
+                let dist = abs_idx.abs_diff(center);
+                let w = (step.saturating_sub(dist)) as f64;
+                acc += (stereo_frame_to_mono(frame) as f64) * w;
+                weight_sum += w;
+            }
+            let filtered = if weight_sum > 0.0 {
+                (acc / weight_sum) as f32
+            } else {
+                0.0
+            };
+            out.push(if filtered.is_finite() { filtered } else { 0.0 });
         }
         return out;
     }

@@ -13,16 +13,17 @@ const MAX_FFI_URL_BYTES: usize = 65_536;
 const MAX_FFI_ORIGIN_BYTES: usize = 2_048;
 
 /// C-ABI configuration struct passed across the FFI boundary into `singularity_chromium_init`.
+/// Boolean flags use `u8` (`0` = false, non-zero = true) to avoid C-ABI `bool` invalid-bit-pattern UB.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CChromiumInitParams {
     pub sandbox_level: u32,
-    pub strict_site_isolation: bool,
-    pub v8_sparkplug_enabled: bool,
-    pub v8_maglev_enabled: bool,
-    pub v8_turbofan_enabled: bool,
-    pub v8_jitless_mode: bool,
-    pub webrtc_disable_non_proxied_udp: bool,
+    pub strict_site_isolation: u8,
+    pub v8_sparkplug_enabled: u8,
+    pub v8_maglev_enabled: u8,
+    pub v8_turbofan_enabled: u8,
+    pub v8_jitless_mode: u8,
+    pub webrtc_disable_non_proxied_udp: u8,
     pub target_frame_rate_hz: u32,
 }
 
@@ -47,13 +48,13 @@ impl CChromiumInitParams {
     /// Derives the corresponding [`HardeningFlags`] represented by these initialization parameters.
     pub fn to_hardening_flags(&self) -> HardeningFlags {
         let mut flags = HardeningFlags::mullvad_default();
-        if !self.strict_site_isolation {
+        if self.strict_site_isolation == 0 {
             flags.remove(HardeningFlags::STRICT_SITE_ISOLATION);
         }
-        if !self.webrtc_disable_non_proxied_udp {
+        if self.webrtc_disable_non_proxied_udp == 0 {
             flags.remove(HardeningFlags::WEBRTC_DISABLE_NON_PROXIED_UDP);
         }
-        if self.v8_jitless_mode {
+        if self.v8_jitless_mode != 0 {
             flags.insert(HardeningFlags::V8_JITLESS_MODE);
         }
         flags
@@ -84,7 +85,6 @@ fn shim_live_views() -> &'static Mutex<HashSet<(u64, u32)>> {
 #[cfg(not(linked_external_chromium))]
 pub mod c_abi_shim {
     use super::*;
-    use std::ffi::CStr;
 
     const INVALID_VIEW_HANDLE: CBrowserViewHandle = CBrowserViewHandle {
         view_id: 0,
@@ -95,10 +95,19 @@ pub mod c_abi_shim {
         if ptr.is_null() {
             return false;
         }
-        let bytes = CStr::from_ptr(ptr).to_bytes();
-        if bytes.is_empty() || bytes.len() > max_len {
+        let mut len = 0usize;
+        let mut found_nul = false;
+        for i in 0..=max_len {
+            if *ptr.add(i) == 0 {
+                len = i;
+                found_nul = true;
+                break;
+            }
+        }
+        if !found_nul || len == 0 {
             return false;
         }
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
         std::str::from_utf8(bytes)
             .is_ok_and(|s| !s.trim().is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n'))
     }
@@ -112,7 +121,7 @@ pub mod c_abi_shim {
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_init(params: *const CChromiumInitParams) -> i32 {
         if params.is_null()
-            || (params as usize) % std::mem::align_of::<CChromiumInitParams>() != 0
+            || !(params as usize).is_multiple_of(std::mem::align_of::<CChromiumInitParams>())
         {
             return -1;
         }
@@ -406,12 +415,12 @@ mod tests {
     fn test_params() -> CChromiumInitParams {
         CChromiumInitParams {
             sandbox_level: 3,
-            strict_site_isolation: true,
-            v8_sparkplug_enabled: true,
-            v8_maglev_enabled: false,
-            v8_turbofan_enabled: false,
-            v8_jitless_mode: true,
-            webrtc_disable_non_proxied_udp: true,
+            strict_site_isolation: 1,
+            v8_sparkplug_enabled: 1,
+            v8_maglev_enabled: 0,
+            v8_turbofan_enabled: 0,
+            v8_jitless_mode: 1,
+            webrtc_disable_non_proxied_udp: 1,
             target_frame_rate_hz: 60,
         }
     }

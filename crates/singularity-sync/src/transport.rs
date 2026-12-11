@@ -10,7 +10,7 @@
 //! - Strict `respect_mullvad_killswitch` enforcement blocking all network sockets when engaged.
 
 use crate::crdt::{CrdtDeltaPacket, SyncCollectionKind};
-use crate::mnemonic::{SecretKey32, SyncMasterKeys};
+use crate::mnemonic::{hkdf_sha256_expand, hkdf_sha256_extract, SecretKey32, SyncMasterKeys};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
     aead::{AeadInPlace, KeyInit},
@@ -27,12 +27,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
 /// File suffix used by the Encrypted Folder synchronization backend.
 pub const ENCRYPTED_DELTA_EXTENSION: &str = ".singularity-delta.enc";
-/// 4-byte wire framing magic for LAN TCP envelope exchange.
+/// 4-byte wire framing magic for legacy LAN discovery beacons and unencrypted test frames.
 pub const LAN_FRAME_MAGIC: &[u8; 4] = b"SSYN";
+/// 4-byte wire framing magic for X25519 + HKDF-SHA256 + XChaCha20-Poly1305 encrypted LAN TCP frames.
+pub const LAN_ENCRYPTED_FRAME_MAGIC: &[u8; 4] = b"SSYE";
 /// Maximum accepted envelope wire size over TCP/disk (16 MiB DoS cap).
 pub const MAX_ENVELOPE_WIRE_BYTES: usize = 16 * 1024 * 1024;
 /// Current sealed envelope format version.
@@ -1176,6 +1179,154 @@ impl LanSyncTransport {
         Ok((beacon, peer))
     }
 
+    /// Derives a 32-byte XChaCha20-Poly1305 wire encryption key via HKDF-SHA256 bound to
+    /// `(xnonce, shared_secret, ephemeral_pubkey, recipient_pubkey)`.
+    fn derive_lan_wire_key(
+        shared_secret: &[u8; 32],
+        ephemeral_pub: &[u8; 32],
+        recipient_pub: &[u8; 32],
+        xnonce: &[u8; 24],
+    ) -> Result<Zeroizing<[u8; 32]>, TransportError> {
+        if bool::from(shared_secret.ct_eq(&[0u8; 32])) {
+            return Err(TransportError::DecryptionFailed);
+        }
+        let prk = Zeroizing::new(hkdf_sha256_extract(xnonce, shared_secret));
+        let mut info = [0u8; 28 + 32 + 32];
+        info[..28].copy_from_slice(b"singularity-sync-lan-wire-v1");
+        info[28..60].copy_from_slice(ephemeral_pub);
+        info[60..92].copy_from_slice(recipient_pub);
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf_sha256_expand(&prk, &info, key.as_mut())
+            .map_err(|_| TransportError::EncryptionFailed)?;
+        Ok(key)
+    }
+
+    fn build_lan_wire_aad(
+        ephemeral_pub: &[u8; 32],
+        recipient_pub: &[u8; 32],
+        xnonce: &[u8; 24],
+    ) -> [u8; 22 + 32 + 32 + 24] {
+        let mut aad = [0u8; 22 + 32 + 32 + 24];
+        aad[..22].copy_from_slice(b"singularity-lan-tcp-v1");
+        aad[22..54].copy_from_slice(ephemeral_pub);
+        aad[54..86].copy_from_slice(recipient_pub);
+        aad[86..110].copy_from_slice(xnonce);
+        aad
+    }
+
+    /// Encodes a `SealedSyncEnvelope` into an authenticated, confidentiality-protected LAN TCP frame
+    /// (`SSYE || u32_be(body_len) || ephemeral_x25519_pub(32) || xnonce(24) || ciphertext || tag(16)`)
+    /// so `chain_id`, `device_id`, `collection`, and `seq` are NEVER exposed in cleartext on the LAN.
+    pub fn encode_encrypted_tcp_frame(
+        envelope: &SealedSyncEnvelope,
+        recipient_x25519_pub: &X25519PublicKey,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut plaintext = serde_json::to_vec(envelope)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        if plaintext.len() > MAX_ENVELOPE_WIRE_BYTES {
+            return Err(TransportError::MalformedFrame(
+                "Envelope exceeds maximum TCP frame size".into(),
+            ));
+        }
+
+        let mut eph_seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(eph_seed.as_mut());
+        let eph_secret = X25519StaticSecret::from(*eph_seed);
+        drop(eph_seed);
+        let eph_pub = X25519PublicKey::from(&eph_secret);
+        let shared = eph_secret.diffie_hellman(recipient_x25519_pub);
+
+        let mut xnonce_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut xnonce_bytes);
+        let wire_key = Self::derive_lan_wire_key(
+            shared.as_bytes(),
+            eph_pub.as_bytes(),
+            recipient_x25519_pub.as_bytes(),
+            &xnonce_bytes,
+        )?;
+        let aad =
+            Self::build_lan_wire_aad(eph_pub.as_bytes(), recipient_x25519_pub.as_bytes(), &xnonce_bytes);
+
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(wire_key.as_ref()));
+        let tag = cipher
+            .encrypt_in_place_detached(XNonce::from_slice(&xnonce_bytes), &aad, &mut plaintext)
+            .map_err(|_| TransportError::EncryptionFailed)?;
+
+        let body_len = 32usize
+            .saturating_add(24)
+            .saturating_add(plaintext.len())
+            .saturating_add(16);
+        let mut frame = Vec::with_capacity(8usize.saturating_add(body_len));
+        frame.extend_from_slice(LAN_ENCRYPTED_FRAME_MAGIC);
+        frame.extend_from_slice(&(body_len as u32).to_be_bytes());
+        frame.extend_from_slice(eph_pub.as_bytes());
+        frame.extend_from_slice(&xnonce_bytes);
+        frame.extend_from_slice(&plaintext);
+        frame.extend_from_slice(tag.as_slice());
+        Ok(frame)
+    }
+
+    /// Decrypts the body of an `SSYE` encrypted LAN TCP frame using `local_x25519_secret`.
+    pub fn decode_encrypted_tcp_body(
+        body: &[u8],
+        local_x25519_secret: &X25519StaticSecret,
+    ) -> Result<SealedSyncEnvelope, TransportError> {
+        const HEADER_OVERHEAD: usize = 32 + 24 + 16;
+        if body.len() <= HEADER_OVERHEAD || body.len() > MAX_ENVELOPE_WIRE_BYTES + HEADER_OVERHEAD {
+            return Err(TransportError::MalformedFrame(format!(
+                "Invalid encrypted LAN TCP frame body length: {}",
+                body.len()
+            )));
+        }
+        let mut eph_pub_bytes = [0u8; 32];
+        eph_pub_bytes.copy_from_slice(&body[..32]);
+        let mut xnonce_bytes = [0u8; 24];
+        xnonce_bytes.copy_from_slice(&body[32..56]);
+        let ct_end = body.len() - 16;
+        let tag = Tag::from_slice(&body[ct_end..]);
+        let mut buffer = body[56..ct_end].to_vec();
+
+        let eph_pub = X25519PublicKey::from(eph_pub_bytes);
+        let local_pub = X25519PublicKey::from(local_x25519_secret);
+        let shared = local_x25519_secret.diffie_hellman(&eph_pub);
+        let wire_key = Self::derive_lan_wire_key(
+            shared.as_bytes(),
+            eph_pub.as_bytes(),
+            local_pub.as_bytes(),
+            &xnonce_bytes,
+        )?;
+        let aad =
+            Self::build_lan_wire_aad(eph_pub.as_bytes(), local_pub.as_bytes(), &xnonce_bytes);
+
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(wire_key.as_ref()));
+        cipher
+            .decrypt_in_place_detached(XNonce::from_slice(&xnonce_bytes), &aad, &mut buffer, tag)
+            .map_err(|_| TransportError::DecryptionFailed)?;
+
+        let envelope: SealedSyncEnvelope = serde_json::from_slice(&buffer)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        Ok(envelope)
+    }
+
+    /// Sends a `SealedSyncEnvelope` over an X25519 + HKDF-SHA256 + XChaCha20-Poly1305 encrypted
+    /// TCP frame to `peer_addr` so zero envelope metadata is sent in cleartext on the LAN.
+    pub fn send_encrypted_envelope_tcp(
+        peer_addr: SocketAddr,
+        envelope: &SealedSyncEnvelope,
+        recipient_x25519_pub: &X25519PublicKey,
+        timeout: Duration,
+        respect_mullvad_killswitch: bool,
+        mullvad_killswitch_active: bool,
+    ) -> Result<(), TransportError> {
+        Self::ensure_network_allowed(respect_mullvad_killswitch, mullvad_killswitch_active)?;
+        let frame = Self::encode_encrypted_tcp_frame(envelope, recipient_x25519_pub)?;
+        let mut stream = TcpStream::connect_timeout(&peer_addr, timeout)?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(&frame)?;
+        stream.flush()?;
+        Ok(())
+    }
+
     /// Sends a `SealedSyncEnvelope` over a length-prefixed TCP frame to `peer_addr`.
     pub fn send_envelope_tcp(
         peer_addr: SocketAddr,
@@ -1208,16 +1359,17 @@ impl LanSyncTransport {
         Ok(())
     }
 
-    /// Accepts one TCP connection on `listener` and reads a single framed `SealedSyncEnvelope`.
-    /// Enforces a single overall `Instant` deadline across the entire frame (defending against Slowloris)
-    /// and grows the receive buffer incrementally instead of pre-allocating `body_len` from an
-    /// unauthenticated 8-byte header.
-    pub fn receive_envelope_tcp(
+    /// Accepts one TCP connection with a bounded non-blocking `accept()` deadline (preventing
+    /// indefinite hangs when no peer connects) and reads one framed payload within the same overall
+    /// `Instant` deadline (defending against Slowloris and unauthenticated header OOM).
+    fn accept_and_read_frame_tcp(
         listener: &TcpListener,
+        expected_magic: &[u8; 4],
+        max_body_bytes: usize,
         timeout: Duration,
         respect_mullvad_killswitch: bool,
         mullvad_killswitch_active: bool,
-    ) -> Result<(SealedSyncEnvelope, SocketAddr), TransportError> {
+    ) -> Result<(Vec<u8>, SocketAddr), TransportError> {
         Self::ensure_network_allowed(respect_mullvad_killswitch, mullvad_killswitch_active)?;
         if timeout.is_zero() {
             return Err(TransportError::Io(std::io::Error::new(
@@ -1225,13 +1377,6 @@ impl LanSyncTransport {
                 "LAN TCP frame read timeout must be > 0",
             )));
         }
-        if std::time::Instant::now().checked_add(timeout).is_none() {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "LAN TCP frame read timeout overflows Instant",
-            )));
-        }
-        let (mut stream, peer) = listener.accept()?;
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| {
@@ -1240,6 +1385,37 @@ impl LanSyncTransport {
                     "LAN TCP frame read timeout overflows Instant",
                 ))
             })?;
+
+        struct BlockingRestoreGuard<'a>(&'a TcpListener);
+        impl Drop for BlockingRestoreGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+
+        listener.set_nonblocking(true)?;
+        let _restore_blocking = BlockingRestoreGuard(listener);
+
+        let (mut stream, peer) = loop {
+            match listener.accept() {
+                Ok((s, addr)) => break (s, addr),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(TransportError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Timed out waiting for LAN TCP peer connection",
+                        )));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(Duration::from_millis(10).min(remaining));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(TransportError::Io(e)),
+            }
+        };
+        drop(_restore_blocking);
+        stream.set_nonblocking(false)?;
 
         let remaining_until = |msg: &'static str| -> Result<(std::time::Instant, Duration), TransportError> {
             let now = std::time::Instant::now();
@@ -1272,13 +1448,13 @@ impl LanSyncTransport {
             }
             header_read += n;
         }
-        if &header[..4] != LAN_FRAME_MAGIC {
+        if &header[..4] != expected_magic {
             return Err(TransportError::MalformedFrame(
                 "Invalid LAN TCP frame magic".into(),
             ));
         }
         let body_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        if body_len == 0 || body_len > MAX_ENVELOPE_WIRE_BYTES {
+        if body_len == 0 || body_len > max_body_bytes {
             return Err(TransportError::MalformedFrame(format!(
                 "Invalid TCP frame length: {body_len}"
             )));
@@ -1318,6 +1494,49 @@ impl LanSyncTransport {
             body.extend_from_slice(&chunk[..n]);
         }
 
+        Ok((body, peer))
+    }
+
+    /// Accepts one TCP connection on `listener`, decrypts an X25519 + HKDF-SHA256 +
+    /// XChaCha20-Poly1305 encrypted `SSYE` frame, and returns the authenticated `SealedSyncEnvelope`.
+    pub fn receive_encrypted_envelope_tcp(
+        listener: &TcpListener,
+        local_x25519_secret: &X25519StaticSecret,
+        timeout: Duration,
+        respect_mullvad_killswitch: bool,
+        mullvad_killswitch_active: bool,
+    ) -> Result<(SealedSyncEnvelope, SocketAddr), TransportError> {
+        const ENCRYPTED_OVERHEAD: usize = 32 + 24 + 16;
+        let (body, peer) = Self::accept_and_read_frame_tcp(
+            listener,
+            LAN_ENCRYPTED_FRAME_MAGIC,
+            MAX_ENVELOPE_WIRE_BYTES + ENCRYPTED_OVERHEAD,
+            timeout,
+            respect_mullvad_killswitch,
+            mullvad_killswitch_active,
+        )?;
+        let envelope = Self::decode_encrypted_tcp_body(&body, local_x25519_secret)?;
+        Ok((envelope, peer))
+    }
+
+    /// Accepts one TCP connection on `listener` and reads a single framed `SealedSyncEnvelope`.
+    /// Enforces a single overall `Instant` deadline across both `accept()` and frame read
+    /// (defending against indefinite accept hangs and Slowloris) and grows the receive buffer
+    /// incrementally instead of pre-allocating `body_len` from an unauthenticated 8-byte header.
+    pub fn receive_envelope_tcp(
+        listener: &TcpListener,
+        timeout: Duration,
+        respect_mullvad_killswitch: bool,
+        mullvad_killswitch_active: bool,
+    ) -> Result<(SealedSyncEnvelope, SocketAddr), TransportError> {
+        let (body, peer) = Self::accept_and_read_frame_tcp(
+            listener,
+            LAN_FRAME_MAGIC,
+            MAX_ENVELOPE_WIRE_BYTES,
+            timeout,
+            respect_mullvad_killswitch,
+            mullvad_killswitch_active,
+        )?;
         let envelope: SealedSyncEnvelope = serde_json::from_slice(&body)
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
         Ok((envelope, peer))
@@ -1692,5 +1911,131 @@ mod tests {
                     .expect("IPv6 UDP beacon receive must succeed");
             assert_eq!(decoded, beacon);
         }
+    }
+
+    #[test]
+    fn encrypted_lan_tcp_hides_metadata_on_wire_and_receive_times_out_without_peer() {
+        use crate::crdt::CrdtDocument;
+        use crate::mnemonic::SyncMnemonic;
+        use serde_json::json;
+
+        let mnemonic = SyncMnemonic::generate();
+        let master_keys = mnemonic.derive_master_keys();
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+
+        let mut doc = CrdtDocument::new(SyncCollectionKind::Bookmarks);
+        doc.upsert(
+            "secret-device-alpha-99",
+            "bm-1",
+            json!({"title": "Singularity", "url": "https://mullvad.net"}),
+            12_345,
+        );
+        let payload = SyncEnvelopePayload::CrdtDelta(doc.export_full_delta("secret-device-alpha-99"));
+        let env = SealedSyncEnvelope::seal(
+            &master_keys,
+            &sk,
+            "secret-device-alpha-99",
+            SyncCollectionKind::Bookmarks,
+            777_001,
+            &payload,
+        )
+        .expect("seal envelope");
+
+        // 1. Capture raw wire bytes and verify zero cleartext metadata leakage
+        let peer_pub = master_keys.p2p_x25519_public();
+        let peer_secret = master_keys.p2p_x25519_secret();
+        let wire_frame = LanSyncTransport::encode_encrypted_tcp_frame(&env, &peer_pub)
+            .expect("encode encrypted LAN TCP frame");
+        assert_eq!(&wire_frame[..4], LAN_ENCRYPTED_FRAME_MAGIC);
+        let wire_lossy = String::from_utf8_lossy(&wire_frame);
+        assert!(
+            !wire_lossy.contains(&master_keys.chain_id),
+            "wire bytes must NOT contain cleartext chain_id"
+        );
+        assert!(
+            !wire_lossy.contains("secret-device-alpha-99"),
+            "wire bytes must NOT contain cleartext device_id"
+        );
+        assert!(
+            !wire_lossy.contains("Bookmarks"),
+            "wire bytes must NOT contain cleartext collection"
+        );
+        assert!(
+            !wire_lossy.contains("777001"),
+            "wire bytes must NOT contain cleartext seq"
+        );
+
+        // 2. Full encrypted TCP roundtrip over loopback
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let env_clone = env.clone();
+        let sender = thread::spawn(move || {
+            LanSyncTransport::send_encrypted_envelope_tcp(
+                addr,
+                &env_clone,
+                &peer_pub,
+                Duration::from_secs(2),
+                true,
+                false,
+            )
+            .expect("send encrypted TCP envelope");
+        });
+        let (received, _peer) = LanSyncTransport::receive_encrypted_envelope_tcp(
+            &listener,
+            &peer_secret,
+            Duration::from_secs(2),
+            true,
+            false,
+        )
+        .expect("receive encrypted TCP envelope");
+        sender.join().unwrap();
+        assert_eq!(received, env);
+
+        // Wrong X25519 key must fail decryption
+        let wrong_keys = SyncMnemonic::generate().derive_master_keys();
+        assert!(matches!(
+            LanSyncTransport::decode_encrypted_tcp_body(
+                &wire_frame[8..],
+                &wrong_keys.p2p_x25519_secret()
+            ),
+            Err(TransportError::DecryptionFailed)
+        ));
+
+        // 3. No peer connects -> both receive_envelope_tcp and receive_encrypted_envelope_tcp
+        // MUST time out cleanly instead of hanging indefinitely in accept()!
+        let idle_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = std::time::Instant::now();
+        let err_plain = LanSyncTransport::receive_envelope_tcp(
+            &idle_listener,
+            Duration::from_millis(80),
+            true,
+            false,
+        )
+        .expect_err("receive_envelope_tcp must time out when no peer connects");
+        let elapsed = start.elapsed();
+        assert!(matches!(
+            err_plain,
+            TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "receive_envelope_tcp took too long to time out: {:?}",
+            elapsed
+        );
+
+        let err_enc = LanSyncTransport::receive_encrypted_envelope_tcp(
+            &idle_listener,
+            &peer_secret,
+            Duration::from_millis(80),
+            true,
+            false,
+        )
+        .expect_err("receive_encrypted_envelope_tcp must time out when no peer connects");
+        assert!(matches!(
+            err_enc,
+            TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
+        ));
     }
 }

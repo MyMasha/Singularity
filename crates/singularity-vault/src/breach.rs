@@ -118,7 +118,7 @@ impl OfflineBreachBloomFilter {
     /// Computes the 5-character uppercase SHA-1 k-anonymity prefix for offline HIBP range matching.
     pub fn k_anonymity_sha1_prefix(password: &str) -> (String, String) {
         let mut digest = Sha1::digest(password.as_bytes());
-        let full_hex = Zeroizing::new(hex::encode_upper(&digest));
+        let full_hex = Zeroizing::new(hex::encode_upper(digest));
         digest.as_mut_slice().zeroize();
         (full_hex[0..5].to_string(), full_hex[5..].to_string())
     }

@@ -185,7 +185,7 @@ impl SyncMnemonic {
 
     /// Encodes the 256-bit entropy + 8-bit SHA-256 checksum into 24 words from `WORDLIST`.
     pub fn to_24_words(&self) -> [&'static str; PERMANENT_WORD_COUNT] {
-        let mut digest = Sha256::digest(&self.entropy);
+        let mut digest = Sha256::digest(self.entropy);
         let checksum_byte = digest[0];
         digest.as_mut_slice().zeroize();
 
@@ -239,7 +239,7 @@ impl SyncMnemonic {
         entropy.copy_from_slice(&bits_264[..32]);
         let provided_checksum = bits_264[32];
 
-        let mut digest = Sha256::digest(&*entropy);
+        let mut digest = Sha256::digest(*entropy);
         let expected_checksum = digest[0];
         digest.as_mut_slice().zeroize();
         if !bool::from(provided_checksum.ct_eq(&expected_checksum)) {
@@ -405,7 +405,7 @@ fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     drop(k_block);
 
     let mut inner = Sha256::new();
-    inner.update(&*ipad);
+    inner.update(*ipad);
     for part in parts {
         inner.update(part);
     }
@@ -413,8 +413,8 @@ fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     drop(ipad);
 
     let mut outer = Sha256::new();
-    outer.update(&*opad);
-    outer.update(&inner_hash);
+    outer.update(*opad);
+    outer.update(inner_hash);
     inner_hash.as_mut_slice().zeroize();
     drop(opad);
 

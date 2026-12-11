@@ -28,12 +28,12 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 fn rt14_03_ffi_view_lifecycle_rejects_double_destroy_use_after_destroy_and_forged_handle() {
     let params = CChromiumInitParams {
         sandbox_level: 4,
-        strict_site_isolation: true,
-        v8_sparkplug_enabled: true,
-        v8_maglev_enabled: true,
-        v8_turbofan_enabled: true,
-        v8_jitless_mode: false,
-        webrtc_disable_non_proxied_udp: true,
+        strict_site_isolation: 1,
+        v8_sparkplug_enabled: 1,
+        v8_maglev_enabled: 1,
+        v8_turbofan_enabled: 1,
+        v8_jitless_mode: 0,
+        webrtc_disable_non_proxied_udp: 1,
         target_frame_rate_hz: 240,
     };
     let bridge = ChromiumEngineBridge::initialize(

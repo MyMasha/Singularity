@@ -11,6 +11,7 @@ pub enum HardwareDecodeBackend {
     NvdecCudaDmaBuf,
     VulkanVideoKhr,
     Dxva2D3d11,
+    VideoToolbox,
     SoftwareDav1dFfmpeg,
 }
 
@@ -27,6 +28,7 @@ impl HardwareDecodeBackend {
             Self::NvdecCudaDmaBuf => "NVDEC CUDA DMA-BUF",
             Self::VulkanVideoKhr => "Vulkan Video KHR",
             Self::Dxva2D3d11 => "DXVA2 / D3D11VA",
+            Self::VideoToolbox => "Apple VideoToolbox",
             Self::SoftwareDav1dFfmpeg => "Software (dav1d / FFmpeg)",
         }
     }
@@ -158,7 +160,9 @@ impl HardwareDecoderCapabilities {
     /// Returns the HDR color spaces supported by this decoder backend configuration.
     pub fn supported_hdr_spaces(&self) -> Vec<HdrColorSpace> {
         match self.active_backend {
-            HardwareDecodeBackend::NvdecCudaDmaBuf | HardwareDecodeBackend::Dxva2D3d11 => vec![
+            HardwareDecodeBackend::NvdecCudaDmaBuf
+            | HardwareDecodeBackend::Dxva2D3d11
+            | HardwareDecodeBackend::VideoToolbox => vec![
                 HdrColorSpace::Sdr,
                 HdrColorSpace::Hdr10PqBt2020,
                 HdrColorSpace::HlgBt2020,
@@ -334,7 +338,7 @@ pub fn probe_capabilities_for_target(
             ],
         },
         "macos" => HardwareDecoderCapabilities {
-            active_backend: HardwareDecodeBackend::VulkanVideoKhr,
+            active_backend: HardwareDecodeBackend::VideoToolbox,
             zero_copy_dmabuf: false,
             max_resolution: (7680, 4320),
             max_framerate_fps: 120,
@@ -440,6 +444,10 @@ mod tests {
 
         let win = probe_capabilities_for_target("windows", "x86_64", false, false);
         assert_eq!(win.active_backend, HardwareDecodeBackend::Dxva2D3d11);
+
+        let mac = probe_capabilities_for_target("macos", "aarch64", false, false);
+        assert_eq!(mac.active_backend, HardwareDecodeBackend::VideoToolbox);
+        assert!(mac.is_hardware_accelerated());
 
         // Live host probe never panics and yields at least one supported codec
         let host = probe_platform_capabilities();

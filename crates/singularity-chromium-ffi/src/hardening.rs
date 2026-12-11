@@ -247,7 +247,7 @@ pub struct MullvadAntiFingerprintProfile {
 impl Default for MullvadAntiFingerprintProfile {
     fn default() -> Self {
         Self {
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into(),
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36".into(),
             platform: "Win32".into(),
             accept_language: "en-US,en;q=0.9".into(),
             timezone_iana: "Etc/UTC".into(),
