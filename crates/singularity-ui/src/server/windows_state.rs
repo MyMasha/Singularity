@@ -527,6 +527,12 @@ impl TabNavHistory {
 }
 
 pub(super) const FLOATING_POPOVER_TAB_ID: u64 = 9_998;
+/// Tolerance (in physical pixels) before snapping a floating popover back to `expected_size`,
+/// absorbing Win32 fractional DPI rounding without re-issuing `set_inner_size`.
+pub(super) const FLOATING_POPOVER_RESIZE_TOLERANCE_PX: u32 = 2;
+/// Maximum corrective `set_inner_size` retries per popover open/target size so OS min-track
+/// constraints (`SM_CXMINTRACK`) can never trigger an infinite 100% CPU resize loop.
+pub(super) const FLOATING_POPOVER_MAX_RESIZE_CORRECTIONS: u8 = 3;
 
 pub(super) struct ExtPopupState {
     pub(super) ext_id: String,
@@ -550,6 +556,7 @@ pub(super) struct FloatingPopoverState {
     pub(super) pending_uncloak_deadline: Option<std::time::Instant>,
     pub(super) expected_size: (u32, u32),
     pub(super) expected_pos: (i32, i32),
+    pub(super) resize_correction_attempts: u8,
     pub(super) pending_open: Option<(String, serde_json::Value)>,
     // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
     pub(super) browser: CefBrowserHandle,
@@ -1075,6 +1082,7 @@ pub(super) struct BrowserWindowState {
     pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
     pub(super) recent_hot_tabs: VecDeque<u64>,
     pub(super) power_saver_mode: bool,
+    pub(super) is_private: bool,
     pub(super) pending_page_html_saves: HashMap<u64, (String, PathBuf)>,
     pub(super) pending_external_protocol: Option<PendingExternalProtocolPrompt>,
     pub(super) last_external_protocol_launch: Option<(String, std::time::Instant)>,
@@ -1089,6 +1097,108 @@ pub(super) struct PendingExternalProtocolPrompt {
 }
 
 impl BrowserWindowState {
+    #[inline]
+    pub(super) fn is_fullscreen(&self) -> bool {
+        self.html_fullscreen || self.user_f11_fullscreen
+    }
+
+    /// Single shared source of truth for effective top chrome height in logical pixels:
+    /// `APPLE_BAR_LOGICAL_HEIGHT + top_bar_extra_logical_px`, or `0.0` while fullscreen.
+    #[inline]
+    pub(super) fn effective_top_chrome_logical_height(&self) -> f64 {
+        if self.is_fullscreen() {
+            0.0
+        } else {
+            APPLE_BAR_LOGICAL_HEIGHT + (self.top_bar_extra_logical_px as f64)
+        }
+    }
+
+    /// Returns the logical `(pane_x, pane_y)` origin within the main window's inner client area
+    /// for `tab_id` if it is currently visible (either the active tab or any active Split View
+    /// pane), or `None` if `tab_id` is a hidden background tab.
+    pub(super) fn visible_tab_logical_origin(&self, tab_id: u64) -> Option<(i32, i32)> {
+        let effective_tid = if tab_id == 0 {
+            self.active_tab_id
+        } else {
+            tab_id
+        };
+        if self.is_fullscreen() {
+            return (effective_tid == self.active_tab_id).then_some((0, 0));
+        }
+        let scale = sanitize_scale_factor(self.window.scale_factor());
+        let top_logical = self.effective_top_chrome_logical_height();
+        let phys = self.window.inner_size();
+        if phys.width > 0 && phys.height > 0 && !self.overlay_open {
+            let w = phys.width;
+            let h = phys.height;
+            let bar_h = ((top_logical * scale).round() as u32).min(h);
+            let left_w = ((self.left_sidebar_logical_px as f64 * scale).round() as u32)
+                .min(w.saturating_sub(200));
+            let right_w = ((self.right_sidebar_logical_px as f64 * scale).round() as u32)
+                .min(w.saturating_sub(left_w.saturating_add(200)));
+            let bottom_h = ((self.bottom_bar_logical_px as f64 * scale).round() as u32)
+                .min(h.saturating_sub(bar_h.saturating_add(100)));
+            let content_x = left_w.min(i32::MAX as u32) as i32;
+            let content_y = bar_h.min(i32::MAX as u32) as i32;
+            let content_w = w.saturating_sub(left_w.saturating_add(right_w)).max(1);
+            let content_h = h.saturating_sub(bar_h.saturating_add(bottom_h)).max(1);
+            if let Some(ref tree) = self.split_layout {
+                let panes = tree.compute_pane_rects(
+                    content_x as f32,
+                    content_y as f32,
+                    content_w as f32,
+                    content_h as f32,
+                    4.0,
+                );
+                if panes.len() >= 2
+                    && panes
+                        .iter()
+                        .any(|(tid, _, _, _, _)| *tid == self.active_tab_id)
+                {
+                    if let Some((_, rx, ry, _, _)) = panes
+                        .iter()
+                        .find(|(tid, _, _, _, _)| *tid == effective_tid)
+                    {
+                        let lx = ((*rx as f64) / scale).round() as i32;
+                        let ly = ((*ry as f64) / scale).round() as i32;
+                        return Some((lx, ly));
+                    }
+                    return None;
+                }
+            }
+        }
+        if effective_tid != self.active_tab_id {
+            return None;
+        }
+        Some((
+            self.left_sidebar_logical_px as i32,
+            top_logical.round() as i32,
+        ))
+    }
+
+    /// Hides the UI shell and ALL child tab browsers (active tab, every `recent_hot_tabs`
+    /// GPU-warm HWND, and all secondary Split View pane HWNDs) when the window is minimized
+    /// so Chromium suspends timers, video decoding, and GPU compositing across all tabs.
+    pub(super) fn hide_all_browsers_for_minimize(&mut self) {
+        let _ = self.ui_browser.set_visible(false);
+        self.layout_cache.ui_visible = Some(false);
+        self.layout_cache.top_tab_id = None;
+        for (&tid, b) in &self.tab_browsers {
+            let should_hide = self
+                .layout_cache
+                .tab_visible
+                .get(&tid)
+                .copied()
+                .unwrap_or(true)
+                || tid == self.active_tab_id
+                || self.recent_hot_tabs.contains(&tid);
+            if should_hide {
+                let _ = b.set_visible(false);
+            }
+            self.layout_cache.tab_visible.insert(tid, false);
+        }
+    }
+
     pub(super) fn touch_hot_tab(&mut self, tab_id: u64) {
         if tab_id == 0 {
             return;
@@ -1107,6 +1217,7 @@ impl BrowserWindowState {
     pub(super) fn close_ext_popup(&mut self) {
         if let Some(p) = self.ext_popup.take() {
             self.last_ext_popup_closed = Some((p.ext_id, std::time::Instant::now()));
+            p.browser.close_force();
             drop(p.browser);
             drop(p.window);
         }
@@ -1120,6 +1231,7 @@ impl BrowserWindowState {
                 fp.visible = false;
                 fp.pending_open = None;
                 fp.pending_uncloak_deadline = None;
+                fp.resize_correction_attempts = 0;
                 set_win32_window_cloaked(hwnd, true);
                 fp.browser
                     .evaluate_script("window.__sgClosePopover && window.__sgClosePopover();");
@@ -1178,9 +1290,25 @@ impl BrowserWindowState {
         overlay.reposition(owner_hwnd);
     }
 
-    /// Hides the top-level window immediately for instant perceived responsiveness, then
-    /// cleanly closes all child browsers before destroying the parent Win32 HWND.
+    /// Hides the top-level window immediately for instant perceived responsiveness, triggers CEF
+    /// `close_browser(1)` on every child browser, and runs a bounded CEF pump/drain loop BEFORE
+    /// dropping `self` (which destroys the parent Win32 `HWND`), for both primary & secondary windows.
     pub(super) fn close_cleanly(mut self) {
+        let mut closing_cef_count = self
+            .tab_browsers
+            .values()
+            .filter(|b| !b.is_drm())
+            .count()
+            .saturating_add(1); // +1 for ui_browser
+        if self.ext_popup.is_some() {
+            closing_cef_count = closing_cef_count.saturating_add(1);
+        }
+        if self.floating_popover.is_some() {
+            closing_cef_count = closing_cef_count.saturating_add(1);
+        }
+        let target_remaining =
+            cef_runtime::open_cef_browser_count().saturating_sub(closing_cef_count);
+
         self.close_ext_popup();
         self.close_floating_popover();
         if let Some(mut toast) = self.toast_overlay.take() {
@@ -1193,11 +1321,32 @@ impl BrowserWindowState {
             drop(b);
         }
         self.ui_browser.close_force();
-        cef_runtime::pump_cef_message_loop();
+
+        // Drain closing CEF child browsers while `self.window` (parent Win32 HWND) is still alive.
+        if target_remaining == 0 {
+            let _ = cef_runtime::drain_browsers_before_shutdown(Duration::from_millis(800));
+        } else {
+            let drain_start = std::time::Instant::now();
+            let drain_budget = Duration::from_millis(350);
+            while cef_runtime::open_cef_browser_count() > target_remaining
+                && drain_start.elapsed() < drain_budget
+            {
+                cef_runtime::pump_cef_message_loop();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..3 {
+                cef_runtime::pump_cef_message_loop();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
         drop(self);
     }
 
     pub(super) fn sync_layout(&mut self) {
+        if self.was_minimized {
+            self.hide_all_browsers_for_minimize();
+            return;
+        }
         // Re-enforce WS_CLIPCHILDREN on tao's parent HWND (tao's WindowFlags::apply_diff
         // strips it on set_visible / set_maximized / set_fullscreen, causing WM_ERASEBKGND
         // to paint solid black directly over child Chromium HWNDs!).
@@ -1222,7 +1371,7 @@ impl BrowserWindowState {
         let content_y = bar_h.min(i32::MAX as u32) as i32;
         let content_w = w.saturating_sub(left_w.saturating_add(right_w)).max(1);
         let content_h = h.saturating_sub(bar_h.saturating_add(bottom_h)).max(1);
-        let in_fs = self.html_fullscreen || self.user_f11_fullscreen;
+        let in_fs = self.is_fullscreen();
         // Multi-pane Split View support via `singularity_core::SplitLayoutTree`
         let split_rects: Option<Vec<(u64, (i32, i32, u32, u32))>> =
             if !self.overlay_open && !in_fs {
@@ -2310,6 +2459,10 @@ pub(super) fn create_browser_window(
         power_saver_mode: shared_shell
             .lock()
             .map(|s| s.roaming.profile.power_saver_mode)
+            .unwrap_or(false),
+        is_private: shared_shell
+            .lock()
+            .map(|s| s.private_browsing_active)
             .unwrap_or(false),
         pending_page_html_saves: HashMap::new(),
         pending_external_protocol: None,

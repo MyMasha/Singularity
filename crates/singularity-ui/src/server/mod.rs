@@ -1036,44 +1036,190 @@ fn check_killswitch_global_block(
     None
 }
 
+/// Lock-free navigation & subresource policy gate using a pre-cloned `AtomicSocketKillSwitch`
+/// and the `RwLock`-mirrored `adblock_cache::evaluate_request` with the real `NetworkResourceType`.
+/// Never acquires `shell_mutex` in steady state (safe on the WebView2 STA/UI thread).
+pub(crate) fn check_navigation_policy_lockfree(
+    raw_url: &str,
+    first_party_host: Option<&str>,
+    resource_type: NetworkResourceType,
+    kill_switch: &singularity_net_mullvad::AtomicSocketKillSwitch,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> Result<String, String> {
+    let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(raw_url);
+    let (host, _port) =
+        parse_http_url_authority(&scrubbed_url).map_err(|reason| reason.to_string())?;
+    if let Err(ks_err) = kill_switch.authorize_outbound_packet(&host) {
+        return Err(ks_err.to_string());
+    }
+    let fp_host = first_party_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host.as_str());
+    let decision = crate::adblock_cache::evaluate_request(
+        shell_mutex,
+        &scrubbed_url,
+        &host,
+        fp_host,
+        resource_type,
+    );
+    match decision {
+        FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_) => Ok(scrubbed_url),
+        FilterDecision::BlockedByDomainRule(rule) | FilterDecision::BlockedByPatternRule(rule) => {
+            Err(format!(
+                "Ad/tracker domain blocked by Singularity Shield ({})",
+                rule
+            ))
+        }
+        FilterDecision::BlockedBeaconOrPing => {
+            Err("Tracking beacon/ping blocked by Singularity Shield".to_string())
+        }
+    }
+}
+
 /// Server-side fail-closed navigation gate enforcing URL syntax, Mullvad Kill-Switch,
 /// Emergency Lockdown, and Singularity Shield ad/tracker filtering. Returns the scrubbed URL.
 fn check_navigation_policy(
     raw_url: &str,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> Result<String, String> {
-    let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(raw_url);
-    let (host, _port) =
-        parse_http_url_authority(&scrubbed_url).map_err(|reason| reason.to_string())?;
-    {
+    let kill_switch = {
         let shell = shell_mutex
             .lock()
             .map_err(|_| "Navigation blocked: security policy state unavailable.".to_string())?;
-        if let Err(ks_err) = shell
-            .core
-            .mullvad_vpn
-            .kill_switch()
-            .authorize_outbound_packet(&host)
+        Arc::clone(shell.core.mullvad_vpn.kill_switch())
+    };
+    check_navigation_policy_lockfree(
+        raw_url,
+        None,
+        NetworkResourceType::MainFrameDocument,
+        &kill_switch,
+        shell_mutex,
+    )
+}
+
+/// Evaluates smart [`singularity_core::DownloadRoutingRule`] rules (matching category, file
+/// extension glob, and source domain glob) before falling back to `base_dir`.
+/// Safely validates target subdirectories against traversal, UNC shares, ADS, and symlinks.
+pub fn resolve_download_routing_target(
+    base_dir: &Path,
+    rules: &[singularity_core::DownloadRoutingRule],
+    suggested: &str,
+    uri: &str,
+) -> (PathBuf, String) {
+    if rules.is_empty() {
+        return (base_dir.to_path_buf(), suggested.to_string());
+    }
+
+    let raw_name = if !suggested.trim().is_empty() {
+        suggested.trim().to_string()
+    } else {
+        uri.split(['?', '#'])
+            .next()
+            .and_then(|base| base.rsplit('/').next())
+            .filter(|s| !s.trim().is_empty())
+            .map(url_decode)
+            .unwrap_or_else(|| "download.bin".to_string())
+    };
+    let safe_name = singularity_core::sanitize_filename_component(&raw_name);
+    let category = singularity_core::classify_category(&safe_name, None);
+    let (_, ext_with_dot) = singularity_core::split_compound_filename(&safe_name);
+    let ext = ext_with_dot.trim_start_matches('.');
+    let source_host = parse_http_url_authority(uri)
+        .map(|(h, _)| h)
+        .unwrap_or_default();
+
+    let Some(rule) = rules
+        .iter()
+        .find(|r| r.matches(category, ext, &source_host))
+    else {
+        return (base_dir.to_path_buf(), suggested.to_string());
+    };
+
+    let target_trimmed = rule.target_dir.trim();
+    let mut routed_dir = base_dir.to_path_buf();
+    if !target_trimmed.is_empty()
+        && !target_trimmed.chars().any(|c| c.is_control() || c == '"')
+        && !target_trimmed.starts_with("\\\\")
+        && !target_trimmed.starts_with("//")
+        && !target_trimmed.split(['/', '\\']).any(|seg| seg.trim() == "..")
+    {
+        let raw_target = Path::new(target_trimmed);
+        let candidate = if raw_target.is_relative() {
+            // Reject drive-relative (`C:foo`) or colon/ADS segments before joining onto `base_dir`.
+            if target_trimmed.contains(':') {
+                PathBuf::new()
+            } else {
+                base_dir.join(raw_target)
+            }
+        } else if raw_target.starts_with(base_dir) || raw_target.is_dir() {
+            raw_target.to_path_buf()
+        } else {
+            PathBuf::new()
+        };
+
+        if !candidate.as_os_str().is_empty()
+            && singularity_core::is_safe_download_destination_path(&candidate.to_string_lossy())
         {
-            return Err(ks_err.to_string());
+            let mut has_symlink = false;
+            let mut cur = candidate.as_path();
+            while cur != base_dir {
+                if let Ok(meta) = std::fs::symlink_metadata(cur) {
+                    if meta.file_type().is_symlink() {
+                        has_symlink = true;
+                        break;
+                    }
+                }
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                if parent == cur {
+                    break;
+                }
+                cur = parent;
+            }
+            if !has_symlink {
+                let _ = std::fs::create_dir_all(&candidate);
+                if candidate.is_dir() {
+                    routed_dir = candidate;
+                }
+            }
         }
     }
-    let decision = crate::adblock_cache::evaluate_request(
-        shell_mutex,
-        &scrubbed_url,
-        &host,
-        &host,
-        NetworkResourceType::MainFrameDocument,
-    );
-    if let FilterDecision::BlockedByDomainRule(rule) | FilterDecision::BlockedByPatternRule(rule) =
-        decision
-    {
-        return Err(format!(
-            "Ad/tracker domain blocked by Singularity Shield ({})",
-            rule
-        ));
+
+    let mut effective_suggested = suggested.to_string();
+    if let Some(ref tpl) = rule.filename_template {
+        let trimmed_tpl = tpl.trim();
+        if !trimmed_tpl.is_empty() {
+            let secs = unix_now();
+            // Lightweight YYYY-MM-DD formatting (Howard Hinnant civil-from-days algorithm)
+            let z = (secs / 86_400) as i64 + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = if m <= 2 { y + 1 } else { y };
+            let date_ymd = format!("{:04}-{:02}-{:02}", year, m, d);
+            let rendered = singularity_core::render_filename_template(
+                trimmed_tpl,
+                &safe_name,
+                &source_host,
+                &date_ymd,
+                category,
+            );
+            let orig_safe = singularity_core::classify_filename_danger(&safe_name).is_safe();
+            let rendered_safe = singularity_core::classify_filename_danger(&rendered).is_safe();
+            if !rendered.is_empty() && (!orig_safe || rendered_safe) {
+                effective_suggested = rendered;
+            }
+        }
     }
-    Ok(scrubbed_url)
+
+    (routed_dir, effective_suggested)
 }
 
 /// Strictly validates the optional `X-Singularity-Window` header using `roaming_store::is_valid_window_id`.

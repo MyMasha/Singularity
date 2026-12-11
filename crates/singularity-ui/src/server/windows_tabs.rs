@@ -58,9 +58,38 @@ pub(super) fn spawn_content_tab(
         let drm_sink: CefEventSink = Arc::new(move |evt| {
             let _ = tab_proxy.send_event(WinEvent::CefCallback(win_id, evt));
         });
-        let policy_shell = Arc::clone(shared_shell);
-        let nav_policy: crate::drm_webview::DrmNavigationPolicyFn =
-            Arc::new(move |u: &str| check_navigation_policy(u, &policy_shell).is_ok());
+        let kill_switch = {
+            let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(shell.core.mullvad_vpn.kill_switch())
+        };
+        crate::adblock_cache::ensure_synced(shared_shell);
+
+        let nav_ks = Arc::clone(&kill_switch);
+        let nav_shell = Arc::clone(shared_shell);
+        let nav_policy: crate::drm_webview::DrmNavigationPolicyFn = Arc::new(move |u: &str| {
+            check_navigation_policy_lockfree(
+                u,
+                None,
+                NetworkResourceType::MainFrameDocument,
+                &nav_ks,
+                &nav_shell,
+            )
+            .is_ok()
+        });
+
+        let res_ks = Arc::clone(&kill_switch);
+        let res_shell = Arc::clone(shared_shell);
+        let res_policy: crate::drm_webview::DrmResourcePolicyFn =
+            Arc::new(move |u: &str, source_host: &str, resource_type: NetworkResourceType| {
+                check_navigation_policy_lockfree(
+                    u,
+                    Some(source_host),
+                    resource_type,
+                    &res_ks,
+                    &res_shell,
+                )
+                .is_ok()
+            });
 
         match crate::drm_webview::DrmWebViewHandle::spawn(
             &st.window,
@@ -75,6 +104,7 @@ pub(super) fn spawn_content_tab(
             is_private,
             drm_sink,
             nav_policy,
+            res_policy,
         ) {
             Ok(handle) => {
                 st.tab_browsers.insert(tab_id, TabBrowser::Drm(handle));
@@ -668,6 +698,7 @@ pub(super) fn apply_private_mode_all_windows(
         *incognito_ctx = None;
     }
     for (&cur_wid, st) in windows.iter_mut() {
+        st.is_private = enabled;
         st.close_ext_popup();
         st.hide_floating_popover();
         st.blocked_ads_by_tab.clear();

@@ -118,9 +118,11 @@ pub(super) fn enable_win32_dark_menus() {
     }
 }
 
-/// Engages or releases Windows 10/11 Process EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`).
-/// When enabled, Windows schedules browser threads on efficiency cores (E-cores) and lower clock
-/// states, measurably reducing laptop battery draw; disabling restores OS default QoS.
+/// Engages or releases Windows 10/11 Process EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`)
+/// across the browser process AND its entire descendant process tree (CEF renderers, GPU,
+/// network/utility subprocesses, and hybrid DRM WebView2 child processes).
+/// When enabled, Windows schedules threads on efficiency cores (E-cores) and lower clock states,
+/// measurably reducing laptop battery draw; disabling restores OS default QoS.
 pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
     #[repr(C)]
     struct ProcessPowerThrottlingState {
@@ -128,19 +130,51 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
         control_mask: u32,
         state_mask: u32,
     }
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetCurrentProcessId() -> u32;
         fn SetProcessInformation(
             h_process: *mut core::ffi::c_void,
             process_information_class: i32,
             process_information: *mut core::ffi::c_void,
             process_information_size: u32,
         ) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut core::ffi::c_void;
+        fn Process32FirstW(
+            h_snapshot: *mut core::ffi::c_void,
+            lppe: *mut ProcessEntry32W,
+        ) -> i32;
+        fn Process32NextW(
+            h_snapshot: *mut core::ffi::c_void,
+            lppe: *mut ProcessEntry32W,
+        ) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
     }
     const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
     const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
 
     let mut state = ProcessPowerThrottlingState {
         version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -155,14 +189,75 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
             0
         },
     };
-    unsafe {
+    let state_size = core::mem::size_of::<ProcessPowerThrottlingState>() as u32;
+    let self_ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             PROCESS_POWER_THROTTLING_CLASS,
             (&mut state as *mut ProcessPowerThrottlingState).cast(),
-            core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            state_size,
         ) != 0
+    };
+
+    // Enumerate all processes once and walk the descendant tree of `GetCurrentProcessId()` so
+    // CEF renderer/GPU/utility child processes receive EcoQoS alongside the browser host.
+    let root_pid = unsafe { GetCurrentProcessId() };
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
+        let mut entry = ProcessEntry32W {
+            dw_size: core::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        if unsafe { Process32FirstW(snap, &mut entry) != 0 } {
+            loop {
+                if entry.th32_process_id != 0 {
+                    pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                }
+                entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+                if unsafe { Process32NextW(snap, &mut entry) == 0 } {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        visited.insert(root_pid);
+        queue.push_back(root_pid);
+        while let Some(parent_pid) = queue.pop_front() {
+            for &(pid, ppid) in &pairs {
+                if ppid == parent_pid && visited.insert(pid) {
+                    queue.push_back(pid);
+                    unsafe {
+                        let h_child = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+                        if !h_child.is_null() {
+                            let _ = SetProcessInformation(
+                                h_child,
+                                PROCESS_POWER_THROTTLING_CLASS,
+                                (&mut state as *mut ProcessPowerThrottlingState).cast(),
+                                state_size,
+                            );
+                            let _ = CloseHandle(h_child);
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    self_ok
 }
 
 pub(super) fn apply_win32_black_class_brush(hwnd: *mut core::ffi::c_void) {
@@ -1732,10 +1827,59 @@ fn blend_src_over_pm(dst_pm: u32, src_r: u8, src_g: u8, src_b: u8, src_a: u8) ->
     (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
 }
 
+#[cfg(target_os = "windows")]
+struct CachedToastBitmap {
+    message: String,
+    surface_mode: String,
+    width: i32,
+    height: i32,
+    scale_bits: u64,
+    mem_dc: *mut core::ffi::c_void,
+    dib: *mut core::ffi::c_void,
+    old_bmp: *mut core::ffi::c_void,
+    bits_ptr: *mut core::ffi::c_void,
+    bar_y_start_row: i32,
+    bar_y_start: f32,
+    bar_base_rows: Vec<u32>,
+    bar_shape_cov: Vec<f32>,
+    last_fill_px: i32,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for CachedToastBitmap {
+    fn drop(&mut self) {
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn SelectObject(
+                hdc: *mut core::ffi::c_void,
+                h: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn DeleteObject(ho: *mut core::ffi::c_void) -> i32;
+            fn DeleteDC(hdc: *mut core::ffi::c_void) -> i32;
+        }
+        unsafe {
+            if !self.mem_dc.is_null() && !self.old_bmp.is_null() {
+                let _ = SelectObject(self.mem_dc, self.old_bmp);
+            }
+            if !self.dib.is_null() {
+                let _ = DeleteObject(self.dib);
+            }
+            if !self.mem_dc.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+        self.mem_dc = core::ptr::null_mut();
+        self.dib = core::ptr::null_mut();
+        self.old_bmp = core::ptr::null_mut();
+        self.bits_ptr = core::ptr::null_mut();
+    }
+}
+
 /// Native Win32 layered floating toast overlay anchored bottom-right of the browser window.
-/// Renders with premultiplied 32-bit ARGB DIB + `UpdateLayeredWindow` without ever stealing focus,
-/// features a smooth `#FFFFFF` 3px bottom progress bar, 180ms ease-out slide/fade-in,
-/// 220ms ease-in slide/fade-out, cursor hover pause, and clickable action support.
+/// Renders with a cached premultiplied 32-bit ARGB DIB + `UpdateLayeredWindow` without ever
+/// stealing focus or forcing global topmost z-order, features a smooth `#FFFFFF` 3px bottom
+/// progress bar, 180ms ease-out slide/fade-in, 220ms ease-in slide/fade-out, cursor hover pause,
+/// and clickable action support.
 #[cfg(target_os = "windows")]
 pub struct NativeToastOverlay {
     hwnd: *mut core::ffi::c_void,
@@ -1752,6 +1896,7 @@ pub struct NativeToastOverlay {
     owner_minimized: bool,
     last_rect: (i32, i32, i32, i32), // (x, y, w, h)
     last_scale: f64,
+    cached_bitmap: Option<CachedToastBitmap>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1781,6 +1926,7 @@ impl NativeToastOverlay {
             owner_minimized: false,
             last_rect: (0, 0, 330, 58),
             last_scale: 1.0,
+            cached_bitmap: None,
         }
     }
 
@@ -1813,7 +1959,6 @@ impl NativeToastOverlay {
             ) -> *mut core::ffi::c_void;
         }
         const WS_POPUP: u32 = 0x8000_0000;
-        const WS_EX_TOPMOST: u32 = 0x0000_0008;
         const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
         const WS_EX_LAYERED: u32 = 0x0008_0000;
         const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -1831,10 +1976,12 @@ impl NativeToastOverlay {
             core::ptr::null_mut()
         };
 
+        // Owned WS_POPUP stays cleanly above its browser owner window without global topmost
+        // z-order, so browser toasts never intrude over fullscreen games or unrelated apps.
         let hwnd = unsafe {
             let hinst = GetModuleHandleW(core::ptr::null());
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name.as_ptr(),
                 win_title.as_ptr(),
                 WS_POPUP,
@@ -1886,6 +2033,7 @@ impl NativeToastOverlay {
     pub fn dismiss(&mut self) {
         self.phase = ToastPhase::Hidden;
         self.action = None;
+        self.cached_bitmap = None;
         self.click_flag.store(false, Ordering::Release);
         if !self.hwnd.is_null() {
             const SW_HIDE: i32 = 0;
@@ -2147,7 +2295,7 @@ impl NativeToastOverlay {
 
     #[allow(clippy::too_many_arguments)]
     fn render_and_present(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         w: i32,
@@ -2246,313 +2394,387 @@ impl NativeToastOverlay {
         const DT_EDITCONTROL: u32 = 0x0000_2000;
         const DT_END_ELLIPSIS: u32 = 0x0000_8000;
         const SW_SHOWNOACTIVATE: i32 = 4;
-        const HWND_TOPMOST: isize = -1;
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
         const SWP_NOACTIVATE: u32 = 0x0010;
         const SWP_SHOWWINDOW: u32 = 0x0040;
 
-        let is_soft_grey = matches!(
-            self.surface_mode.as_str(),
-            "soleil_dark"
-                | "soleil_light"
-                | "soft_grey"
-                | "soft_gray"
-                | "grey"
-                | "gray"
-                | "slate"
-                | "graphite"
-                | "mist"
-                | "light_grey"
-        );
-        let (bg_r, bg_g, bg_b, bg_a) = if self.surface_mode == "soleil_light" {
-            (48u8, 50u8, 58u8, 242u8)
-        } else if is_soft_grey {
-            (36u8, 38u8, 44u8, 244u8)
-        } else {
-            (14u8, 14u8, 18u8, 240u8)
-        };
-        let (border_r, border_g, border_b, border_a) = if is_soft_grey {
-            (255u8, 255u8, 255u8, 44u8)
-        } else {
-            (255u8, 255u8, 255u8, 34u8)
-        };
-
-        let bmi = ToastBitmapInfo {
-            bmi_header: ToastBitmapInfoHeader {
-                bi_size: core::mem::size_of::<ToastBitmapInfoHeader>() as u32,
-                bi_width: w,
-                bi_height: -h, // top-down 32-bit BGRA
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: BI_RGB,
-                bi_size_image: 0,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            },
-            bmi_colors: [0],
-        };
+        let scale_bits = scale.to_bits();
+        let cache_valid = self.cached_bitmap.as_ref().is_some_and(|c| {
+            c.width == w
+                && c.height == h
+                && c.scale_bits == scale_bits
+                && c.message == self.message
+                && c.surface_mode == self.surface_mode
+        });
 
         unsafe {
             let screen_dc = GetDC(core::ptr::null_mut());
             if screen_dc.is_null() {
                 return;
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                let _ = ReleaseDC(core::ptr::null_mut(), screen_dc);
-                return;
-            }
-            let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-            let dib = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                core::ptr::null_mut(),
-                0,
-            );
-            if dib.is_null() || bits_ptr.is_null() {
-                if !dib.is_null() {
-                    let _ = DeleteObject(dib);
+
+            if !cache_valid {
+                // Drop any stale cached DIB before rasterizing the new toast content once.
+                self.cached_bitmap = None;
+
+                let is_soft_grey = matches!(
+                    self.surface_mode.as_str(),
+                    "soleil_dark"
+                        | "soleil_light"
+                        | "soft_grey"
+                        | "soft_gray"
+                        | "grey"
+                        | "gray"
+                        | "slate"
+                        | "graphite"
+                        | "mist"
+                        | "light_grey"
+                );
+                let (bg_r, bg_g, bg_b, bg_a) = if self.surface_mode == "soleil_light" {
+                    (48u8, 50u8, 58u8, 242u8)
+                } else if is_soft_grey {
+                    (36u8, 38u8, 44u8, 244u8)
+                } else {
+                    (14u8, 14u8, 18u8, 240u8)
+                };
+                let (border_r, border_g, border_b, border_a) = if is_soft_grey {
+                    (255u8, 255u8, 255u8, 44u8)
+                } else {
+                    (255u8, 255u8, 255u8, 34u8)
+                };
+
+                let bmi = ToastBitmapInfo {
+                    bmi_header: ToastBitmapInfoHeader {
+                        bi_size: core::mem::size_of::<ToastBitmapInfoHeader>() as u32,
+                        bi_width: w,
+                        bi_height: -h, // top-down 32-bit BGRA
+                        bi_planes: 1,
+                        bi_bit_count: 32,
+                        bi_compression: BI_RGB,
+                        bi_size_image: 0,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    bmi_colors: [0],
+                };
+
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    let _ = ReleaseDC(core::ptr::null_mut(), screen_dc);
+                    return;
                 }
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(core::ptr::null_mut(), screen_dc);
-                return;
-            }
-            let old_bmp = SelectObject(mem_dc, dib);
-
-            let pixel_count = (w as usize) * (h as usize);
-            let pixels = core::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
-
-            let wf = w as f32;
-            let hf = h as f32;
-            let half_w = wf * 0.5;
-            let half_h = hf * 0.5;
-            let max_r = (half_h - 1.0).max(1.0);
-            let min_r = 8.0f32.min(max_r);
-            let radius = (12.0 * scale as f32).clamp(min_r, max_r);
-            let bar_h = (3.0 * scale as f32).round().max(3.0);
-            let bar_y_start = hf - bar_h;
-            let fill_x_end = (progress as f32).clamp(0.0, 1.0) * wf;
-
-            // Left indicator geometry (subtle circular dot badge)
-            let dot_cx = (21.0 * scale as f32).round();
-            let dot_cy = (hf - bar_h) * 0.5;
-            let ring_r = 7.5 * scale as f32;
-            let core_r = 3.2 * scale as f32;
-
-            for py in 0..h {
-                let yf = py as f32 + 0.5;
-                let cy = yf - half_h;
-                let row = (py as usize) * (w as usize);
-                for px in 0..w {
-                    let xf = px as f32 + 0.5;
-                    let cx = xf - half_w;
-                    let d = rounded_rect_sdf(cx, cy, half_w - 0.5, half_h - 0.5, radius);
-                    if d >= 0.75 {
-                        pixels[row + px as usize] = 0;
-                        continue;
-                    }
-                    let shape_cov = (0.75 - d).clamp(0.0, 1.0);
-                    let eff_bg_a = ((bg_a as f32) * shape_cov).round() as u8;
-                    let mut col = premultiply_bgra(bg_r, bg_g, bg_b, eff_bg_a);
-
-                    // Subtle 1px hairline border around the card perimeter
-                    if d > -1.35 && d < 0.35 {
-                        let b_cov = (1.0 - ((d + 0.5).abs() / 0.85)).clamp(0.0, 1.0) * shape_cov;
-                        let ba = ((border_a as f32) * b_cov).round() as u8;
-                        col = blend_src_over_pm(col, border_r, border_g, border_b, ba);
-                    }
-
-                    // Bottom 3px progress bar track + pure white #FFFFFF fill
-                    if yf >= bar_y_start {
-                        let track_a = ((24.0 * shape_cov).round() as u8).min(255);
-                        col = blend_src_over_pm(col, 255, 255, 255, track_a);
-                        if xf <= fill_x_end + 0.5 {
-                            let edge_cov = (fill_x_end + 0.5 - xf).clamp(0.0, 1.0) * shape_cov;
-                            let bar_a = (255.0 * edge_cov).round() as u8;
-                            col = blend_src_over_pm(col, 255, 255, 255, bar_a);
-                        }
-                    }
-
-                    // Discreet left status indicator badge (ring + inner dot)
-                    let dx = xf - dot_cx;
-                    let dy = yf - dot_cy;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if dist <= ring_r + 1.0 {
-                        let ring_cov = (ring_r + 0.5 - dist).clamp(0.0, 1.0) * shape_cov;
-                        let ra = (30.0 * ring_cov).round() as u8;
-                        col = blend_src_over_pm(col, 255, 255, 255, ra);
-                        if dist <= core_r + 1.0 {
-                            let core_cov = (core_r + 0.5 - dist).clamp(0.0, 1.0) * shape_cov;
-                            let ca = (235.0 * core_cov).round() as u8;
-                            col = blend_src_over_pm(col, 255, 255, 255, ca);
-                        }
-                    }
-
-                    pixels[row + px as usize] = col;
-                }
-            }
-
-            // Render crisp Unicode text via GDI DrawTextW into an offscreen mask DIB, then
-            // composite with Porter-Duff SRC_OVER so GDI never zeroes the layered alpha channel.
-            let txt_dc = CreateCompatibleDC(screen_dc);
-            if !txt_dc.is_null() {
-                let mut txt_bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
-                let txt_dib = CreateDIBSection(
-                    txt_dc,
+                let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+                let dib = CreateDIBSection(
+                    mem_dc,
                     &bmi,
                     DIB_RGB_COLORS,
-                    &mut txt_bits_ptr,
+                    &mut bits_ptr,
                     core::ptr::null_mut(),
                     0,
                 );
-                if !txt_dib.is_null() && !txt_bits_ptr.is_null() {
-                    let old_txt_bmp = SelectObject(txt_dc, txt_dib);
-                    let txt_pixels =
-                        core::slice::from_raw_parts_mut(txt_bits_ptr as *mut u32, pixel_count);
-                    txt_pixels.fill(0);
+                if dib.is_null() || bits_ptr.is_null() {
+                if !dib.is_null() {
+                    let _ = DeleteObject(dib);
+                }
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(core::ptr::null_mut(), screen_dc);
+                    return;
+                }
+                let old_bmp = SelectObject(mem_dc, dib);
 
-                    const FONT_FACE_W: [u16; 9] = [
-                        b'S' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b'e' as u16,
-                        b' ' as u16, b'U' as u16, b'I' as u16, 0,
-                    ];
-                    let font_height = -((13.5 * scale).round() as i32).max(12);
-                    let hfont = CreateFontW(
-                        font_height,
-                        0,
-                        0,
-                        0,
-                        500, // Medium weight for crisp UI legibility
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        ANTIALIASED_QUALITY,
-                        FF_SWISS,
-                        FONT_FACE_W.as_ptr(),
-                    );
-                    let old_font = if !hfont.is_null() {
-                        SelectObject(txt_dc, hfont)
-                    } else {
-                        core::ptr::null_mut()
-                    };
-                    let _ = SetBkMode(txt_dc, TRANSPARENT);
-                    let _ = SetTextColor(txt_dc, 0x00FF_FFFF); // Pure white mask on black
+                let pixel_count = (w as usize) * (h as usize);
+                let pixels = core::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
 
-                    let wide_msg: Vec<u16> = self.message.encode_utf16().collect();
-                    let pad_left = (38.0 * scale).round() as i32;
-                    let pad_right = (14.0 * scale).round() as i32;
-                    let usable_h = h - (bar_h.round() as i32) - (8.0 * scale).round() as i32;
-                    let max_text_h = usable_h.max(16);
+                let wf = w as f32;
+                let hf = h as f32;
+                let half_w = wf * 0.5;
+                let half_h = hf * 0.5;
+                let max_r = (half_h - 1.0).max(1.0);
+                let min_r = 8.0f32.min(max_r);
+                let radius = (12.0 * scale as f32).clamp(min_r, max_r);
+                let bar_h = (3.0 * scale as f32).round().max(3.0);
+                let bar_y_start = hf - bar_h;
+                let bar_y_start_row = (bar_y_start.floor() as i32).clamp(0, h);
+                let bar_rows_count = ((h - bar_y_start_row).max(0) as usize) * (w as usize);
+                let mut bar_shape_cov = vec![0.0f32; bar_rows_count];
 
-                    let mut calc_rc = WinRect {
-                        left: pad_left,
-                        top: 0,
-                        right: (w - pad_right).max(pad_left + 16),
-                        bottom: max_text_h,
-                    };
-                    let measured_h = if !wide_msg.is_empty() {
-                        DrawTextW(
-                            txt_dc,
-                            wide_msg.as_ptr(),
-                            wide_msg.len() as i32,
-                            &mut calc_rc,
-                            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_CALCRECT,
-                        )
-                    } else {
-                        0
-                    };
-                    let clamped_h = measured_h.clamp(1, max_text_h);
-                    let top_y = (((h - bar_h.round() as i32) - clamped_h) / 2).max(4);
-                    let mut draw_rc = WinRect {
-                        left: pad_left,
-                        top: top_y,
-                        right: (w - pad_right).max(pad_left + 16),
-                        bottom: (top_y + clamped_h).min(h - bar_h.round() as i32 - 2),
-                    };
-                    if !wide_msg.is_empty() {
-                        let _ = DrawTextW(
-                            txt_dc,
-                            wide_msg.as_ptr(),
-                            wide_msg.len() as i32,
-                            &mut draw_rc,
-                            DT_LEFT
-                                | DT_WORDBREAK
-                                | DT_NOPREFIX
-                                | DT_EDITCONTROL
-                                | DT_END_ELLIPSIS,
-                        );
-                    }
+                // Left indicator geometry (subtle circular dot badge)
+                let dot_cx = (21.0 * scale as f32).round();
+                let dot_cy = (hf - bar_h) * 0.5;
+                let ring_r = 7.5 * scale as f32;
+                let core_r = 3.2 * scale as f32;
 
-                    // Composite anti-aliased text coverage mask over card pixels
-                    for (dst, &m) in pixels.iter_mut().zip(txt_pixels.iter()) {
-                        if m != 0 {
-                            let cov = (((m >> 16) & 0xFF) as u8)
-                                .max(((m >> 8) & 0xFF) as u8)
-                                .max((m & 0xFF) as u8);
-                            if cov > 0 {
-                                *dst = blend_src_over_pm(*dst, 246, 246, 249, cov);
+                for py in 0..h {
+                    let yf = py as f32 + 0.5;
+                    let cy = yf - half_h;
+                    let row = (py as usize) * (w as usize);
+                    for px in 0..w {
+                        let xf = px as f32 + 0.5;
+                        let cx = xf - half_w;
+                        let d = rounded_rect_sdf(cx, cy, half_w - 0.5, half_h - 0.5, radius);
+                        if d >= 0.75 {
+                            pixels[row + px as usize] = 0;
+                            continue;
+                        }
+                        let shape_cov = (0.75 - d).clamp(0.0, 1.0);
+                        if py >= bar_y_start_row {
+                            let b_idx = ((py - bar_y_start_row) as usize) * (w as usize)
+                                + (px as usize);
+                            bar_shape_cov[b_idx] = shape_cov;
+                        }
+                        let eff_bg_a = ((bg_a as f32) * shape_cov).round() as u8;
+                        let mut col = premultiply_bgra(bg_r, bg_g, bg_b, eff_bg_a);
+
+                        // Subtle 1px hairline border around the card perimeter
+                        if d > -1.35 && d < 0.35 {
+                            let b_cov =
+                                (1.0 - ((d + 0.5).abs() / 0.85)).clamp(0.0, 1.0) * shape_cov;
+                            let ba = ((border_a as f32) * b_cov).round() as u8;
+                            col = blend_src_over_pm(col, border_r, border_g, border_b, ba);
+                        }
+
+                        // Bottom 3px progress bar track (fill is updated incrementally per tick)
+                        if yf >= bar_y_start {
+                            let track_a = ((24.0 * shape_cov).round() as u8).min(255);
+                            col = blend_src_over_pm(col, 255, 255, 255, track_a);
+                        }
+
+                        // Discreet left status indicator badge (ring + inner dot)
+                        let dx = xf - dot_cx;
+                        let dy = yf - dot_cy;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist <= ring_r + 1.0 {
+                            let ring_cov = (ring_r + 0.5 - dist).clamp(0.0, 1.0) * shape_cov;
+                            let ra = (30.0 * ring_cov).round() as u8;
+                            col = blend_src_over_pm(col, 255, 255, 255, ra);
+                            if dist <= core_r + 1.0 {
+                                let core_cov = (core_r + 0.5 - dist).clamp(0.0, 1.0) * shape_cov;
+                                let ca = (235.0 * core_cov).round() as u8;
+                                col = blend_src_over_pm(col, 255, 255, 255, ca);
                             }
                         }
-                    }
 
-                    if !old_font.is_null() {
-                        let _ = SelectObject(txt_dc, old_font);
+                        pixels[row + px as usize] = col;
                     }
-                    if !hfont.is_null() {
-                        let _ = DeleteObject(hfont);
-                    }
-                    let _ = SelectObject(txt_dc, old_txt_bmp);
-                    let _ = DeleteObject(txt_dib);
+                }
+
+                // Render crisp Unicode text via GDI DrawTextW into an offscreen mask DIB once,
+                // then composite with Porter-Duff SRC_OVER so GDI never zeroes the layered alpha.
+                let txt_dc = CreateCompatibleDC(screen_dc);
+                if !txt_dc.is_null() {
+                    let mut txt_bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+                    let txt_dib = CreateDIBSection(
+                        txt_dc,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        &mut txt_bits_ptr,
+                        core::ptr::null_mut(),
+                        0,
+                    );
+                    if !txt_dib.is_null() && !txt_bits_ptr.is_null() {
+                        let old_txt_bmp = SelectObject(txt_dc, txt_dib);
+                        let txt_pixels =
+                            core::slice::from_raw_parts_mut(txt_bits_ptr as *mut u32, pixel_count);
+                        txt_pixels.fill(0);
+
+                        const FONT_FACE_W: [u16; 9] = [
+                            b'S' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b'e' as u16,
+                            b' ' as u16, b'U' as u16, b'I' as u16, 0,
+                        ];
+                        let font_height = -((13.5 * scale).round() as i32).max(12);
+                        let hfont = CreateFontW(
+                            font_height,
+                            0,
+                            0,
+                            0,
+                            500, // Medium weight for crisp UI legibility
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS,
+                            ANTIALIASED_QUALITY,
+                            FF_SWISS,
+                            FONT_FACE_W.as_ptr(),
+                        );
+                        let old_font = if !hfont.is_null() {
+                            SelectObject(txt_dc, hfont)
+                        } else {
+                            core::ptr::null_mut()
+                        };
+                        let _ = SetBkMode(txt_dc, TRANSPARENT);
+                        let _ = SetTextColor(txt_dc, 0x00FF_FFFF); // Pure white mask on black
+
+                        let wide_msg: Vec<u16> = self.message.encode_utf16().collect();
+                        let pad_left = (38.0 * scale).round() as i32;
+                        let pad_right = (14.0 * scale).round() as i32;
+                        let usable_h = h - (bar_h.round() as i32) - (8.0 * scale).round() as i32;
+                        let max_text_h = usable_h.max(16);
+
+                        let mut calc_rc = WinRect {
+                            left: pad_left,
+                            top: 0,
+                            right: (w - pad_right).max(pad_left + 16),
+                            bottom: max_text_h,
+                        };
+                        let measured_h = if !wide_msg.is_empty() {
+                            DrawTextW(
+                                txt_dc,
+                                wide_msg.as_ptr(),
+                                wide_msg.len() as i32,
+                                &mut calc_rc,
+                                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_CALCRECT,
+                            )
+                        } else {
+                            0
+                        };
+                        let clamped_h = measured_h.clamp(1, max_text_h);
+                        let top_y = (((h - bar_h.round() as i32) - clamped_h) / 2).max(4);
+                        let mut draw_rc = WinRect {
+                            left: pad_left,
+                            top: top_y,
+                            right: (w - pad_right).max(pad_left + 16),
+                            bottom: (top_y + clamped_h).min(h - bar_h.round() as i32 - 2),
+                        };
+                        if !wide_msg.is_empty() {
+                            let _ = DrawTextW(
+                                txt_dc,
+                                wide_msg.as_ptr(),
+                                wide_msg.len() as i32,
+                                &mut draw_rc,
+                                DT_LEFT
+                                    | DT_WORDBREAK
+                                    | DT_NOPREFIX
+                                    | DT_EDITCONTROL
+                                    | DT_END_ELLIPSIS,
+                            );
+                        }
+
+                        // Composite anti-aliased text coverage mask over card pixels
+                        for (dst, &m) in pixels.iter_mut().zip(txt_pixels.iter()) {
+                            if m != 0 {
+                                let cov = (((m >> 16) & 0xFF) as u8)
+                                    .max(((m >> 8) & 0xFF) as u8)
+                                    .max((m & 0xFF) as u8);
+                                if cov > 0 {
+                                    *dst = blend_src_over_pm(*dst, 246, 246, 249, cov);
+                                }
+                            }
+                        }
+
+                        if !old_font.is_null() {
+                            let _ = SelectObject(txt_dc, old_font);
+                        }
+                        if !hfont.is_null() {
+                            let _ = DeleteObject(hfont);
+                        }
+                        let _ = SelectObject(txt_dc, old_txt_bmp);
+                        let _ = DeleteObject(txt_dib);
                 } else if !txt_dib.is_null() {
                     let _ = DeleteObject(txt_dib);
                 }
-                let _ = DeleteDC(txt_dc);
+                    let _ = DeleteDC(txt_dc);
+                }
+
+                let bar_offset = (bar_y_start_row as usize) * (w as usize);
+                let bar_base_rows = pixels[bar_offset..pixel_count].to_vec();
+
+                self.cached_bitmap = Some(CachedToastBitmap {
+                    message: self.message.clone(),
+                    surface_mode: self.surface_mode.clone(),
+                    width: w,
+                    height: h,
+                    scale_bits,
+                    mem_dc,
+                    dib,
+                    old_bmp,
+                    bits_ptr,
+                    bar_y_start_row,
+                    bar_y_start,
+                    bar_base_rows,
+                    bar_shape_cov,
+                    last_fill_px: -1,
+                });
             }
 
-            let dst_pt = WinPoint { x, y };
-            let src_pt = WinPoint { x: 0, y: 0 };
-            let size = ToastSize { cx: w, cy: h };
-            let blend = ToastBlendFunction {
-                blend_op: AC_SRC_OVER,
-                blend_flags: 0,
-                source_constant_alpha: master_alpha,
-                alpha_format: AC_SRC_ALPHA,
-            };
+            // Fast path for 60Hz slide/fade animation frames: reuse cached DIB and only patch
+            // the bottom ~3px progress bar strip when `fill_px` actually changes.
+            if let Some(ref mut cache) = self.cached_bitmap {
+                let fill_x_end = (progress as f32).clamp(0.0, 1.0) * (cache.width as f32);
+                let fill_px = fill_x_end.round() as i32;
+                if fill_px != cache.last_fill_px && !cache.bits_ptr.is_null() {
+                    cache.last_fill_px = fill_px;
+                    let pixel_count = (cache.width as usize) * (cache.height as usize);
+                    let pixels =
+                        core::slice::from_raw_parts_mut(cache.bits_ptr as *mut u32, pixel_count);
+                    let w_usize = cache.width as usize;
+                    for py in cache.bar_y_start_row..cache.height {
+                        let yf = py as f32 + 0.5;
+                        let row = (py as usize) * w_usize;
+                        let b_row = ((py - cache.bar_y_start_row) as usize) * w_usize;
+                        for px in 0..cache.width {
+                            let idx = b_row + (px as usize);
+                            let mut col = cache.bar_base_rows[idx];
+                            if yf >= cache.bar_y_start {
+                                let shape_cov = cache.bar_shape_cov[idx];
+                                if shape_cov > 0.0 {
+                                    let xf = px as f32 + 0.5;
+                                    if xf <= fill_x_end + 0.5 {
+                                        let edge_cov =
+                                            (fill_x_end + 0.5 - xf).clamp(0.0, 1.0) * shape_cov;
+                                        let bar_a = (255.0 * edge_cov).round() as u8;
+                                        col = blend_src_over_pm(col, 255, 255, 255, bar_a);
+                                    }
+                                }
+                            }
+                            pixels[row + (px as usize)] = col;
+                        }
+                    }
+                }
 
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                screen_dc,
-                &dst_pt,
-                &size,
-                mem_dc,
-                &src_pt,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
-            if IsWindowVisible(self.hwnd) == 0 {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
+                let dst_pt = WinPoint { x, y };
+                let src_pt = WinPoint { x: 0, y: 0 };
+                let size = ToastSize {
+                    cx: cache.width,
+                    cy: cache.height,
+                };
+                let blend = ToastBlendFunction {
+                    blend_op: AC_SRC_OVER,
+                    blend_flags: 0,
+                    source_constant_alpha: master_alpha,
+                    alpha_format: AC_SRC_ALPHA,
+                };
+
+                let _ = UpdateLayeredWindow(
                     self.hwnd,
-                    HWND_TOPMOST as *mut core::ffi::c_void,
+                    screen_dc,
+                    &dst_pt,
+                    &size,
+                    cache.mem_dc,
+                    &src_pt,
                     0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    &blend,
+                    ULW_ALPHA,
                 );
+                if IsWindowVisible(self.hwnd) == 0 {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        core::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
             }
 
-            let _ = SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(dib);
-            let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(core::ptr::null_mut(), screen_dc);
         }
     }
@@ -2560,6 +2782,7 @@ impl NativeToastOverlay {
 
 impl Drop for NativeToastOverlay {
     fn drop(&mut self) {
+        self.cached_bitmap = None;
         if !self.hwnd.is_null() {
             if let Ok(mut map) = toast_click_map().lock() {
                 map.remove(&(self.hwnd as isize));
@@ -2578,7 +2801,38 @@ impl Drop for NativeToastOverlay {
     }
 }
 
-pub(super) fn is_cursor_clicking_top_bar(window: &Window) -> bool {
+/// Clamps a detached window's target top-left Y coordinate against the Win32 virtual screen top
+/// (`GetSystemMetrics(SM_YVIRTUALSCREEN)`) instead of hardcoded `0`, supporting secondary monitors
+/// positioned above the primary display (`y < 0`).
+pub(super) fn clamp_detach_y_to_virtual_screen(raw_y: i32) -> i32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+    let (vtop, vheight) = unsafe {
+        (
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if vheight > 0 {
+        let vmax = vtop.saturating_add(vheight).saturating_sub(64).max(vtop);
+        raw_y.clamp(vtop, vmax)
+    } else {
+        raw_y.max(vtop)
+    }
+}
+
+/// Returns `true` when the left mouse button is down inside the window's top chrome strip
+/// (tab strip + toolbar + bookmarks/split bar via `top_chrome_logical_px`) or left sidebar
+/// (`left_sidebar_logical_px`), preventing window activation from stealing focus into the web tab.
+pub(super) fn is_cursor_clicking_top_bar(
+    window: &Window,
+    top_chrome_logical_px: f64,
+    left_sidebar_logical_px: u32,
+) -> bool {
     const VK_LBUTTON: i32 = 0x01;
     let lbutton_down = unsafe { ((GetAsyncKeyState(VK_LBUTTON) as u16) & 0x8000) != 0 };
     if !lbutton_down {
@@ -2588,13 +2842,32 @@ pub(super) fn is_cursor_clicking_top_bar(window: &Window) -> bool {
         return false;
     };
     let size = window.inner_size();
-    let scale = window.scale_factor();
-    let bar_h = ((APPLE_BAR_LOGICAL_HEIGHT * scale).round() as i32).max(1);
+    let win_w = size.width.min(i32::MAX as u32) as i32;
+    let win_h = size.height.min(i32::MAX as u32) as i32;
+    let raw_scale = window.scale_factor();
+    let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+        raw_scale.clamp(0.5, 6.0)
+    } else {
+        1.0
+    };
     let (cx, cy) = get_win32_cursor_pos();
-    cx >= inner_pos.x
-        && cx <= inner_pos.x.saturating_add(size.width.min(i32::MAX as u32) as i32)
-        && cy >= inner_pos.y
-        && cy < inner_pos.y.saturating_add(bar_h)
+    if cx < inner_pos.x
+        || cx > inner_pos.x.saturating_add(win_w)
+        || cy < inner_pos.y
+        || cy > inner_pos.y.saturating_add(win_h)
+    {
+        return false;
+    }
+    let bar_h = if top_chrome_logical_px > 0.0 {
+        ((top_chrome_logical_px * scale).round() as i32).max(1)
+    } else {
+        0
+    };
+    if bar_h > 0 && cy < inner_pos.y.saturating_add(bar_h) {
+        return true;
+    }
+    let left_w = ((left_sidebar_logical_px as f64 * scale).round() as i32).max(0);
+    left_w > 0 && cx < inner_pos.x.saturating_add(left_w)
 }
 
 /// Detects whether screen point `(px, py)` lands on another visible in-process Singularity window.

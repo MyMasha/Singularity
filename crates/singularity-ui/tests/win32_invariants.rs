@@ -1403,4 +1403,392 @@ fn test_enhanced_power_saver_win32_invariants() {
     );
 }
 
+#[test]
+fn test_floating_popover_resize_tolerance_and_max_retry_loop_guard() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    assert!(
+        state_src.contains("pub(super) const FLOATING_POPOVER_RESIZE_TOLERANCE_PX: u32 = 2;")
+            && state_src.contains("pub(super) const FLOATING_POPOVER_MAX_RESIZE_CORRECTIONS: u8 = 3;")
+            && state_src.contains("pub(super) resize_correction_attempts: u8,"),
+        "windows_state.rs must declare 2px resize tolerance, max-3 retry bound, and resize_correction_attempts"
+    );
+
+    let resized_arm = slice_between(
+        &loop_src,
+        "if let Some(ref mut fp) = st.floating_popover {",
+        "Event::WindowEvent {\n                window_id,\n                event: WindowEvent::ScaleFactorChanged",
+    );
+    assert!(
+        resized_arm.contains("new_size.width.abs_diff(exp_w)\n                                    > FLOATING_POPOVER_RESIZE_TOLERANCE_PX")
+            && resized_arm.contains("new_size.height.abs_diff(exp_h)\n                                        > FLOATING_POPOVER_RESIZE_TOLERANCE_PX")
+            && resized_arm.contains("fp.resize_correction_attempts\n                                            < FLOATING_POPOVER_MAX_RESIZE_CORRECTIONS")
+            && resized_arm.contains("fp.resize_correction_attempts.saturating_add(1)"),
+        "floating_popover Resized handler must enforce 2px DPI tolerance and max-retry guard against infinite resize loops"
+    );
+
+    let open_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::OpenFloatingPopover {",
+        "UiIpcCmd::CloseFloatingPopover =>",
+    );
+    assert!(
+        open_arm.contains("fp.resize_correction_attempts = 0;"),
+        "OpenFloatingPopover must reset resize_correction_attempts when targeting a new popover size"
+    );
+}
+
+#[test]
+fn test_chrome_offset_split_view_and_fullscreen_geometry_invariants() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+
+    // 1. Single shared helper for effective top chrome height (0 in fullscreen) + visible split-pane origin
+    assert!(
+        state_src.contains("pub(super) fn effective_top_chrome_logical_height(&self) -> f64")
+            && state_src.contains("pub(super) fn visible_tab_logical_origin(&self, tab_id: u64) -> Option<(i32, i32)>"),
+        "windows_state.rs must define effective_top_chrome_logical_height and visible_tab_logical_origin"
+    );
+    let origin_fn = slice_between(
+        &state_src,
+        "pub(super) fn visible_tab_logical_origin(",
+        "pub(super) fn hide_all_browsers_for_minimize(",
+    );
+    assert!(
+        origin_fn.contains("if self.is_fullscreen()")
+            && origin_fn.contains(".then_some((0, 0))")
+            && origin_fn.contains("tree.compute_pane_rects(")
+            && origin_fn.contains("*tid == effective_tid"),
+        "visible_tab_logical_origin must return (0, 0) in fullscreen and actual pane origin for any visible split pane"
+    );
+
+    // 2. PageContextMenu must accept secondary split panes and use visible_tab_logical_origin
+    let ctx_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::PageContextMenu {",
+        "CefCallbackEvent::ExtensionPopupResized {",
+    );
+    assert!(
+        !ctx_arm.contains("if tab_id != st.active_tab_id && tab_id != 0")
+            && ctx_arm.contains("st.visible_tab_logical_origin(effective_tid)")
+            && ctx_arm.contains("\"tab_id\": effective_tid,"),
+        "PageContextMenu must not drop secondary split-pane context menus and must use visible_tab_logical_origin"
+    );
+
+    // 3. ExtensionPopupResized, ToggleExtensionPopup, OpenFloatingPopover, and is_cursor_clicking_top_bar
+    let ext_resized = slice_between(
+        &loop_src,
+        "CefCallbackEvent::ExtensionPopupResized {",
+        "CefCallbackEvent::ReloadActiveTab {",
+    );
+    assert!(
+        ext_resized.contains("st.effective_top_chrome_logical_height()"),
+        "ExtensionPopupResized must use effective_top_chrome_logical_height"
+    );
+    let toggle_ext = slice_between(
+        &loop_src,
+        "UiIpcCmd::ToggleExtensionPopup {",
+        "UiIpcCmd::ShowExtensionContextMenu {",
+    );
+    assert!(
+        toggle_ext.contains("st.effective_top_chrome_logical_height()"),
+        "ToggleExtensionPopup must use effective_top_chrome_logical_height"
+    );
+    let open_fp = slice_between(
+        &loop_src,
+        "UiIpcCmd::OpenFloatingPopover {",
+        "UiIpcCmd::CloseFloatingPopover =>",
+    );
+    assert!(
+        open_fp.contains("st.effective_top_chrome_logical_height()")
+            && open_fp.contains("if anchor_y >= 72")
+            && !open_fp.contains("76.0 * scale"),
+        "OpenFloatingPopover must derive bar_floor from effective_top_chrome_logical_height instead of hardcoded 76.0 * scale"
+    );
+
+    let hit_fn = slice_between(
+        &win32_src,
+        "pub(super) fn is_cursor_clicking_top_bar(",
+        "pub(super) fn find_peer_in_process_window(",
+    );
+    assert!(
+        hit_fn.contains("top_chrome_logical_px: f64")
+            && hit_fn.contains("left_sidebar_logical_px: u32")
+            && hit_fn.contains("left_w > 0 && cx < inner_pos.x.saturating_add(left_w)"),
+        "is_cursor_clicking_top_bar must cover extra top chrome (bookmarks bar) and left sidebar"
+    );
+}
+
+#[test]
+fn test_process_tree_eco_qos_manual_override_and_cached_nontopmost_toast() {
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. Process-tree EcoQoS enumerates child/descendant PIDs via CreateToolhelp32Snapshot
+    let eco_fn = slice_between(
+        &win32_src,
+        "pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool",
+        "pub(super) fn apply_win32_black_class_brush(",
+    );
+    for needle in [
+        "GetCurrentProcessId",
+        "CreateToolhelp32Snapshot",
+        "TH32CS_SNAPPROCESS",
+        "Process32FirstW",
+        "Process32NextW",
+        "OpenProcess",
+        "PROCESS_SET_INFORMATION",
+        "SetProcessInformation",
+    ] {
+        assert!(
+            eco_fn.contains(needle),
+            "set_win32_process_eco_qos must use `{needle}` to apply EcoQoS across descendant CEF/DRM processes"
+        );
+    }
+
+    // 2. Manual user Power Saver override prevents battery polling oscillation near 20%
+    assert!(
+        loop_src.contains("manual_power_saver_override")
+            && loop_src.contains("manual_power_saver_override.is_none()")
+            && loop_src.contains("manual_power_saver_override = Some(enabled);"),
+        "windows_loop.rs must track manual_power_saver_override across battery polling and SetPowerSaver"
+    );
+
+    // 3. NativeToastOverlay: NO WS_EX_TOPMOST / HWND_TOPMOST, and caches DIB across 60Hz frames
+    let toast_section = slice_between(
+        &win32_src,
+        "struct CachedToastBitmap {",
+        "pub(super) fn clamp_detach_y_to_virtual_screen(",
+    );
+    assert!(
+        !toast_section.contains("WS_EX_TOPMOST")
+            && !toast_section.contains("HWND_TOPMOST")
+            && toast_section.contains("cached_bitmap: Option<CachedToastBitmap>")
+            && toast_section.contains("let cache_valid = self.cached_bitmap.as_ref().is_some_and(")
+            && toast_section.contains("cache.mem_dc")
+            && toast_section.contains("source_constant_alpha: master_alpha"),
+        "NativeToastOverlay must omit WS_EX_TOPMOST/HWND_TOPMOST and cache its rasterized DIB bitmap across 60Hz animation frames"
+    );
+}
+
+#[test]
+fn test_lockfree_drm_webview2_overhaul_shortcuts_mute_and_oauth_popups() {
+    let drm_src = read_crate_file("src/drm_webview.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let mod_src = read_crate_file("src/server/mod.rs");
+
+    // 1. Lock-free kill-switch + adblock_cache evaluation (zero shell_mutex lock in steady state)
+    assert!(
+        mod_src.contains("pub(crate) fn check_navigation_policy_lockfree(")
+            && mod_src.contains("kill_switch: &singularity_net_mullvad::AtomicSocketKillSwitch")
+            && mod_src.contains("crate::adblock_cache::evaluate_request("),
+        "server/mod.rs must expose lock-free check_navigation_policy_lockfree using AtomicSocketKillSwitch + adblock_cache"
+    );
+    let drm_spawn_call = slice_between(
+        &tabs_src,
+        "if want_drm {",
+        "let resume_script =",
+    );
+    assert!(
+        drm_spawn_call.contains("shell.core.mullvad_vpn.kill_switch()")
+            && drm_spawn_call.contains("crate::adblock_cache::ensure_synced(shared_shell)")
+            && drm_spawn_call.contains("check_navigation_policy_lockfree(")
+            && !drm_spawn_call.contains("check_navigation_policy(u,"),
+        "spawn_content_tab DRM branch must pre-clone AtomicSocketKillSwitch and use lock-free policy callbacks"
+    );
+
+    // 2. Real NetworkResourceType mapping + release DevTools + load_url COM cleanup + SetIsMuted + AcceleratorKeyPressed
+    assert!(
+        drm_src.contains("pub(super) fn map_webview2_resource_context(")
+            && drm_src.contains("COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => NetworkResourceType::Script")
+            && drm_src.contains("COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => NetworkResourceType::Image")
+            && drm_src.contains("COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => NetworkResourceType::Stylesheet")
+            && drm_src.contains("args.ResourceContext(&mut ctx)")
+            && drm_src.contains(".with_devtools(true)")
+            && !drm_src.contains(".with_devtools(cfg!(debug_assertions))")
+            && drm_src.contains("ICoreWebView2_8")
+            && drm_src.contains("wv8.SetIsMuted(muted)")
+            && drm_src.contains("add_AcceleratorKeyPressed")
+            && drm_src.contains("args.SetHandled(true)")
+            && drm_src.contains("wry::NewWindowResponse::Allow"),
+        "drm_webview.rs must map WebResourceContext to NetworkResourceType, enable release DevTools, use native ICoreWebView2_8::SetIsMuted, forward AcceleratorKeyPressed shortcuts, and allow safe OAuth popups"
+    );
+
+    let load_err_block = slice_between(
+        &drm_src,
+        "if let Err(err) = webview.load_url(url) {",
+        "Ok(Self {",
+    );
+    assert!(
+        load_err_block.contains("cleanup_com_event_tokens(&core_wv, &core_ctrl, &mut registered_tokens);")
+            && load_err_block.contains("core_ctrl.Close()"),
+        "DrmWebViewHandle::spawn must clean up COM event tokens and close controller if load_url fails"
+    );
+
+    // 3. Cross-platform unit tests for safe OAuth & same-site login popups
+    use singularity_ui::drm_webview::is_safe_drm_oauth_or_same_site_popup_url;
+    assert!(is_safe_drm_oauth_or_same_site_popup_url(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
+        "https://www.netflix.com/login"
+    ));
+    assert!(is_safe_drm_oauth_or_same_site_popup_url(
+        "https://login.microsoftonline.com/common/oauth2/authorize",
+        "https://www.disneyplus.com/login"
+    ));
+    assert!(is_safe_drm_oauth_or_same_site_popup_url(
+        "https://appleid.apple.com/auth/authorize",
+        "https://open.spotify.com/"
+    ));
+    assert!(is_safe_drm_oauth_or_same_site_popup_url(
+        "https://auth.disneyplus.com/signin",
+        "https://www.disneyplus.com/home"
+    ));
+    assert!(!is_safe_drm_oauth_or_same_site_popup_url(
+        "https://evil-ads.example/popup",
+        "https://www.netflix.com/watch/123"
+    ));
+    assert!(!is_safe_drm_oauth_or_same_site_popup_url(
+        "http://accounts.google.com/insecure",
+        "https://www.netflix.com/login"
+    ));
+    assert!(!is_safe_drm_oauth_or_same_site_popup_url(
+        "https://help.netflix.com/en/node/123",
+        "https://www.netflix.com/browse"
+    ));
+}
+
+#[test]
+fn test_minimize_hot_tabs_close_cleanly_drain_multimonitor_detach_and_download_routing() {
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+
+    // 1. Minimize hides all recent_hot_tabs and secondary split-pane HWNDs (and sync_layout stays hidden while minimized)
+    let hide_min_fn = slice_between(
+        &state_src,
+        "pub(super) fn hide_all_browsers_for_minimize(&mut self)",
+        "pub(super) fn touch_hot_tab(",
+    );
+    assert!(
+        hide_min_fn.contains("for (&tid, b) in &self.tab_browsers")
+            && hide_min_fn.contains("self.recent_hot_tabs.contains(&tid)")
+            && hide_min_fn.contains("b.set_visible(false)")
+            && loop_src.contains("st.hide_all_browsers_for_minimize();"),
+        "Minimize must hide all recent_hot_tabs and secondary split-pane HWNDs via hide_all_browsers_for_minimize"
+    );
+
+    // 2. close_cleanly triggers close_force + bounded CEF drain/pump strictly BEFORE drop(self)
+    let close_fn = slice_between(
+        &state_src,
+        "pub(super) fn close_cleanly(mut self)",
+        "pub(super) fn sync_layout(&mut self)",
+    );
+    let close_ui_pos = close_fn
+        .find("self.ui_browser.close_force();")
+        .expect("ui_browser.close_force in close_cleanly");
+    let drain_pos = close_fn
+        .find("drain_browsers_before_shutdown(")
+        .expect("drain_browsers_before_shutdown in close_cleanly");
+    let pump_pos = close_fn
+        .find("while cef_runtime::open_cef_browser_count() > target_remaining")
+        .expect("bounded secondary-window pump loop in close_cleanly");
+    let drop_self_pos = close_fn
+        .find("drop(self);")
+        .expect("drop(self) in close_cleanly");
+    assert!(
+        close_ui_pos < drain_pos && drain_pos < pump_pos && pump_pos < drop_self_pos,
+        "close_cleanly must trigger close_force and drain/pump CEF child browsers strictly BEFORE drop(self) destroys parent HWND"
+    );
+
+    // 3. Multi-monitor DetachTab clamps Y against SM_YVIRTUALSCREEN (no hardcoded .max(0))
+    let det_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::DetachTab {",
+        "UiIpcCmd::ShowTabContextMenu {",
+    );
+    assert!(
+        !det_arm.contains("cur_y.saturating_sub(24).max(0)")
+            && det_arm.matches("clamp_detach_y_to_virtual_screen(").count() >= 2
+            && win32_src.contains("SM_YVIRTUALSCREEN"),
+        "DetachTab must clamp Y via clamp_detach_y_to_virtual_screen (SM_YVIRTUALSCREEN) instead of .max(0)"
+    );
+
+    // 4. OpenExternalUrls / AdoptExternalTab prefer last-focused non-private window
+    assert!(
+        loop_src.contains("fn pick_preferred_external_target_window_id(")
+            && loop_src.contains("last_focused_window_id")
+            && loop_src.matches("pick_preferred_external_target_window_id(&windows, last_focused_window_id)").count() >= 2,
+        "OpenExternalUrls and AdoptExternalTab must route through pick_preferred_external_target_window_id"
+    );
+
+    // 5. Smart download routing rules evaluated in download_resolver + cross-platform unit test
+    assert!(
+        loop_src.contains("download_manager.routing_rules()")
+            && loop_src.contains("resolve_download_routing_target("),
+        "download_resolver must evaluate download routing rules before falling back to download_dir"
+    );
+
+    use singularity_core::DownloadRoutingRule;
+    use singularity_ui::server::resolve_download_routing_target;
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "singularity_dl_routing_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    std::fs::create_dir_all(&tmp_base).expect("create tmp base dir");
+
+    let rules = vec![
+        DownloadRoutingRule {
+            id: "r-pdf-github".into(),
+            category: None,
+            extension_glob: Some("pdf".into()),
+            source_domain_glob: Some("*.github.com".into()),
+            target_dir: "GitHubDocs".into(),
+            filename_template: None,
+            enabled: true,
+        },
+        DownloadRoutingRule {
+            id: "r-evil-traversal".into(),
+            category: None,
+            extension_glob: Some("zip".into()),
+            source_domain_glob: None,
+            target_dir: "../../escaped".into(),
+            filename_template: None,
+            enabled: true,
+        },
+    ];
+
+    let (routed_dir, _) = resolve_download_routing_target(
+        &tmp_base,
+        &rules,
+        "whitepaper.pdf",
+        "https://releases.github.com/org/repo/whitepaper.pdf",
+    );
+    assert_eq!(routed_dir, tmp_base.join("GitHubDocs"));
+    assert!(routed_dir.is_dir());
+
+    // Non-matching domain falls back to base_dir
+    let (fallback_dir, _) = resolve_download_routing_target(
+        &tmp_base,
+        &rules,
+        "whitepaper.pdf",
+        "https://example.org/whitepaper.pdf",
+    );
+    assert_eq!(fallback_dir, tmp_base);
+
+    // Path traversal rule is rejected and falls back safely to base_dir
+    let (safe_dir, _) = resolve_download_routing_target(
+        &tmp_base,
+        &rules,
+        "bundle.zip",
+        "https://example.org/bundle.zip",
+    );
+    assert_eq!(safe_dir, tmp_base);
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
 

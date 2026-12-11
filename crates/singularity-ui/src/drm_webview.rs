@@ -792,6 +792,95 @@ pub fn clear_drm_webview_storage(roaming_root: &Path) {
     }
 }
 
+/// Returns `true` when `req_url` is an HTTPS OAuth/SSO identity provider popup or a
+/// same-registrable-domain login/auth popup opened from `current_url` that requires
+/// preserving `window.opener` / `postMessage` (e.g. Sign in with Google/Microsoft/Apple).
+/// Untrusted third-party and ad popups always return `false`.
+pub fn is_safe_drm_oauth_or_same_site_popup_url(req_url: &str, current_url: &str) -> bool {
+    let trimmed = req_url.trim();
+    let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") else {
+        return false;
+    };
+    let Some(raw_host) = extract_http_host_slice(trimmed) else {
+        return false;
+    };
+    let host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let after_auth = rest
+        .find(['/', '\\', '?', '#'])
+        .map(|idx| &rest[idx..])
+        .unwrap_or("/");
+    let path_lower = after_auth
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+
+    let is_trusted_idp = match host.as_str() {
+        "accounts.google.com"
+        | "accounts.youtube.com"
+        | "login.microsoftonline.com"
+        | "login.live.com"
+        | "appleid.apple.com"
+        | "idmsa.apple.com"
+        | "account.proton.me"
+        | "pass.proton.me"
+        | "auth.amazon.com" => true,
+        "github.com" => path_lower == "/login/oauth" || path_lower.starts_with("/login/oauth/"),
+        "discord.com" => path_lower == "/oauth2" || path_lower.starts_with("/oauth2/"),
+        _ => false,
+    };
+    if is_trusted_idp {
+        return true;
+    }
+
+    // Same-registrable-domain login/auth/SSO popup (e.g. auth.disneyplus.com, id.canalplus.com)
+    let cur_host = extract_http_host_slice(current_url.trim())
+        .map(|h| {
+            h.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if !cur_host.is_empty() {
+        let req_etld = singularity_core::extract_etld_plus_one(&host);
+        let cur_etld = singularity_core::extract_etld_plus_one(&cur_host);
+        if !req_etld.is_empty() && req_etld == cur_etld {
+            let is_auth_sub = host.starts_with("auth.")
+                || host.starts_with("login.")
+                || host.starts_with("signin.")
+                || host.starts_with("accounts.")
+                || host.starts_with("account.")
+                || host.starts_with("sso.")
+                || host.starts_with("id.")
+                || host.starts_with("identity.");
+            let is_auth_path = path_lower.contains("/login")
+                || path_lower.contains("/signin")
+                || path_lower.contains("/sign-in")
+                || path_lower.contains("/auth")
+                || path_lower.contains("/oauth")
+                || path_lower.contains("/sso")
+                || path_lower.contains("/authorize")
+                || path_lower.contains("/connect");
+            if is_auth_sub || is_auth_path {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 #[cfg(target_os = "windows")]
 mod windows_drm {
     use super::*;
@@ -799,17 +888,53 @@ mod windows_drm {
         is_blocked_local_ipc_url, is_dangerous_download_name, is_dangerous_download_url,
         CefCallbackEvent, CefEventSink,
     };
+    use singularity_core::NetworkResourceType;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
-    /// Fail-closed navigation policy callback evaluated on every navigation and new-window request
-    /// (enforces Kill-Switch, Lockdown, and ad/tracker filtering before WebView2 connects).
+    /// Fail-closed navigation policy callback evaluated on every top-level navigation and new-window
+    /// request (enforces Kill-Switch, Lockdown, and ad/tracker filtering lock-free).
     pub type DrmNavigationPolicyFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+    /// Fail-closed lock-free subresource policy callback receiving `(url, source_host, resource_type)`
+    /// for `FrameNavigationStarting` and `WebResourceRequested("*")` on the WebView2 STA thread.
+    pub type DrmResourcePolicyFn =
+        Arc<dyn Fn(&str, &str, NetworkResourceType) -> bool + Send + Sync>;
+
+    /// Maps WebView2's `COREWEBVIEW2_WEB_RESOURCE_CONTEXT` to Singularity's real
+    /// [`NetworkResourceType`] so uBlock rules apply accurately by resource type instead of
+    /// treating every script/image/XHR/media request as `MainFrameDocument`.
+    pub(super) fn map_webview2_resource_context(
+        ctx: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    ) -> NetworkResourceType {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        match ctx {
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => NetworkResourceType::MainFrameDocument,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => NetworkResourceType::Stylesheet,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => NetworkResourceType::Image,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => NetworkResourceType::Script,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => NetworkResourceType::WebSocket,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => {
+                NetworkResourceType::PingBeacon
+            }
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MANIFEST
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SIGNED_EXCHANGE
+            | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER => NetworkResourceType::XmlHttpRequestFetch,
+            _ => NetworkResourceType::XmlHttpRequestFetch,
+        }
+    }
+
     /// Normalizes HTTP(S)/WS(S) scheme prefixes to lowercase `http://`/`https://` so
-    /// `check_navigation_policy` (which requires lowercase `http://`/`https://`) enforces
-    /// Mullvad Kill-Switch, Emergency Lockdown, and Adblocker uniformly across subresources & WS.
+    /// `check_navigation_policy_lockfree` enforces Mullvad Kill-Switch, Emergency Lockdown,
+    /// and Adblocker uniformly across subresources & WebSockets.
     fn normalize_drm_policy_url(trimmed: &str) -> Option<Cow<'_, str>> {
         if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
             Some(Cow::Borrowed(trimmed))
@@ -844,12 +969,23 @@ mod windows_drm {
         }
     }
 
+    fn extract_source_host_from_slot(slot: &Mutex<String>) -> String {
+        let current = slot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        extract_http_host_slice(current.trim())
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
     /// Fail-closed gate for WebView2 `<iframe>` navigations (`add_FrameNavigationStarting`) and
     /// subresource requests (`add_WebResourceRequested`).
     /// Blocks `file://`, local loopback IPC, unknown schemes, and any HTTP(S)/WS(S) target denied
     /// by `nav_policy` (Mullvad Kill-Switch, Emergency Lockdown, Adblocker), while preserving
     /// non-network in-memory schemes (`about:blank`, `about:srcdoc`, `data:`, `blob:`, `javascript:`)
     /// needed by signed MSE/EME streaming players after `is_blocked_local_ipc_url` screening.
+    #[allow(dead_code)]
     pub(super) fn is_allowed_drm_frame_or_resource_url(
         url: &str,
         bind_port: u16,
@@ -868,6 +1004,31 @@ mod windows_drm {
             return true;
         }
         normalize_drm_policy_url(trimmed).is_some_and(|policy_url| (nav_policy)(&policy_url))
+    }
+
+    /// Typed fail-closed gate for WebView2 subframes and subresources carrying the real
+    /// `source_host` and [`NetworkResourceType`] to lock-free `adblock_cache` + `AtomicSocketKillSwitch`.
+    pub(super) fn is_allowed_drm_resource_request(
+        url: &str,
+        source_host: &str,
+        resource_type: NetworkResourceType,
+        bind_port: u16,
+        res_policy: &DrmResourcePolicyFn,
+    ) -> bool {
+        let trimmed = url.trim();
+        if has_disallowed_drm_url_prefix(trimmed, bind_port) {
+            return false;
+        }
+        if trimmed.eq_ignore_ascii_case("about:blank")
+            || trimmed.eq_ignore_ascii_case("about:srcdoc")
+            || strip_prefix_ignore_ascii_case(trimmed, "data:").is_some()
+            || strip_prefix_ignore_ascii_case(trimmed, "blob:").is_some()
+            || strip_prefix_ignore_ascii_case(trimmed, "javascript:").is_some()
+        {
+            return true;
+        }
+        normalize_drm_policy_url(trimmed)
+            .is_some_and(|policy_url| (res_policy)(&policy_url, source_host, resource_type))
     }
 
     /// Fail-closed gate for downloads initiated inside a WebView2 DRM tab
@@ -909,6 +1070,157 @@ mod windows_drm {
         normalize_drm_policy_url(trimmed).is_some_and(|policy_url| (nav_policy)(&policy_url))
     }
 
+    /// Queries `ICoreWebView2_8` from `ICoreWebView2` via COM `IUnknown::QueryInterface`
+    /// so native tab audio muting (`SetIsMuted`) works without requiring extra crate dependencies.
+    unsafe fn query_webview2_8(
+        core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_8};
+        const _: () = assert!(
+            core::mem::size_of::<ICoreWebView2>() == core::mem::size_of::<*mut core::ffi::c_void>()
+        );
+        const _: () = assert!(
+            core::mem::size_of::<ICoreWebView2_8>()
+                == core::mem::size_of::<*mut core::ffi::c_void>()
+        );
+        #[repr(C)]
+        struct ComGuid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        #[repr(C)]
+        struct IUnknownVtblRaw {
+            query_interface: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *const ComGuid,
+                *mut *mut core::ffi::c_void,
+            ) -> i32,
+            _add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+            _release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+        }
+        // IID of ICoreWebView2_8: E9632730-6E1E-43AB-B7B8-7B2C9E62E094
+        const IID_ICOREWEBVIEW2_8: ComGuid = ComGuid {
+            data1: 0xe963_2730,
+            data2: 0x6e1e,
+            data3: 0x43ab,
+            data4: [0xb7, 0xb8, 0x7b, 0x2c, 0x9e, 0x62, 0xe0, 0x94],
+        };
+        let raw_ptr = *(core_wv as *const ICoreWebView2 as *const *mut core::ffi::c_void);
+        if raw_ptr.is_null() {
+            return None;
+        }
+        let vtbl = *(raw_ptr as *const *const IUnknownVtblRaw);
+        if vtbl.is_null() {
+            return None;
+        }
+        let mut out_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let hr = ((*vtbl).query_interface)(raw_ptr, &IID_ICOREWEBVIEW2_8, &mut out_ptr);
+        if hr >= 0 && !out_ptr.is_null() {
+            Some(core::mem::transmute::<*mut core::ffi::c_void, ICoreWebView2_8>(out_ptr))
+        } else {
+            None
+        }
+    }
+
+    /// Maps a WebView2 accelerator key press `(vk, ctrl, shift, alt)` to a Singularity
+    /// `NativeShortcut` action string so browser shortcuts are never swallowed by DRM WebView2.
+    fn map_drm_accelerator_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<String> {
+        const VK_TAB: u32 = 0x09;
+        const VK_LEFT: u32 = 0x25;
+        const VK_RIGHT: u32 = 0x27;
+        const VK_0: u32 = 0x30;
+        const VK_1: u32 = 0x31;
+        const VK_9: u32 = 0x39;
+        const VK_D: u32 = 0x44;
+        const VK_I: u32 = 0x49;
+        const VK_L: u32 = 0x4C;
+        const VK_M: u32 = 0x4D;
+        const VK_N: u32 = 0x4E;
+        const VK_R: u32 = 0x52;
+        const VK_T: u32 = 0x54;
+        const VK_W: u32 = 0x57;
+        const VK_NUMPAD0: u32 = 0x60;
+        const VK_NUMPAD1: u32 = 0x61;
+        const VK_NUMPAD9: u32 = 0x69;
+        const VK_ADD: u32 = 0x6B;
+        const VK_SUBTRACT: u32 = 0x6D;
+        const VK_F4: u32 = 0x73;
+        const VK_F5: u32 = 0x74;
+        const VK_F6: u32 = 0x75;
+        const VK_F11: u32 = 0x7A;
+        const VK_F12: u32 = 0x7B;
+        const VK_BROWSER_BACK: u32 = 0xA6;
+        const VK_BROWSER_FORWARD: u32 = 0xA7;
+        const VK_OEM_PLUS: u32 = 0xBB;
+        const VK_OEM_MINUS: u32 = 0xBD;
+
+        let no_mods = !ctrl && !shift && !alt;
+        let ctrl_only = ctrl && !alt;
+        let alt_only = alt && !ctrl;
+
+        if vk == VK_BROWSER_BACK || (alt_only && !shift && vk == VK_LEFT) {
+            return Some("web_back".to_string());
+        }
+        if vk == VK_BROWSER_FORWARD || (alt_only && !shift && vk == VK_RIGHT) {
+            return Some("web_forward".to_string());
+        }
+        if ctrl_only && !shift && (vk == VK_OEM_PLUS || vk == VK_ADD) {
+            return Some("zoom_in".to_string());
+        }
+        if ctrl_only && !shift && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+            return Some("zoom_out".to_string());
+        }
+        if ctrl_only && !shift && (vk == VK_0 || vk == VK_NUMPAD0) {
+            return Some("zoom_reset".to_string());
+        }
+        if (no_mods && vk == VK_F12) || (ctrl_only && shift && vk == VK_I) {
+            return Some("devtools_toggle".to_string());
+        }
+        if ctrl_only && !shift && vk == VK_M {
+            return Some("toggle_mute_tab".to_string());
+        }
+
+        let ui_shortcut: Option<(&'static str, Option<u32>)> = if no_mods && vk == VK_F11 {
+            Some(("toggle_fullscreen", None))
+        } else if ctrl_only && shift && vk == VK_T {
+            Some(("reopen_closed_tab", None))
+        } else if ctrl_only && !shift && vk == VK_T {
+            Some(("new_tab", None))
+        } else if ctrl_only && shift && vk == VK_N {
+            Some(("new_private_window", None))
+        } else if ctrl_only && !shift && vk == VK_N {
+            Some(("new_window", None))
+        } else if ctrl_only && !shift && (vk == VK_W || vk == VK_F4) {
+            Some(("close_active_tab", None))
+        } else if (ctrl_only && !shift && vk == VK_L)
+            || (alt_only && !shift && vk == VK_D)
+            || (no_mods && vk == VK_F6)
+        {
+            Some(("focus_omnibar", None))
+        } else if ctrl_only && shift && vk == VK_TAB {
+            Some(("prev_tab", None))
+        } else if ctrl_only && !shift && vk == VK_TAB {
+            Some(("next_tab", None))
+        } else if (ctrl_only && shift && vk == VK_R) || (ctrl_only && !shift && vk == VK_F5) {
+            Some(("hard_reload_tab", None))
+        } else if (ctrl_only && !shift && vk == VK_R) || (no_mods && vk == VK_F5) {
+            Some(("reload_tab", None))
+        } else if ctrl_only && !shift && (VK_1..=VK_9).contains(&vk) {
+            Some(("jump_tab", Some(vk - VK_0)))
+        } else if ctrl_only && !shift && (VK_NUMPAD1..=VK_NUMPAD9).contains(&vk) {
+            Some(("jump_tab", Some(vk - VK_NUMPAD0)))
+        } else {
+            None
+        };
+
+        ui_shortcut.map(|(act, idx)| match idx {
+            Some(n) => format!(r#"ui_shortcut:{{"k":"shortcut","a":"{}","n":{}}}"#, act, n),
+            None => format!(r#"ui_shortcut:{{"k":"shortcut","a":"{}"}}"#, act),
+        })
+    }
+
     /// Shared WebView2 browser context backed by `<roaming_root>/drm-webview2`.
     pub type DrmWebContext = wry::WebContext;
 
@@ -927,6 +1239,31 @@ mod windows_drm {
         web_res: Option<i64>,
         fullscreen: Option<i64>,
         history: Option<i64>,
+        accelerator: Option<i64>,
+    }
+
+    fn cleanup_com_event_tokens(
+        core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+        core_ctrl: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+        tokens: &mut ComEventTokens,
+    ) {
+        unsafe {
+            if let Some(tok) = tokens.frame_nav.take() {
+                let _ = core_wv.remove_FrameNavigationStarting(tok);
+            }
+            if let Some(tok) = tokens.web_res.take() {
+                let _ = core_wv.remove_WebResourceRequested(tok);
+            }
+            if let Some(tok) = tokens.fullscreen.take() {
+                let _ = core_wv.remove_ContainsFullScreenElementChanged(tok);
+            }
+            if let Some(tok) = tokens.history.take() {
+                let _ = core_wv.remove_HistoryChanged(tok);
+            }
+            if let Some(tok) = tokens.accelerator.take() {
+                let _ = core_ctrl.remove_AcceleratorKeyPressed(tok);
+            }
+        }
     }
 
     /// Embedded Windows WebView2 child browser used exclusively for signed VMP/PlayReady DRM tabs.
@@ -956,6 +1293,7 @@ mod windows_drm {
             is_private: bool,
             sink: CefEventSink,
             nav_policy: DrmNavigationPolicyFn,
+            res_policy: DrmResourcePolicyFn,
         ) -> Result<Self, String> {
             // Fail-closed validation of the initial URL before creating any child WebView2.
             if !is_allowed_drm_navigation_url(url, bind_port, &nav_policy) {
@@ -971,6 +1309,7 @@ mod windows_drm {
             let nav_policy_cb = Arc::clone(&nav_policy);
 
             let nw_sink = Arc::clone(&sink);
+            let nw_last_url = Arc::clone(&last_url);
             let nw_policy_cb = Arc::clone(&nav_policy);
             let dl_policy_cb = Arc::clone(&nav_policy);
 
@@ -993,7 +1332,7 @@ mod windows_drm {
                 .with_theme(wry::Theme::Dark)
                 .with_autoplay(true)
                 .with_incognito(is_private)
-                .with_devtools(cfg!(debug_assertions))
+                .with_devtools(true)
                 // SECURITY (WIN-01): Defer initial `load_url(url)` until AFTER COM
                 // `FrameNavigationStarting` and `WebResourceRequested` filters are registered
                 // so the first document/subresource fetch cannot bypass shield/kill-switch policy.
@@ -1010,6 +1349,13 @@ mod windows_drm {
                 })
                 .with_new_window_req_handler(move |req_url, _features| {
                     if is_allowed_drm_navigation_url(&req_url, bind_port, &nw_policy_cb) {
+                        let current = nw_last_url
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        if is_safe_drm_oauth_or_same_site_popup_url(&req_url, &current) {
+                            return wry::NewWindowResponse::Allow;
+                        }
                         (nw_sink)(CefCallbackEvent::OpenNewTab {
                             url: req_url,
                             background: false,
@@ -1060,6 +1406,7 @@ mod windows_drm {
             // Attach native WebView2 COM handlers directly on `ICoreWebView2` (zero JS injection!).
             // Fail closed if any security-critical COM filter registration fails.
             let core_wv = webview.webview();
+            let core_ctrl = webview.controller();
             let core_env = webview.environment();
             let mut registered_tokens = ComEventTokens::default();
             let com_filters_res: Result<(), String> = unsafe {
@@ -1067,9 +1414,10 @@ mod windows_drm {
                     let _ = settings.SetIsStatusBarEnabled(false);
                 }
 
-                // 1. Subframe (`<iframe>`) navigation filter enforcing local-IPC guard + `nav_policy`
-                //    (Mullvad Kill-Switch, Emergency Lockdown, Singularity Shield adblocker).
-                let frame_policy_cb = Arc::clone(&nav_policy);
+                // 1. Subframe (`<iframe>`) navigation filter enforcing local-IPC guard + lock-free
+                //    `res_policy` (AtomicSocketKillSwitch + adblock_cache with `SubFrame`).
+                let frame_res_policy = Arc::clone(&res_policy);
+                let frame_last_url = Arc::clone(&last_url);
                 let mut frame_nav_token: i64 = 0;
                 let frame_nav_handler =
                     webview2_com::NavigationStartingEventHandler::create(Box::new(
@@ -1078,10 +1426,14 @@ mod windows_drm {
                                 let mut uri_pwstr = Default::default();
                                 let allowed = if args.Uri(&mut uri_pwstr).is_ok() {
                                     let frame_url = webview2_com::take_pwstr(uri_pwstr);
-                                    is_allowed_drm_frame_or_resource_url(
+                                    let source_host =
+                                        extract_source_host_from_slot(&frame_last_url);
+                                    is_allowed_drm_resource_request(
                                         &frame_url,
+                                        &source_host,
+                                        NetworkResourceType::SubFrame,
                                         bind_port,
-                                        &frame_policy_cb,
+                                        &frame_res_policy,
                                     )
                                 } else {
                                     false
@@ -1098,9 +1450,9 @@ mod windows_drm {
                     .map_err(|e| format!("Failed registering FrameNavigationStarting filter: {e}"))?;
                 registered_tokens.frame_nav = Some(frame_nav_token);
 
-                // 2. Network-layer subresource filter across ALL resource contexts (fetch, XHR,
-                //    scripts, media, images, iframes, WebSockets) — short-circuits disallowed
-                //    requests with a synthetic 403 before WebView2 opens any socket.
+                // 2. Lock-free network-layer subresource filter across ALL resource contexts
+                //    mapping `COREWEBVIEW2_WEB_RESOURCE_CONTEXT` to the real `NetworkResourceType`
+                //    and short-circuiting disallowed requests with a synthetic 403.
                 let wildcard_filter = webview2_com::CoTaskMemPWSTR::from("*");
                 core_wv
                     .AddWebResourceRequestedFilter(
@@ -1108,18 +1460,29 @@ mod windows_drm {
                         webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                     )
                     .map_err(|e| format!("Failed registering WebResourceRequested filter: {e}"))?;
-                let res_policy_cb = Arc::clone(&nav_policy);
+                let res_policy_cb = Arc::clone(&res_policy);
+                let res_last_url = Arc::clone(&last_url);
                 let mut res_token: i64 = 0;
                 let res_handler = webview2_com::WebResourceRequestedEventHandler::create(Box::new(
                     move |_sender, args| {
                         if let Some(args) = args {
+                            let mut ctx = Default::default();
+                            let resource_type = if args.ResourceContext(&mut ctx).is_ok() {
+                                map_webview2_resource_context(ctx)
+                            } else {
+                                NetworkResourceType::XmlHttpRequestFetch
+                            };
                             let allowed = match args.Request() {
                                 Ok(req) => {
                                     let mut uri_pwstr = Default::default();
                                     if req.Uri(&mut uri_pwstr).is_ok() {
                                         let req_url = webview2_com::take_pwstr(uri_pwstr);
-                                        is_allowed_drm_frame_or_resource_url(
+                                        let source_host =
+                                            extract_source_host_from_slot(&res_last_url);
+                                        is_allowed_drm_resource_request(
                                             &req_url,
+                                            &source_host,
+                                            resource_type,
                                             bind_port,
                                             &res_policy_cb,
                                         )
@@ -1156,16 +1519,9 @@ mod windows_drm {
                 Ok(())
             };
             if let Err(err) = com_filters_res {
-                unsafe {
-                    if let Some(tok) = registered_tokens.frame_nav.take() {
-                        let _ = core_wv.remove_FrameNavigationStarting(tok);
-                    }
-                    if let Some(tok) = registered_tokens.web_res.take() {
-                        let _ = core_wv.remove_WebResourceRequested(tok);
-                    }
-                }
+                cleanup_com_event_tokens(&core_wv, &core_ctrl, &mut registered_tokens);
                 let _ = webview.set_visible(false);
-                let _ = unsafe { webview.controller().Close() };
+                let _ = unsafe { core_ctrl.Close() };
                 return Err(err);
             }
 
@@ -1237,10 +1593,64 @@ mod windows_drm {
                 {
                     registered_tokens.history = Some(hist_token);
                 }
+
+                // Forward browser shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+L`, `Ctrl+Tab`, `F11`, etc.)
+                // to Singularity instead of letting WebView2 swallow them.
+                let accel_sink = Arc::clone(&sink);
+                let mut accel_token: i64 = 0;
+                let accel_handler = webview2_com::AcceleratorKeyPressedEventHandler::create(
+                    Box::new(move |_sender, args| {
+                        use webview2_com::Microsoft::Web::WebView2::Win32::{
+                            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+                            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                        };
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn GetKeyState(n_virt_key: i32) -> i16;
+                        }
+                        const VK_SHIFT: i32 = 0x10;
+                        const VK_CONTROL: i32 = 0x11;
+                        const VK_MENU: i32 = 0x12;
+
+                        if let Some(args) = args {
+                            let mut kind = Default::default();
+                            let is_key_down = args.KeyEventKind(&mut kind).is_ok()
+                                && (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                                    || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN);
+                            if is_key_down {
+                                let mut vk: u32 = 0;
+                                if args.VirtualKey(&mut vk).is_ok() {
+                                    let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                                    let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+                                    let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+                                    if let Some(action) =
+                                        map_drm_accelerator_shortcut(vk, ctrl, shift, alt)
+                                    {
+                                        (accel_sink)(CefCallbackEvent::NativeShortcut {
+                                            tab_id,
+                                            action,
+                                        });
+                                        let _ = args.SetHandled(true);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }),
+                );
+                if core_ctrl
+                    .add_AcceleratorKeyPressed(&accel_handler, &mut accel_token)
+                    .is_ok()
+                {
+                    registered_tokens.accelerator = Some(accel_token);
+                }
             }
 
             // Now that all COM security filters are active, initiate the initial navigation.
             if let Err(err) = webview.load_url(url) {
+                cleanup_com_event_tokens(&core_wv, &core_ctrl, &mut registered_tokens);
+                let _ = webview.set_visible(false);
+                let _ = unsafe { core_ctrl.Close() };
                 return Err(format!("Failed navigating DRM WebView2 tab: {}", err));
             }
 
@@ -1368,25 +1778,13 @@ mod windows_drm {
         }
 
         fn unregister_com_handlers(&self) {
-            let tokens = {
+            let mut tokens = {
                 let mut guard = self.com_tokens.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *guard)
             };
             let core_wv = self.webview.webview();
-            unsafe {
-                if let Some(tok) = tokens.frame_nav {
-                    let _ = core_wv.remove_FrameNavigationStarting(tok);
-                }
-                if let Some(tok) = tokens.web_res {
-                    let _ = core_wv.remove_WebResourceRequested(tok);
-                }
-                if let Some(tok) = tokens.fullscreen {
-                    let _ = core_wv.remove_ContainsFullScreenElementChanged(tok);
-                }
-                if let Some(tok) = tokens.history {
-                    let _ = core_wv.remove_HistoryChanged(tok);
-                }
-            }
+            let core_ctrl = self.webview.controller();
+            cleanup_com_event_tokens(&core_wv, &core_ctrl, &mut tokens);
         }
 
         pub fn close_force(&self) {
@@ -1405,6 +1803,14 @@ mod windows_drm {
             const MUTE_JS: &str = "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.muted=true;});}catch(_e){}})();";
             const UNMUTE_JS: &str = "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){m.muted=false;});}catch(_e){}})();";
             self.muted.store(muted, Ordering::Release);
+            let native_ok = unsafe {
+                query_webview2_8(&self.webview.webview())
+                    .and_then(|wv8| wv8.SetIsMuted(muted).ok())
+                    .is_some()
+            };
+            if native_ok {
+                return true;
+            }
             self.webview
                 .evaluate_script(if muted { MUTE_JS } else { UNMUTE_JS })
                 .is_ok()
@@ -1425,7 +1831,8 @@ mod windows_drm {
 
 #[cfg(target_os = "windows")]
 pub use windows_drm::{
-    create_drm_web_context, DrmNavigationPolicyFn, DrmWebContext, DrmWebViewHandle,
+    create_drm_web_context, DrmNavigationPolicyFn, DrmResourcePolicyFn, DrmWebContext,
+    DrmWebViewHandle,
 };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
