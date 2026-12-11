@@ -284,7 +284,9 @@ pub(crate) struct Win32SockAddrStorage {
 #[cfg_attr(not(target_arch = "x86"), repr(C))]
 #[derive(Clone, Copy)]
 pub(crate) struct Win32WinHttpConnectionInfo {
+    #[allow(dead_code)]
     pub cb_size: u32,
+    #[allow(dead_code)]
     pub local_address: Win32SockAddrStorage,
     pub remote_address: Win32SockAddrStorage,
 }
@@ -529,7 +531,6 @@ mod win32_impl {
         pinned_ip: Option<IpAddr>,
         allowed_ip_check: Option<fn(IpAddr) -> bool>,
         blocked: AtomicBool,
-        handle_closed: AtomicBool,
         raw_ctx_released: AtomicBool,
         blocked_reason: Mutex<Option<String>>,
     }
@@ -542,7 +543,7 @@ mod win32_impl {
 
     impl Drop for RequestHandleGuard {
         fn drop(&mut self) {
-            if !self.handle.is_null() && !self.ctx.handle_closed.swap(true, Ordering::AcqRel) {
+            if !self.handle.is_null() {
                 unsafe {
                     let _ = WinHttpSetStatusCallback(self.handle, None, 0, 0);
                     let _ = WinHttpCloseHandle(self.handle);
@@ -556,7 +557,10 @@ mod win32_impl {
         }
     }
 
-    unsafe fn parse_winhttp_status_ip_wstr(ptr: *const c_void, info_len: u32) -> Option<IpAddr> {
+    pub(crate) unsafe fn parse_winhttp_status_ip_wstr(
+        ptr: *const c_void,
+        info_len: u32,
+    ) -> Option<IpAddr> {
         if ptr.is_null() || info_len == 0 {
             return None;
         }
@@ -580,7 +584,7 @@ mod win32_impl {
     }
 
     unsafe extern "system" fn winhttp_ip_guard_callback(
-        h_internet: HInternet,
+        _h_internet: HInternet,
         dw_context: usize,
         dw_internet_status: u32,
         lpv_status_information: *const c_void,
@@ -664,14 +668,13 @@ mod win32_impl {
         };
 
         if let Some(reason) = reject_reason {
+            // Never call `WinHttpCloseHandle` re-entrantly inside a synchronous WinHTTP status
+            // callback; record the abort flag so the caller rejects and closes the handle on return.
             ctx.blocked.store(true, Ordering::Release);
             if let Ok(mut slot) = ctx.blocked_reason.try_lock() {
                 if slot.is_none() {
                     *slot = Some(reason);
                 }
-            }
-            if !h_internet.is_null() && !ctx.handle_closed.swap(true, Ordering::AcqRel) {
-                let _ = WinHttpCloseHandle(h_internet);
             }
         }
     }
@@ -745,7 +748,7 @@ mod win32_impl {
 
     use crate::common::to_wide_null as to_wide;
 
-    fn query_remote_connection_ip(h_req: HInternet) -> Result<IpAddr, String> {
+    pub(crate) fn query_remote_connection_ip(h_req: HInternet) -> Result<IpAddr, String> {
         let mut info = Win32WinHttpConnectionInfo {
             cb_size: core::mem::size_of::<Win32WinHttpConnectionInfo>() as u32,
             local_address: Win32SockAddrStorage {
@@ -818,7 +821,7 @@ mod win32_impl {
         }
     }
 
-    fn query_location_header(h_req: HInternet) -> Option<String> {
+    pub(crate) fn query_location_header(h_req: HInternet) -> Option<String> {
         query_string_header(h_req, WINHTTP_QUERY_LOCATION, 16_384)
     }
 
@@ -826,7 +829,7 @@ mod win32_impl {
         query_string_header(h_req, WINHTTP_QUERY_CONTENT_TYPE, 2_048)
     }
 
-    fn query_content_length_header(h_req: HInternet) -> Option<u64> {
+    pub(crate) fn query_content_length_header(h_req: HInternet) -> Option<u64> {
         let mut buf = [0u16; 64];
         let mut byte_len = (buf.len() * 2) as u32;
         let mut idx: u32 = 0;
@@ -1071,7 +1074,6 @@ mod win32_impl {
             pinned_ip: effective_pinned_ip,
             allowed_ip_check,
             blocked: AtomicBool::new(false),
-            handle_closed: AtomicBool::new(false),
             raw_ctx_released: AtomicBool::new(false),
             blocked_reason: Mutex::new(None),
         });
@@ -1606,6 +1608,14 @@ mod win32_impl {
 pub use win32_impl::{
     winhttp_download_https_to_file, winhttp_download_https_to_file_with_progress,
     winhttp_get_https_bytes, winhttp_get_no_redirect, winhttp_get_no_redirect_pinned,
+};
+
+#[cfg(target_os = "windows")]
+pub(crate) use win32_impl::{
+    parse_winhttp_status_ip_wstr,
+    query_content_length_header as query_winhttp_content_length_header,
+    query_location_header as query_winhttp_location_header,
+    query_remote_connection_ip as query_winhttp_remote_connection_ip,
 };
 
 #[cfg(not(target_os = "windows"))]

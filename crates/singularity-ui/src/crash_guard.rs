@@ -152,21 +152,108 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn save_crash_report_to_disk(roaming_root: &Path, report: &CrashReport) {
-    let dir = crashes_dir(roaming_root);
-    let _ = std::fs::create_dir_all(&dir);
-    let safe_id = is_safe_crash_id(&report.id);
-    let txt = report.format_copyable_text();
-    let _ = std::fs::write(dir.join("last_crash.txt"), &txt);
-    if safe_id {
-        let _ = std::fs::write(dir.join(format!("{}.txt", report.id)), &txt);
+const MAX_RETAINED_CRASH_REPORTS: usize = 30;
+
+fn is_safe_crash_dir(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => !is_symlink_or_reparse(&meta) && meta.file_type().is_dir(),
+        Err(_) => false,
     }
-    if let Ok(json) = serde_json::to_vec_pretty(report) {
-        let _ = std::fs::write(dir.join("last_crash.json"), &json);
-        if safe_id {
-            let _ = std::fs::write(dir.join(format!("{}.json", report.id)), &json);
+}
+
+fn write_crash_file_no_symlink(path: &Path, bytes: &[u8]) -> bool {
+    if let Some(parent) = path.parent() {
+        if !is_safe_crash_dir(parent) {
+            return false;
         }
     }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            return false;
+        }
+    }
+    std::fs::write(path, bytes).is_ok()
+}
+
+fn prune_old_crash_reports(dir: &Path, max_keep: usize) {
+    if !is_safe_crash_dir(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut archived: Vec<(u64, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name == "last_crash.json" {
+            continue;
+        }
+        let stem = name.trim_end_matches(".json");
+        if !is_safe_crash_id(stem) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            continue;
+        }
+        let ts = read_json_file::<CrashReport>(&path)
+            .map(|r| r.timestamp_unix)
+            .unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+        archived.push((ts, stem.to_string()));
+    }
+    if archived.len() <= max_keep {
+        return;
+    }
+    archived.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, old_id) in archived.into_iter().skip(max_keep) {
+        for ext in ["json", "txt"] {
+            let p = dir.join(format!("{old_id}.{ext}"));
+            if std::fs::symlink_metadata(&p)
+                .map(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn save_crash_report_to_disk(roaming_root: &Path, report: &CrashReport) {
+    let dir = crashes_dir(roaming_root);
+    if std::fs::symlink_metadata(&dir)
+        .map(|m| is_symlink_or_reparse(&m) || !m.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    if !is_safe_crash_dir(&dir) {
+        return;
+    }
+    let safe_id = is_safe_crash_id(&report.id);
+    let txt = report.format_copyable_text();
+    let _ = write_crash_file_no_symlink(&dir.join("last_crash.txt"), txt.as_bytes());
+    if safe_id {
+        let _ = write_crash_file_no_symlink(&dir.join(format!("{}.txt", report.id)), txt.as_bytes());
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(report) {
+        let _ = write_crash_file_no_symlink(&dir.join("last_crash.json"), &json);
+        if safe_id {
+            let _ = write_crash_file_no_symlink(&dir.join(format!("{}.json", report.id)), &json);
+        }
+    }
+    prune_old_crash_reports(&dir, MAX_RETAINED_CRASH_REPORTS);
 }
 
 fn is_safe_crash_id(id: &str) -> bool {
@@ -265,13 +352,92 @@ pub fn purge_all_crash_reports(roaming_root: &Path) -> usize {
     removed
 }
 
-/// Strips OS username and absolute home directory paths from a diagnostic text block.
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return haystack.to_string();
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + n_bytes.len() <= h_bytes.len() {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + n_bytes.len())
+            && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+        {
+            out.push_str(&haystack[last..i]);
+            out.push_str(replacement);
+            i += n_bytes.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if last == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last..]);
+    out
+}
+
+fn redact_windows_user_profile_paths(input: &str) -> String {
+    // Redact `X:\Users\<name>` and `x:/users/<name>` regardless of ASCII casing or separator.
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + 9 < bytes.len() {
+        let is_drive = bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/');
+        if is_drive && input.is_char_boundary(i) {
+            let name_start = i + 9;
+            let mut end = name_start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'>' | b':' | b';' | b','
+                )
+            {
+                end += 1;
+            }
+            if end > name_start && input.is_char_boundary(end) {
+                out.push_str(&input[last..i]);
+                out.push_str("<REDACTED>");
+                i = end;
+                last = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return input.to_string();
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
+/// Strips OS username and absolute home directory paths (case-insensitively across `\` and `/`)
+/// from a diagnostic text block.
 pub fn anonymize_crash_text(raw: &str) -> String {
-    let mut out = raw.to_string();
+    let mut out = redact_windows_user_profile_paths(raw);
     for env_key in ["USERPROFILE", "HOME", "USERNAME", "USER"] {
         if let Ok(val) = std::env::var(env_key) {
-            if val.len() >= 3 && out.contains(&val) {
-                out = out.replace(&val, "<REDACTED>");
+            let trimmed = val.trim();
+            if trimmed.len() >= 3 {
+                out = replace_ascii_case_insensitive(&out, trimmed, "<REDACTED>");
+                if trimmed.contains('\\') {
+                    let slash = trimmed.replace('\\', "/");
+                    out = replace_ascii_case_insensitive(&out, &slash, "<REDACTED>");
+                }
+                if trimmed.contains('/') {
+                    let backslash = trimmed.replace('/', "\\");
+                    out = replace_ascii_case_insensitive(&out, &backslash, "<REDACTED>");
+                }
             }
         }
     }
@@ -377,14 +543,18 @@ pub fn install_crash_handlers(roaming_root: &Path) {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown location>".to_string());
         let bt = std::backtrace::Backtrace::force_capture();
-        let summary = format!("Rust panic on thread '{}' at {}: {}", tname, loc, payload);
-        let details = format!(
+        let summary = anonymize_crash_text(&format!(
+            "Rust panic on thread '{}' at {}: {}",
+            tname, loc, payload
+        ));
+        let details = anonymize_crash_text(&format!(
             "Location: {}\nThread: {}\nMessage: {}\n\nBacktrace:\n{}",
             loc, tname, payload, bt
-        );
+        ));
 
         if let Some(root) = CRASH_ROAMING_ROOT.get() {
-            let report = build_report(root, "rust_panic", &summary, &details);
+            let log_tail = anonymize_crash_text(&read_cef_log_tail(root, 35));
+            let report = build_report_with_log("rust_panic", &summary, &details, log_tail);
             save_crash_report_to_disk(root, &report);
             #[cfg(target_os = "windows")]
             if should_show_native_panic_dialog(tname)
@@ -425,22 +595,27 @@ pub fn detect_previous_crash_and_mark_running_with_cef_log(
         if !rep.acknowledged {
             rep.acknowledged = true;
             if rep.cef_log_tail.trim().is_empty() {
-                rep.cef_log_tail = resolve_cef_log_tail(roaming_root, prev_cef_log_tail);
+                rep.cef_log_tail =
+                    anonymize_crash_text(&resolve_cef_log_tail(roaming_root, prev_cef_log_tail));
             }
             if let Ok(updated) = serde_json::to_vec_pretty(&rep) {
-                let _ = std::fs::write(&last_json, &updated);
+                let _ = write_crash_file_no_symlink(&last_json, &updated);
                 // Archive SEH (or otherwise unarchived) crash reports under `crashes/<id>.json`
                 // so subsequent crashes do not erase history and `is_crash_loop_detected` works.
                 if is_safe_crash_id(&rep.id) {
                     let archive_json = dir.join(format!("{}.json", rep.id));
                     if !archive_json.exists() {
-                        let _ = std::fs::write(&archive_json, &updated);
+                        let _ = write_crash_file_no_symlink(&archive_json, &updated);
                     }
                     let archive_txt = dir.join(format!("{}.txt", rep.id));
                     if !archive_txt.exists() {
-                        let _ = std::fs::write(&archive_txt, rep.format_copyable_text());
+                        let _ = write_crash_file_no_symlink(
+                            &archive_txt,
+                            rep.format_copyable_text().as_bytes(),
+                        );
                     }
                 }
+                prune_old_crash_reports(&dir, MAX_RETAINED_CRASH_REPORTS);
             }
             detected = Some(rep);
         }
@@ -1442,6 +1617,53 @@ mod tests {
         assert!(tail.contains("Fatal GPU reset"));
         assert!(tail.contains("Renderer exited"));
         assert!(!tail.contains("cpu_probe_win.cc"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_anonymize_windows_paths_retention_cap_and_symlink_rejection() {
+        let sample = "panic at C:\\Users\\AliceSmith\\AppData\\Roaming\\singularity and c:/users/BobJones/src/main.rs";
+        let redacted = anonymize_crash_text(sample);
+        assert!(!redacted.contains("AliceSmith"));
+        assert!(!redacted.contains("BobJones"));
+        assert!(redacted.contains("<REDACTED>\\AppData\\Roaming\\singularity"));
+        assert!(redacted.contains("<REDACTED>/src/main.rs"));
+
+        let root = std::env::temp_dir().join(format!(
+            "singularity_crash_retention_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+
+        for i in 0..35 {
+            let _ = record_runtime_error_report(
+                &root,
+                "test_error",
+                &format!("Error {i}"),
+                "details",
+            );
+        }
+        let reports = list_crash_reports(&root);
+        assert!(
+            reports.len() <= MAX_RETAINED_CRASH_REPORTS,
+            "expected at most {} crash reports, got {}",
+            MAX_RETAINED_CRASH_REPORTS,
+            reports.len()
+        );
+
+        #[cfg(unix)]
+        {
+            let target = root.join("victim.txt");
+            std::fs::write(&target, b"untouched").expect("write victim");
+            let link = crashes_dir(&root).join("last_crash.txt");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(!write_crash_file_no_symlink(&link, b"overwritten"));
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

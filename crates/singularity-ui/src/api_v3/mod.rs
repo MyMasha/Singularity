@@ -90,10 +90,152 @@ pub trait CefCookieControlHook: Send + Sync {
     fn delete_domain(&self, domain: &str) -> u32;
     fn delete_one(&self, domain: &str, name: &str, path: &str) -> bool;
     fn clear_all_cookies_and_cache(&self, clear_cookies: bool, clear_cache: bool);
+
+    /// Clears cookies created at or after `cutoff_unix_secs` (or all cookies when `None`)
+    /// and/or clears the HTTP browser cache.
+    fn clear_cookies_and_cache_since(
+        &self,
+        clear_cookies: bool,
+        clear_cache: bool,
+        cutoff_unix_secs: Option<i64>,
+    ) {
+        #[cfg(target_os = "windows")]
+        if cutoff_unix_secs.is_some() {
+            crate::cef_runtime::clear_cookies_and_cache_since_cef(
+                clear_cookies,
+                clear_cache,
+                cutoff_unix_secs,
+            );
+            return;
+        }
+        let _ = cutoff_unix_secs;
+        self.clear_all_cookies_and_cache(clear_cookies, clear_cache);
+    }
 }
 
 static CEF_COOKIE_CONTROL_HOOK: OnceLock<std::sync::RwLock<Option<Arc<dyn CefCookieControlHook>>>> =
     OnceLock::new();
+
+static CERT_BYPASS_EXCEPTIONS: OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    OnceLock::new();
+static HTTP_ALLOW_EXCEPTIONS: OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    OnceLock::new();
+
+fn normalize_security_exception_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = if auth.starts_with('[') {
+            auth.split(']')
+                .next()
+                .map(|s| s.trim_start_matches('['))
+                .unwrap_or("")
+        } else {
+            auth.split(':').next().unwrap_or("")
+        };
+        host.trim().trim_end_matches('.').to_ascii_lowercase()
+    } else {
+        trimmed
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+}
+
+pub(crate) fn record_cert_bypass_exception(indicator: &str) {
+    let norm = normalize_security_exception_token(indicator);
+    if norm.is_empty() {
+        return;
+    }
+    let lock = CERT_BYPASS_EXCEPTIONS.get_or_init(|| std::sync::RwLock::new(Default::default()));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    guard.insert(norm);
+    let trimmed = indicator.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() {
+        guard.insert(trimmed);
+    }
+}
+
+pub(crate) fn record_allow_http_once_exception(indicator: &str) {
+    let norm = normalize_security_exception_token(indicator);
+    if norm.is_empty() {
+        return;
+    }
+    let lock = HTTP_ALLOW_EXCEPTIONS.get_or_init(|| std::sync::RwLock::new(Default::default()));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    guard.insert(norm);
+    let trimmed = indicator.trim().to_ascii_lowercase();
+    if !trimmed.is_empty() {
+        guard.insert(trimmed);
+    }
+}
+
+fn matches_security_exception_set(
+    set: &std::collections::HashSet<String>,
+    host_norm: &str,
+    url_lower: &str,
+) -> bool {
+    (!host_norm.is_empty() && set.contains(host_norm))
+        || (!url_lower.is_empty() && set.contains(url_lower))
+}
+
+fn threat_guard_has_exception(
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    host_norm: &str,
+    url_lower: &str,
+) -> bool {
+    let Ok(shell) = shared_shell.lock() else {
+        return false;
+    };
+    let exceptions = shell.core.threat_guard.session_exceptions();
+    if exceptions.is_empty() {
+        return false;
+    }
+    exceptions.iter().any(|ex| {
+        let ex_lower = ex.trim().to_ascii_lowercase();
+        let ex_host = normalize_security_exception_token(&ex_lower);
+        (!host_norm.is_empty() && (ex_lower == host_norm || ex_host == host_norm))
+            || (!url_lower.is_empty() && (ex_lower == url_lower || url_lower.starts_with(&ex_lower)))
+    })
+}
+
+/// Checks whether a session certificate bypass exception was granted for `host` or `url`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_cert_bypassed(
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    host: &str,
+    url: &str,
+) -> bool {
+    let host_norm = normalize_security_exception_token(host);
+    let url_lower = url.trim().to_ascii_lowercase();
+    if let Some(lock) = CERT_BYPASS_EXCEPTIONS.get() {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if matches_security_exception_set(&guard, &host_norm, &url_lower) {
+            return true;
+        }
+    }
+    threat_guard_has_exception(shared_shell, &host_norm, &url_lower)
+}
+
+/// Checks whether a session plaintext HTTP exception (`allow_http_once` / `threat_guard`)
+/// was granted for `host` or `url`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_http_allowed_for_host_or_url(
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    host: &str,
+    url: &str,
+) -> bool {
+    let host_norm = normalize_security_exception_token(host);
+    let url_lower = url.trim().to_ascii_lowercase();
+    if let Some(lock) = HTTP_ALLOW_EXCEPTIONS.get() {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if matches_security_exception_set(&guard, &host_norm, &url_lower) {
+            return true;
+        }
+    }
+    threat_guard_has_exception(shared_shell, &host_norm, &url_lower)
+}
 
 /// Registers the live CEF cookie & cache control hook. Called by `windows_loop.rs` on Windows startup.
 pub fn register_cef_cookie_control_hook(hook: Arc<dyn CefCookieControlHook>) {
@@ -1213,6 +1355,7 @@ pub(super) fn run_curl_bounded(
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_pinned_https_curl_command(
     url: &str,
     parsed: &crate::winhttp_client::ParsedHttpUrl,

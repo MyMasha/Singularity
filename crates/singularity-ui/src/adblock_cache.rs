@@ -119,6 +119,29 @@ pub(crate) fn sync_from_engine(engine: &UBlockNetworkEngine) {
     publish_mirror(0, gen, Arc::new(engine.clone()));
 }
 
+/// Hydrates persisted per-site Shield policies and Translate preferences from `roaming.profile`
+/// into the live runtime stores once per shell instance.
+pub(crate) fn hydrate_persisted_profile_prefs(shell: &mut SingularityBrowserShell) {
+    if shell.roaming.profile.runtime_prefs_hydrated {
+        return;
+    }
+    shell.roaming.profile.runtime_prefs_hydrated = true;
+    if !shell.roaming.profile.site_policies.is_empty() {
+        let persisted = shell.roaming.profile.site_policies.clone();
+        for (site, pol) in persisted {
+            shell.core.adblocker.set_site_policy(&site, pol);
+        }
+        sync_from_engine(&shell.core.adblocker);
+    }
+    if let Some(ref prefs) = shell.roaming.profile.translate_prefs {
+        *shell
+            .translate_engine
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefs_mut() = prefs.clone();
+    }
+}
+
 /// Ensures the RwLock mirror reflects the latest generation for `shared_shell` using a fast
 /// shared read lock on the steady-state path.
 #[cfg(any(target_os = "windows", test))]
@@ -136,7 +159,10 @@ pub(crate) fn ensure_synced(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) 
     }
 
     let fresh_engine = match shared_shell.lock() {
-        Ok(shell) => Arc::new(shell.core.adblocker.clone()),
+        Ok(mut shell) => {
+            hydrate_persisted_profile_prefs(&mut shell);
+            Arc::new(shell.core.adblocker.clone())
+        }
         Err(_) => return,
     };
 
@@ -342,8 +368,18 @@ pub(crate) fn build_shields_injection_script(
 
     Some(format!(
         r#"(function(){{
-  if (window.__sgShieldsInjected) return;
-  window.__sgShieldsInjected = true;
+  var _sgKey = typeof Symbol === "function" ? Symbol.for("__sgShieldsInjected") : "__sgShieldsInjected";
+  if (window[_sgKey]) return;
+  try {{
+    Object.defineProperty(window, _sgKey, {{
+      value: true,
+      enumerable: false,
+      writable: false,
+      configurable: false
+    }});
+  }} catch (_) {{
+    try {{ window[_sgKey] = true; }} catch (__) {{}}
+  }}
   var cssText = {css_json};
   if (cssText) {{
     var injectCss = function() {{
@@ -541,7 +577,8 @@ pub(crate) fn evaluate_request(
 
     // Slow path (once at startup or after a shield policy toggle): snapshot the engine once.
     let fresh_engine = match shared_shell.lock() {
-        Ok(shell) => {
+        Ok(mut shell) => {
+            hydrate_persisted_profile_prefs(&mut shell);
             if shell.core.adblocker.is_logger_enabled() {
                 LOGGER_ACTIVE.store(true, Ordering::Release);
                 return shell.core.adblocker.evaluate_request(

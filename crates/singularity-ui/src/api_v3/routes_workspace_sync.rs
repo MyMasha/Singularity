@@ -663,17 +663,26 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
         }
         "/api/translate/prefs" => {
-            let translate_engine = Arc::clone(&ctx.lock_shell().translate_engine);
             if ctx.is_post() {
                 let body = try_resp!(ctx.parse_json_strict());
                 let prefs: TranslationPrefs =
                     try_resp!(deserialize_json(body, "Invalid TranslationPrefs"));
-                *translate_engine
+                let mut shell = ctx.lock_shell();
+                crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
+                *shell
+                    .translate_engine
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .prefs_mut() = prefs;
+                    .prefs_mut() = prefs.clone();
+                shell.roaming.profile.translate_prefs = Some(prefs);
+                let _ = shell.roaming.save_profile();
                 ok_true()
             } else {
+                let translate_engine = {
+                    let mut shell = ctx.lock_shell();
+                    crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
+                    Arc::clone(&shell.translate_engine)
+                };
                 let engine = translate_engine.read().unwrap_or_else(|e| e.into_inner());
                 ok_json(&serde_json::json!({
                     "prefs": engine.prefs(),

@@ -297,7 +297,7 @@ where
 {
     use core::ffi::c_void;
     use std::io::Write;
-    use std::net::{IpAddr, ToSocketAddrs};
+    use std::net::ToSocketAddrs;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -321,9 +321,7 @@ where
     const WINHTTP_DECOMPRESSION_FLAG_ALL: u32 = 0x0000_0003;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
-    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_LOCATION: u32 = 33;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_CALLBACK_STATUS_NAME_RESOLVED: u32 = 0x0000_0002;
     const WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER: u32 = 0x0000_0004;
@@ -374,12 +372,6 @@ where
             dw_notification_flags: u32,
             dw_reserved: usize,
         ) -> usize;
-        fn WinHttpQueryOption(
-            h_internet: HInternet,
-            dw_option: u32,
-            lp_buffer: *mut c_void,
-            lpdw_buffer_length: *mut u32,
-        ) -> i32;
         fn WinHttpSendRequest(
             h_request: HInternet,
             lpsz_headers: *const u16,
@@ -424,7 +416,6 @@ where
 
     struct UpdaterIpGuardContext {
         blocked: AtomicBool,
-        handle_closed: AtomicBool,
         raw_ctx_released: AtomicBool,
         blocked_reason: Mutex<Option<String>>,
     }
@@ -437,7 +428,7 @@ where
 
     impl Drop for UpdaterRequestHandleGuard {
         fn drop(&mut self) {
-            if !self.handle.is_null() && !self.ctx.handle_closed.swap(true, Ordering::AcqRel) {
+            if !self.handle.is_null() {
                 unsafe {
                     let _ = WinHttpSetStatusCallback(self.handle, None, 0, 0);
                     let _ = WinHttpCloseHandle(self.handle);
@@ -451,31 +442,8 @@ where
         }
     }
 
-    unsafe fn parse_updater_status_ip_wstr(ptr: *const c_void, info_len: u32) -> Option<IpAddr> {
-        if ptr.is_null() || info_len == 0 {
-            return None;
-        }
-        let wptr = ptr as *const u16;
-        let max_units = (info_len as usize).min(256);
-        let mut buf = [0u16; 256];
-        let mut len = 0usize;
-        while len < max_units {
-            let ch = core::ptr::read_unaligned(wptr.add(len));
-            if ch == 0 {
-                break;
-            }
-            buf[len] = ch;
-            len += 1;
-        }
-        if len == 0 {
-            return None;
-        }
-        let text = String::from_utf16_lossy(&buf[..len]);
-        crate::winhttp_client::parse_winhttp_callback_ip_str(&text)
-    }
-
     unsafe extern "system" fn updater_ip_guard_callback(
-        h_internet: HInternet,
+        _h_internet: HInternet,
         dw_context: usize,
         dw_internet_status: u32,
         lpv_status_information: *const c_void,
@@ -502,7 +470,7 @@ where
         let reject_reason: Option<String> = match dw_internet_status {
             WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER
             | WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => {
-                match parse_updater_status_ip_wstr(
+                match crate::winhttp_client::parse_winhttp_status_ip_wstr(
                     lpv_status_information,
                     dw_status_information_length,
                 ) {
@@ -524,7 +492,7 @@ where
                 }
             }
             WINHTTP_CALLBACK_STATUS_NAME_RESOLVED => {
-                if let Some(ip) = parse_updater_status_ip_wstr(
+                if let Some(ip) = crate::winhttp_client::parse_winhttp_status_ip_wstr(
                     lpv_status_information,
                     dw_status_information_length,
                 ) {
@@ -544,14 +512,13 @@ where
             _ => None,
         };
         if let Some(reason) = reject_reason {
+            // Never call `WinHttpCloseHandle` re-entrantly inside a synchronous WinHTTP callback;
+            // flag the context so the caller immediately aborts and closes the handle on return.
             ctx.blocked.store(true, Ordering::Release);
             if let Ok(mut slot) = ctx.blocked_reason.try_lock() {
                 if slot.is_none() {
                     *slot = Some(reason);
                 }
-            }
-            if !h_internet.is_null() && !ctx.handle_closed.swap(true, Ordering::AcqRel) {
-                let _ = WinHttpCloseHandle(h_internet);
             }
         }
     }
@@ -566,68 +533,6 @@ where
     }
 
     use crate::common::to_wide_null as to_wide;
-
-    fn query_location(h_req: HInternet) -> Option<String> {
-        let mut byte_len: u32 = 0;
-        let mut idx: u32 = 0;
-        unsafe {
-            let _ = WinHttpQueryHeaders(
-                h_req,
-                WINHTTP_QUERY_LOCATION,
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                &mut byte_len,
-                &mut idx,
-            );
-            if byte_len < 2 || byte_len > 16_384 {
-                return None;
-            }
-            let mut buf = vec![0u16; (byte_len as usize / 2) + 2];
-            let mut actual = (buf.len() * 2) as u32;
-            idx = 0;
-            if WinHttpQueryHeaders(
-                h_req,
-                WINHTTP_QUERY_LOCATION,
-                core::ptr::null(),
-                buf.as_mut_ptr() as *mut c_void,
-                &mut actual,
-                &mut idx,
-            ) == 0
-            {
-                return None;
-            }
-            let u16_len = (actual as usize / 2).min(buf.len());
-            let s = String::from_utf16_lossy(&buf[..u16_len]);
-            let trimmed = s.trim_end_matches('\0').trim().to_string();
-            if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-                None
-            } else {
-                Some(trimmed)
-            }
-        }
-    }
-
-    fn query_content_length(h_req: HInternet) -> u64 {
-        let mut buf = [0u16; 64];
-        let mut byte_len = (buf.len() * 2) as u32;
-        let mut idx: u32 = 0;
-        let ok = unsafe {
-            WinHttpQueryHeaders(
-                h_req,
-                WINHTTP_QUERY_CONTENT_LENGTH,
-                core::ptr::null(),
-                buf.as_mut_ptr() as *mut c_void,
-                &mut byte_len,
-                &mut idx,
-            )
-        };
-        if ok == 0 || byte_len < 2 {
-            return 0;
-        }
-        let u16_len = (byte_len as usize / 2).min(buf.len());
-        let s = String::from_utf16_lossy(&buf[..u16_len]);
-        s.trim_end_matches('\0').trim().parse::<u64>().unwrap_or(0)
-    }
 
     if !is_allowed_update_https_url(start_url) {
         return Err("Update download URL failed strict GitHub HTTPS host allowlist.".into());
@@ -738,7 +643,6 @@ where
         }
         let guard_ctx = Arc::new(UpdaterIpGuardContext {
             blocked: AtomicBool::new(false),
-            handle_closed: AtomicBool::new(false),
             raw_ctx_released: AtomicBool::new(false),
             blocked_reason: Mutex::new(None),
         });
@@ -801,7 +705,7 @@ where
             }
         }
 
-        if unsafe {
+        let sent = unsafe {
             WinHttpSendRequest(
                 h_request,
                 core::ptr::null(),
@@ -811,66 +715,37 @@ where
                 0,
                 raw_ctx,
             )
-        } == 0
-        {
-            if guard_ctx.blocked.load(Ordering::Acquire) {
-                let reason = guard_ctx
-                    .blocked_reason
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .unwrap_or_else(|| "Update download blocked by WinHTTP IP guard".to_string());
-                return Err(reason);
-            }
+        };
+        if guard_ctx.blocked.load(Ordering::Acquire) {
+            let reason = guard_ctx
+                .blocked_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Update download blocked by WinHTTP IP guard".to_string());
+            return Err(reason);
+        }
+        if sent == 0 {
             return Err("WinHttpSendRequest failed".into());
         }
-        if unsafe { WinHttpReceiveResponse(h_request, core::ptr::null_mut()) } == 0 {
-            if guard_ctx.blocked.load(Ordering::Acquire) {
-                let reason = guard_ctx
-                    .blocked_reason
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .unwrap_or_else(|| "Update download blocked by WinHTTP IP guard".to_string());
-                return Err(reason);
-            }
+        let recv_ok = unsafe { WinHttpReceiveResponse(h_request, core::ptr::null_mut()) };
+        if guard_ctx.blocked.load(Ordering::Acquire) {
+            let reason = guard_ctx
+                .blocked_reason
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Update download blocked by WinHTTP IP guard".to_string());
+            return Err(reason);
+        }
+        if recv_ok == 0 {
             return Err("WinHttpReceiveResponse failed".into());
         }
 
         // Defense in depth: verify the actual connected peer IP after TLS handshake via
         // `WINHTTP_OPTION_CONNECTION_INFO` to block DNS rebinding to non-public networks.
-        let mut conn_info = crate::winhttp_client::Win32WinHttpConnectionInfo {
-            cb_size: core::mem::size_of::<crate::winhttp_client::Win32WinHttpConnectionInfo>()
-                as u32,
-            local_address: crate::winhttp_client::Win32SockAddrStorage {
-                ss_family: 0,
-                data: [0u8; 126],
-            },
-            remote_address: crate::winhttp_client::Win32SockAddrStorage {
-                ss_family: 0,
-                data: [0u8; 126],
-            },
-        };
-        let mut conn_info_len =
-            core::mem::size_of::<crate::winhttp_client::Win32WinHttpConnectionInfo>() as u32;
-        if unsafe {
-            WinHttpQueryOption(
-                h_request,
-                crate::winhttp_client::WINHTTP_OPTION_CONNECTION_INFO,
-                &mut conn_info as *mut crate::winhttp_client::Win32WinHttpConnectionInfo
-                    as *mut c_void,
-                &mut conn_info_len,
-            )
-        } == 0
-        {
-            return Err(
-                "Refused update download: WinHttpQueryOption(WINHTTP_OPTION_CONNECTION_INFO) failed."
-                    .into(),
-            );
-        }
-        let remote_addr = conn_info.remote_address;
-        let peer_ip = crate::winhttp_client::parse_win32_sockaddr_storage_ip(&remote_addr)
-            .ok_or_else(|| "Refused update download: unsupported remote address family.".to_string())?;
+        let peer_ip = crate::winhttp_client::query_winhttp_remote_connection_ip(h_request)
+            .map_err(|e| format!("Refused update download: {}", e))?;
         if !crate::winhttp_client::is_public_routable_ip(peer_ip) {
             return Err(format!(
                 "Refused update download connected to non-public peer IP {}.",
@@ -896,7 +771,7 @@ where
         }
         let status_code = status_u32 as u16;
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
-            let loc = query_location(h_request)
+            let loc = crate::winhttp_client::query_winhttp_location_header(h_request)
                 .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
             return Ok(Some(loc));
         }
@@ -904,7 +779,8 @@ where
             return Err(format!("HTTP download error status {}", status_code));
         }
 
-        let content_length = query_content_length(h_request);
+        let content_length =
+            crate::winhttp_client::query_winhttp_content_length_header(h_request).unwrap_or(0);
         if content_length > max_bytes as u64 {
             return Err("Update download exceeded maximum allowed size.".into());
         }

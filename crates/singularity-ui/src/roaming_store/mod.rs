@@ -805,6 +805,12 @@ pub struct UserProfile {
     pub saved_tabs: Vec<SavedTabEntry>,
     #[serde(default)]
     pub saved_tab_groups: Vec<SavedTabGroup>,
+    #[serde(default)]
+    pub site_policies: HashMap<String, singularity_core::SiteShieldsPolicy>,
+    #[serde(default)]
+    pub translate_prefs: Option<singularity_translate::TranslationPrefs>,
+    #[serde(skip)]
+    pub runtime_prefs_hydrated: bool,
 }
 
 impl Default for UserProfile {
@@ -855,6 +861,9 @@ impl Default for UserProfile {
             history: Vec::new(),
             saved_tabs: Vec::new(),
             saved_tab_groups: Vec::new(),
+            site_policies: HashMap::new(),
+            translate_prefs: None,
+            runtime_prefs_hydrated: false,
         }
     }
 }

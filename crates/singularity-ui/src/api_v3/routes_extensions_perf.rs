@@ -366,6 +366,11 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .core
                 .threat_guard
                 .add_session_exception(&indicator);
+            if ctx.path == "/api/security/cert_bypass" {
+                super::record_cert_bypass_exception(&indicator);
+            } else {
+                super::record_allow_http_once_exception(&indicator);
+            }
             ok_json(&serde_json::json!({
                 "ok": true,
                 "scope": "session",

@@ -198,25 +198,46 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/internal/process-manager" => {
             let mem = SystemMemorySnapshot::capture();
+            let proc_sample = sample_browser_process_telemetry();
             let (tasks, reclaimed_ram_bytes, cache_bytes) = {
                 let shell = ctx.lock_shell();
                 let (_, _, cache_bytes) = shell.core.asset_cache.stats();
-                let tasks: Vec<_> = shell
-                    .core
-                    .tab_manager
-                    .tabs()
+                let tabs = shell.core.tab_manager.tabs();
+                let active_tab_id = shell.core.tab_manager.active_tab_id();
+                let active_count = tabs
+                    .iter()
+                    .filter(|t| {
+                        !matches!(
+                            t.lifecycle,
+                            TabLifecycleState::FrozenZeroCpu { .. }
+                                | TabLifecycleState::SuspendedFrozen { .. }
+                        )
+                    })
+                    .count()
+                    .max(1);
+                let per_active_tab_bytes = (proc_sample.rss_bytes / active_count as u64).max(1024 * 1024);
+                let tasks: Vec<_> = tabs
                     .iter()
                     .map(|t| {
+                        let (ram_bytes, cpu_pct) = match &t.lifecycle {
+                            TabLifecycleState::FrozenZeroCpu { rss_bytes, .. } => (*rss_bytes, 0.0),
+                            TabLifecycleState::SuspendedFrozen { .. } => (512 * 1024, 0.0),
+                            _ => {
+                                let share = if t.tab_id == active_tab_id || t.playing_audio {
+                                    proc_sample.cpu_percent
+                                } else {
+                                    (proc_sample.cpu_percent / active_count as f64 * 0.25).min(proc_sample.cpu_percent)
+                                };
+                                (per_active_tab_bytes, (share * 10.0).round() / 10.0)
+                            }
+                        };
                         serde_json::json!({
                             "tab_id": t.tab_id,
                             "title": t.title,
                             "url": t.url,
                             "origin": t.first_party_etld,
-                            "ram_bytes": match &t.lifecycle {
-                                TabLifecycleState::FrozenZeroCpu { rss_bytes, .. } => *rss_bytes,
-                                TabLifecycleState::SuspendedFrozen { .. } => 512 * 1024,
-                                _ => 48 * 1024 * 1024,
-                            },
+                            "ram_bytes": ram_bytes,
+                            "cpu_percent": cpu_pct,
                             "state": format!("{:?}", t.lifecycle),
                             "pinned": t.pinned,
                             "audible": t.playing_audio,
@@ -230,6 +251,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 )
             };
             ok_json(&serde_json::json!({
+                "browser_process": {
+                    "pid": std::process::id(),
+                    "rss_bytes": proc_sample.rss_bytes,
+                    "memory_mb": ((proc_sample.rss_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0,
+                    "cpu_percent": proc_sample.cpu_percent,
+                },
                 "tasks": tasks,
                 "system_memory": mem,
                 "reclaimed_ram_bytes": reclaimed_ram_bytes,
@@ -415,35 +442,211 @@ fn populate_internal_flags(shell: &SingularityBrowserShell, ctx: &mut InternalPa
         .collect();
 }
 
-fn populate_internal_processes(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
-    ctx.processes = shell
-        .core
-        .tab_manager
-        .tabs()
-        .iter()
-        .map(|t| {
-            let mem_mb = match &t.lifecycle {
-                TabLifecycleState::FrozenZeroCpu { rss_bytes, .. } => {
-                    (*rss_bytes as f64) / (1024.0 * 1024.0)
+struct BrowserProcessTelemetry {
+    rss_bytes: u64,
+    cpu_percent: f64,
+}
+
+fn sample_browser_process_telemetry() -> BrowserProcessTelemetry {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static PREV_CPU: OnceLock<Mutex<Option<(Instant, u64)>>> = OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    let (rss_bytes, cpu_ticks_100ns) = {
+        let mut rss = 0u64;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        rss = kb.saturating_mul(1024);
+                        break;
+                    }
                 }
-                TabLifecycleState::SuspendedFrozen { .. } => 0.5,
-                _ => 48.0,
-            };
-            ProcessEntry {
-                pid: u32::try_from(t.tab_id).unwrap_or(u32::MAX),
-                kind: "Tab".to_string(),
-                title: sanitize_display_text(&t.title, 256),
-                cpu_percent: 0.0,
-                memory_mb: mem_mb,
-                gpu_mb: 0.0,
-                hibernated: matches!(
-                    t.lifecycle,
-                    TabLifecycleState::SuspendedFrozen { .. }
-                        | TabLifecycleState::FrozenZeroCpu { .. }
-                ),
             }
+        }
+        if rss == 0 {
+            if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+                if let Some(pages) = statm
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    rss = pages.saturating_mul(4096);
+                }
+            }
+        }
+        let mut cpu_100ns = 0u64;
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(rparen) = stat.rfind(')') {
+                let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+                let utime = fields
+                    .get(11)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let stime = fields
+                    .get(12)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                // Linux USER_HZ is 100 ticks/sec => 100_000 * 100ns per tick.
+                cpu_100ns = utime.saturating_add(stime).saturating_mul(100_000);
+            }
+        }
+        (rss, cpu_100ns)
+    };
+
+    #[cfg(target_os = "windows")]
+    let (rss_bytes, cpu_ticks_100ns) = {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+            fn GetProcessTimes(
+                h_process: *mut core::ffi::c_void,
+                lp_creation_time: *mut u64,
+                lp_exit_time: *mut u64,
+                lp_kernel_time: *mut u64,
+                lp_user_time: *mut u64,
+            ) -> i32;
+        }
+        unsafe {
+            let proc_handle = GetCurrentProcess();
+            let mut counters = ProcessMemoryCounters {
+                cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+                page_fault_count: 0,
+                peak_working_set_size: 0,
+                working_set_size: 0,
+                quota_peak_paged_pool_usage: 0,
+                quota_paged_pool_usage: 0,
+                quota_peak_non_paged_pool_usage: 0,
+                quota_non_paged_pool_usage: 0,
+                pagefile_usage: 0,
+                peak_pagefile_usage: 0,
+            };
+            let rss = if K32GetProcessMemoryInfo(proc_handle, &mut counters, counters.cb) != 0 {
+                counters.working_set_size as u64
+            } else {
+                0
+            };
+            let (mut c_t, mut e_t, mut k_t, mut u_t) = (0u64, 0u64, 0u64, 0u64);
+            let cpu_100ns = if GetProcessTimes(proc_handle, &mut c_t, &mut e_t, &mut k_t, &mut u_t)
+                != 0
+            {
+                k_t.saturating_add(u_t)
+            } else {
+                0
+            };
+            (rss, cpu_100ns)
+        }
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let (rss_bytes, cpu_ticks_100ns) = (0u64, 0u64);
+
+    let now = Instant::now();
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0)
+        .max(1.0);
+    let mut cpu_percent = 0.0f64;
+    let slot = PREV_CPU.get_or_init(|| Mutex::new(None));
+    if let Ok(mut prev) = slot.lock() {
+        if let Some((prev_t, prev_ticks)) = *prev {
+            let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+            if dt >= 0.05 && cpu_ticks_100ns >= prev_ticks {
+                let cpu_secs = (cpu_ticks_100ns - prev_ticks) as f64 / 10_000_000.0;
+                cpu_percent = ((cpu_secs / (dt * cpu_count)) * 100.0).clamp(0.0, 100.0);
+                cpu_percent = (cpu_percent * 10.0).round() / 10.0;
+            }
+        }
+        *prev = Some((now, cpu_ticks_100ns));
+    }
+
+    BrowserProcessTelemetry {
+        rss_bytes,
+        cpu_percent,
+    }
+}
+
+fn populate_internal_processes(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
+    let sample = sample_browser_process_telemetry();
+    let total_mb = ((sample.rss_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    let tabs = shell.core.tab_manager.tabs();
+    let active_tab_id = shell.core.tab_manager.active_tab_id();
+    let active_count = tabs
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.lifecycle,
+                TabLifecycleState::FrozenZeroCpu { .. } | TabLifecycleState::SuspendedFrozen { .. }
+            )
         })
-        .collect();
+        .count()
+        .max(1);
+    let per_active_mb = ((total_mb / active_count as f64).max(1.0) * 10.0).round() / 10.0;
+
+    ctx.processes.clear();
+    ctx.processes.reserve(tabs.len() + 1);
+    ctx.processes.push(ProcessEntry {
+        pid: std::process::id(),
+        kind: "Browser".to_string(),
+        title: "Singularity Browser (Main Process)".to_string(),
+        cpu_percent: sample.cpu_percent as f32,
+        memory_mb: total_mb,
+        gpu_mb: 0.0,
+        hibernated: false,
+    });
+    for t in tabs {
+        let (mem_mb, cpu_pct) = match &t.lifecycle {
+            TabLifecycleState::FrozenZeroCpu { rss_bytes, .. } => {
+                (((*rss_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0, 0.0f32)
+            }
+            TabLifecycleState::SuspendedFrozen { .. } => (0.5, 0.0f32),
+            _ => {
+                let share = if t.tab_id == active_tab_id || t.playing_audio {
+                    sample.cpu_percent
+                } else {
+                    (sample.cpu_percent / active_count as f64 * 0.25).min(sample.cpu_percent)
+                };
+                (per_active_mb, ((share * 10.0).round() / 10.0) as f32)
+            }
+        };
+        ctx.processes.push(ProcessEntry {
+            pid: u32::try_from(t.tab_id).unwrap_or(u32::MAX),
+            kind: "Tab".to_string(),
+            title: sanitize_display_text(&t.title, 256),
+            cpu_percent: cpu_pct,
+            memory_mb: mem_mb,
+            gpu_mb: 0.0,
+            hibernated: matches!(
+                t.lifecycle,
+                TabLifecycleState::SuspendedFrozen { .. }
+                    | TabLifecycleState::FrozenZeroCpu { .. }
+            ),
+        });
+    }
 }
 
 fn populate_internal_policies(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {

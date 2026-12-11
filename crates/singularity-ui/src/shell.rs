@@ -101,8 +101,10 @@ pub struct SingularityBrowserShell {
     vault_last_activity: Instant,
     pub vault_auto_lock_secs: u64,
     /// Extensible post-settings-sync observers invoked after `sync_runtime_from_settings()`.
-    settings_sync_hooks: Vec<Arc<dyn Fn(&SingularityBrowserShell) + Send + Sync>>,
+    settings_sync_hooks: Vec<SettingsSyncHook>,
 }
+
+type SettingsSyncHook = Arc<dyn Fn(&SingularityBrowserShell) + Send + Sync>;
 
 impl SingularityBrowserShell {
     pub fn launch() -> Result<Self, String> {

@@ -44,6 +44,7 @@ const EXT_BRIDGE_MESSAGE_NAME: &str = "sg_ext_bridge";
 const PW_FORM_MESSAGE_NAME: &str = "sg_pw_form_submit";
 const AUDIO_STATE_MESSAGE_NAME: &str = "sg_audio_state";
 const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = "sg_page_html_snapshot";
+const PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME: &str = "sg_req_page_html_snapshot";
 const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// OLED Pure Black (`#000000`) base canvas strictly for Singularity's own UI chrome & DevTools.
 const CEF_UI_BACKGROUND_COLOR: u32 = 0xFF00_0000;
@@ -1919,6 +1920,10 @@ wrap_v8_handler! {
     }
 }
 
+thread_local! {
+    static PENDING_SNAPSHOT_REQUEST_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 wrap_v8_handler! {
     struct SingularityPageHtmlSnapshotV8Handler;
 
@@ -1947,10 +1952,21 @@ wrap_v8_handler! {
                 .filter(|v| v.is_string() != 0)
                 .map(|v| cef_str_userfree(v.string_value()))
                 .unwrap_or_default();
-            if !request_id.is_empty()
+            let request_authorized = !request_id.is_empty()
                 && request_id.len() <= 64
-                && !html.is_empty()
-                && html.len() <= MAX_PAGE_HTML_SNAPSHOT_BYTES
+                && PENDING_SNAPSHOT_REQUEST_ID.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut slot| {
+                            if slot.as_deref() == Some(request_id.as_str()) {
+                                slot.take()
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some()
+                });
+            if request_authorized && !html.is_empty() && html.len() <= MAX_PAGE_HTML_SNAPSHOT_BYTES
             {
                 if let Some(ctx) = v8_context_get_current_context() {
                     if let Some(frame) = ctx.frame() {
@@ -2850,22 +2866,98 @@ wrap_render_process_handler! {
                                     CefString::from("singularity://init/audio_observer.js");
                                 frame.execute_java_script(Some(&code), Some(&src_url), 0);
                             }
-                            let mut snap_handler = SingularityPageHtmlSnapshotV8Handler::new();
-                            let snap_fn_name = CefString::from("__sg_page_html_snapshot");
-                            if let Some(mut snap_fn) = v8_value_create_function(
-                                Some(&snap_fn_name),
-                                Some(&mut snap_handler),
-                            ) {
-                                let _ = global.set_value_bykey(
-                                    Some(&snap_fn_name),
-                                    Some(&mut snap_fn),
-                                    V8Propertyattribute::default(),
-                                );
-                            }
                         }
                     }
                 }
             }
+        }
+
+        fn on_process_message_received(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            if source_process != ProcessId::BROWSER {
+                return 0;
+            }
+            let (Some(b), Some(f), Some(msg)) = (browser, frame, message) else {
+                return 0;
+            };
+            let msg_name = cef_str_userfree(msg.name());
+            if msg_name != PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME {
+                return 0;
+            }
+            if f.is_valid() == 0 || f.is_main() == 0 {
+                return 1;
+            }
+            let request_id = msg
+                .argument_list()
+                .map(|a| cef_str_userfree(a.string(0)))
+                .unwrap_or_default();
+            if request_id.is_empty() || request_id.len() > 64 {
+                return 1;
+            }
+            let frame_url = cef_str_userfree(f.url());
+            let bid = b.identifier();
+            let authorized = !is_blocked_local_ipc_url(&frame_url, 0)
+                && RENDERER_CONFIGS.with(|cell| {
+                    cell.try_borrow().ok().is_some_and(|map| {
+                        map.get(&bid).is_some_and(|cfg| {
+                            !cfg.is_ui
+                                && !cfg.is_ext_popup
+                                && (cfg.ui_port == 0
+                                    || !is_blocked_local_ipc_url(&frame_url, cfg.ui_port))
+                        })
+                    })
+                });
+            if !authorized {
+                return 1;
+            }
+            let Ok(req_json) = serde_json::to_string(&request_id) else {
+                return 1;
+            };
+            let Some(v8_ctx) = f.v8_context() else {
+                return 1;
+            };
+            if v8_ctx.enter() == 0 {
+                return 1;
+            }
+            let bound = if let Some(global) = v8_ctx.global() {
+                let mut snap_handler = SingularityPageHtmlSnapshotV8Handler::new();
+                let snap_fn_name = CefString::from("__sg_page_html_snapshot");
+                if let Some(mut snap_fn) =
+                    v8_value_create_function(Some(&snap_fn_name), Some(&mut snap_handler))
+                {
+                    global.set_value_bykey(
+                        Some(&snap_fn_name),
+                        Some(&mut snap_fn),
+                        V8Propertyattribute::default(),
+                    ) != 0
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let _ = v8_ctx.exit();
+            if !bound {
+                return 1;
+            }
+            PENDING_SNAPSHOT_REQUEST_ID.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(request_id.clone());
+                }
+            });
+            let js = format!(
+                "(function(rid){{var fn=window.__sg_page_html_snapshot;try{{delete window.__sg_page_html_snapshot;}}catch(_){{}}try{{if(typeof fn==='function'){{var dt=document.doctype?'<!DOCTYPE '+document.doctype.name+'>\\n':'';var html=document.documentElement?document.documentElement.outerHTML:'';if(html){{fn(rid,dt+html);}}}}}}catch(_){{}}}})({});",
+                req_json
+            );
+            let code = CefString::from(js.as_str());
+            let src_url = CefString::from("singularity://internal/page_html_snapshot.js");
+            f.execute_java_script(Some(&code), Some(&src_url), 0);
+            1
         }
     }
 }
@@ -2966,8 +3058,28 @@ wrap_app! {
                     let mut store = singularity_settings_registry::FlagsStore::new();
                     if store.import_toml(&raw).is_ok() {
                         let (ef, df, sws) = store.compile_chromium_args();
+                        if !ef.is_empty() {
+                            disable_feats = disable_feats
+                                .split(',')
+                                .filter(|feat| {
+                                    !feat.is_empty()
+                                        && !ef.iter().any(|e| e.eq_ignore_ascii_case(feat))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                        }
+                        if !df.is_empty() {
+                            enable_feats = enable_feats
+                                .split(',')
+                                .filter(|feat| {
+                                    !feat.is_empty()
+                                        && !df.iter().any(|d| d.eq_ignore_ascii_case(feat))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                        }
                         for f in ef {
-                            if !enable_feats.split(',').any(|x| x == f) {
+                            if !enable_feats.split(',').any(|x| x.eq_ignore_ascii_case(&f)) {
                                 if !enable_feats.is_empty() {
                                     enable_feats.push(',');
                                 }
@@ -2975,7 +3087,7 @@ wrap_app! {
                             }
                         }
                         for f in df {
-                            if !disable_feats.split(',').any(|x| x == f) {
+                            if !disable_feats.split(',').any(|x| x.eq_ignore_ascii_case(&f)) {
                                 if !disable_feats.is_empty() {
                                     disable_feats.push(',');
                                 }
@@ -3226,6 +3338,7 @@ impl CefRuntimeGuard {
             sandbox_info.is_active(),
             cfg!(debug_assertions),
         ) {
+            teardown_cdp_pipe_bridge();
             return Err(
                 "Refusing to start Singularity release build: cef_sandbox.lib is linked but cef_sandbox_info_create returned NULL."
                     .to_string(),
@@ -3285,12 +3398,14 @@ impl CefRuntimeGuard {
             sandbox_info.as_cef_ptr(),
         );
         if ok == 0 {
+            teardown_cdp_pipe_bridge();
             let code = get_exit_code();
             return Err(format!(
                 "CEF Chromium runtime initialization failed (exit_code={}, another instance may own this profile).",
                 code
             ));
         }
+        mark_cdp_pipe_handles_transferred();
         Ok(Self {
             _initialized: true,
             context_initialized,
@@ -3606,6 +3721,7 @@ struct TrackedDownload {
     last_emit_ms: u64,
     last_paused: bool,
     emitted_once: bool,
+    started_emitted: bool,
     speed_estimator: singularity_core::DownloadSpeedEstimator,
 }
 
@@ -3873,9 +3989,34 @@ pub fn open_cef_browser_count() -> usize {
     OPEN_CEF_BROWSERS.load(Ordering::Acquire)
 }
 
+thread_local! {
+    static STANDALONE_POPUP_BROWSERS: RefCell<HashMap<i32, Browser>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Closes every open standalone OAuth / PiP popup browser outside any `RefCell` borrow so
+/// lingering popups never hang `cef::shutdown()`.
+pub fn close_all_standalone_popups() -> usize {
+    let popups: Vec<Browser> = STANDALONE_POPUP_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.drain().map(|(_, b)| b).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    let count = popups.len();
+    for browser in popups {
+        if let Some(host) = browser.host() {
+            host.close_browser(1);
+        }
+    }
+    count
+}
+
 /// Pumps CEF's external message loop until all closing child browsers complete `on_before_close`
 /// (up to `timeout`) so `cef::shutdown()` never hits Chromium's open-browser teardown assertion.
 pub fn drain_browsers_before_shutdown(timeout: std::time::Duration) -> usize {
+    let _ = close_all_standalone_popups();
     drain_cef_thread_local_callbacks();
     if let Some(mgr) = cookie_manager_get_global_manager(None) {
         let _ = mgr.flush_store(None);
@@ -3996,6 +4137,16 @@ wrap_life_span_handler! {
                 }
             }
             if self.cfg.is_standalone_popup {
+                if let Some(b) = browser {
+                    let bid = b.identifier();
+                    let cloned = b.clone();
+                    let replaced = STANDALONE_POPUP_BROWSERS.with(|cell| {
+                        cell.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut map| map.insert(bid, cloned))
+                    });
+                    drop(replaced);
+                }
                 return;
             }
             let hwnd = browser
@@ -4009,7 +4160,15 @@ wrap_life_span_handler! {
             });
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(bid) = browser.as_ref().map(|b| b.identifier()) {
+                let removed = STANDALONE_POPUP_BROWSERS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.remove(&bid))
+                });
+                drop(removed);
+            }
             let mut cur = OPEN_CEF_BROWSERS.load(Ordering::Acquire);
             while cur > 0 {
                 match OPEN_CEF_BROWSERS.compare_exchange_weak(
@@ -4901,7 +5060,14 @@ wrap_resource_request_handler! {
                         let is_local = parsed_host
                             .as_deref()
                             .is_some_and(is_local_or_ambiguous_host);
-                        if !is_local {
+                        let is_http_allowed = parsed_host.as_deref().is_some_and(|h| {
+                            crate::api_v3::is_http_allowed_for_host_or_url(
+                                &self.cfg.shared_shell,
+                                h,
+                                &effective_url,
+                            )
+                        });
+                        if !is_local && !is_http_allowed {
                             let upgraded = format!("https://{}", rest);
                             req.set_url(Some(&CefString::from(upgraded.as_str())));
                             effective_url = upgraded;
@@ -5189,20 +5355,23 @@ wrap_request_handler! {
                     return 1; // Enforce Mullvad Kill-Switch / Emergency Lockdown on navigations & redirects
                 }
                 if is_main && !self.cfg.is_ext_popup {
-                    if let Some(unwrapped) = unwrap_tracking_redirect_url(&url) {
-                        if !is_blocked_local_ipc_url(&unwrapped, self.cfg.bind_port)
-                            && !self.cfg.is_blocked_by_kill_switch(&unwrapped)
-                        {
-                            if self.cfg.is_blocked_main_frame_by_adblocker(&unwrapped) {
-                                return 1;
-                            }
-                            if let Some(f) = frame {
-                                if f.is_valid() != 0 {
-                                    if user_gesture != 0 {
-                                        self.cfg.record_user_gesture();
-                                    }
-                                    f.load_url(Some(&CefString::from(unwrapped.as_str())));
+                    let method = cef_str_userfree(req.method());
+                    if method.eq_ignore_ascii_case("GET") {
+                        if let Some(unwrapped) = unwrap_tracking_redirect_url(&url) {
+                            if !is_blocked_local_ipc_url(&unwrapped, self.cfg.bind_port)
+                                && !self.cfg.is_blocked_by_kill_switch(&unwrapped)
+                            {
+                                if self.cfg.is_blocked_main_frame_by_adblocker(&unwrapped) {
                                     return 1;
+                                }
+                                if let Some(f) = frame {
+                                    if f.is_valid() != 0 {
+                                        if user_gesture != 0 {
+                                            self.cfg.record_user_gesture();
+                                        }
+                                        f.load_url(Some(&CefString::from(unwrapped.as_str())));
+                                        return 1;
+                                    }
                                 }
                             }
                         }
@@ -5301,6 +5470,30 @@ wrap_request_handler! {
             Some(SingularityResourceRequestHandler::new(self.cfg.clone()))
         }
 
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            if self.cfg.is_ui || self.cfg.is_ext_popup {
+                return 0;
+            }
+            let url = request_url.map(CefString::to_string).unwrap_or_default();
+            let host = parse_http_host_port(&url).map(|(h, _)| h).unwrap_or_default();
+            if !host.is_empty()
+                && crate::api_v3::is_cert_bypassed(&self.cfg.shared_shell, &host, &url)
+            {
+                if let Some(cb) = callback {
+                    cb.cont();
+                }
+                return 1;
+            }
+            0
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,
@@ -5396,20 +5589,11 @@ fn is_dangerous_download_mime(mime: &str) -> bool {
 }
 
 thread_local! {
-    static ACTIVE_DOWNLOAD_CALLBACKS: RefCell<HashMap<u32, DownloadItemCallback>> =
+    static ACTIVE_DOWNLOAD_CALLBACKS: RefCell<HashMap<(i32, u32), DownloadItemCallback>> =
         RefCell::new(HashMap::new());
 }
 
-/// Controls a live in-progress CEF download on the CEF UI thread (`"pause"`, `"resume"`, `"cancel"`).
-pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
-    let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|map| map.get(&cef_id).cloned())
-    });
-    let Some(cb) = cb_opt else {
-        return false;
-    };
+fn dispatch_download_callback_action(cb: DownloadItemCallback, action: &str) -> bool {
     let act = action.trim();
     if act.eq_ignore_ascii_case("pause") {
         cb.pause();
@@ -5423,6 +5607,32 @@ pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Controls a live in-progress CEF download scoped to `(browser_id, cef_id)` on the CEF UI thread
+/// (`"pause"`, `"resume"`, `"cancel"`), falling back to `cef_id` lookup if `browser_id == 0`.
+#[allow(dead_code)]
+pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &str) -> bool {
+    let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+        cell.try_borrow().ok().and_then(|map| {
+            if browser_id != 0 {
+                map.get(&(browser_id, cef_id)).cloned()
+            } else {
+                map.iter()
+                    .find(|((_, dl_id), _)| *dl_id == cef_id)
+                    .map(|(_, cb)| cb.clone())
+            }
+        })
+    });
+    let Some(cb) = cb_opt else {
+        return false;
+    };
+    dispatch_download_callback_action(cb, action)
+}
+
+/// Controls a live in-progress CEF download on the CEF UI thread (`"pause"`, `"resume"`, `"cancel"`).
+pub fn cef_control_download(cef_id: u32, action: &str) -> bool {
+    cef_control_download_for_browser(0, cef_id, action)
 }
 
 fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
@@ -5462,6 +5672,36 @@ fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
     if trimmed.get(2..).is_some_and(|rest| rest.contains(':')) {
         return None;
     }
+
+    let check_ancestors = |target: &Path, require_all_exist: bool| -> bool {
+        let mut cur = PathBuf::new();
+        for comp in target.components() {
+            cur.push(comp.as_os_str());
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                        || !meta.is_dir()
+                    {
+                        return false;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require_all_exist => {
+                    break;
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    };
+
+    if !check_ancestors(p, false) {
+        return None;
+    }
+
     match std::fs::symlink_metadata(p) {
         Ok(meta) => {
             if meta.file_type().is_symlink()
@@ -5473,6 +5713,9 @@ fn validate_custom_download_dir(raw: &str) -> Option<PathBuf> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if std::fs::create_dir_all(p).is_err() {
+                return None;
+            }
+            if !check_ancestors(p, true) {
                 return None;
             }
             let meta = std::fs::symlink_metadata(p).ok()?;
@@ -5613,6 +5856,7 @@ wrap_download_handler! {
                 };
 
             let effective_url = if !uri.is_empty() { uri } else { orig_uri };
+            let emit_started_now = show_dialog == 0;
             if let Ok(mut map) = self.cfg.downloads.lock() {
                 map.insert(
                     dl_id,
@@ -5623,22 +5867,25 @@ wrap_download_handler! {
                         last_emit_ms: 0,
                         last_paused: false,
                         emitted_once: false,
+                        started_emitted: emit_started_now,
                         speed_estimator: singularity_core::DownloadSpeedEstimator::new(),
                     },
                 );
             }
             cb.cont(Some(&CefString::from(dest_str.as_str())), show_dialog);
-            (self.cfg.sink)(CefCallbackEvent::DownloadStarted {
-                download_id: dl_id,
-                filename,
-                path: dest_str,
-            });
+            if emit_started_now {
+                (self.cfg.sink)(CefCallbackEvent::DownloadStarted {
+                    download_id: dl_id,
+                    filename,
+                    path: dest_str,
+                });
+            }
             1
         }
 
         fn on_download_updated(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
             callback: Option<&mut DownloadItemCallback>,
         ) {
@@ -5649,7 +5896,9 @@ wrap_download_handler! {
             if item.is_valid() == 0 {
                 return;
             }
+            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
             let dl_id = item.id();
+            let cb_key = (browser_id, dl_id);
             let is_in_progress = item.is_in_progress() != 0;
             let is_complete = item.is_complete() != 0;
             let is_canceled = item.is_canceled() != 0;
@@ -5659,7 +5908,7 @@ wrap_download_handler! {
                 let removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
-                        .and_then(|mut map| map.remove(&dl_id))
+                        .and_then(|mut map| map.remove(&cb_key))
                 });
                 drop(removed);
             } else if let Some(cb) = callback {
@@ -5667,7 +5916,7 @@ wrap_download_handler! {
                 let replaced = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
-                        .and_then(|mut map| map.insert(dl_id, cloned_cb))
+                        .and_then(|mut map| map.insert(cb_key, cloned_cb))
                 });
                 drop(replaced);
             }
@@ -5694,6 +5943,7 @@ wrap_download_handler! {
             let now_ms = monotonic_millis();
 
             let (
+                should_emit_started,
                 should_emit_update,
                 resolved_url,
                 resolved_filename,
@@ -5717,34 +5967,62 @@ wrap_download_handler! {
                     } else if entry.filename.is_empty() && !item_suggested.is_empty() {
                         entry.filename = item_suggested.clone();
                     }
-                    let speed_bps = if is_complete || is_canceled || !is_in_progress {
-                        entry.speed_estimator.reset();
-                        0
+                    if !entry.started_emitted && item_full_path.is_empty() {
+                        // Save As dialog has not yet been confirmed. If canceled, suppress phantom
+                        // DownloadStarted / DownloadUpdated / DownloadCompleted events completely.
+                        let url_out = entry.url.clone();
+                        let fname_out = entry.filename.clone();
+                        let path_out = entry.path.clone();
+                        if is_canceled || is_complete || !is_in_progress {
+                            map.remove(&dl_id);
+                        }
+                        (false, false, url_out, fname_out, path_out, false, 0)
                     } else {
-                        entry
-                            .speed_estimator
-                            .record(now_ms, received_bytes, is_paused)
-                    };
-                    let state_changed = !entry.emitted_once
-                        || entry.last_paused != is_paused
-                        || is_complete
-                        || is_canceled
-                        || !is_in_progress;
-                    let throttle_due =
-                        now_ms.saturating_sub(entry.last_emit_ms) >= DOWNLOAD_PROGRESS_THROTTLE_MS;
-                    let emit_now = state_changed || throttle_due;
-                    if emit_now {
-                        entry.last_emit_ms = now_ms;
-                        entry.last_paused = is_paused;
-                        entry.emitted_once = true;
+                        let emit_started_now = if !entry.started_emitted && !item_full_path.is_empty()
+                        {
+                            entry.started_emitted = true;
+                            true
+                        } else {
+                            false
+                        };
+                        let speed_bps = if is_complete || is_canceled || !is_in_progress {
+                            entry.speed_estimator.reset();
+                            0
+                        } else {
+                            entry
+                                .speed_estimator
+                                .record(now_ms, received_bytes, is_paused)
+                        };
+                        let state_changed = !entry.emitted_once
+                            || emit_started_now
+                            || entry.last_paused != is_paused
+                            || is_complete
+                            || is_canceled
+                            || !is_in_progress;
+                        let throttle_due =
+                            now_ms.saturating_sub(entry.last_emit_ms) >= DOWNLOAD_PROGRESS_THROTTLE_MS;
+                        let emit_now = state_changed || throttle_due;
+                        if emit_now {
+                            entry.last_emit_ms = now_ms;
+                            entry.last_paused = is_paused;
+                            entry.emitted_once = true;
+                        }
+                        let url_out = entry.url.clone();
+                        let fname_out = entry.filename.clone();
+                        let path_out = entry.path.clone();
+                        if is_complete || is_canceled {
+                            map.remove(&dl_id);
+                        }
+                        (
+                            emit_started_now,
+                            emit_now,
+                            url_out,
+                            fname_out,
+                            path_out,
+                            true,
+                            speed_bps,
+                        )
                     }
-                    let url_out = entry.url.clone();
-                    let fname_out = entry.filename.clone();
-                    let path_out = entry.path.clone();
-                    if is_complete || is_canceled {
-                        map.remove(&dl_id);
-                    }
-                    (emit_now, url_out, fname_out, path_out, true, speed_bps)
                 } else {
                     let fname = Path::new(&item_full_path)
                         .file_name()
@@ -5764,6 +6042,7 @@ wrap_download_handler! {
                                 last_emit_ms: now_ms,
                                 last_paused: is_paused,
                                 emitted_once: true,
+                                started_emitted: true,
                                 speed_estimator,
                             },
                         );
@@ -5771,11 +6050,19 @@ wrap_download_handler! {
                     } else {
                         0
                     };
-                    (true, item_url, fname, item_full_path, false, speed_bps)
+                    (false, true, item_url, fname, item_full_path, false, speed_bps)
                 }
             } else {
-                (false, item_url, item_suggested, item_full_path, false, 0)
+                (false, false, item_url, item_suggested, item_full_path, false, 0)
             };
+
+            if should_emit_started {
+                (self.cfg.sink)(CefCallbackEvent::DownloadStarted {
+                    download_id: dl_id,
+                    filename: resolved_filename.clone(),
+                    path: resolved_path.clone(),
+                });
+            }
 
             if should_emit_update {
                 (self.cfg.sink)(CefCallbackEvent::DownloadUpdated {
@@ -5983,6 +6270,19 @@ wrap_keyboard_handler! {
             }
             if self.cfg.is_standalone_popup {
                 return 0;
+            }
+
+            // Preserve rich web-app shortcuts (`Ctrl+K`, `Ctrl+M`, `Ctrl+S`, `F4`, `F9`, `Alt+E`)
+            // when focus is inside an editable field (VS Code, Discord, Slack, Google Sheets, Figma).
+            if !self.cfg.is_ui && ev.focus_on_editable_field != 0 {
+                let is_webapp_editable_shortcut = (ctrl_only
+                    && !shift
+                    && matches!(vk, VK_K | VK_M | VK_S))
+                    || (no_mods && matches!(vk, VK_F4 | VK_F9))
+                    || (alt_only && !shift && vk == VK_E);
+                if is_webapp_editable_shortcut {
+                    return 0;
+                }
             }
 
             // Consult the global user keybind snapshot (`shell.keybinds`) BEFORE hardcoded CEF shortcuts
@@ -6489,7 +6789,10 @@ wrap_permission_handler! {
             requested_permissions: u32,
             callback: Option<&mut MediaAccessCallback>,
         ) -> ::std::os::raw::c_int {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui
+                || self.cfg.is_ext_popup
+                || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup)
+            {
                 if let Some(cb) = callback {
                     cb.cancel();
                 }
@@ -6503,7 +6806,10 @@ wrap_permission_handler! {
                 .unwrap_or_default();
             let origin = crate::api_v3::normalize_permission_origin(&raw_origin);
             let kinds = crate::api_v3::map_cef_media_permissions_mask(requested_permissions);
-            if origin.is_empty() || kinds.is_empty() {
+            if origin.is_empty()
+                || kinds.is_empty()
+                || is_blocked_local_ipc_url(&raw_origin, self.cfg.bind_port)
+            {
                 cb.cancel();
                 return 1;
             }
@@ -6558,7 +6864,10 @@ wrap_permission_handler! {
             requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
         ) -> ::std::os::raw::c_int {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui
+                || self.cfg.is_ext_popup
+                || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup)
+            {
                 if let Some(cb) = callback {
                     cb.cont(PermissionRequestResult::DENY);
                 }
@@ -6575,7 +6884,7 @@ wrap_permission_handler! {
             if kinds.is_empty() {
                 return 0;
             }
-            if origin.is_empty() {
+            if origin.is_empty() || is_blocked_local_ipc_url(&raw_origin, self.cfg.bind_port) {
                 cb.cont(PermissionRequestResult::DENY);
                 return 1;
             }
@@ -6632,9 +6941,125 @@ wrap_permission_handler! {
     }
 }
 
-/// Drains and releases all thread-local CEF FFI callbacks (`PENDING_PERMISSION_PROMPTS` and
-/// `ACTIVE_DOWNLOAD_CALLBACKS`) OUTSIDE any `RefCell` borrow so zero CEF refcounted objects
-/// survive across `cef::shutdown()` (preventing shutdown assertions and thread-exit UAF crashes).
+static LAST_PDF_PRINT_RESULT: OnceLock<Mutex<Option<(String, bool, u64)>>> = OnceLock::new();
+
+/// Returns the most recent PDF export outcome `(path, ok, unix_timestamp)` reported by CEF.
+#[allow(dead_code)]
+pub fn last_pdf_print_result() -> Option<(String, bool, u64)> {
+    LAST_PDF_PRINT_RESULT
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+wrap_pdf_print_callback! {
+    struct SingularityPdfPrintCallback {
+        on_finished: Arc<Mutex<Option<Box<dyn FnOnce(String, bool) + Send>>>>,
+    }
+
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(&self, path: Option<&CefString>, ok: ::std::os::raw::c_int) {
+            let path_str = path.map(CefString::to_string).unwrap_or_default();
+            let succeeded = ok != 0;
+            if !succeeded {
+                eprintln!(
+                    "[singularity-cef] print_to_pdf failed for '{}'",
+                    path_str
+                );
+            }
+            let slot = LAST_PDF_PRINT_RESULT.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((path_str.clone(), succeeded, unix_now()));
+            }
+            let cb_opt = self
+                .on_finished
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(cb) = cb_opt {
+                cb(path_str, succeeded);
+            }
+        }
+    }
+}
+
+wrap_jsdialog_handler! {
+    struct SingularityJsdialogHandler {
+        cfg: ClientConfig,
+        recent_dialog_window_ms: Arc<Mutex<(u64, u32)>>,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            _message_text: Option<&CefString>,
+            _default_prompt_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            // CEF Alloy does not provide Chrome's native JS dialog modal. Handle dialogs
+            // non-blockingly so pages never freeze the UI pump, and suppress flood loops.
+            let now_ms = monotonic_millis();
+            let flood = self
+                .recent_dialog_window_ms
+                .lock()
+                .map(|mut st| {
+                    if now_ms.saturating_sub(st.0) > 2_000 {
+                        st.0 = now_ms;
+                        st.1 = 1;
+                        false
+                    } else {
+                        st.1 = st.1.saturating_add(1);
+                        st.1 > 3
+                    }
+                })
+                .unwrap_or(false);
+            if self.cfg.is_ui || self.cfg.is_ext_popup || flood {
+                if let Some(sup) = suppress_message {
+                    *sup = 1;
+                }
+                if let Some(cb) = callback {
+                    cb.cont(0, None);
+                }
+                return 1;
+            }
+            if let Some(cb) = callback {
+                let success = if dialog_type == JsdialogType::ALERT { 1 } else { 0 };
+                cb.cont(success, None);
+            }
+            1
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _message_text: Option<&CefString>,
+            _is_reload: ::std::os::raw::c_int,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            // Always allow unload cleanly in Alloy so hostile `beforeunload` handlers never hang
+            // tab close or `cef::shutdown()`.
+            if let Some(cb) = callback {
+                cb.cont(1, None);
+            }
+            1
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            if let Ok(mut st) = self.recent_dialog_window_ms.lock() {
+                *st = (0, 0);
+            }
+        }
+    }
+}
+
+/// Drains and releases all thread-local CEF FFI callbacks (`PENDING_PERMISSION_PROMPTS`,
+/// `ACTIVE_DOWNLOAD_CALLBACKS`, and `STANDALONE_POPUP_BROWSERS`) OUTSIDE any `RefCell` borrow so
+/// zero CEF refcounted objects survive across `cef::shutdown()` (preventing shutdown assertions
+/// and thread-exit UAF crashes).
 fn drain_cef_thread_local_callbacks() {
     let pending_prompts: Vec<PendingCefPermissionPrompt> = PENDING_PERMISSION_PROMPTS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
@@ -6653,6 +7078,15 @@ fn drain_cef_thread_local_callbacks() {
         }
     });
     drop(pending_downloads);
+
+    let pending_popups: Vec<Browser> = STANDALONE_POPUP_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.drain().map(|(_, b)| b).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    drop(pending_popups);
 }
 
 wrap_client! {
@@ -6691,6 +7125,13 @@ wrap_client! {
             } else {
                 Some(SingularityFindHandler::new(self.cfg.clone()))
             }
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(SingularityJsdialogHandler::new(
+                self.cfg.clone(),
+                Arc::new(Mutex::new((0, 0))),
+            ))
         }
 
         fn permission_handler(&self) -> Option<PermissionHandler> {
@@ -7259,22 +7700,44 @@ impl CefBrowserHandle {
     }
 
     pub fn print_to_pdf(&self, path: &Path) {
+        self.print_to_pdf_with_callback(path, None);
+    }
+
+    pub fn print_to_pdf_with_callback(
+        &self,
+        path: &Path,
+        on_finished: Option<Box<dyn FnOnce(String, bool) + Send>>,
+    ) {
         if let Some(host) = self.browser.host() {
             let p = path.to_string_lossy();
             let settings = PdfPrintSettings::default();
-            host.print_to_pdf(Some(&CefString::from(p.as_ref())), Some(&settings), None);
+            let mut cb = SingularityPdfPrintCallback::new(Arc::new(Mutex::new(on_finished)));
+            host.print_to_pdf(
+                Some(&CefString::from(p.as_ref())),
+                Some(&settings),
+                Some(&mut cb),
+            );
         }
     }
 
-    /// Requests the rendered main-frame HTML (`document.documentElement.outerHTML`) via the
-    /// bounded `sg_page_html_snapshot` V8/process-message bridge tagged with `request_id`.
+    /// Requests the rendered main-frame HTML (`document.documentElement.outerHTML`) via a
+    /// browser-initiated `sg_req_page_html_snapshot` process message so `window.__sg_page_html_snapshot`
+    /// is never left permanently exposed or writable on arbitrary web pages.
     pub fn request_page_html_snapshot(&self, request_id: &str) {
-        if let Ok(req_json) = serde_json::to_string(request_id) {
-            let js = format!(
-                "(function(rid){{try{{var fn=window.__sg_page_html_snapshot;if(typeof fn==='function'){{var dt=document.doctype?'<!DOCTYPE '+document.doctype.name+'>\\n':'';var html=document.documentElement?document.documentElement.outerHTML:'';if(html){{fn(rid,dt+html);}}}}}}catch(_){{}}}})({});",
-                req_json
-            );
-            self.evaluate_script(&js);
+        if request_id.is_empty() || request_id.len() > 64 {
+            return;
+        }
+        if let Some(frame) = self.browser.main_frame() {
+            if frame.is_valid() != 0 {
+                if let Some(mut msg) = process_message_create(Some(&CefString::from(
+                    PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME,
+                ))) {
+                    if let Some(args) = msg.argument_list() {
+                        let _ = args.set_string(0, Some(&CefString::from(request_id)));
+                    }
+                    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                }
+            }
         }
     }
 
@@ -9345,19 +9808,254 @@ pub fn delete_single_cookie_cef_sync(
     total > 0
 }
 
-/// Clears Chromium cookies and/or HTTP browser cache on explicit user request.
-pub fn clear_all_cookies_and_cache_cef(clear_cookies: bool, clear_cache: bool) {
-    if clear_cookies {
-        clear_all_cookies_cef();
+wrap_cookie_visitor! {
+    struct SingularityTimeRangeCookieDeleteVisitor {
+        cutoff_unix_secs: i64,
+        deleted: Arc<AtomicUsize>,
+        _fin: Arc<CookieDeleteVisitorFinalize>,
     }
-    if clear_cache {
-        let _ = cdp_call(
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let created = cef_basetime_to_unix_secs(c.creation.clone());
+                let last_access = cef_basetime_to_unix_secs(c.last_access.clone());
+                if created >= self.cutoff_unix_secs
+                    || (created <= 0 && last_access >= self.cutoff_unix_secs)
+                {
+                    if let Some(del) = delete_cookie {
+                        *del = 1;
+                    }
+                    self.deleted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            1
+        }
+    }
+}
+
+/// Clears Chromium cookies created at or after `cutoff_unix_secs` (or ALL cookies when `None`).
+pub fn clear_cookies_since_cef(cutoff_unix_secs: Option<i64>) -> usize {
+    let Some(cutoff) = cutoff_unix_secs else {
+        clear_all_cookies_cef();
+        return 0;
+    };
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return 0;
+    };
+    let deleted = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let fin = Arc::new(CookieDeleteVisitorFinalize {
+        done: Arc::clone(&done),
+    });
+    let mut visitor =
+        SingularityTimeRangeCookieDeleteVisitor::new(cutoff, Arc::clone(&deleted), fin);
+    let visited = mgr.visit_all_cookies(Some(&mut visitor)) != 0;
+    // Drop the sole `visitor` / `fin` owner BEFORE waiting on `done` so Drop fires on completion.
+    drop(visitor);
+    if visited {
+        wait_condvar_flag(&done, std::time::Duration::from_millis(2000));
+    }
+    let _ = mgr.flush_store(None);
+    deleted.load(Ordering::Acquire)
+}
+
+fn cdp_find_page_target_id(url_hint: Option<&str>) -> Result<String, String> {
+    let targets_val = cdp_call_session(
+        None,
+        "Target.getTargets",
+        serde_json::json!({}),
+        std::time::Duration::from_millis(800),
+        false,
+    )?;
+    let infos = targets_val
+        .get("targetInfos")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "CDP Target.getTargets returned no targetInfos".to_string())?;
+
+    let hint = url_hint.map(str::trim).filter(|s| !s.is_empty());
+    let mut exact_match: Option<String> = None;
+    let mut prefix_match: Option<String> = None;
+    let mut first_web_page: Option<String> = None;
+    let mut any_page: Option<String> = None;
+
+    for info in infos {
+        if info.get("type").and_then(|v| v.as_str()) != Some("page") {
+            continue;
+        }
+        let Some(tid) = info
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if any_page.is_none() {
+            any_page = Some(tid.to_string());
+        }
+        if first_web_page.is_none()
+            && (starts_with_ignore_ascii_case(url, "https://")
+                || starts_with_ignore_ascii_case(url, "http://"))
+            && !is_blocked_local_ipc_url(url, 0)
+        {
+            first_web_page = Some(tid.to_string());
+        }
+        if let Some(h) = hint {
+            if url == h {
+                exact_match = Some(tid.to_string());
+                break;
+            }
+            if prefix_match.is_none() && (url.starts_with(h) || h.starts_with(url) && !url.is_empty())
+            {
+                prefix_match = Some(tid.to_string());
+            }
+        }
+    }
+
+    exact_match
+        .or(prefix_match)
+        .or(first_web_page)
+        .or(any_page)
+        .ok_or_else(|| "No active Chromium page target available".to_string())
+}
+
+fn cdp_with_page_session<F, R>(url_hint: Option<&str>, f: F) -> Result<R, String>
+where
+    F: FnOnce(&str) -> Result<R, String>,
+{
+    let target_id = cdp_find_page_target_id(url_hint)?;
+    let attached = cdp_call_session(
+        None,
+        "Target.attachToTarget",
+        serde_json::json!({
+            "targetId": target_id,
+            "flatten": true
+        }),
+        std::time::Duration::from_millis(800),
+        false,
+    )?;
+    let session_id = attached
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "CDP Target.attachToTarget returned empty sessionId".to_string())?;
+
+    let result = f(&session_id);
+    let _ = cdp_call_session(
+        None,
+        "Target.detachFromTarget",
+        serde_json::json!({ "sessionId": session_id }),
+        std::time::Duration::from_millis(400),
+        false,
+    );
+    result
+}
+
+fn clear_browser_cache_via_cdp() {
+    let _ = cdp_with_page_session(None, |session_id| {
+        cdp_call_session(
+            Some(session_id),
             "Network.clearBrowserCache",
             serde_json::json!({}),
-            std::time::Duration::from_millis(600),
+            std::time::Duration::from_millis(1000),
             false,
-        );
+        )
+    });
+}
+
+/// Captures a PNG screenshot (base64-encoded) of the target page via flattened CDP session.
+pub fn cdp_capture_screenshot_for_url(
+    url_hint: Option<&str>,
+    full_page: bool,
+) -> Result<String, String> {
+    cdp_with_page_session(url_hint, |session_id| {
+        let val = cdp_call_session(
+            Some(session_id),
+            "Page.captureScreenshot",
+            serde_json::json!({
+                "format": "png",
+                "captureBeyondViewport": full_page
+            }),
+            std::time::Duration::from_millis(4000),
+            false,
+        )?;
+        val.get("data")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "CDP Page.captureScreenshot returned no image data".to_string())
+    })
+}
+
+/// Evaluates a JavaScript expression on the active/matching page via flattened CDP session.
+#[allow(dead_code)]
+pub fn cdp_eval_on_active_page(
+    url_hint: Option<&str>,
+    expression: &str,
+) -> Result<serde_json::Value, String> {
+    cdp_with_page_session(url_hint, |session_id| {
+        cdp_call_session(
+            Some(session_id),
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": false
+            }),
+            std::time::Duration::from_millis(1500),
+            false,
+        )
+    })
+}
+
+/// Registers an early `document_start` script on a page target via `Page.addScriptToEvaluateOnNewDocument`.
+#[allow(dead_code)]
+pub fn cdp_add_script_to_evaluate_on_new_document(
+    url_hint: Option<&str>,
+    source: &str,
+) -> Result<String, String> {
+    cdp_with_page_session(url_hint, |session_id| {
+        let val = cdp_call_session(
+            Some(session_id),
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "source": source }),
+            std::time::Duration::from_millis(1000),
+            false,
+        )?;
+        Ok(val
+            .get("identifier")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string())
+    })
+}
+
+/// Clears Chromium cookies (optionally restricted to cookies created at/after `cutoff_unix_secs`)
+/// and/or HTTP browser cache on explicit user request.
+pub fn clear_cookies_and_cache_since_cef(
+    clear_cookies: bool,
+    clear_cache: bool,
+    cutoff_unix_secs: Option<i64>,
+) {
+    if clear_cookies {
+        let _ = clear_cookies_since_cef(cutoff_unix_secs);
     }
+    if clear_cache {
+        clear_browser_cache_via_cdp();
+    }
+}
+
+/// Clears Chromium cookies and/or HTTP browser cache on explicit user request.
+pub fn clear_all_cookies_and_cache_cef(clear_cookies: bool, clear_cache: bool) {
+    clear_cookies_and_cache_since_cef(clear_cookies, clear_cache, None);
 }
 
 // =================================================================================================
@@ -9627,202 +10325,259 @@ struct CdpPipeBridge {
     pending: Arc<Mutex<CdpPendingMap>>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
+    chrome_read_raw: AtomicUsize,
+    chrome_write_raw: AtomicUsize,
 }
 
-static CDP_PIPE_BRIDGE: OnceLock<Option<CdpPipeBridge>> = OnceLock::new();
+static CDP_PIPE_BRIDGE: OnceLock<RwLock<Option<Arc<CdpPipeBridge>>>> = OnceLock::new();
 static DYNAMIC_EXTENSIONS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn init_cdp_pipe_bridge() -> Option<&'static CdpPipeBridge> {
-    CDP_PIPE_BRIDGE
-        .get_or_init(|| {
-            let mut raw_chrome_read: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut raw_rust_write: *mut core::ffi::c_void = std::ptr::null_mut();
-            if unsafe {
-                CreatePipe(
-                    &mut raw_chrome_read,
-                    &mut raw_rust_write,
-                    std::ptr::null(),
-                    65536,
-                )
-            } == 0
-            {
-                return None;
+fn cdp_bridge_slot() -> &'static RwLock<Option<Arc<CdpPipeBridge>>> {
+    CDP_PIPE_BRIDGE.get_or_init(|| RwLock::new(None))
+}
+
+fn current_cdp_bridge() -> Option<Arc<CdpPipeBridge>> {
+    cdp_bridge_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn mark_cdp_pipe_handles_transferred() {
+    if let Some(bridge) = current_cdp_bridge() {
+        bridge.chrome_read_raw.store(0, Ordering::Release);
+        bridge.chrome_write_raw.store(0, Ordering::Release);
+    }
+}
+
+fn teardown_cdp_pipe_bridge() {
+    let taken = {
+        let mut slot = cdp_bridge_slot()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some(bridge) = taken {
+        bridge.alive.store(false, Ordering::Release);
+        if let Ok(mut map) = bridge.pending.lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err("CDP pipe bridge torn down".into()));
             }
-            let chrome_read = OwnedHandle::from_raw(raw_chrome_read)?;
-            let rust_write = OwnedHandle::from_raw(raw_rust_write)?;
-
-            let mut raw_rust_read: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut raw_chrome_write: *mut core::ffi::c_void = std::ptr::null_mut();
-            if unsafe {
-                CreatePipe(
-                    &mut raw_rust_read,
-                    &mut raw_chrome_write,
-                    std::ptr::null(),
-                    65536,
-                )
-            } == 0
-            {
-                return None;
+        }
+        let cr = bridge.chrome_read_raw.swap(0, Ordering::AcqRel);
+        if cr != 0 && cr != usize::MAX {
+            unsafe {
+                let _ = CloseHandle(cr as *mut core::ffi::c_void);
             }
-            let rust_read = OwnedHandle::from_raw(raw_rust_read)?;
-            let chrome_write = OwnedHandle::from_raw(raw_chrome_write)?;
-
-            let cr_val = chrome_read.raw_usize();
-            let cw_val = chrome_write.raw_usize();
-            if cr_val > u32::MAX as usize || cw_val > u32::MAX as usize {
-                // All 4 OwnedHandles close automatically on Drop.
-                return None;
+        }
+        let cw = bridge.chrome_write_raw.swap(0, Ordering::AcqRel);
+        if cw != 0 && cw != usize::MAX {
+            unsafe {
+                let _ = CloseHandle(cw as *mut core::ffi::c_void);
             }
+        }
+        drop(bridge);
+    }
+}
 
-            let pending: Arc<Mutex<CdpPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
-            let alive = Arc::new(AtomicBool::new(true));
-            let (write_tx, write_rx) =
-                std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(CDP_WRITE_QUEUE_CAPACITY);
+fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
+    if let Some(existing) = current_cdp_bridge() {
+        if existing.alive.load(Ordering::Acquire) {
+            return Some(existing);
+        }
+    }
 
-            // Dedicated bounded writer thread so blocking Win32 `WriteFile` NEVER stalls the UI thread.
-            let writer_pending = Arc::clone(&pending);
-            let writer_alive = Arc::clone(&alive);
-            if std::thread::Builder::new()
-                .name("singularity-cdp-writer".into())
-                .spawn(move || {
-                    let write_handle = rust_write;
-                    let h = write_handle.as_ptr();
-                    while let Ok((req_id, bytes)) = write_rx.recv() {
-                        let mut offset = 0usize;
-                        let mut failed = false;
-                        while offset < bytes.len() {
-                            let mut written: u32 = 0;
-                            let remaining = (bytes.len() - offset).min(u32::MAX as usize) as u32;
-                            let ok = unsafe {
-                                WriteFile(
-                                    h,
-                                    bytes.as_ptr().add(offset),
-                                    remaining,
-                                    &mut written,
-                                    std::ptr::null_mut(),
-                                )
-                            };
-                            if ok == 0 || written == 0 {
-                                failed = true;
-                                break;
-                            }
-                            offset += written as usize;
-                        }
-                        if failed {
-                            writer_alive.store(false, Ordering::Release);
-                            if let Ok(mut map) = writer_pending.lock() {
-                                if let Some(tx) = map.remove(&req_id) {
-                                    let _ = tx
-                                        .send(Err("Failed writing CDP frame to Chromium pipe".into()));
-                                }
-                                for (_, tx) in map.drain() {
-                                    let _ = tx.send(Err("CDP pipe write failed".into()));
-                                }
-                            }
-                            break;
-                        }
+    let mut raw_chrome_read: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut raw_rust_write: *mut core::ffi::c_void = std::ptr::null_mut();
+    if unsafe {
+        CreatePipe(
+            &mut raw_chrome_read,
+            &mut raw_rust_write,
+            std::ptr::null(),
+            65536,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let chrome_read = OwnedHandle::from_raw(raw_chrome_read)?;
+    let rust_write = OwnedHandle::from_raw(raw_rust_write)?;
+
+    let mut raw_rust_read: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut raw_chrome_write: *mut core::ffi::c_void = std::ptr::null_mut();
+    if unsafe {
+        CreatePipe(
+            &mut raw_rust_read,
+            &mut raw_chrome_write,
+            std::ptr::null(),
+            65536,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let rust_read = OwnedHandle::from_raw(raw_rust_read)?;
+    let chrome_write = OwnedHandle::from_raw(raw_chrome_write)?;
+
+    let cr_val = chrome_read.raw_usize();
+    let cw_val = chrome_write.raw_usize();
+    if cr_val > u32::MAX as usize || cw_val > u32::MAX as usize {
+        // All 4 OwnedHandles close automatically on Drop.
+        return None;
+    }
+
+    let pending: Arc<Mutex<CdpPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let alive = Arc::new(AtomicBool::new(true));
+    let (write_tx, write_rx) =
+        std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(CDP_WRITE_QUEUE_CAPACITY);
+
+    // Dedicated bounded writer thread so blocking Win32 `WriteFile` NEVER stalls the UI thread.
+    let writer_pending = Arc::clone(&pending);
+    let writer_alive = Arc::clone(&alive);
+    if std::thread::Builder::new()
+        .name("singularity-cdp-writer".into())
+        .spawn(move || {
+            let write_handle = rust_write;
+            let h = write_handle.as_ptr();
+            while let Ok((req_id, bytes)) = write_rx.recv() {
+                let mut offset = 0usize;
+                let mut failed = false;
+                while offset < bytes.len() {
+                    let mut written: u32 = 0;
+                    let remaining = (bytes.len() - offset).min(u32::MAX as usize) as u32;
+                    let ok = unsafe {
+                        WriteFile(
+                            h,
+                            bytes.as_ptr().add(offset),
+                            remaining,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || written == 0 {
+                        failed = true;
+                        break;
                     }
-                    // `write_handle` drops here and calls `CloseHandle`.
-                })
-                .is_err()
-            {
-                return None;
-            }
-
-            let reader_pending = Arc::clone(&pending);
-            let reader_alive = Arc::clone(&alive);
-            if std::thread::Builder::new()
-                .name("singularity-cdp-reader".into())
-                .spawn(move || {
-                    let read_handle = rust_read;
-                    let h = read_handle.as_ptr();
-                    let mut chunk = [0u8; 4096];
-                    let mut acc: Vec<u8> = Vec::with_capacity(8192);
-                    let mut discarding_oversized = false;
-                    loop {
-                        let mut nread: u32 = 0;
-                        let ok = unsafe {
-                            ReadFile(
-                                h,
-                                chunk.as_mut_ptr(),
-                                chunk.len() as u32,
-                                &mut nread,
-                                std::ptr::null_mut(),
-                            )
-                        };
-                        if ok == 0 || nread == 0 {
-                            break;
+                    offset += written as usize;
+                }
+                if failed {
+                    writer_alive.store(false, Ordering::Release);
+                    if let Ok(mut map) = writer_pending.lock() {
+                        if let Some(tx) = map.remove(&req_id) {
+                            let _ = tx
+                                .send(Err("Failed writing CDP frame to Chromium pipe".into()));
                         }
-                        let n = (nread as usize).min(chunk.len());
-                        let mut slice = &chunk[..n];
-                        while !slice.is_empty() {
-                            if discarding_oversized {
-                                // Drain oversized frame bytes up to the terminating `\0` so all
-                                // subsequent CDP frames stay strictly synchronized.
-                                if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
-                                    discarding_oversized = false;
-                                    slice = &slice[nul_pos + 1..];
-                                } else {
-                                    slice = &[];
-                                }
-                                continue;
-                            }
-                            if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
-                                let part = &slice[..nul_pos];
-                                if acc.len().saturating_add(part.len()) <= MAX_CDP_FRAME_BYTES {
-                                    acc.extend_from_slice(part);
-                                    dispatch_cdp_frame(&acc, &reader_pending);
-                                }
-                                acc.clear();
-                                slice = &slice[nul_pos + 1..];
-                            } else {
-                                if acc.len().saturating_add(slice.len()) > MAX_CDP_FRAME_BYTES {
-                                    acc.clear();
-                                    acc.shrink_to(8192);
-                                    discarding_oversized = true;
-                                } else {
-                                    acc.extend_from_slice(slice);
-                                }
-                                slice = &[];
-                            }
-                        }
-                    }
-                    reader_alive.store(false, Ordering::Release);
-                    if let Ok(mut map) = reader_pending.lock() {
                         for (_, tx) in map.drain() {
-                            let _ = tx.send(Err("CDP pipe closed".into()));
+                            let _ = tx.send(Err("CDP pipe write failed".into()));
                         }
                     }
-                    // `read_handle` drops here and calls `CloseHandle`.
-                })
-                .is_err()
-            {
-                // Dropping `write_tx` signals the writer thread to exit and close `rust_write`;
-                // `chrome_read` and `chrome_write` drop and close automatically.
-                return None;
+                    break;
+                }
             }
-
-            // Ownership of Chromium's pipe ends transfers to Chromium's in-process DevTools pipe
-            // handler via `--remote-debugging-io-pipes`.
-            let cr_owned = chrome_read.into_raw();
-            let cw_owned = chrome_write.into_raw();
-
-            Some(CdpPipeBridge {
-                write_tx,
-                chrome_io_arg: format!("{},{}", cr_owned as u32, cw_owned as u32),
-                pending,
-                next_id: AtomicU64::new(1),
-                alive,
-            })
+            // `write_handle` drops here and calls `CloseHandle`.
         })
-        .as_ref()
+        .is_err()
+    {
+        return None;
+    }
+
+    let reader_pending = Arc::clone(&pending);
+    let reader_alive = Arc::clone(&alive);
+    if std::thread::Builder::new()
+        .name("singularity-cdp-reader".into())
+        .spawn(move || {
+            let read_handle = rust_read;
+            let h = read_handle.as_ptr();
+            let mut chunk = [0u8; 4096];
+            let mut acc: Vec<u8> = Vec::with_capacity(8192);
+            let mut discarding_oversized = false;
+            loop {
+                let mut nread: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        h,
+                        chunk.as_mut_ptr(),
+                        chunk.len() as u32,
+                        &mut nread,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || nread == 0 {
+                    break;
+                }
+                let n = (nread as usize).min(chunk.len());
+                let mut slice = &chunk[..n];
+                while !slice.is_empty() {
+                    if discarding_oversized {
+                        // Drain oversized frame bytes up to the terminating `\0` so all
+                        // subsequent CDP frames stay strictly synchronized.
+                        if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                            discarding_oversized = false;
+                            slice = &slice[nul_pos + 1..];
+                        } else {
+                            slice = &[];
+                        }
+                        continue;
+                    }
+                    if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                        let part = &slice[..nul_pos];
+                        if acc.len().saturating_add(part.len()) <= MAX_CDP_FRAME_BYTES {
+                            acc.extend_from_slice(part);
+                            dispatch_cdp_frame(&acc, &reader_pending);
+                        }
+                        acc.clear();
+                        slice = &slice[nul_pos + 1..];
+                    } else {
+                        if acc.len().saturating_add(slice.len()) > MAX_CDP_FRAME_BYTES {
+                            acc.clear();
+                            acc.shrink_to(8192);
+                            discarding_oversized = true;
+                        } else {
+                            acc.extend_from_slice(slice);
+                        }
+                        slice = &[];
+                    }
+                }
+            }
+            reader_alive.store(false, Ordering::Release);
+            if let Ok(mut map) = reader_pending.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err("CDP pipe closed".into()));
+                }
+            }
+            // `read_handle` drops here and calls `CloseHandle`.
+        })
+        .is_err()
+    {
+        // Dropping `write_tx` signals the writer thread to exit and close `rust_write`;
+        // `chrome_read` and `chrome_write` drop and close automatically.
+        return None;
+    }
+
+    // Ownership of Chromium's pipe ends transfers to Chromium's in-process DevTools pipe
+    // handler once `cef::initialize` succeeds; keep raw handles until then so teardown on
+    // `cef::initialize` failure closes them cleanly without leaking pipes or threads.
+    let cr_owned = chrome_read.into_raw();
+    let cw_owned = chrome_write.into_raw();
+
+    let bridge = Arc::new(CdpPipeBridge {
+        write_tx,
+        chrome_io_arg: format!("{},{}", cr_owned as u32, cw_owned as u32),
+        pending,
+        next_id: AtomicU64::new(1),
+        alive,
+        chrome_read_raw: AtomicUsize::new(cr_owned),
+        chrome_write_raw: AtomicUsize::new(cw_owned),
+    });
+    let mut slot = cdp_bridge_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(Arc::clone(&bridge));
+    Some(bridge)
 }
 
 fn cdp_pipe_io_arg() -> Option<String> {
-    CDP_PIPE_BRIDGE
-        .get()
-        .and_then(|opt| opt.as_ref())
-        .map(|b| b.chrome_io_arg.clone())
+    current_cdp_bridge().map(|b| b.chrome_io_arg.clone())
 }
 
 fn cdp_call(
@@ -9841,9 +10596,7 @@ fn cdp_call_session(
     timeout: std::time::Duration,
     pump_ui: bool,
 ) -> Result<serde_json::Value, String> {
-    let bridge = CDP_PIPE_BRIDGE
-        .get()
-        .and_then(|opt| opt.as_ref())
+    let bridge = current_cdp_bridge()
         .ok_or_else(|| "CDP pipe bridge not initialized".to_string())?;
     if !bridge.alive.load(Ordering::Acquire) {
         return Err("CDP pipe is closed".into());

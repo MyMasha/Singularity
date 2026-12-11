@@ -94,6 +94,7 @@ impl ApiRouteModule for ToolsPrivacyRoutes {
             "/api/notes/",
             "/api/reading_list/",
             "/api/reader/",
+            "/api/page/",
             "/api/page_tools/",
             "/api/shields/",
             "/api/permissions/",
@@ -552,6 +553,53 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "feeds": extract_rss_feeds_from_html(html)
             }))
         }
+        "/api/page/screenshot" => {
+            let body = try_resp!(ctx.post_json());
+            let raw_url = jstr(&body, "url").trim();
+            let url_hint = if !raw_url.is_empty() {
+                let validated = try_resp!(validate_http_url(
+                    raw_url,
+                    2048,
+                    "Invalid screenshot target URL (must be http:// or https://)",
+                ));
+                Some(validated.to_string())
+            } else {
+                let shell = ctx.lock_shell();
+                let aid = shell.core.tab_manager.active_tab_id();
+                shell
+                    .core
+                    .tab_manager
+                    .tabs()
+                    .iter()
+                    .find(|t| t.tab_id == aid)
+                    .map(|t| t.url.clone())
+                    .filter(|u| !u.is_empty())
+            };
+            let full_page = jbool(&body, "full_page", false);
+            #[cfg(target_os = "windows")]
+            {
+                match crate::cef_runtime::cdp_capture_screenshot_for_url(
+                    url_hint.as_deref(),
+                    full_page,
+                ) {
+                    Ok(data_base64) => ok_json(&serde_json::json!({
+                        "ok": true,
+                        "format": "png",
+                        "full_page": full_page,
+                        "data_base64": data_base64,
+                    })),
+                    Err(e) => err_json("503 Service Unavailable", e),
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (url_hint, full_page);
+                err_json(
+                    "501 Not Implemented",
+                    "CDP screenshot capture requires the Windows CEF runtime",
+                )
+            }
+        }
 
         // ====================================================================
         // DOMAIN 4: PRIVACY SHIELDS, THREAT GUARD, PERMISSIONS, DNS & HSTS
@@ -561,6 +609,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 let body = try_resp!(ctx.parse_json_strict());
                 let site = try_resp!(validate_nonempty_str(jstr(&body, "site"), "site", 255));
                 let mut shell = ctx.lock_shell();
+                crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
                 let mut pol = shell.core.adblocker.get_site_policy(site);
                 if let Some(v) = body.get("enabled").and_then(|x| x.as_bool()) {
                     pol.enabled = v;
@@ -602,6 +651,15 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     pol.forgetful_browsing = v;
                 }
                 shell.core.adblocker.set_site_policy(site, pol.clone());
+                let norm_site = site.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !norm_site.is_empty() {
+                    shell
+                        .roaming
+                        .profile
+                        .site_policies
+                        .insert(norm_site, pol.clone());
+                    let _ = shell.roaming.save_profile();
+                }
                 crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                 ok_json(&serde_json::json!({ "ok": true, "policy": pol }))
             } else {
@@ -609,7 +667,8 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 if site.len() > 255 || has_control_chars(site) {
                     return Some(err_json("400 Bad Request", "Invalid site parameter"));
                 }
-                let shell = ctx.lock_shell();
+                let mut shell = ctx.lock_shell();
+                crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
                 let pol: SiteShieldsPolicy = shell.core.adblocker.get_site_policy(site);
                 ok_json(&serde_json::json!({
                     "site": site,
@@ -1332,7 +1391,8 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
 
             if clear_cookies || clear_cache {
                 if let Some(hook) = get_cef_cookie_control_hook() {
-                    hook.clear_all_cookies_and_cache(clear_cookies, clear_cache);
+                    let cutoff_i64 = cutoff.and_then(|ts| i64::try_from(ts).ok());
+                    hook.clear_cookies_and_cache_since(clear_cookies, clear_cache, cutoff_i64);
                 }
             }
 
@@ -1360,6 +1420,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
             let (hist_removed, perm_removed, tokens_removed) = {
                 let mut shell = ctx.lock_shell();
+                crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
                 let hist_removed = shell.history_store.delete_domain(&norm);
                 let prof_before = shell.roaming.profile.history.len();
                 shell.roaming.profile.history.retain(|h| {
@@ -1387,10 +1448,11 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 shell.core.hsts_store.purge_partition(&norm);
                 shell.core.asset_cache.purge_first_party_partition(&norm);
                 shell.core.adblocker.remove_site_policy(&norm);
+                let policy_removed = shell.roaming.profile.site_policies.remove(&norm).is_some();
                 crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                 let _ = shell.save_history_store();
                 let _ = shell.save_permissions();
-                if shell.roaming.profile.history.len() < prof_before {
+                if shell.roaming.profile.history.len() < prof_before || policy_removed {
                     let _ = shell.roaming.save_profile();
                 }
                 (hist_removed, perm_removed, tokens_removed)
@@ -1968,7 +2030,7 @@ mod feat07_privacy_routes_tests {
     use crate::roaming_store::{EncryptedAuthTokenRecord, HistoryItem};
     use std::sync::Mutex as StdMutex;
 
-    static COOKIE_HOOK_TEST_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    pub(super) static COOKIE_HOOK_TEST_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
 
     struct HookGuard<'a> {
         _lock: std::sync::MutexGuard<'a, ()>,
@@ -2821,6 +2883,167 @@ mod feat13_permissions_tests {
         let j_after: serde_json::Value = serde_json::from_slice(&resp_after.body).unwrap();
         assert_eq!(j_after["total_sites"], 0);
         assert!(j_after["sites"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_persisted_site_policy_translate_prefs_time_range_cookies_and_telemetry() {
+        let (dir, shell) = test_shell("worker2_persistence_and_telemetry");
+        let empty = HashMap::new();
+
+        // 1. Persist site_policy via POST /api/shields/site_policy
+        let set_pol = make_req(
+            "POST",
+            "/api/shields/site_policy",
+            r#"{"site":"strict.example.org","enabled":true,"adblock_level":"aggressive","fingerprint_level":"strict","cookie_level":"block_all","block_all_scripts":true}"#,
+        );
+        let resp_pol = handle("/api/shields/site_policy", &set_pol, &empty, &shell, None)
+            .expect("site_policy handled");
+        assert_eq!(resp_pol.status, "200 OK");
+
+        // 2. Persist translate_prefs via POST /api/translate/prefs
+        let set_tr = make_req(
+            "POST",
+            "/api/translate/prefs",
+            r#"{"enabled":true,"target_lang":"de","auto_prompt_on_foreign_page":false,"always_translate_langs":["fr"],"never_translate_langs":["en"],"never_translate_sites":["docs.example.org"],"selection_popup_enabled":false}"#,
+        );
+        let resp_tr =
+            crate::api_v3::try_handle_v3_route(&set_tr, &empty, &shell).expect("translate prefs");
+        assert_eq!(resp_tr.status, "200 OK");
+
+        // 3. Reload a fresh shell from the same directory and verify both hydrate cleanly!
+        drop(shell);
+        let reloaded = Arc::new(Mutex::new(
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("relaunch shell"),
+        ));
+        let mut q = HashMap::new();
+        q.insert("site".to_string(), "strict.example.org".to_string());
+        let get_pol = make_req("GET", "/api/shields/site_policy", "");
+        let resp_get_pol = handle("/api/shields/site_policy", &get_pol, &q, &reloaded, None)
+            .expect("get site_policy");
+        assert_eq!(resp_get_pol.status, "200 OK");
+        let j_pol: serde_json::Value = serde_json::from_slice(&resp_get_pol.body).unwrap();
+        assert_eq!(j_pol["policy"]["block_all_scripts"], true);
+        assert_eq!(j_pol["policy"]["cookie_level"], "BlockAll");
+
+        let get_tr = make_req("GET", "/api/translate/prefs", "");
+        let resp_get_tr = crate::api_v3::try_handle_v3_route(&get_tr, &empty, &reloaded)
+            .expect("get translate prefs");
+        assert_eq!(resp_get_tr.status, "200 OK");
+        let j_tr: serde_json::Value = serde_json::from_slice(&resp_get_tr.body).unwrap();
+        assert_eq!(j_tr["prefs"]["target_lang"], "de");
+        assert_eq!(j_tr["prefs"]["auto_prompt_on_foreign_page"], false);
+
+        // 4. Verify /api/internal/process-manager returns real OS process telemetry
+        let pm_req = make_req("GET", "/api/internal/process-manager", "");
+        let pm_resp = crate::api_v3::try_handle_v3_route(&pm_req, &empty, &reloaded)
+            .expect("process-manager");
+        assert_eq!(pm_resp.status, "200 OK");
+        let j_pm: serde_json::Value = serde_json::from_slice(&pm_resp.body).unwrap();
+        assert_eq!(j_pm["browser_process"]["pid"], std::process::id());
+        #[cfg(target_os = "linux")]
+        assert!(
+            j_pm["browser_process"]["rss_bytes"].as_u64().unwrap_or(0) > 0,
+            "Linux /proc/self RSS telemetry must be > 0"
+        );
+
+        // 5. Verify /api/security/cert_bypass & /api/security/allow_http_once update fast registries
+        let cert_req = make_req(
+            "POST",
+            "/api/security/cert_bypass",
+            r#"{"host":"selfsigned.example.test"}"#,
+        );
+        let cert_resp = crate::api_v3::try_handle_v3_route(&cert_req, &empty, &reloaded)
+            .expect("cert_bypass");
+        assert_eq!(cert_resp.status, "200 OK");
+        assert!(crate::api_v3::is_cert_bypassed(
+            &reloaded,
+            "selfsigned.example.test",
+            "https://selfsigned.example.test/"
+        ));
+
+        let http_req = make_req(
+            "POST",
+            "/api/security/allow_http_once",
+            r#"{"url":"http://legacy.example.test/login"}"#,
+        );
+        let http_resp = crate::api_v3::try_handle_v3_route(&http_req, &empty, &reloaded)
+            .expect("allow_http_once");
+        assert_eq!(http_resp.status, "200 OK");
+        assert!(crate::api_v3::is_http_allowed_for_host_or_url(
+            &reloaded,
+            "legacy.example.test",
+            "http://legacy.example.test/login"
+        ));
+
+        // 6. Verify /api/privacy/clear_browsing_data passes time-range cutoff to hook
+        struct RangeCaptureHook(std::sync::Mutex<Vec<(bool, bool, Option<i64>)>>);
+        impl CefCookieControlHook for RangeCaptureHook {
+            fn list_cookies(&self) -> Vec<CookieDomainSummary> {
+                Vec::new()
+            }
+            fn delete_domain(&self, _domain: &str) -> u32 {
+                0
+            }
+            fn delete_one(&self, _domain: &str, _name: &str, _path: &str) -> bool {
+                false
+            }
+            fn clear_all_cookies_and_cache(&self, _clear_cookies: bool, _clear_cache: bool) {}
+            fn clear_cookies_and_cache_since(
+                &self,
+                clear_cookies: bool,
+                clear_cache: bool,
+                cutoff_unix_secs: Option<i64>,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((clear_cookies, clear_cache, cutoff_unix_secs));
+            }
+        }
+        let _hook_lock = super::feat07_privacy_routes_tests::COOKIE_HOOK_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cap_hook = Arc::new(RangeCaptureHook(std::sync::Mutex::new(Vec::new())));
+        register_cef_cookie_control_hook(cap_hook.clone());
+
+        let r1 = make_req(
+            "POST",
+            "/api/privacy/clear_browsing_data",
+            r#"{"range":"1h","cookies":true,"cache":false}"#,
+        );
+        let resp1 = handle(
+            "/api/privacy/clear_browsing_data",
+            &r1,
+            &empty,
+            &reloaded,
+            None,
+        )
+        .expect("clear 1h");
+        assert_eq!(resp1.status, "200 OK");
+
+        let r2 = make_req(
+            "POST",
+            "/api/privacy/clear_browsing_data",
+            r#"{"range":"all","cookies":true,"cache":true}"#,
+        );
+        let resp2 = handle(
+            "/api/privacy/clear_browsing_data",
+            &r2,
+            &empty,
+            &reloaded,
+            None,
+        )
+        .expect("clear all");
+        assert_eq!(resp2.status, "200 OK");
+        clear_cef_cookie_control_hook();
+
+        let calls = cap_hook.0.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].0 && !calls[0].1 && calls[0].2.is_some());
+        assert!(calls[1].0 && calls[1].1 && calls[1].2.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

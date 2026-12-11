@@ -40,20 +40,18 @@ pub(super) fn handle_web_proxy(
         }
     };
 
-    let blocked_rule = {
-        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        match shell.core.adblocker.evaluate_request(
-            &scrubbed_url,
-            &host,
-            &host,
-            NetworkResourceType::MainFrameDocument,
-        ) {
-            FilterDecision::BlockedByDomainRule(rule)
-            | FilterDecision::BlockedByPatternRule(rule) => Some(rule),
-            _ => None,
-        }
-        // NOTE: Never mutate persistent browsing history on a `GET /api/web_proxy` request.
+    let blocked_rule = match crate::adblock_cache::evaluate_request(
+        shell_mutex,
+        &scrubbed_url,
+        &host,
+        &host,
+        NetworkResourceType::MainFrameDocument,
+    ) {
+        FilterDecision::BlockedByDomainRule(rule)
+        | FilterDecision::BlockedByPatternRule(rule) => Some(rule),
+        _ => None,
     };
+    // NOTE: Never mutate persistent browsing history on a `GET /api/web_proxy` request.
     if let Some(rule) = blocked_rule {
         return error_resp(
             "SINGULARITY SHIELD — TRACKER BLOCKED",
