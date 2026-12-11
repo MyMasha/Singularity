@@ -9084,5 +9084,226 @@ window.__sgTogglePowerSaver = togglePowerSaverMode;
     );
 }
 
+#[test]
+fn test_popover_flex_overflow_sweep_and_extensions_svg_controls() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+
+    // 1. Shared popover primitives in styles.css prevent horizontal flex overflow
+    let pop_body = slice_between(&css, ".sg-pop-body {", ".sg-pop-footer {");
+    assert!(
+        pop_body.contains("overflow-x: hidden;"),
+        ".sg-pop-body must set overflow-x: hidden"
+    );
+    let pop_item = slice_between(&css, ".sg-pop-item {", ".sg-pop-item:hover");
+    assert!(
+        pop_item.contains("min-width: 0;") && pop_item.contains("overflow: hidden;"),
+        ".sg-pop-item must set min-width: 0 and overflow: hidden"
+    );
+    let pop_card = slice_between(&css, ".sg-pop-card {", ".sg-pop-seg {");
+    assert!(
+        pop_card.contains("min-width: 0;") && pop_card.contains("overflow: hidden;"),
+        ".sg-pop-card must set min-width: 0 and overflow: hidden"
+    );
+    let pop_seg = slice_between(&css, ".sg-pop-seg {", ".sg-pop-seg button {");
+    assert!(
+        pop_seg.contains("flex-shrink: 0;"),
+        ".sg-pop-seg must set flex-shrink: 0"
+    );
+    let pop_seg_btn = slice_between(&css, ".sg-pop-seg button {", ".sg-pop-seg button.active {");
+    assert!(
+        pop_seg_btn.contains("white-space: nowrap;"),
+        ".sg-pop-seg button must set white-space: nowrap"
+    );
+
+    // 2. Extensions popover row & left button prevent horizontal overflow and use crisp SVGs
+    let ext_pop = slice_between(&js, "else if (kind === \"extensions\") {", "// --- POPOVER 6:");
+    assert!(
+        ext_pop.contains("min-width:0;overflow:hidden;")
+            && ext_pop.contains("width:auto;min-width:0;overflow:hidden;"),
+        "extensions popover row and left button must apply min-width:0 and overflow:hidden (with width:auto on left)"
+    );
+    assert!(
+        !ext_pop.contains("\"📌\"") && !ext_pop.contains("\"⋮\"") && ext_pop.contains("mkSvgPaths("),
+        "extensions popover must render crisp inline SVGs via mkSvgPaths instead of raw OS emojis"
+    );
+}
+
+#[test]
+fn test_power_saver_four_regressions_fixed() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let html = read_ui_asset("assets/ui/body.html");
+
+    // 1. Real blurred UI selectors under body.power-saver-active (no dead legacy selectors)
+    let ps_blur_block = slice_between(
+        &css,
+        "body.power-saver-active .apple-bar,",
+        ".eco-summary-row {",
+    );
+    for sel in [
+        "body.power-saver-active #ntp-bookmarks-bar",
+        "body.power-saver-active #chrome-bookmarks-bar",
+        "body.power-saver-active #omnibox-dropdown",
+        "body.power-saver-active #ntp-omnibox-dropdown",
+        "body.power-saver-active #onboarding-overlay",
+        "body.power-saver-active #command-palette-modal",
+        "body.power-saver-active #tab-search-modal",
+        "body.power-saver-active #clear-data-modal",
+        "body.power-saver-active #crash-report-modal",
+        "body.power-saver-active #v3-overlay-scrim",
+        "body.power-saver-active #v3-internal-frame-modal",
+        "body.power-saver-active #tab-context-menu",
+        "body.power-saver-active #update-floating-bar",
+        "body.power-saver-active .imgv-toolbar",
+        "body.power-saver-active #v3-sidebar",
+        "body.power-saver-active #settings-modal",
+    ] {
+        assert!(
+            ps_blur_block.contains(sel),
+            "body.power-saver-active blur kill-list missing real selector {sel}"
+        );
+    }
+    for dead_sel in [
+        ".sg-modal-backdrop",
+        ".sg-popover",
+        ".v3-popover",
+        ".ntp-card",
+        ".ntp-search-box",
+        ".top-bar",
+    ] {
+        assert!(
+            !ps_blur_block.contains(dead_sel),
+            "body.power-saver-active must not contain dead selector {dead_sel}"
+        );
+    }
+
+    // 2. #sel-perf-power-policy uses engine-pill-select instead of sg-select
+    assert!(
+        html.contains("id=\"sel-perf-power-policy\" class=\"engine-pill-select\""),
+        "#sel-perf-power-policy must use class=\"engine-pill-select\""
+    );
+
+    // 3. applyLanguage() calls window.__sgSyncPowerSaverUI()
+    let apply_lang = slice_between(
+        &js,
+        "function applyLanguage(lang) {",
+        "async function selectLanguage(",
+    );
+    assert!(
+        apply_lang.contains(
+            "if (typeof window.__sgSyncPowerSaverUI === \"function\") window.__sgSyncPowerSaverUI();"
+        ),
+        "applyLanguage() must re-sync Power Saver summary and tooltips via window.__sgSyncPowerSaverUI()"
+    );
+
+    // 4. applyPowerSaverPolicy honors backend energy_saver_engaged decision for battery policies while preserving manual toggle on "off"
+    let phase3_start = js
+        .find("(function initSingularityPhase3Controller()")
+        .expect("initSingularityPhase3Controller must exist");
+    let ps_block = slice_between(
+        &js[phase3_start..],
+        "async function applyPowerSaverPolicy(policyKey) {",
+        "async function togglePowerSaverMode() {",
+    );
+    let script = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+let powerSaverMode = false;
+let powerSaverPolicy = "below_20";
+let livePowerTelemetry = {{}};
+const ipc = [];
+let sweeps = 0;
+let syncs = 0;
+const L = (en) => en;
+const sendNativeIpc = (m) => ipc.push(m);
+const sweepInactiveTabsForRam = () => {{ sweeps++; }};
+const syncPowerSaverUI = () => {{ syncs++; }};
+const showToast = () => {{}};
+let nextDecision = true;
+const apiPostJson = async (u, body) => ({{
+  ok: true,
+  policy: body.policy,
+  telemetry: {{ on_ac_power: false, battery_percent: 15 }},
+  decision: {{ energy_saver_engaged: nextDecision }}
+}});
+{ps_block}
+(async () => {{
+  nextDecision = true;
+  await applyPowerSaverPolicy("below_20");
+  assert.strictEqual(powerSaverMode, true, "below_20 must engage powerSaverMode when backend returns energy_saver_engaged=true");
+  assert.ok(ipc.some(m => m.cmd === "set_power_saver" && m.enabled === true));
+  assert.strictEqual(sweeps, 1);
+
+  nextDecision = false;
+  ipc.length = 0;
+  await applyPowerSaverPolicy("off");
+  assert.strictEqual(powerSaverMode, true, "switching to off must preserve manual toggle");
+  assert.strictEqual(ipc.length, 0);
+
+  nextDecision = false;
+  await applyPowerSaverPolicy("on_battery");
+  assert.strictEqual(powerSaverMode, false, "non-off policy returning engaged=false must update powerSaverMode");
+  assert.ok(ipc.some(m => m.cmd === "set_power_saver" && m.enabled === false));
+  console.log("POWER_SAVER_POLICY_DECISION_OK");
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+"#
+    );
+    let out = run_node_script(&script).expect("node execution for applyPowerSaverPolicy");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("POWER_SAVER_POLICY_DECISION_OK"),
+        "applyPowerSaverPolicy behavioral check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_split_bar_inset_zoom_popover_presets_and_qr_anchor_fix() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+
+    // 1. body.bar-only #v3-split-bar respects --v3-left-inset
+    let split_bar_css = slice_between(&css, "body.bar-only #v3-split-bar {", ".split-pane-ctrl {");
+    assert!(
+        split_bar_css.contains("left: var(--v3-left-inset, 0px);")
+            && !split_bar_css.contains("left: 0;"),
+        "body.bar-only #v3-split-bar must use left: var(--v3-left-inset, 0px)"
+    );
+
+    // 2. Zoom popover uses btn-subtle (not non-existent sg-pop-btn), height 156, and quick preset pills
+    let zoom_pop = slice_between(
+        &js,
+        "else if (kind === \"zoom_control\") {",
+        "// --- POPOVER: SITE PERMISSION PROMPT",
+    );
+    assert!(
+        zoom_pop.contains("btn-subtle sg-zoom-reset-btn") && !zoom_pop.contains("sg-pop-btn"),
+        "zoom_control reset button must use btn-subtle instead of non-existent sg-pop-btn"
+    );
+    assert!(
+        zoom_pop.contains("[75, 100, 125, 150]") && zoom_pop.contains("sg-zoom-presets"),
+        "zoom_control popover must render quick zoom preset pills (75%, 100%, 125%, 150%)"
+    );
+    assert!(
+        js.contains("\"zoom_control\", 248, 156")
+            && js.contains("\"zoom_control\",\n          248,\n          156,"),
+        "zoom_control floating popover height must be bumped to 156"
+    );
+
+    // 3. Dead #btn-v3-qr reference removed in favor of #btn-qr-share
+    let open_pop = slice_between(
+        &js,
+        "async function openPopover(kind) {",
+        "const pop = byId(\"v3-popover-panel\");",
+    );
+    assert!(
+        open_pop.contains("byId(\"btn-qr-share\")") && !open_pop.contains("btn-v3-qr"),
+        "openPopover('qr') must anchor to #btn-qr-share without dead #btn-v3-qr reference"
+    );
+}
+
 
 

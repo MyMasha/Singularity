@@ -66,7 +66,7 @@
         </div>
 
         <div class="tab-strip-right">
-          <button type="button" class="icon-btn" id="btn-tab-search-chevron" title="Search open tabs (Ctrl+Shift+A)" aria-label="Search open tabs (Ctrl+Shift+A)">
+          <button type="button" class="icon-btn" id="btn-tab-search-chevron" title="Search open tabs (Ctrl+Shift+A)" data-i18n-title="nav_tab_search" aria-label="Search open tabs (Ctrl+Shift+A)" data-i18n-aria="nav_tab_search">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="6 9 12 15 18 9"/>
             </svg>
@@ -97,10 +97,10 @@
             </button>
           </div>
           <span class="toolbar-sep" aria-hidden="true"></span>
-          <button type="button" class="icon-btn" id="btn-v3-sidebar" title="Sidebar Panels (F4)" aria-label="Sidebar Panels (F4)">
+          <button type="button" class="icon-btn" id="btn-v3-sidebar" title="Sidebar Panels (F4)" data-i18n-title="nav_sidebar" aria-label="Sidebar Panels (F4)" data-i18n-aria="nav_sidebar">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
           </button>
-          <button type="button" class="icon-btn" id="btn-v3-vertical-tabs" title="Vertical Tabs &amp; Workspaces" aria-label="Vertical Tabs &amp; Workspaces">
+          <button type="button" class="icon-btn" id="btn-v3-vertical-tabs" title="Vertical Tabs &amp; Workspaces" data-i18n-title="nav_vertical_tabs" aria-label="Vertical Tabs &amp; Workspaces" data-i18n-aria="nav_vertical_tabs">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="14" y2="18"/></svg>
           </button>
         </div>
@@ -108,7 +108,7 @@
         <!-- Center Column: Wide Spacious Unified Omnibar -->
         <div class="omnibar-wrap">
           <div class="safari-omnibar">
-            <button type="button" class="omnibar-lead-icon site-sec-internal" id="btn-site-info" data-security-state="internal" title="View site information" data-i18n-title="site_info_title" aria-label="View site information" aria-haspopup="dialog">
+            <button type="button" class="omnibar-lead-icon site-sec-internal" id="btn-site-info" data-security-state="internal" title="View site information" data-i18n-title="site_info_title" aria-label="View site information" data-i18n-aria="site_info_title" aria-haspopup="dialog">
               <span class="site-info-ico" id="site-info-icon" aria-hidden="true">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="12" cy="12" r="9"/>
@@ -122,12 +122,12 @@
                    aria-label="Address and search bar"
                    placeholder="Search or enter website address"
                    data-i18n-placeholder="omnibar_placeholder" />
-            <button type="button" class="omnibar-drm-pill" id="btn-drm-mode" style="display:none" title="DRM Protected Playback Mode (PlayReady / Widevine VMP)">DRM</button>
+            <button type="button" class="omnibar-drm-pill" id="btn-drm-mode" style="display:none" title="DRM Protected Playback Mode (PlayReady / Widevine VMP)" data-i18n-title="nav_drm_mode">DRM</button>
             <button type="button" class="omnibar-act-btn omnibar-zoom-pill" id="btn-addr-zoom" style="display:none" title="Page zoom">100%</button>
-            <button type="button" class="omnibar-act-btn" id="btn-reader-mode" title="Reader Mode (F9)" aria-label="Reader Mode (F9)">
+            <button type="button" class="omnibar-act-btn" id="btn-reader-mode" title="Reader Mode (F9)" data-i18n-title="nav_reader_mode" aria-label="Reader Mode (F9)" data-i18n-aria="nav_reader_mode">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             </button>
-            <button type="button" class="omnibar-act-btn" id="btn-qr-share" title="Share QR Code" aria-label="Share QR Code">
+            <button type="button" class="omnibar-act-btn" id="btn-qr-share" title="Share QR Code" data-i18n-title="nav_qr_share" aria-label="Share QR Code" data-i18n-aria="nav_qr_share">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3z"/></svg>
             </button>
             <button type="button" class="omnibar-act-btn addr-adblock-btn" id="btn-addr-adblock" title="Singularity Adblock Shield" data-i18n-title="addr_adblock_title" aria-label="Singularity Adblock Shield" data-i18n-aria="addr_adblock_title">
@@ -227,9 +227,9 @@
         <select id="split-left-select" class="engine-pill-select split-tab-select" aria-label="Left pane tab"></select>
       </div>
       <div class="split-bar-center">
-        <button type="button" class="split-bar-btn" id="btn-split-new-right" title="New tab in right pane" aria-label="New tab in right pane">+</button>
-        <button type="button" class="split-bar-btn" id="btn-split-swap" title="Swap left and right panes" aria-label="Swap left and right panes">⇄</button>
-        <button type="button" class="split-bar-btn danger" id="btn-split-close" title="Close Split View" aria-label="Close Split View">✕</button>
+        <button type="button" class="split-bar-btn" id="btn-split-new-right" title="New tab in right pane" data-i18n-title="split_new_right" aria-label="New tab in right pane" data-i18n-aria="split_new_right">+</button>
+        <button type="button" class="split-bar-btn" id="btn-split-swap" title="Swap left and right panes" data-i18n-title="split_swap" aria-label="Swap left and right panes" data-i18n-aria="split_swap">⇄</button>
+        <button type="button" class="split-bar-btn danger" id="btn-split-close" title="Close Split View" data-i18n-title="split_close" aria-label="Close Split View" data-i18n-aria="split_close">✕</button>
       </div>
       <div class="split-pane-ctrl" id="split-right-ctrl" data-split-side="right">
         <span class="split-side-tag" data-i18n="split_right_tag">Right</span>
@@ -297,7 +297,7 @@
       </section>
 
       <!-- OLED HARDENED IMAGE VIEWER (`singularity://image/<id>`) -->
-      <section id="image-viewer-stage" aria-label="Image Viewer">
+      <section id="image-viewer-stage" aria-label="Image Viewer" data-i18n-aria="imgv_aria">
         <div class="imgv-canvas-wrap" id="image-viewer-canvas">
           <img id="image-viewer-img" alt="" draggable="false" />
         </div>
@@ -307,26 +307,26 @@
             <span class="imgv-meta" id="image-viewer-meta"></span>
           </div>
           <span class="imgv-sep" aria-hidden="true"></span>
-          <button type="button" class="imgv-btn" id="btn-imgv-zoom-out" title="Zoom out (-)" aria-label="Zoom out (-)">
+          <button type="button" class="imgv-btn" id="btn-imgv-zoom-out" title="Zoom out (-)" data-i18n-title="imgv_zoom_out" aria-label="Zoom out (-)" data-i18n-aria="imgv_zoom_out">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
           </button>
-          <span class="imgv-zoom-pct" id="image-viewer-zoom-label">Fit</span>
-          <button type="button" class="imgv-btn" id="btn-imgv-zoom-in" title="Zoom in (+)" aria-label="Zoom in (+)">
+          <span class="imgv-zoom-pct" id="image-viewer-zoom-label" data-i18n="imgv_fit_label">Fit</span>
+          <button type="button" class="imgv-btn" id="btn-imgv-zoom-in" title="Zoom in (+)" data-i18n-title="imgv_zoom_in" aria-label="Zoom in (+)" data-i18n-aria="imgv_zoom_in">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><line x1="20" y1="20" x2="16.35" y2="16.35"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-fit" title="Fit to window (0)">Fit</button>
-          <button type="button" class="imgv-btn" id="btn-imgv-actual" title="Actual size (1:1)">100%</button>
+          <button type="button" class="imgv-btn" id="btn-imgv-fit" title="Fit to window (0)" data-i18n-title="imgv_fit_title" data-i18n="imgv_fit_label">Fit</button>
+          <button type="button" class="imgv-btn" id="btn-imgv-actual" title="Actual size (1:1)" data-i18n-title="imgv_actual_title">100%</button>
           <span class="imgv-sep" aria-hidden="true"></span>
-          <button type="button" class="imgv-btn" id="btn-imgv-rotate" title="Rotate 90 degrees (R)" aria-label="Rotate 90 degrees (R)">
+          <button type="button" class="imgv-btn" id="btn-imgv-rotate" title="Rotate 90 degrees (R)" data-i18n-title="imgv_rotate" aria-label="Rotate 90 degrees (R)" data-i18n-aria="imgv_rotate">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-checker" title="Toggle transparency grid" aria-label="Toggle transparency grid">
+          <button type="button" class="imgv-btn" id="btn-imgv-checker" title="Toggle transparency grid" data-i18n-title="imgv_checker" aria-label="Toggle transparency grid" data-i18n-aria="imgv_checker">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18M12 3v18"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-download" title="Save copy" aria-label="Save copy">
+          <button type="button" class="imgv-btn" id="btn-imgv-download" title="Save copy" data-i18n-title="imgv_save_copy" aria-label="Save copy" data-i18n-aria="imgv_save_copy">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
-          <button type="button" class="imgv-btn" id="btn-imgv-close" title="Close viewer (Esc)" aria-label="Close viewer (Esc)" data-i18n-aria="btn_close">
+          <button type="button" class="imgv-btn" id="btn-imgv-close" title="Close viewer (Esc)" data-i18n-title="imgv_close" aria-label="Close viewer (Esc)" data-i18n-aria="btn_close">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
@@ -1843,7 +1843,7 @@
                   <div class="sg-row-desc" data-i18n="perf_powersaver_policy_desc">Automatically engage Power Saver when unplugged, at low battery, or when Windows Battery Saver is active.</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <select id="sel-perf-power-policy" class="sg-select" aria-label="Power Saver activation policy">
+                  <select id="sel-perf-power-policy" class="engine-pill-select" aria-label="Power Saver activation policy" data-i18n-aria="perf_powersaver_policy_title">
                     <option value="below_20" data-i18n="perf_policy_below_20">Battery &le; 20% or OS Saver</option>
                     <option value="below_30" data-i18n="perf_policy_below_30">Battery &le; 30% or OS Saver</option>
                     <option value="on_battery" data-i18n="perf_policy_on_battery">Always on Battery</option>
@@ -2031,13 +2031,13 @@
   <aside id="v3-vertical-rail" aria-label="Vertical tabs rail"></aside>
   <aside id="v3-sidebar" aria-label="Singularity Sidebar">
     <div class="v3-sb-tabs">
-      <button type="button" class="v3-sb-tab active" data-sb="bookmarks">Bookmarks</button>
-      <button type="button" class="v3-sb-tab" data-sb="history">History</button>
-      <button type="button" class="v3-sb-tab" data-sb="downloads">Downloads</button>
-      <button type="button" class="v3-sb-tab" data-sb="reading">Read Later</button>
-      <button type="button" class="v3-sb-tab" data-sb="notes">Notes</button>
-      <button type="button" class="v3-sb-tab" data-sb="collections">Collections</button>
-      <button type="button" class="v3-sb-tab" id="btn-v3-sb-close" style="margin-left:auto;" aria-label="Close sidebar" data-i18n-aria="btn_close" title="Close (Esc)">✕</button>
+      <button type="button" class="v3-sb-tab active" data-sb="bookmarks" data-i18n="sb_tab_bookmarks">Bookmarks</button>
+      <button type="button" class="v3-sb-tab" data-sb="history" data-i18n="sb_tab_history">History</button>
+      <button type="button" class="v3-sb-tab" data-sb="downloads" data-i18n="sb_tab_downloads">Downloads</button>
+      <button type="button" class="v3-sb-tab" data-sb="reading" data-i18n="sb_tab_reading">Read Later</button>
+      <button type="button" class="v3-sb-tab" data-sb="notes" data-i18n="sb_tab_notes">Notes</button>
+      <button type="button" class="v3-sb-tab" data-sb="collections" data-i18n="sb_tab_collections">Collections</button>
+      <button type="button" class="v3-sb-tab" id="btn-v3-sb-close" style="margin-left:auto;" aria-label="Close sidebar" data-i18n-aria="btn_close" title="Close (Esc)" data-i18n-title="btn_close_esc">✕</button>
     </div>
     <div class="v3-sb-body" id="v3-sb-body"></div>
   </aside>
@@ -2045,8 +2045,8 @@
   <div id="command-palette-modal" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="v3-modal-card">
       <div class="v3-modal-input-row">
-        <input id="command-palette-input" class="v3-modal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Type a command" placeholder="Type a command (Ctrl+K / F2)..." />
-        <button type="button" id="btn-command-palette-close" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
+        <input id="command-palette-input" class="v3-modal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Type a command" data-i18n-aria="cmd_palette_ph" placeholder="Type a command (Ctrl+K / F2)..." data-i18n-placeholder="cmd_palette_ph" />
+        <button type="button" id="btn-command-palette-close" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)" data-i18n-title="btn_close_esc">&times;</button>
       </div>
       <div id="command-palette-list" class="v3-modal-list" role="listbox" aria-label="Commands"></div>
     </div>
@@ -2055,29 +2055,30 @@
   <div id="tab-search-modal" role="dialog" aria-modal="true" aria-label="Search Open Tabs">
     <div class="v3-modal-card">
       <div class="v3-modal-input-row">
-        <input id="tab-search-input" class="v3-modal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Search open and recently closed tabs" placeholder="Search open &amp; recently closed tabs (Ctrl+Shift+A)..." />
-        <button type="button" id="btn-tab-search-close" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
+        <input id="tab-search-input" class="v3-modal-input" type="text" autocomplete="off" spellcheck="false" aria-label="Search open and recently closed tabs" data-i18n-aria="tab_search_ph" placeholder="Search open &amp; recently closed tabs (Ctrl+Shift+A)..." data-i18n-placeholder="tab_search_ph" />
+        <button type="button" id="btn-tab-search-close" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)" data-i18n-title="btn_close_esc">&times;</button>
       </div>
       <div id="tab-search-list" class="v3-modal-list" role="listbox" aria-label="Open and recently closed tabs"></div>
     </div>
   </div>
 
   <div id="find-in-page-bar" role="search" aria-label="Find in page">
-    <input id="find-in-page-input" type="text" aria-label="Find in page" placeholder="Find in page (Ctrl+F)..." />
+    <input id="find-in-page-input" type="text" aria-label="Find in page" data-i18n-aria="find_in_page_ph" placeholder="Find in page (Ctrl+F)..." data-i18n-placeholder="find_in_page_ph" />
     <span id="find-in-page-count" class="find-count-badge"></span>
     <button type="button" id="btn-find-case" class="v3-chip-btn" aria-pressed="false" title="Match case">Aa</button>
-    <button type="button" class="v3-chip-btn" id="btn-find-prev" aria-label="Previous match" title="Previous match (Shift+Enter)">↑</button>
-    <button type="button" class="v3-chip-btn" id="btn-find-next" aria-label="Next match" title="Next match (Enter)">↓</button>
-    <button type="button" class="v3-chip-btn" id="btn-find-close" aria-label="Close find bar" data-i18n-aria="btn_close" title="Close (Esc)">✕</button>
+    <button type="button" class="v3-chip-btn" id="btn-find-prev" aria-label="Previous match" data-i18n-aria="find_prev_match" title="Previous match (Shift+Enter)" data-i18n-title="find_prev_match">↑</button>
+    <button type="button" class="v3-chip-btn" id="btn-find-next" aria-label="Next match" data-i18n-aria="find_next_match" title="Next match (Enter)" data-i18n-title="find_next_match">↓</button>
+    <button type="button" class="v3-chip-btn" id="btn-find-close" aria-label="Close find bar" data-i18n-aria="btn_close" title="Close (Esc)" data-i18n-title="btn_close_esc">✕</button>
   </div>
 
   <div id="v3-popover-panel" role="dialog" aria-label="Singularity Quick Popover"></div>
 
   <div id="v3-internal-frame-modal" role="dialog" aria-modal="true" aria-label="Internal Page Viewer">
     <div class="v3-modal-card" style="width:min(1080px,95vw);height:82vh;max-height:86vh;">
-      <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.12);">
-        <span id="v3-internal-frame-title" style="font-family:var(--font-mono);font-size:12.5px;color:var(--gold-bright);">browser://urls</span>
-        <button type="button" class="v3-chip-btn" id="btn-v3-internal-close" title="Close (Esc)">Close</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.12);flex-wrap:wrap;">
+        <span id="v3-internal-frame-title" style="font-family:var(--font-mono);font-size:12.5px;color:var(--gold-bright);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">browser://urls</span>
+        <div id="v3-reader-typo-bar" class="v3-reader-typo-bar" style="display:none;" role="toolbar" aria-label="Reader typography controls"></div>
+        <button type="button" class="v3-chip-btn" id="btn-v3-internal-close" title="Close (Esc)" data-i18n-title="btn_close_esc" data-i18n="btn_close">Close</button>
       </div>
       <iframe id="v3-internal-iframe" title="Internal page content" sandbox="" style="flex:1;width:100%;border:none;background:#000;"></iframe>
     </div>
@@ -2090,7 +2091,7 @@
     <div id="group-editor-colors" class="grp-ed-colors" role="radiogroup" aria-label="Group color"></div>
     <button type="button" id="btn-grp-ed-ok" class="grp-ed-btn primary">OK</button>
     <button type="button" id="btn-grp-ed-ungroup" class="grp-ed-btn" data-i18n="btn_ungroup">Ungroup</button>
-    <button type="button" id="btn-grp-ed-close" class="grp-ed-btn grp-ed-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
+    <button type="button" id="btn-grp-ed-close" class="grp-ed-btn grp-ed-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)" data-i18n-title="btn_close_esc">&times;</button>
   </div>
 
   <div id="tab-context-menu" role="menu" aria-label="Tab actions"></div>
@@ -2103,12 +2104,12 @@
           <h2 class="crash-title" id="crash-modal-title">Singularity recovered from a crash</h2>
           <p class="crash-sub" id="crash-modal-sub">Your open windows, tabs, and video positions were automatically restored. Copy the error report below and share it with us so we can fix the issue.</p>
         </div>
-        <button type="button" id="btn-crash-x" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)">&times;</button>
+        <button type="button" id="btn-crash-x" class="v3-modal-close-btn" aria-label="Close" data-i18n-aria="btn_close" title="Close (Esc)" data-i18n-title="btn_close_esc">&times;</button>
       </div>
       <textarea id="crash-report-text" aria-label="Crash error report" readonly spellcheck="false"></textarea>
       <div class="crash-actions">
-        <button type="button" class="crash-btn-copy" id="btn-crash-copy">Copy Error Report</button>
-        <button type="button" class="crash-btn-close" id="btn-crash-close" title="Close (Esc)">Close</button>
+        <button type="button" class="crash-btn-copy" id="btn-crash-copy" data-i18n="crash_btn_copy">Copy Error Report</button>
+        <button type="button" class="crash-btn-close" id="btn-crash-close" title="Close (Esc)" data-i18n-title="btn_close_esc" data-i18n="btn_close">Close</button>
       </div>
     </div>
   </div>

@@ -1049,6 +1049,33 @@ fn wrap_oled_shell(
         .map(Cow::Owned)
         .unwrap_or(Cow::Borrowed("__CSP_NONCE__"));
 
+    let toast_copied_json = serde_json::to_string(tr(is_fr, "JSON copié", "JSON copied"))
+        .unwrap_or_else(|_| "\"JSON copied\"".into());
+    let toast_clip_unavail = serde_json::to_string(tr(
+        is_fr,
+        "Presse-papiers indisponible",
+        "Clipboard unavailable",
+    ))
+    .unwrap_or_else(|_| "\"Clipboard unavailable\"".into());
+    let toast_exported_prefix = serde_json::to_string(tr(
+        is_fr,
+        "Exporté : singularity-",
+        "Exported singularity-",
+    ))
+    .unwrap_or_else(|_| "\"Exported singularity-\"".into());
+    let toast_timeout_prefix = serde_json::to_string(tr(
+        is_fr,
+        "Délai API dépassé : ",
+        "API timeout: ",
+    ))
+    .unwrap_or_else(|_| "\"API timeout: \"".into());
+    let toast_error_prefix = serde_json::to_string(tr(is_fr, "Erreur API : ", "API error: "))
+        .unwrap_or_else(|_| "\"API error: \"".into());
+
+    let safe_body_html = safe_body_html
+        .replace("<table class=\"sg-table\">", "<div class=\"sg-table-wrap\"><table class=\"sg-table\">")
+        .replace("</table>", "</table></div>");
+
     format!(
         r#"<!DOCTYPE html>
 <html lang="{lang}">
@@ -1058,7 +1085,9 @@ fn wrap_oled_shell(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'nonce-{csp_nonce}'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none';">
 <title>browser://{slug} — {title}</title>
 <style>
-:root {{
+:root,
+:root[data-theme="trou_noir"] {{
+  color-scheme: dark;
   --bg: #000000;
   --surface: #0C0D12;
   --surface-hover: #13151D;
@@ -1082,6 +1111,118 @@ fn wrap_oled_shell(
   --gold: #FF9F2E;
   --cyan: #FFD07A;
   --violet: #FFBE6B;
+}}
+:root[data-theme="pulsar"] {{
+  --bg: #040A12;
+  --surface: #07101B;
+  --surface-hover: #0B1624;
+  --border: rgba(56, 217, 245, 0.24);
+  --text: #ECFAFF;
+  --muted: #87A8BA;
+  --gold: #38D9F5;
+  --cyan: #A8F3FF;
+  --violet: #67E8F9;
+}}
+:root[data-theme="nebuleuse"] {{
+  --bg: #0B0614;
+  --surface: #110A1C;
+  --surface-hover: #160E24;
+  --border: rgba(185, 117, 255, 0.24);
+  --text: #F6EEFF;
+  --muted: #A694BE;
+  --gold: #B975FF;
+  --cyan: #E4C7FF;
+  --violet: #C88FFF;
+}}
+:root[data-theme="eclipse"] {{
+  --bg: #120507;
+  --surface: #16080B;
+  --surface-hover: #1C0B0F;
+  --border: rgba(255, 77, 94, 0.26);
+  --text: #FFF0F2;
+  --muted: #B89197;
+  --gold: #FF4D5E;
+  --cyan: #FFADB6;
+  --violet: #FF6B79;
+}}
+:root[data-theme="aurore"] {{
+  --bg: #040F0C;
+  --surface: #07140F;
+  --surface-hover: #0A1B14;
+  --border: rgba(52, 211, 153, 0.24);
+  --text: #ECFDF5;
+  --muted: #86AE9F;
+  --gold: #34D399;
+  --cyan: #A7F3D0;
+  --violet: #5EEAD4;
+}}
+:root[data-theme="foret"] {{
+  --bg: #050E08;
+  --surface: #09150D;
+  --surface-hover: #0D1D12;
+  --border: rgba(74, 222, 128, 0.24);
+  --text: #EFFDF4;
+  --muted: #8BB297;
+  --gold: #4ADE80;
+  --cyan: #BBF7D0;
+  --violet: #86EFAC;
+}}
+:root[data-theme="ocean"] {{
+  --bg: #040A14;
+  --surface: #081322;
+  --surface-hover: #0C1B30;
+  --border: rgba(56, 189, 248, 0.26);
+  --text: #F0F9FF;
+  --muted: #8AA9C2;
+  --gold: #38BDF8;
+  --cyan: #BAE6FD;
+  --violet: #7DD3FC;
+}}
+:root[data-theme="riviere"] {{
+  --bg: #041011;
+  --surface: #08181A;
+  --surface-hover: #0C2123;
+  --border: rgba(45, 212, 191, 0.26);
+  --text: #F0FDFA;
+  --muted: #85B0AE;
+  --gold: #2DD4BF;
+  --cyan: #99F6E4;
+  --violet: #5EEAD4;
+}}
+:root[data-theme="montagnes"] {{
+  --bg: #0A0B12;
+  --surface: #121521;
+  --surface-hover: #181C2C;
+  --border: rgba(165, 180, 252, 0.26);
+  --text: #F2F4FF;
+  --muted: #98A0C0;
+  --gold: #818CF8;
+  --cyan: #E0E7FF;
+  --violet: #A5B4FC;
+}}
+:root[data-surface="soleil_dark"] {{
+  color-scheme: dark;
+  --bg: #202124;
+  --surface: #2B2D31;
+  --surface-hover: #35363A;
+  --border: rgba(255, 255, 255, 0.12);
+  --text: #F1F3F4;
+  --muted: #9AA0A6;
+}}
+:root[data-surface="soleil_light"] {{
+  color-scheme: light;
+  --bg: #F3F4F6;
+  --surface: #FFFFFF;
+  --surface-hover: #EEF0F4;
+  --border: rgba(15, 23, 42, 0.13);
+  --text: #181A20;
+  --muted: #5B6475;
+  --gold: #D97706;
+  --cyan: #0284C7;
+  --violet: #7C3AED;
+  --ok: #15803D;
+  --warn: #B45309;
+  --danger: #DC2626;
 }}
 * {{ box-sizing: border-box; }}
 html, body {{
@@ -1131,16 +1272,17 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 .sg-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }}
 .sg-card {{
   background: var(--surface); border: 1px solid var(--border);
-  border-radius: 12px; padding: 16px;
+  border-radius: 12px; padding: 16px; min-width: 0; overflow: hidden;
 }}
 .sg-card h2, .sg-card h3 {{ margin: 0 0 8px; font-size: 15px; }}
-.sg-table {{ width: 100%; border-collapse: collapse; background: var(--surface); border-radius: 12px; overflow: hidden; border: 1px solid var(--border); }}
-.sg-table th, .sg-table td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; }}
+.sg-table-wrap {{ width: 100%; max-width: 100%; overflow-x: auto; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); }}
+.sg-table {{ width: 100%; border-collapse: collapse; background: var(--surface); border-radius: 12px; overflow: hidden; border: none; }}
+.sg-table th, .sg-table td {{ padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); font-size: 13px; word-break: break-word; overflow-wrap: anywhere; }}
 .sg-table th {{ color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; }}
 .sg-table tr:hover td {{ background: var(--surface-hover); }}
 .sg-toast {{
   position: fixed; bottom: 20px; right: 20px;
-  background: #0C0D12; color: var(--gold); border: 1px solid var(--gold);
+  background: var(--surface); color: var(--gold); border: 1px solid var(--gold);
   padding: 9px 14px; border-radius: 10px; font-size: 12.5px; display: none; z-index: 99;
 }}
 .sg-interstitial {{
@@ -1200,6 +1342,11 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   const SG_TOKEN = {token_json};
   const SG_SANDBOXED_RELAY = {sandboxed_relay_js};
   const SG_API_BASE = {api_base_json};
+  const SG_TOAST_COPIED = {toast_copied_json};
+  const SG_TOAST_CLIP_UNAVAIL = {toast_clip_unavail};
+  const SG_TOAST_EXPORTED_PREFIX = {toast_exported_prefix};
+  const SG_TOAST_TIMEOUT_PREFIX = {toast_timeout_prefix};
+  const SG_TOAST_ERROR_PREFIX = {toast_error_prefix};
   const SG_API_ORIGIN = (function() {{
     if (!SG_API_BASE) return "";
     try {{
@@ -1273,8 +1420,8 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
         const timer = setTimeout(() => {{
           __sgPendingReqs.delete(reqId);
           if (!quiet) {{
-            showToast("API timeout: " + path);
-            showErrorBanner("API timeout: " + path);
+            showToast(SG_TOAST_TIMEOUT_PREFIX + path);
+            showErrorBanner(SG_TOAST_TIMEOUT_PREFIX + path);
           }}
           resolve({{ ok: false, status: 504, text: "Request timed out", data: null }});
         }}, 15000);
@@ -1331,7 +1478,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       return {{ ok: res.ok, status: res.status, text: txt, data }};
     }} catch (err) {{
       if (!quiet) {{
-        const errMsg = "API error: " + String(err);
+        const errMsg = SG_TOAST_ERROR_PREFIX + String(err);
         showToast(errMsg);
         showErrorBanner(errMsg);
       }}
@@ -1347,21 +1494,41 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
   }};
 
   (function syncTheme() {{
+    const applyThemeAttrs = (themeVal, surfaceVal) => {{
+      if (typeof themeVal === "string") {{
+        const cleanTheme = themeVal.trim().toLowerCase();
+        if (cleanTheme && cleanTheme !== "dark" && cleanTheme !== "blackhole" && cleanTheme !== "singularity") {{
+          document.documentElement.setAttribute("data-theme", cleanTheme);
+        }} else {{
+          document.documentElement.removeAttribute("data-theme");
+        }}
+      }}
+      if (typeof surfaceVal === "string") {{
+        const cleanSurf = surfaceVal.trim().toLowerCase();
+        if (cleanSurf === "soleil_light" || cleanSurf === "soleil_dark") {{
+          document.documentElement.setAttribute("data-surface", cleanSurf);
+        }} else {{
+          document.documentElement.removeAttribute("data-surface");
+        }}
+      }}
+    }};
     try {{
       const qs = new URLSearchParams(window.location.search);
-      const t = qs.get("theme") || (window.parent && window.parent !== window && window.parent.document && window.parent.document.documentElement.getAttribute("data-theme"));
-      if (t) document.documentElement.setAttribute("data-theme", t);
+      const parentDoc = (window.parent && window.parent !== window && window.parent.document) ? window.parent.document.documentElement : null;
+      const t = qs.get("theme") || (parentDoc && parentDoc.getAttribute("data-theme"));
+      const s = qs.get("surface") || qs.get("surface_mode") || (parentDoc && parentDoc.getAttribute("data-surface"));
+      if (t) applyThemeAttrs(t, null);
+      if (s) applyThemeAttrs(null, s);
     }} catch (_) {{}}
     window.addEventListener("message", (ev) => {{
       if (!ev || ev.source !== window.parent) return;
       if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
       const msg = ev.data;
-      if (msg && msg.type === "sg-theme" && typeof msg.theme === "string") {{
-        if (msg.theme && msg.theme !== "dark" && msg.theme !== "blackhole") {{
-          document.documentElement.setAttribute("data-theme", msg.theme);
-        }} else {{
-          document.documentElement.removeAttribute("data-theme");
-        }}
+      if (msg && msg.type === "sg-theme") {{
+        applyThemeAttrs(
+          typeof msg.theme === "string" ? msg.theme : null,
+          typeof msg.surface_mode === "string" ? msg.surface_mode : (typeof msg.surface === "string" ? msg.surface : null)
+        );
       }}
     }});
   }})();
@@ -1399,9 +1566,9 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       const txt = JSON.stringify(SG_DATA, null, 2);
       try {{
         await navigator.clipboard.writeText(txt);
-        showToast("JSON copied");
+        showToast(SG_TOAST_COPIED);
       }} catch (_) {{
-        showToast("Clipboard unavailable");
+        showToast(SG_TOAST_CLIP_UNAVAIL);
       }}
     }});
   }}
@@ -1416,7 +1583,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       a.download = "singularity-" + SG_SLUG + ".json";
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast("Exported singularity-" + SG_SLUG + ".json");
+      showToast(SG_TOAST_EXPORTED_PREFIX + SG_SLUG + ".json");
     }});
   }}
 
@@ -1497,6 +1664,11 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
         token_json = token_json,
         sandboxed_relay_js = sandboxed_relay_js,
         api_base_json = api_base_json,
+        toast_copied_json = toast_copied_json,
+        toast_clip_unavail = toast_clip_unavail,
+        toast_exported_prefix = toast_exported_prefix,
+        toast_timeout_prefix = toast_timeout_prefix,
+        toast_error_prefix = toast_error_prefix,
         export_payload_js = export_payload_js,
         page_script = page_script,
     )
@@ -2251,31 +2423,44 @@ fn render_userscripts_body(ctx: &InternalPageContext, is_fr: bool) -> (String, S
         } else {
             "ok"
         };
+        let risk_lbl = tr(is_fr, "RISQUE", "RISK");
+        let remove_lbl = tr(is_fr, "Supprimer", "Remove");
         let matches_joined = s.matches.join(", ");
         let _ = write!(
             html,
             "<div class=\"sg-card\" data-filterable=\"{name} {matches} {risk}\">\
-             <div style=\"display:flex;justify-content:space-between\">\
+             <div style=\"display:flex;justify-content:space-between;gap:8px\">\
              <span class=\"sg-badge cyan\">v{ver}</span>\
-             <span class=\"sg-badge {risk_cls}\">RISK: {risk}</span></div>\
+             <span class=\"sg-badge {risk_cls}\">{risk_lbl}: {risk}</span></div>\
              <h3 style=\"margin-top:8px\">{name}</h3>\
-             <p class=\"sg-desc\"><code>{matches}</code></p>\
+             <p class=\"sg-desc\"><code style=\"word-break:break-all\">{matches}</code></p>\
              <div style=\"margin-top:12px;display:flex;gap:8px\">\
              <button class=\"sg-btn primary\" data-api-action=\"/api/userscripts/toggle\" data-api-payload=\"{toggle_p}\">{toggle_lbl}</button>\
-             <button class=\"sg-btn danger\" data-api-action=\"/api/userscripts/delete\" data-api-payload=\"{del_p}\">Remove</button>\
+             <button class=\"sg-btn danger\" data-api-action=\"/api/userscripts/delete\" data-api-payload=\"{del_p}\">{remove_lbl}</button>\
              </div></div>",
             name = HtmlEscaped(&s.name),
             ver = HtmlEscaped(&s.version),
+            risk_lbl = HtmlEscaped(risk_lbl),
             risk = HtmlEscaped(&s.risk_level),
             risk_cls = risk_cls,
             matches = HtmlEscaped(&matches_joined),
             toggle_p = HtmlEscaped(&toggle_p),
             del_p = HtmlEscaped(&del_p),
             toggle_lbl = HtmlEscaped(toggle_lbl),
+            remove_lbl = HtmlEscaped(remove_lbl),
         );
     }
     if ctx.userscripts.is_empty() {
-        html.push_str("<div class=\"sg-card sg-muted\">No userscripts installed.</div>");
+        let empty_lbl = tr(
+            is_fr,
+            "Aucun userscript installé.",
+            "No userscripts installed.",
+        );
+        let _ = write!(
+            html,
+            "<div class=\"sg-card sg-muted\">{}</div>",
+            HtmlEscaped(empty_lbl)
+        );
     }
     html.push_str("</div>");
     let export = serde_json::to_string(&ctx.userscripts).unwrap_or_else(|_| "[]".into());
@@ -4613,16 +4798,21 @@ fn render_cert_error_body(ctx: &InternalPageContext, is_fr: bool) -> (String, St
         valid_range: "N/A".into(),
         spki_sha256: "N/A".into(),
     });
-    let heading = if is_fr {
-        "Votre connexion n'est pas privée"
-    } else {
-        "Your connection is not private"
-    };
-    let back_lbl = if is_fr {
-        "Retour en sécurité"
-    } else {
-        "Back to Safety"
-    };
+    let heading = tr(
+        is_fr,
+        "Votre connexion n'est pas privée",
+        "Your connection is not private",
+    );
+    let back_lbl = tr(is_fr, "Retour en sécurité", "Back to Safety");
+    let target_host_lbl = tr(is_fr, "Hôte cible :", "Target host:");
+    let issuer_lbl = tr(is_fr, "Émetteur", "Issuer");
+    let validity_lbl = tr(is_fr, "Validité", "Validity");
+    let spki_lbl = tr(is_fr, "Empreinte SPKI SHA-256", "SPKI SHA-256");
+    let proceed_lbl = tr(
+        is_fr,
+        "Continuer temporairement (Non sécurisé)",
+        "Proceed Temporarily (Unsafe)",
+    );
     let proceed_payload = serde_json::json!({
         "host": info.host,
         "url": info.target_url,
@@ -4634,24 +4824,29 @@ fn render_cert_error_body(ctx: &InternalPageContext, is_fr: bool) -> (String, St
         "<div class=\"sg-interstitial\">\
          <span class=\"sg-badge danger\">{code}</span>\
          <h2 style=\"margin:12px 0 8px;font-size:22px\">{heading}</h2>\
-         <p class=\"sg-desc\">Target host: <code>{host}</code></p>\
+         <p class=\"sg-desc\">{target_host_lbl} <code>{host}</code></p>\
          <dl class=\"sg-kv\" style=\"margin:16px 0\">\
-           <dt>Issuer</dt><dd><code>{issuer}</code></dd>\
-           <dt>Validity</dt><dd><code>{valid}</code></dd>\
-           <dt>SPKI SHA-256</dt><dd><code>{spki}</code></dd>\
+           <dt>{issuer_lbl}</dt><dd><code>{issuer}</code></dd>\
+           <dt>{validity_lbl}</dt><dd><code>{valid}</code></dd>\
+           <dt>{spki_lbl}</dt><dd><code>{spki}</code></dd>\
          </dl>\
-         <div style=\"display:flex;gap:12px;margin-top:20px\">\
+         <div style=\"display:flex;gap:12px;margin-top:20px;flex-wrap:wrap\">\
            <button class=\"sg-btn primary\" type=\"button\" data-action=\"history-back\">{back_lbl}</button>\
-           <button class=\"sg-btn danger\" type=\"button\" data-api-action=\"/api/security/cert_bypass\" data-api-payload=\"{proceed_payload}\">Proceed Temporarily (Unsafe)</button>\
+           <button class=\"sg-btn danger\" type=\"button\" data-api-action=\"/api/security/cert_bypass\" data-api-payload=\"{proceed_payload}\">{proceed_lbl}</button>\
          </div></div>",
         code = HtmlEscaped(&info.error_code),
         heading = HtmlEscaped(heading),
+        target_host_lbl = HtmlEscaped(target_host_lbl),
         host = HtmlEscaped(&info.host),
+        issuer_lbl = HtmlEscaped(issuer_lbl),
         issuer = HtmlEscaped(&info.issuer),
+        validity_lbl = HtmlEscaped(validity_lbl),
         valid = HtmlEscaped(&info.valid_range),
+        spki_lbl = HtmlEscaped(spki_lbl),
         spki = HtmlEscaped(&info.spki_sha256),
         back_lbl = HtmlEscaped(back_lbl),
         proceed_payload = HtmlEscaped(&proceed_payload),
+        proceed_lbl = HtmlEscaped(proceed_lbl),
     );
     let export = serde_json::to_string(&info).unwrap_or_else(|_| "{}".into());
     (html, export, String::new())
@@ -4661,18 +4856,24 @@ fn render_https_warning_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
     let info = ctx.https_warning.clone().unwrap_or(HttpsWarningContext {
         target_url: "http://example.com".into(),
         host: "example.com".into(),
-        reason: "HTTPS upgrade failed or unsupported by server".into(),
+        reason: if is_fr {
+            "Mise à niveau HTTPS échouée ou non prise en charge par le serveur".into()
+        } else {
+            "HTTPS upgrade failed or unsupported by server".into()
+        },
     });
-    let heading = if is_fr {
-        "Connexion HTTP non chiffrée bloquée"
-    } else {
-        "Unencrypted HTTP connection blocked"
-    };
-    let back_lbl = if is_fr {
-        "Retour en sécurité"
-    } else {
-        "Back to Safety"
-    };
+    let badge_lbl = tr(is_fr, "MODE HTTPS-ONLY", "HTTPS-ONLY MODE");
+    let heading = tr(
+        is_fr,
+        "Connexion HTTP non chiffrée bloquée",
+        "Unencrypted HTTP connection blocked",
+    );
+    let back_lbl = tr(is_fr, "Retour en sécurité", "Back to Safety");
+    let continue_lbl = tr(
+        is_fr,
+        "Continuer vers le site HTTP (Session uniquement)",
+        "Continue to HTTP Site (Session Only)",
+    );
     let allow_payload = serde_json::json!({
         "host": info.host,
         "url": info.target_url,
@@ -4682,19 +4883,21 @@ fn render_https_warning_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
 
     let html = format!(
         "<div class=\"sg-interstitial\" style=\"border-color:var(--warn)\">\
-         <span class=\"sg-badge warn\">HTTPS-ONLY MODE</span>\
+         <span class=\"sg-badge warn\">{badge_lbl}</span>\
          <h2 style=\"margin:12px 0 8px;font-size:22px\">{heading}</h2>\
-         <p class=\"sg-desc\"><code>{url}</code></p>\
+         <p class=\"sg-desc\"><code style=\"word-break:break-all\">{url}</code></p>\
          <p style=\"margin:14px 0\">{reason}</p>\
-         <div style=\"display:flex;gap:12px;margin-top:20px\">\
+         <div style=\"display:flex;gap:12px;margin-top:20px;flex-wrap:wrap\">\
            <button class=\"sg-btn primary\" type=\"button\" data-action=\"history-back\">{back_lbl}</button>\
-           <button class=\"sg-btn\" type=\"button\" data-api-action=\"/api/security/allow_http_once\" data-api-payload=\"{allow_payload}\">Continue to HTTP Site (Session Only)</button>\
+           <button class=\"sg-btn\" type=\"button\" data-api-action=\"/api/security/allow_http_once\" data-api-payload=\"{allow_payload}\">{continue_lbl}</button>\
          </div></div>",
+        badge_lbl = HtmlEscaped(badge_lbl),
         heading = HtmlEscaped(heading),
         url = HtmlEscaped(&info.target_url),
         reason = HtmlEscaped(&info.reason),
         back_lbl = HtmlEscaped(back_lbl),
         allow_payload = HtmlEscaped(&allow_payload),
+        continue_lbl = HtmlEscaped(continue_lbl),
     );
     let export = serde_json::to_string(&info).unwrap_or_else(|_| "{}".into());
     (html, export, String::new())

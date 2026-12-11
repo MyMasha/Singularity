@@ -1457,9 +1457,9 @@ pub fn sanitize_html_for_offline_archive(html: &str) -> String {
             // In HTML5, only void elements (`<embed>`) are self-closing; `<script/>` opens a
             // raw-text script block whose body runs until `</script>` or EOF.
             let is_void_tag = tag_name == "embed";
-            if is_void_tag && open_tag.ends_with("/>") {
-                i = after_open;
-            } else if is_void_tag && (unclosed_mask & (1u32 << tag_idx)) != 0 {
+            if is_void_tag
+                && (open_tag.ends_with("/>") || (unclosed_mask & (1u32 << tag_idx)) != 0)
+            {
                 i = after_open;
             } else if let Some(close_rel) = find_close_tag_ci(&html[after_open..], tag_name) {
                 let close_start = after_open + close_rel;
@@ -2674,7 +2674,7 @@ pub fn format_view_source_html(url: &str, raw_html: &str) -> String {
 
     let detect_open_fold_tag = |trimmed: &str| -> Option<&'static str> {
         for &tag in FOLD_TAGS {
-            if trimmed.len() >= 1 + tag.len()
+            if trimmed.len() > tag.len()
                 && trimmed.as_bytes()[0] == b'<'
                 && trimmed[1..1 + tag.len()].eq_ignore_ascii_case(tag)
             {

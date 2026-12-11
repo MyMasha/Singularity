@@ -702,7 +702,41 @@
     perf_policy_always: "Toujours actif",
     btn_kb_reset_all: "Tout réinitialiser",
     kb_filter_ph: "Filtrer les raccourcis (ex. onglet, split, téléchargements, privé)...",
-    btn_close: "Fermer"
+    btn_close: "Fermer",
+    btn_close_esc: "Fermer (Échap)",
+    nav_tab_search: "Rechercher dans les onglets ouverts (Ctrl+Maj+A)",
+    nav_sidebar: "Panneaux latéraux (F4)",
+    nav_vertical_tabs: "Onglets verticaux & Espaces de travail",
+    nav_drm_mode: "Mode lecture protégée DRM (PlayReady / Widevine VMP)",
+    nav_page_zoom: "Zoom de la page",
+    nav_reader_mode: "Mode Lecteur (F9)",
+    nav_qr_share: "Partager par QR code",
+    split_new_right: "Nouvel onglet dans le panneau droit",
+    split_swap: "Inverser les panneaux gauche et droit",
+    split_close: "Fermer la vue séparée",
+    sb_tab_bookmarks: "Favoris",
+    sb_tab_history: "Historique",
+    sb_tab_downloads: "Téléchargements",
+    sb_tab_reading: "À lire",
+    sb_tab_notes: "Notes",
+    sb_tab_collections: "Collections",
+    cmd_palette_ph: "Taper une commande (Ctrl+K / F2)...",
+    tab_search_ph: "Rechercher dans les onglets ouverts et récemment fermés (Ctrl+Maj+A)...",
+    find_in_page_ph: "Rechercher dans la page (Ctrl+F)...",
+    find_match_case: "Respecter la casse",
+    find_prev_match: "Occurrence précédente (Maj+Entrée)",
+    find_next_match: "Occurrence suivante (Entrée)",
+    imgv_aria: "Visionneuse d'image",
+    imgv_zoom_out: "Zoom arrière (-)",
+    imgv_zoom_in: "Zoom avant (+)",
+    imgv_fit_label: "Ajuster",
+    imgv_fit_title: "Ajuster à la fenêtre (0)",
+    imgv_actual_title: "Taille réelle (1:1)",
+    imgv_rotate: "Pivoter de 90° (R)",
+    imgv_checker: "Afficher / masquer la grille de transparence",
+    imgv_save_copy: "Enregistrer une copie",
+    imgv_close: "Fermer la visionneuse (Échap)",
+    crash_btn_copy: "Copier le rapport d'erreur"
   };
 
   const I18N_EN_CACHE = { btn_close: "Close" };
@@ -765,6 +799,10 @@
         if (k && k in dict) el.setAttribute("aria-label", dict[k]);
       });
     }
+    const zoomPillEl = document.getElementById("btn-addr-zoom");
+    if (zoomPillEl) zoomPillEl.setAttribute("title", L("Page zoom", "Zoom de la page"));
+    const findCaseEl = document.getElementById("btn-find-case");
+    if (findCaseEl) findCaseEl.setAttribute("title", L("Match case", "Respecter la casse"));
 
     const langSel = document.getElementById("gen-language-select");
     if (langSel) {
@@ -806,6 +844,7 @@
     if (window.__sgRefreshSelect) {
       document.querySelectorAll("select.sg-select-native").forEach(s => window.__sgRefreshSelect(s));
     }
+    if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
   }
 
   async function selectLanguage(lang) {
@@ -5378,7 +5417,7 @@
       if (iframe && iframe.contentWindow) {
         iframe.contentWindow.postMessage({
           type: "sg-theme",
-          theme: valid === "trou_noir" ? activeThemeId : "soleil",
+          theme: activeThemeId,
           surface_mode: valid
         }, "*");
       }
@@ -5407,6 +5446,16 @@
     } else {
       document.documentElement.setAttribute("data-theme", found.id);
     }
+    try {
+      const iframe = document.getElementById("v3-internal-iframe");
+      if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage({
+          type: "sg-theme",
+          theme: activeThemeId,
+          surface_mode: activeSurfaceMode
+        }, "*");
+      }
+    } catch (_) {}
     renderThemeGalleries();
   }
 
@@ -7186,7 +7235,7 @@
         for (const ext of detected) {
           const row = document.createElement("div");
           row.className = "token-row";
-          row.appendChild(mkExtMeta(ext.name, `${ext.browser} · v${ext.version}`, ext.description || ext.id, "display:flex;flex-direction:column;gap:2px;flex:1;", 8, "font-size:11px;color:var(--text-muted);"));
+          row.appendChild(mkExtMeta(ext.name, `${ext.browser} · v${ext.version}`, ext.description || ext.id, "display:flex;flex-direction:column;gap:2px;flex:1;min-width:0;", 8, "font-size:11px;color:var(--text-muted);"));
           row.appendChild(mkExtBtn("btn-subtle", L("Import", "Importer"), async (btn) => {
             btn.disabled = true;
             btn.textContent = L("Importing...", "Import...");
@@ -11948,6 +11997,8 @@
       const modal = byId("v3-internal-frame-modal");
       const wasOpen = !!(modal && modal.classList.contains("open"));
       const iframe = byId("v3-internal-iframe");
+      const rBar = byId("v3-reader-typo-bar");
+      if (rBar) rBar.style.display = "none";
       if (modal) modal.classList.remove("open");
       if (iframe) {
         iframe.removeAttribute("srcdoc");
@@ -11964,6 +12015,8 @@
       const title = byId("v3-internal-frame-title");
       if (!modal || !iframe) return false;
       closeAllV3Popups(true);
+      const rBar = byId("v3-reader-typo-bar");
+      if (rBar && !(opts && opts.readerMode)) rBar.style.display = "none";
       if (title) title.textContent = titleText;
       iframe.setAttribute("sandbox", (opts && opts.sandbox) ? String(opts.sandbox) : "");
       if (opts && typeof opts.srcdoc === "string") {
@@ -13095,10 +13148,16 @@
           break;
 
         // --- Workspaces ---
-        case "workspace.picker":
         case "workspace.next":
+          cycleWorkspace(1);
+          break;
         case "workspace.prev":
+          cycleWorkspace(-1);
+          break;
         case "workspace.new":
+          createWorkspaceInteractive();
+          break;
+        case "workspace.picker":
         case "workspace.move_tab":
           openSheet("profiles");
           break;
@@ -13912,9 +13971,73 @@
             if (t && t.url) {
               await apiJson("/api/bookmarks/add", "POST", { title: t.title || t.url, url: t.url });
               if (mySeq !== sbRenderSeq) return;
+              if (typeof loadBookmarksBarTree === "function") loadBookmarksBarTree();
               renderSidebarPanel("bookmarks");
             }
           }));
+
+          const searchInp = mk("input", "sheet-search");
+          searchInp.type = "search";
+          searchInp.placeholder = L("Search bookmarks...", "Rechercher dans les favoris...");
+          searchInp.setAttribute("aria-label", searchInp.placeholder);
+          searchInp.dataset.sbBookmarksSearch = "1";
+          body.appendChild(searchInp);
+
+          const listBox = mk("div", "");
+          listBox.style.cssText = "display:flex;flex-direction:column;gap:4px;";
+          body.appendChild(listBox);
+
+          const rootNodes = Array.isArray(r && r.children) ? r.children : [];
+
+          const renderBookmarkRow = (n, container, depth) => {
+            const row = mk("div", "omni-item");
+            if (depth > 0) row.style.paddingLeft = (10 + depth * 14) + "px";
+            const main = mk("div", "omni-item-main");
+            main.appendChild(mk("div", "omni-item-title", "★ " + (n.title || n.url || "")));
+            if (n.url) main.appendChild(mk("div", "omni-item-sub", n.url));
+            row.appendChild(main);
+            row.addEventListener("click", () => openSidebarUrl(n.url, n.title, false));
+
+            const acts = mk("div", "omni-item-right");
+            acts.appendChild(mkSbBtn("↗", () => openSidebarUrl(n.url, n.title, true), {
+              title: L("Open in new tab", "Ouvrir dans un nouvel onglet"),
+              aria: true,
+              stop: true,
+              style: "padding:2px 6px;font-size:11px;flex-shrink:0;"
+            }));
+            acts.appendChild(mkSbBtn("×", async () => {
+              let res;
+              if (n.id) {
+                res = await apiJson("/api/bookmarks/delete", "POST", { id: n.id });
+              } else if (n.url) {
+                res = await apiJson("/api/bookmarks/toggle", "POST", { url: n.url, title: n.title || n.url });
+              }
+              if (mySeq !== sbRenderSeq || showSbErr(res)) return;
+              if (typeof loadBookmarksBarTree === "function") loadBookmarksBarTree();
+              renderSidebarPanel("bookmarks");
+            }, {
+              title: L("Delete bookmark", "Supprimer ce favori"),
+              aria: true,
+              stop: true,
+              style: "padding:2px 7px;font-size:12px;flex-shrink:0;"
+            }));
+            row.appendChild(acts);
+            container.appendChild(row);
+          };
+
+          const collectMatchingBookmarks = (nodes, needle, out) => {
+            (nodes || []).forEach((n) => {
+              if (!n || n.kind === "separator") return;
+              const isFolder = n.kind === "folder" || !n.url;
+              if (isFolder) {
+                if (Array.isArray(n.children)) collectMatchingBookmarks(n.children, needle, out);
+              } else {
+                const hay = (String(n.title || "") + " " + String(n.url || "")).toLowerCase();
+                if (hay.includes(needle)) out.push(n);
+              }
+            });
+          };
+
           const renderBookmarkNodes = (nodes, container, depth) => {
             (nodes || []).forEach((n) => {
               if (!n || n.kind === "separator") return;
@@ -13971,15 +14094,33 @@
                 wrap.appendChild(childBox);
                 container.appendChild(wrap);
               } else {
-                const row = mk("div", "omni-item");
-                if (depth > 0) row.style.paddingLeft = (10 + depth * 14) + "px";
-                row.appendChild(mk("div", "omni-item-title", "★ " + (n.title || n.url || "")));
-                row.addEventListener("click", () => openSidebarUrl(n.url, n.title, false));
-                container.appendChild(row);
+                renderBookmarkRow(n, container, depth);
               }
             });
           };
-          renderBookmarkNodes((r && r.children) || [], body, 0);
+
+          const renderBookmarksList = () => {
+            listBox.replaceChildren();
+            const q = String(searchInp.value || "").trim().toLowerCase();
+            if (q) {
+              const matches = [];
+              collectMatchingBookmarks(rootNodes, q, matches);
+              if (!matches.length) {
+                listBox.appendChild(mk("div", "omni-item-sub", L("No matching bookmarks.", "Aucun favori correspondant.")));
+              } else {
+                matches.forEach((m) => renderBookmarkRow(m, listBox, 0));
+              }
+            } else {
+              if (!rootNodes.length) {
+                listBox.appendChild(mk("div", "omni-item-sub", L("No bookmarks yet.", "Aucun favori pour le moment.")));
+              } else {
+                renderBookmarkNodes(rootNodes, listBox, 0);
+              }
+            }
+          };
+
+          searchInp.addEventListener("input", renderBookmarksList);
+          renderBookmarksList();
         } else if (sbTab === "history") {
           const r = await apiJson("/api/history/query?limit=40");
           if (mySeq !== sbRenderSeq) return;
@@ -14461,7 +14602,7 @@
       if (kind === "qr" && typeof window.__sgOpenFloatingPopover === "function") {
         const t = getActiveTab();
         const url = (t && t.url) || "https://singularity.browser";
-        window.__sgOpenFloatingPopover(byId("btn-qr-share") || byId("btn-v3-qr") || byId("omnibar-input"), "qr", 310, 360, { url });
+        window.__sgOpenFloatingPopover(byId("btn-qr-share") || byId("omnibar-input"), "qr", 310, 360, { url });
         return;
       }
       const pop = byId("v3-popover-panel");
@@ -14552,6 +14693,20 @@
       }
     }
 
+    const readerPrefs = { font: "sans", fontSizePx: 18, theme: "oled" };
+    const READER_FONT_CSS = {
+      sans: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
+      serif: 'Georgia, "Iowan Old Style", "Palatino Linotype", Cambria, serif',
+      mono: '"SF Mono", "Cascadia Code", Consolas, ui-monospace, monospace'
+    };
+    function injectReaderTypographyCss(rawHtml, fontKey, fontSizePx) {
+      const fam = READER_FONT_CSS[fontKey] || READER_FONT_CSS.sans;
+      const sz = Math.max(12, Math.min(32, Number(fontSizePx) || 18));
+      const override = `<style id="sg-reader-typo">body,article,main,p,li,blockquote{font-family:${fam} !important;font-size:${sz}px !important;line-height:1.72 !important;}</style>`;
+      const idx = rawHtml.indexOf("</head>");
+      return idx >= 0 ? (rawHtml.slice(0, idx) + override + rawHtml.slice(idx)) : (override + rawHtml);
+    }
+
     async function openReaderPreview() {
       const t = getActiveTab();
       if (!t || !isWebHttpUrl(t.url)) {
@@ -14583,13 +14738,92 @@
         ));
         return;
       }
-      const r = await apiJson("/api/reader/extract", "POST", { url, html: pageHtml, theme: "oled" });
+      const r = await apiJson("/api/reader/extract", "POST", {
+        url,
+        html: pageHtml,
+        theme: readerPrefs.theme,
+        font_size_px: readerPrefs.fontSizePx
+      });
       if (window.__sgReaderPreviewSeq !== myReaderSeq) return;
       const curAfterExtract = getActiveTab();
       if (!curAfterExtract || curAfterExtract.id !== targetTabId || curAfterExtract.url !== url) return;
       if (!r || !r.html || !openInternalFrameModal("Reader Mode · " + title, { sandbox: "", srcdoc: r.html })) {
         showToast((r && r.error) || L("Reader Mode extraction failed", "Échec de l'extraction du mode Lecteur"));
         return;
+      }
+      const iframe = byId("v3-internal-iframe");
+      const rBar = byId("v3-reader-typo-bar");
+      if (iframe && readerPrefs.font !== "sans") {
+        iframe.srcdoc = injectReaderTypographyCss(r.html, readerPrefs.font, readerPrefs.fontSizePx);
+      }
+      if (rBar) {
+        rBar.style.display = "inline-flex";
+        const rerenderReader = async () => {
+          const next = await apiJson("/api/reader/extract", "POST", {
+            url,
+            html: pageHtml,
+            theme: readerPrefs.theme,
+            font_size_px: readerPrefs.fontSizePx
+          });
+          if (window.__sgReaderPreviewSeq !== myReaderSeq) return;
+          if (next && next.html && iframe) {
+            iframe.setAttribute("sandbox", "");
+            iframe.srcdoc = injectReaderTypographyCss(next.html, readerPrefs.font, readerPrefs.fontSizePx);
+          }
+        };
+        const paintBar = () => {
+          rBar.replaceChildren();
+          const fontGrp = mk("div", "v3-reader-typo-group");
+          [["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"]].forEach(([fk, fl]) => {
+            const b = mk("button", "v3-reader-typo-btn" + (readerPrefs.font === fk ? " active" : ""), fl);
+            b.type = "button";
+            b.addEventListener("click", () => {
+              readerPrefs.font = fk;
+              paintBar();
+              rerenderReader();
+            });
+            fontGrp.appendChild(b);
+          });
+
+          const sizeGrp = mk("div", "v3-reader-typo-group");
+          const bMinus = mk("button", "v3-reader-typo-btn", "A-");
+          bMinus.type = "button";
+          bMinus.title = L("Decrease font size", "Réduire la taille du texte");
+          bMinus.addEventListener("click", () => {
+            readerPrefs.fontSizePx = Math.max(12, readerPrefs.fontSizePx - 2);
+            paintBar();
+            rerenderReader();
+          });
+          const szLbl = mk("span", "v3-reader-typo-size", readerPrefs.fontSizePx + "px");
+          const bPlus = mk("button", "v3-reader-typo-btn", "A+");
+          bPlus.type = "button";
+          bPlus.title = L("Increase font size", "Agrandir la taille du texte");
+          bPlus.addEventListener("click", () => {
+            readerPrefs.fontSizePx = Math.min(32, readerPrefs.fontSizePx + 2);
+            paintBar();
+            rerenderReader();
+          });
+          sizeGrp.append(bMinus, szLbl, bPlus);
+
+          const themeGrp = mk("div", "v3-reader-typo-group");
+          [
+            ["oled", "OLED"],
+            ["sepia", L("Sepia", "Sépia")],
+            ["light", L("Daylight", "Jour")]
+          ].forEach(([tk, tl]) => {
+            const b = mk("button", "v3-reader-typo-btn" + (readerPrefs.theme === tk ? " active" : ""), tl);
+            b.type = "button";
+            b.addEventListener("click", () => {
+              readerPrefs.theme = tk;
+              paintBar();
+              rerenderReader();
+            });
+            themeGrp.appendChild(b);
+          });
+
+          rBar.append(fontGrp, sizeGrp, themeGrp);
+        };
+        paintBar();
       }
     }
 
@@ -14670,13 +14904,142 @@
       });
     }
 
+    // --- 7B. INTERACTIVE WORKSPACES HELPERS ---
+    let workspacesCache = [];
+    let activeWorkspaceId = "ws-main";
+
+    async function ensureWorkspacesLoaded(force) {
+      if (!force && workspacesCache.length > 0) return workspacesCache;
+      const wss = await apiJson("/api/workspaces/list");
+      if (wss && Array.isArray(wss.workspaces)) {
+        workspacesCache = wss.workspaces.slice();
+        if (wss.active_workspace_id && !workspacesCache.some((w) => w.id === activeWorkspaceId)) {
+          activeWorkspaceId = String(wss.active_workspace_id);
+        }
+      }
+      return workspacesCache;
+    }
+
+    function buildWorkspaceRecordPayload(base) {
+      return {
+        id: String(base.id || ("ws-" + Date.now().toString(36))),
+        name: String(base.name || L("Workspace", "Espace")),
+        icon: String(base.icon || "orbit"),
+        accent_hex: String(base.accent_hex || "#F0B254"),
+        theme_override: base.theme_override || null,
+        container_id: base.container_id || null,
+        mullvad_relay_override: base.mullvad_relay_override || null,
+        routing_domains: Array.isArray(base.routing_domains) ? base.routing_domains : [],
+        active_tab_index: Number(base.active_tab_index || 0),
+        tabs: Array.isArray(base.tabs) ? base.tabs : [],
+        groups: Array.isArray(base.groups) ? base.groups : [],
+        split_layout: base.split_layout || null
+      };
+    }
+
+    async function switchWorkspace(wsId) {
+      await ensureWorkspacesLoaded(false);
+      const target = workspacesCache.find((w) => w.id === wsId);
+      if (!target) return false;
+      activeWorkspaceId = target.id;
+      if (target.theme_override && typeof applyCosmicTheme === "function") {
+        applyCosmicTheme(target.theme_override);
+      }
+      renderWorkspacesListUI();
+      showToast(L(`Workspace: ${target.name}`, `Espace de travail : ${target.name}`));
+      return true;
+    }
+
+    async function cycleWorkspace(delta) {
+      await ensureWorkspacesLoaded(false);
+      if (workspacesCache.length <= 1) {
+        showToast(L("Only one workspace active — create another in Settings > Profiles", "Un seul espace actif — créez-en un autre dans Paramètres > Profils"));
+        return false;
+      }
+      const curIdx = Math.max(0, workspacesCache.findIndex((w) => w.id === activeWorkspaceId));
+      const nextIdx = (curIdx + delta + workspacesCache.length) % workspacesCache.length;
+      return switchWorkspace(workspacesCache[nextIdx].id);
+    }
+
+    async function createWorkspaceInteractive(customName) {
+      await ensureWorkspacesLoaded(false);
+      const name = String(customName || "").trim() || L(`Workspace ${workspacesCache.length + 1}`, `Espace ${workspacesCache.length + 1}`);
+      const slug = "ws-" + Date.now().toString(36);
+      const record = buildWorkspaceRecordPayload({ id: slug, name });
+      const res = await apiJson("/api/workspaces/upsert", "POST", record);
+      if (res && res.ok === false && res.error) {
+        showToast(String(res.error));
+        return false;
+      }
+      await ensureWorkspacesLoaded(true);
+      activeWorkspaceId = record.id;
+      renderWorkspacesListUI();
+      showToast(L(`Workspace created: ${name}`, `Espace créé : ${name}`));
+      return true;
+    }
+
+    function renderWorkspacesListUI() {
+      const wl = byId("v3-workspaces-list");
+      if (!wl) return;
+      wl.textContent = "";
+      const list = workspacesCache.length ? workspacesCache : [buildWorkspaceRecordPayload({ id: "ws-main", name: "Main" })];
+      list.forEach((w) => {
+        const isActive = w.id === activeWorkspaceId;
+        const wrap = mk("span", "");
+        wrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;";
+        const tabCount = Array.isArray(w.tabs) ? w.tabs.length : 0;
+        const label = (isActive ? "● " : "") + (w.name || w.id) + (tabCount > 0 ? ` (${tabCount})` : "");
+        const chip = mk("button", "v3-chip-btn" + (isActive ? " active" : ""), label);
+        chip.type = "button";
+        chip.dataset.workspaceId = w.id;
+        chip.addEventListener("click", () => switchWorkspace(w.id));
+        wrap.appendChild(chip);
+        if (w.id !== "ws-main") {
+          const del = mk("button", "v3-chip-btn", "×");
+          del.type = "button";
+          del.title = L("Remove workspace", "Retirer l'espace");
+          del.style.cssText = "padding:0 6px;";
+          del.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            await apiJson("/api/workspaces/delete", "POST", { id: w.id }).catch(() => null);
+            workspacesCache = workspacesCache.filter((x) => x.id !== w.id);
+            if (activeWorkspaceId === w.id) {
+              activeWorkspaceId = (workspacesCache[0] && workspacesCache[0].id) || "ws-main";
+            }
+            renderWorkspacesListUI();
+            showToast(L(`Workspace removed: ${w.name}`, `Espace retiré : ${w.name}`));
+          });
+          wrap.appendChild(del);
+        }
+        wl.appendChild(wrap);
+      });
+
+      const addForm = mk("div", "sg-inline-form");
+      addForm.style.cssText = "width:100%;margin-top:8px;";
+      const wsInp = mk("input", "sheet-search");
+      wsInp.type = "text";
+      wsInp.style.cssText = "flex:1;min-width:140px;";
+      wsInp.placeholder = L("New workspace name (Work, Research...)", "Nom du nouvel espace (Travail, Recherche...)");
+      const addBtn = mk("button", "v3-chip-btn", L("+ New Workspace", "+ Nouvel espace"));
+      addBtn.type = "button";
+      const submitNewWs = async () => {
+        const nm = String(wsInp.value || "").trim();
+        wsInp.value = "";
+        await createWorkspaceInteractive(nm);
+      };
+      addBtn.addEventListener("click", submitNewWs);
+      wsInp.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); submitNewWs(); } });
+      addForm.append(wsInp, addBtn);
+      wl.appendChild(addForm);
+    }
+
     // --- 8. NEW SETTINGS PANES LOADER ---
     async function loadSettingsPane(sec) {
       if (sec === "profiles") {
-        const [profs, conts, wss] = await Promise.all([
+        const [profs, conts] = await Promise.all([
           apiJson("/api/profiles/list"),
           apiJson("/api/containers/list"),
-          apiJson("/api/workspaces/list")
+          ensureWorkspacesLoaded(true)
         ]);
         const pl = byId("v3-profiles-list");
         if (pl) {
@@ -14692,11 +15055,7 @@
           cl.textContent = "";
           (conts.containers || []).forEach((c) => cl.appendChild(mk("div", "omni-item-sub", "● " + c.name + " [" + c.id + "]")));
         }
-        const wl = byId("v3-workspaces-list");
-        if (wl) {
-          wl.textContent = "";
-          (wss.workspaces || []).forEach((w) => wl.appendChild(mk("span", "omni-badge", w.name)));
-        }
+        renderWorkspacesListUI();
       } else if (sec === "performance") {
         const [st, dns] = await Promise.all([apiJson("/api/performance/status"), apiJson("/api/dns/presets")]);
         if (st && st.telemetry && typeof st.telemetry === "object") livePowerTelemetry = st.telemetry;
@@ -14708,7 +15067,34 @@
         const dp = byId("v3-dns-presets");
         if (dp) {
           dp.textContent = "";
-          (dns.presets || []).forEach((p) => dp.appendChild(mk("span", "omni-badge", p.display_name)));
+          const activeEndpoint = String((visualRegistryState && visualRegistryState["network.dns.primary_doq_endpoint"]) || "");
+          const dnsBtns = [];
+          (dns.presets || []).forEach((p) => {
+            if (!p || !p.display_name) return;
+            const endpoint = String(p.endpoint_url || "");
+            const isActive = !!(endpoint && activeEndpoint && endpoint === activeEndpoint);
+            const btn = mk("button", "v3-chip-btn" + (isActive ? " active" : ""), p.display_name);
+            btn.type = "button";
+            btn.dataset.dnsPreset = String(p.preset || "");
+            if (endpoint) btn.title = endpoint;
+            btn.addEventListener("click", async () => {
+              if (!endpoint) return;
+              const res = await apiJson("/api/settings/set", "POST", {
+                key: "network.dns.primary_doq_endpoint",
+                type: "Text",
+                val: endpoint
+              });
+              if (res && res.ok === false && res.error) {
+                showToast(String(res.error));
+                return;
+              }
+              if (visualRegistryState) visualRegistryState["network.dns.primary_doq_endpoint"] = endpoint;
+              dnsBtns.forEach((b) => b.classList.toggle("active", b === btn));
+              showToast(L(`Encrypted DNS set: ${p.display_name}`, `DNS chiffré défini : ${p.display_name}`));
+            });
+            dnsBtns.push(btn);
+            dp.appendChild(btn);
+          });
         }
       } else if (sec === "ecosystem") {
         const [us, pwas] = await Promise.all([apiJson("/api/userscripts/list"), apiJson("/api/pwa/list")]);
@@ -14850,6 +15236,18 @@
     });
     byId("btn-reader-mode")?.addEventListener("click", openReaderPreview);
     byId("btn-v3-internal-close")?.addEventListener("click", closeInternalPage);
+    byId("v3-internal-iframe")?.addEventListener("load", () => {
+      try {
+        const iframe = byId("v3-internal-iframe");
+        if (iframe && iframe.contentWindow) {
+          iframe.contentWindow.postMessage({
+            type: "sg-theme",
+            theme: activeThemeId,
+            surface_mode: activeSurfaceMode
+          }, "*");
+        }
+      } catch (_) {}
+    });
     byId("btn-find-case")?.addEventListener("click", toggleFindMatchCase);
     byId("btn-find-prev")?.addEventListener("click", () => stepFind(false, true));
     byId("btn-find-next")?.addEventListener("click", () => stepFind(true, true));
@@ -16716,11 +17114,12 @@
       if (resp && typeof resp.policy === "string") powerSaverPolicy = resp.policy;
       if (resp && resp.telemetry && typeof resp.telemetry === "object") livePowerTelemetry = resp.telemetry;
       if (resp && resp.decision && typeof resp.decision.energy_saver_engaged === "boolean") {
-        if (normalized === "always" && !powerSaverMode) {
-          powerSaverMode = true;
-          sendNativeIpc({ cmd: "set_power_saver", enabled: true });
-        } else if (normalized === "off" && powerSaverMode) {
-          // Keep user's manual toggle when switching to manual-only mode
+        if (normalized !== "off" && resp.decision.energy_saver_engaged !== powerSaverMode) {
+          powerSaverMode = resp.decision.energy_saver_engaged;
+          sendNativeIpc({ cmd: "set_power_saver", enabled: powerSaverMode });
+          if (powerSaverMode && typeof sweepInactiveTabsForRam === "function") {
+            sweepInactiveTabsForRam();
+          }
         }
       }
       syncPowerSaverUI();
@@ -16907,7 +17306,7 @@
           byId("btn-addr-zoom"),
           "zoom_control",
           248,
-          128,
+          156,
           Object.assign({}, nextPayload, { __patch_zoom_only: true }),
           { forceReopen: true }
         );
@@ -17131,8 +17530,9 @@
 
         const card = el("div", "sg-pop-card");
         const row = el("div", "");
-        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;";
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;";
         const left = el("div", "");
+        left.style.cssText = "min-width:0;flex:1;overflow:hidden;";
         left.append(
           el("div", "sg-dl-name", domain || L("Current site", "Site actuel")),
           el("div", "sg-pop-sub", enabled
@@ -17169,8 +17569,10 @@
 
           const makeSelectRow = (labelText, options, onChange) => {
             const r = el("div", "");
-            r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
-            r.appendChild(el("span", "sg-dl-meta", labelText));
+            r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;";
+            const lbl = el("span", "sg-dl-meta", labelText);
+            lbl.style.cssText = "min-width:0;flex:1;";
+            r.appendChild(lbl);
             const sel = el("select", "engine-pill-select");
             sel.style.cssText = "height:26px;font-size:11.5px;padding:0 8px;min-width:132px;";
             options.forEach(([val, lbl]) => {
@@ -17185,8 +17587,10 @@
 
           const makeToggleRow = (labelText, onToggle) => {
             const r = el("div", "");
-            r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
-            r.appendChild(el("span", "sg-dl-meta", labelText));
+            r.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;";
+            const lbl = el("span", "sg-dl-meta", labelText);
+            lbl.style.cssText = "min-width:0;flex:1;";
+            r.appendChild(lbl);
             const btn = mkBtn("toggle-pill", "OFF", () => {
               const next = !btn.classList.contains("on");
               btn.classList.toggle("on", next);
@@ -17288,8 +17692,10 @@
           body.appendChild(el("div", "sg-pop-sub", L("Recently blocked requests:", "Requêtes bloquées récemment :")));
           recent.slice(0, 12).forEach(item => {
             const it = el("div", "sg-pop-card");
-            it.style.padding = "6px 8px";
-            it.appendChild(el("div", "sg-dl-meta", String(item)));
+            it.style.cssText = "padding:6px 8px;min-width:0;overflow:hidden;";
+            const meta = el("div", "sg-dl-meta", String(item));
+            meta.style.cssText = "min-width:0;overflow-wrap:anywhere;word-break:break-word;white-space:normal;";
+            it.appendChild(meta);
             body.appendChild(it);
           });
         } else {
@@ -17330,11 +17736,12 @@
         const passInp = el("input", "text-field");
         passInp.type = "password";
         passInp.style.flex = "1";
+        passInp.style.minWidth = "0";
         passInp.value = String(p.password || "");
         if (!passInp.value && p.prompt_id) {
           passInp.placeholder = "•".repeat(Math.min(Math.max(Number(p.password_len || 8), 4), 24));
         }
-        const eyeBtn = mkBtn("btn-subtle", "👁", async () => {
+        const eyeBtn = mkBtn("btn-subtle", "", async () => {
           if (passInp.type === "password") {
             if (!passInp.value && p.prompt_id) {
               const rev = await apiPost("/api/vault/prompt_reveal", { prompt_id: p.prompt_id }).then(x => x.json()).catch(() => ({ ok: false }));
@@ -17344,7 +17751,10 @@
           } else {
             passInp.type = "password";
           }
-        }, { style: "height:34px;padding:0 10px;", title: L("Show / hide password", "Afficher / masquer le mot de passe") });
+        }, { style: "height:34px;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;", title: L("Show / hide password", "Afficher / masquer le mot de passe") });
+        const eyeSvg = mkSvgPaths(["M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"], "1.8");
+        eyeSvg.style.cssText = "width:15px;height:15px;display:block;";
+        eyeBtn.appendChild(eyeSvg);
         passRow.append(passInp, eyeBtn);
         body.appendChild(passRow);
 
@@ -17477,6 +17887,7 @@
         newFolderRow.style.cssText = "display:flex;gap:6px;margin-top:4px;";
         const newFolderInp = el("input", "text-field");
         newFolderInp.style.flex = "1";
+        newFolderInp.style.minWidth = "0";
         newFolderInp.placeholder = L("New folder (e.g. YouTube, Spotify)...", "Nouveau dossier (ex. YouTube, Spotify)...");
         const addFolderBtn = mkBtn("btn-subtle", "+ " + L("Folder", "Dossier"), async () => {
           const fn = (newFolderInp.value || "").trim();
@@ -17527,8 +17938,11 @@
             nodes.forEach(n => {
               if (!n || n.kind === "separator") return;
               if (n.kind === "folder") {
-                const subHdr = el("div", "sg-pop-sub", "📁 " + (n.title || L("Folder", "Dossier")));
-                subHdr.style.paddingLeft = (depth * 10) + "px";
+                const subHdr = el("div", "sg-pop-sub", "");
+                subHdr.style.cssText = "display:inline-flex;align-items:center;gap:6px;min-width:0;padding-left:" + (depth * 10) + "px;";
+                const fIco = mkSvgPaths(["M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"], "1.8");
+                fIco.style.cssText = "width:13px;height:13px;flex-shrink:0;color:var(--gold-core);";
+                subHdr.append(fIco, el("span", "sg-pop-item-label", n.title || L("Folder", "Dossier")));
                 body.appendChild(subHdr);
                 if (Array.isArray(n.children)) renderList(n.children, depth + 1);
                 return;
@@ -17546,7 +17960,7 @@
         }
       }
 
-      // --- POPOVER 5: EXTENSIONS MENU (PUZZLE 🧩 BRAVE/CHROME STYLE) ---
+      // --- POPOVER 5: EXTENSIONS MENU (PUZZLE BRAVE/CHROME STYLE) ---
       else if (kind === "extensions") {
         header.append(el("div", "sg-pop-title", L("Extensions", "Extensions")), closeBtn);
         const seedList = Array.isArray(p.installed) ? p.installed : [];
@@ -17559,8 +17973,8 @@
         } else {
           list.forEach(ext => {
             const row = el("div", "sg-pop-card");
-            row.style.cssText = "flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;";
-            const left = mkBtn("sg-pop-item", "", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true), { style: "padding:2px 4px;flex:1;" });
+            row.style.cssText = "flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;min-width:0;overflow:hidden;";
+            const left = mkBtn("sg-pop-item", "", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true), { style: "padding:2px 4px;flex:1;width:auto;min-width:0;overflow:hidden;" });
             const ic = el("span", "sg-pop-item-left");
             if (ext.has_icon) {
               const im = el("img");
@@ -17568,8 +17982,11 @@
               im.style.cssText = "width:18px;height:18px;border-radius:4px;object-fit:contain;flex-shrink:0;";
               ic.appendChild(im);
             } else {
-              const ph = el("span", "", "🧩");
-              ph.style.cssText = "width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0;";
+              const ph = el("span", "");
+              ph.style.cssText = "width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-secondary);flex-shrink:0;";
+              const puzSvg = mkSvgPaths(["M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"], "1.65");
+              puzSvg.style.cssText = "width:14px;height:14px;display:block;";
+              ph.appendChild(puzSvg);
               ic.appendChild(ph);
             }
             ic.appendChild(el("span", "sg-pop-item-label", ext.name || ext.id));
@@ -17586,16 +18003,17 @@
               mkBtn("sg-pop-item", L("Reload extension", "Recharger l'extension"), () => sendPopoverAction("reload_extension", { ext_id: ext.id, name: ext.name }, true)),
               mkBtn("sg-pop-item danger", L("Remove from Singularity", "Supprimer de Singularity"), () => sendPopoverAction("remove_extension", { ext_id: ext.id }, true))
             );
-            ctrls.append(
-              mkBtn("sg-dl-act" + (ext.pinned ? " active" : ""), "📌", async () => {
-                const nextPinned = !ext.pinned;
-                ext.pinned = nextPinned;
-                await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
-                sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: nextPinned }, false);
-                if (mySeq === popoverRenderSeq) renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
-              }, { title: ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre") }),
-              mkBtn("sg-dl-act", "⋮", () => subMenu.classList.toggle("open"), { title: L("More actions", "Plus d'actions") })
-            );
+            const pinBtn = mkBtn("sg-dl-act" + (ext.pinned ? " active" : ""), "", async () => {
+              const nextPinned = !ext.pinned;
+              ext.pinned = nextPinned;
+              await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
+              sendPopoverAction("toggle_ext_pin", { id: ext.id, pinned: nextPinned }, false);
+              if (mySeq === popoverRenderSeq) renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
+            }, { title: ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre"), ariaLabel: true });
+            pinBtn.appendChild(mkSvgPaths(["M12 17v5", "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"], "1.8"));
+            const moreBtn = mkBtn("sg-dl-act", "", () => subMenu.classList.toggle("open"), { title: L("More actions", "Plus d'actions"), ariaLabel: true });
+            moreBtn.appendChild(mkSvgPaths(["M12 5h.01", "M12 12h.01", "M12 19h.01"], "2.6"));
+            ctrls.append(pinBtn, moreBtn);
             row.append(left, ctrls);
             body.append(row, subMenu);
           });
@@ -17902,6 +18320,7 @@
             slider.max = "100";
             slider.value = String(Math.round((m.volume || 1) * 100));
             slider.style.flex = "1";
+            slider.style.minWidth = "0";
             slider.addEventListener("input", () => {
               volLbl.textContent = slider.value + "%";
               sendPopoverAction("media_control", { tab_id: m.tab_id, action: "volume", value: Number(slider.value) / 100 }, false);
@@ -17932,11 +18351,14 @@
 
         const pcCard = el("div", "sg-pop-card");
         const pcRow = el("div", "");
-        pcRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;";
+        pcRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;";
         const pcTxt = el("div", "");
+        pcTxt.style.cssText = "min-width:0;flex:1;overflow:hidden;";
+        const pcSub = el("div", "sg-pop-sub", linked ? "SOCKS5h 10.64.0.1:1080" : (det.path || L("Connect via Mullvad desktop client", "Connexion via le client Mullvad PC")));
+        pcSub.style.wordBreak = "break-all";
         pcTxt.append(
           el("div", "sg-dl-name", det.detected ? L("Mullvad VPN PC detected", "Mullvad VPN PC détecté") : L("Link Local Mullvad VPN", "Lier Mullvad VPN local")),
-          el("div", "sg-pop-sub", linked ? "SOCKS5h 10.64.0.1:1080" : (det.path || L("Connect via Mullvad desktop client", "Connexion via le client Mullvad PC")))
+          pcSub
         );
         pcRow.append(pcTxt, mkBtn("toggle-pill" + (linked ? " on" : ""), linked ? "ON" : "OFF", () => mutateMullvad("/api/mullvad/link_local", { linked: !linked })));
         pcCard.appendChild(pcRow);
@@ -17958,6 +18380,7 @@
         addRow.style.cssText = "display:flex;gap:6px;";
         const domInp = el("input", "text-field");
         domInp.style.flex = "1";
+        domInp.style.minWidth = "0";
         domInp.placeholder = "netflix.com";
         const doAdd = async () => {
           const d = (domInp.value || "").trim();
@@ -18559,8 +18982,10 @@
           if (status === "cert_error") details.open = true;
           const summary = el("summary");
           const sumTail = el("span", "");
-          sumTail.style.cssText = "display:inline-flex;align-items:center;gap:6px;min-width:0;";
-          sumTail.appendChild(el("span", "sg-pop-sub", sec.issuer || sec.tls_version || L("Details", "Détails")));
+          sumTail.style.cssText = "display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;";
+          const issuerLbl = el("span", "sg-pop-sub", sec.issuer || sec.tls_version || L("Details", "Détails"));
+          issuerLbl.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;";
+          sumTail.appendChild(issuerLbl);
           sumTail.appendChild(el("span", "sg-site-cert-chevron", "▸"));
           summary.appendChild(el("span", "", L("Certificate", "Certificat")));
           summary.appendChild(sumTail);
@@ -18697,6 +19122,15 @@
         const zVal = el("span", "sg-bm-zoom-val sg-zoom-pop-val", `${initialZoomPct}%`);
         zVal.id = "sg-zoom-pop-val";
 
+        const presetBtns = [];
+        const syncPresetActive = (pct) => {
+          presetBtns.forEach(({ val, btn }) => {
+            if (btn.classList && typeof btn.classList.toggle === "function") {
+              btn.classList.toggle("active", Math.round(pct) === val);
+            }
+          });
+        };
+
         const applyFallbackZoom = (nextZoom) => {
           const activeTab = getActiveTab();
           if (activeTab) activeTab.zoomPct = nextZoom;
@@ -18705,6 +19139,7 @@
           p.zoomPct = nextZoom;
           zVal.textContent = `${nextZoom}%`;
           zoomSub.textContent = hostLabel ? `${nextZoom}% · ${hostLabel}` : `${nextZoom}%`;
+          syncPresetActive(nextZoom);
           if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(nextZoom);
         };
         const mkZoomBtn = (cls, text, title, onClick) => {
@@ -18725,7 +19160,26 @@
           sendPopoverAction("zoom_in", { source: "zoom_control" }, false);
         }));
         body.appendChild(row);
-        body.appendChild(mkZoomBtn("sg-pop-btn sg-zoom-reset-btn", L("Reset 100%", "Réinitialiser 100 %"), "", () => {
+
+        const presetsRow = el("div", "sg-zoom-presets");
+        [75, 100, 125, 150].forEach((presetPct) => {
+          const pb = mkZoomBtn(
+            "sg-zoom-preset-btn" + (initialZoomPct === presetPct ? " active" : ""),
+            `${presetPct}%`,
+            L(`Set zoom to ${presetPct}%`, `Définir le zoom à ${presetPct} %`),
+            () => {
+              if (!hasNativeIpc()) applyFallbackZoom(presetPct);
+              else syncPresetActive(presetPct);
+              sendPopoverAction("zoom_set", { pct: presetPct, source: "zoom_control" }, false);
+            }
+          );
+          if (pb.dataset) pb.dataset.zoomPreset = String(presetPct);
+          presetBtns.push({ val: presetPct, btn: pb });
+          presetsRow.appendChild(pb);
+        });
+        body.appendChild(presetsRow);
+
+        body.appendChild(mkZoomBtn("btn-subtle sg-zoom-reset-btn", L("Reset 100%", "Réinitialiser 100 %"), "", () => {
           if (!hasNativeIpc()) applyFallbackZoom(100);
           sendPopoverAction("zoom_reset", { source: "zoom_control" }, true);
         }));
@@ -19298,6 +19752,28 @@
             if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(100);
           }
           break;
+        case "zoom_set": {
+          const targetPct = Math.max(25, Math.min(500, Math.round(Number(p && p.pct) || 100)));
+          if (p && p.source === "zoom_control") window.__sgZoomPopSyncPendingAt = Date.now();
+          else mainMenuZoomSyncPendingAt = Date.now();
+          if (hasNativeIpc()) {
+            sendNativeIpc({ cmd: "web_zoom", action: "zoom_reset" });
+            if (targetPct !== 100) {
+              const steps = Math.round((Math.log(targetPct / 100) / Math.log(1.2)) * 2);
+              const stepAct = steps > 0 ? "zoom_in" : "zoom_out";
+              for (let i = 0; i < Math.abs(steps); i++) {
+                sendNativeIpc({ cmd: "web_zoom", action: stepAct });
+              }
+            }
+          } else {
+            const activeTab = getActiveTab();
+            if (activeTab) activeTab.zoomPct = targetPct;
+            currentZoomPct = targetPct;
+            if (typeof window.__sgPatchMainMenuZoom === "function") window.__sgPatchMainMenuZoom(targetPct);
+            if (typeof window.__sgSyncOmnibarZoomPill === "function") window.__sgSyncOmnibarZoomPill(targetPct);
+          }
+          break;
+        }
         case "toggle_fullscreen":
           toggleNativeFullscreen();
           break;
@@ -20532,7 +21008,12 @@
       sel.tabIndex = -1;
 
       const wrap = el("div", "sg-select");
-      if (sel.classList.contains("split-tab-select")) wrap.style.flex = "1";
+      if (sel.classList.contains("split-tab-select")) {
+        wrap.style.flex = "1";
+        wrap.style.minWidth = "0";
+        wrap.style.maxWidth = "320px";
+        wrap.style.overflow = "hidden";
+      }
 
       const trigger = el("button", "sg-select-trigger");
       trigger.type = "button";
@@ -20889,7 +21370,7 @@
           host: activeTabHost()
         };
         window.__sgLastZoomPopPayload = zoomPayload;
-        openFloatingPopover(e.currentTarget, "zoom_control", 248, 128, zoomPayload);
+        openFloatingPopover(e.currentTarget, "zoom_control", 248, 156, zoomPayload);
       });
 
       byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {
