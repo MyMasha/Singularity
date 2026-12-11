@@ -236,7 +236,22 @@ pub(crate) fn should_block_scripts_for_host(doc_host: &str) -> bool {
 /// Applies `AllowAll` / `BlockThirdParty` (via eTLD+1 & [`crate::common::is_same_platform_ecosystem`]) / `BlockAll`
 /// according to the effective per-site or global [`SiteShieldsPolicy`].
 #[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
 pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {
+    should_block_cookie_for_request(doc_host, "", cookie_domain)
+}
+
+/// Request-aware variant of [`should_block_cookie`] that also considers the target request host
+/// `req_host`. This allows embedded OAuth/SSO identity providers (e.g. `accounts.google.com`
+/// sending/saving `.google.com` session cookies) and dedicated anti-bot verification hosts
+/// (`challenges.cloudflare.com`, `hcaptcha.com`, `recaptcha.net`) to function under
+/// `BlockThirdParty` without permitting third-party tracker/ad cookies.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_block_cookie_for_request(
+    doc_host: &str,
+    req_host: &str,
+    cookie_domain: &str,
+) -> bool {
     let doc = normalize_domain_label(doc_host);
     let cookie_dom = normalize_domain_label(cookie_domain);
     if doc.is_empty() || cookie_dom.is_empty() || is_localhost_or_loopback(&doc) {
@@ -250,8 +265,26 @@ pub(crate) fn should_block_cookie(doc_host: &str, cookie_domain: &str) -> bool {
         CookieBlockingLevel::AllowAll => false,
         CookieBlockingLevel::BlockAll => true,
         CookieBlockingLevel::BlockThirdParty => {
-            !is_same_platform_ecosystem_normalized(&doc, &cookie_dom)
-                && !crate::common::is_trusted_oauth_identity_host(&cookie_dom)
+            if is_same_platform_ecosystem_normalized(&doc, &cookie_dom)
+                || crate::common::is_trusted_oauth_identity_host(&cookie_dom)
+                || crate::common::is_trusted_antibot_challenge_host(&cookie_dom)
+            {
+                return false;
+            }
+            let req = normalize_domain_label(req_host);
+            if !req.is_empty() {
+                if crate::common::is_trusted_oauth_identity_host(&req)
+                    && is_same_platform_ecosystem_normalized(&req, &cookie_dom)
+                {
+                    return false;
+                }
+                if crate::common::is_trusted_antibot_challenge_host(&req)
+                    && is_same_platform_ecosystem_normalized(&req, &cookie_dom)
+                {
+                    return false;
+                }
+            }
+            true
         }
     }
 }
@@ -823,6 +856,83 @@ mod tests {
         ensure_synced(&shell);
         assert!(!mirror_lock().is_poisoned());
         assert!(with_mirrored_engine(|_| true).unwrap_or(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_oauth_and_antibot_cookie_policy_allows_idp_and_turnstile_while_blocking_trackers() {
+        let _guard = TEST_MIRROR_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "singularity-adblock-oauth-cookie-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut shell =
+            SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch shell");
+        let _ = shell.core.settings.set(
+            "shields.global.cookie_blocking_policy",
+            SettingValue::Text("block_third_party".into()),
+        );
+        shell.sync_runtime_from_settings();
+
+        // Embedded Google Sign-In (`accounts.google.com`) sending `.google.com` session cookies on Canva
+        assert!(!should_block_cookie_for_request(
+            "www.canva.com",
+            "accounts.google.com",
+            ".google.com"
+        ));
+        // Cloudflare Turnstile & hCaptcha anti-bot verification cookies
+        assert!(!should_block_cookie_for_request(
+            "www.canva.com",
+            "challenges.cloudflare.com",
+            ".challenges.cloudflare.com"
+        ));
+        assert!(!should_block_cookie_for_request(
+            "www.canva.com",
+            "hcaptcha.com",
+            ".hcaptcha.com"
+        ));
+        // Canva first-party & Canva CDN ecosystem cookies
+        assert!(!should_block_cookie_for_request(
+            "www.canva.com",
+            "www.canva.com",
+            ".canva.com"
+        ));
+        assert!(!should_block_cookie_for_request(
+            "www.canva.com",
+            "static.canva-static.com",
+            ".canva-static.com"
+        ));
+
+        // Third-party ad/tracker cookies (including ads.google.com & doubleclick.net) remain blocked
+        assert!(should_block_cookie_for_request(
+            "www.canva.com",
+            "ads.google.com",
+            ".google.com"
+        ));
+        assert!(should_block_cookie_for_request(
+            "www.canva.com",
+            "doubleclick.net",
+            ".doubleclick.net"
+        ));
+
+        // BlockAll still blocks everything when explicitly requested by the user
+        let _ = shell.core.settings.set(
+            "shields.global.cookie_blocking_policy",
+            SettingValue::Text("block_all".into()),
+        );
+        shell.sync_runtime_from_settings();
+        assert!(should_block_cookie_for_request(
+            "www.canva.com",
+            "accounts.google.com",
+            ".google.com"
+        ));
+        assert!(should_block_cookie_for_request(
+            "www.canva.com",
+            "challenges.cloudflare.com",
+            ".challenges.cloudflare.com"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

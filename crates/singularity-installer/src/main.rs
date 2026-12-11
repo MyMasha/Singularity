@@ -2283,8 +2283,8 @@ mod win32_ops {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-        REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows::Win32::System::Threading::{
         CreateProcessW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
@@ -2621,27 +2621,48 @@ mod win32_ops {
                     let _ = RegCloseKey(kh);
                 }
             };
+            let delete_key_value = |path: &str, name: &str| {
+                let p_w = to_wide(path);
+                let mut kh = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(p_w.as_ptr()),
+                    None,
+                    KEY_WRITE,
+                    &mut kh,
+                )
+                .0 == 0
+                {
+                    let n_w = to_wide(name);
+                    let _ = RegDeleteValueW(kh, PCWSTR(n_w.as_ptr()));
+                    let _ = RegCloseKey(kh);
+                }
+            };
+            let exe_quoted = format!("\"{}\"", exe_path.display());
             let open_cmd = format!("\"{}\" -- \"%1\"", exe_path.display());
             let app_desc = "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.";
             let cap = r"Software\Clients\StartMenuInternet\SingularityBrowser\Capabilities";
             write_key_sz(r"Software\RegisteredApplications", Some("SingularityBrowser"), cap);
             write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser", None, "Singularity Browser");
             write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\DefaultIcon", None, &icon_loc);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\shell\open\command", None, &open_cmd);
+            // Bare quoted executable path (matching Chrome/Edge/Brave StartMenuInternet registration).
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\shell\open\command", None, &exe_quoted);
             write_key_dword(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", "IconsVisible", 1);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ReinstallCommand"), &open_cmd);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ShowIconsCommand"), &open_cmd);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("HideIconsCommand"), &open_cmd);
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ReinstallCommand"), &exe_quoted);
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ShowIconsCommand"), &exe_quoted);
+            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("HideIconsCommand"), &exe_quoted);
+            write_key_sz(cap, Some("ApplicationCompany"), "Singularity Browser");
             write_key_sz(cap, Some("ApplicationName"), "Singularity Browser");
             write_key_sz(cap, Some("ApplicationDescription"), app_desc);
             write_key_sz(cap, Some("ApplicationIcon"), &icon_loc);
+            write_key_dword(cap, "Hidden", 0);
             write_key_sz(&format!(r"{}\Startmenu", cap), Some("StartMenuInternet"), "SingularityBrowser");
             for proto in ["http", "https", "ftp", "mailto", "read", "webcal", "singularity"] {
-                write_key_sz(&format!(r"{}\URLAssociations", cap), Some(proto), "SingularityURL");
+                write_key_sz(&format!(r"{}\URLAssociations", cap), Some(proto), "SingularityHTML");
             }
             for ext in [
-                ".htm", ".html", ".shtml", ".xht", ".xhtml", ".mht", ".mhtml", ".svg", ".webp",
-                ".avif", ".xml",
+                ".htm", ".html", ".shtml", ".xht", ".xhtm", ".xhtml", ".mht", ".mhtm", ".mhtml",
+                ".svg", ".svgz", ".webp", ".avif", ".xml",
             ] {
                 write_key_sz(&format!(r"{}\FileAssociations", cap), Some(ext), "SingularityHTML");
                 write_key_sz(&format!(r"Software\Classes\{}\OpenWithProgids", ext), Some("SingularityHTML"), "");
@@ -2649,19 +2670,29 @@ mod win32_ops {
             }
             write_key_sz(&format!(r"{}\FileAssociations", cap), Some(".pdf"), "SingularityPDF");
             write_key_sz(r"Software\Classes\.pdf\OpenWithProgids", Some("SingularityPDF"), "");
+            delete_key_value(r"Software\Classes\.pdf\OpenWithProgids", "SingularityHTML");
             write_key_sz(r"Software\Classes\Applications\singularity.exe\SupportedTypes", Some(".pdf"), "");
+            for (mime, prog_id) in [
+                ("text/html", "SingularityHTML"),
+                ("application/xhtml+xml", "SingularityHTML"),
+                ("image/svg+xml", "SingularityHTML"),
+                ("image/webp", "SingularityHTML"),
+                ("image/avif", "SingularityHTML"),
+                ("application/pdf", "SingularityPDF"),
+            ] {
+                write_key_sz(&format!(r"{}\MIMEAssociations", cap), Some(mime), prog_id);
+            }
 
-            for (prog_id, friendly, is_url_proto) in [
-                ("SingularityURL", "Singularity URL", true),
-                ("SingularityHTML", "Singularity HTML Document", false),
-                ("SingularityPDF", "Singularity PDF Document", false),
+            for (prog_id, friendly) in [
+                ("SingularityHTML", "Singularity HTML Document"),
+                ("SingularityPDF", "Singularity PDF Document"),
+                ("SingularityURL", "Singularity URL"),
             ] {
                 let cls = format!(r"Software\Classes\{}", prog_id);
                 write_key_sz(&cls, None, friendly);
-                if is_url_proto {
-                    write_key_sz(&cls, Some("URL Protocol"), "");
-                }
+                delete_key_value(&cls, "URL Protocol");
                 write_key_sz(&format!(r"{}\DefaultIcon", cls), None, &icon_loc);
+                write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationCompany"), "Singularity Browser");
                 write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationName"), "Singularity Browser");
                 write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationDescription"), app_desc);
                 write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationIcon"), &icon_loc);
@@ -2674,7 +2705,17 @@ mod win32_ops {
             write_key_sz(r"Software\Classes\singularity\shell\open\command", None, &open_cmd);
             write_key_sz(r"Software\Classes\Applications\singularity.exe", Some("FriendlyAppName"), "Singularity Browser");
             write_key_sz(r"Software\Classes\Applications\singularity.exe\DefaultIcon", None, &icon_loc);
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationCompany"), "Singularity Browser");
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationName"), "Singularity Browser");
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationDescription"), app_desc);
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationIcon"), &icon_loc);
+            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("AppUserModelId"), "Singularity.Browser");
             write_key_sz(r"Software\Classes\Applications\singularity.exe\shell\open\command", None, &open_cmd);
+            let app_paths = r"Software\Microsoft\Windows\CurrentVersion\App Paths\singularity.exe";
+            write_key_sz(app_paths, None, &exe_path.display().to_string());
+            if let Some(dir) = exe_path.parent() {
+                write_key_sz(app_paths, Some("Path"), &dir.display().to_string());
+            }
         }
     }
 

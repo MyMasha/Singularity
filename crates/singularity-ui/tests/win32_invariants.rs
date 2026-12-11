@@ -1791,4 +1791,96 @@ fn test_minimize_hot_tabs_close_cleanly_drain_multimonitor_detach_and_download_r
     let _ = std::fs::remove_dir_all(&tmp_base);
 }
 
+#[test]
+fn test_windows11_default_browser_chromium_parity_and_local_file_opening() {
+    let db_src = read_crate_file("src/default_browser.rs");
+    let main_src = read_crate_file("src/main.rs");
+    let shell_src = read_crate_file("src/shell.rs");
+    let server_mod_src = read_crate_file("src/server/mod.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let installer_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../singularity-installer/src/main.rs");
+    let installer_src = std::fs::read_to_string(&installer_path)
+        .expect("read singularity-installer/src/main.rs")
+        .replace("\r\n", "\n");
+
+    // 1. Chromium-parity Windows 11 Default Apps registration in both runtime and installer
+    assert!(
+        db_src.contains("set_reg_sz(&url_assoc_key, Some(proto), WINDOWS_PROG_ID_HTML)")
+            && db_src.contains("delete_reg_value(&cls, \"URL Protocol\")")
+            && db_src.contains("\"ApplicationCompany\"")
+            && db_src.contains("\"Hidden\", 0")
+            && db_src.contains("MIMEAssociations")
+            && db_src.contains("App Paths\\singularity.exe")
+            && db_src.contains("&exe_quoted")
+            && db_src.contains("Duration::from_millis(150)"),
+        "default_browser.rs must map URLAssociations -> SingularityHTML, strip stale URL Protocol on ProgIDs, use bare exe_quoted on StartMenuInternet, and register ApplicationCompany/Hidden/MIMEAssociations/App Paths"
+    );
+    assert!(
+        installer_src.contains("URLAssociations\", cap), Some(proto), \"SingularityHTML\"")
+            && installer_src.contains("delete_key_value(&cls, \"URL Protocol\")")
+            && installer_src.contains("\"ApplicationCompany\"")
+            && installer_src.contains("\"Hidden\", 0")
+            && installer_src.contains("MIMEAssociations")
+            && installer_src.contains("App Paths\\singularity.exe")
+            && installer_src.contains("StartMenuInternet\\SingularityBrowser\\shell\\open\\command\", None, &exe_quoted"),
+        "singularity-installer must mirror Chromium-parity Windows 11 Default Apps registration"
+    );
+    assert!(
+        main_src.contains("register_default_browser_capabilities()")
+            && main_src.contains("extract_positional_launch_urls_with_cwd("),
+        "main.rs must silently refresh Windows default browser registry on startup and resolve relative CLI file paths"
+    );
+
+    // 2. Authorized local HTML/PDF file opening end-to-end (cold launch + warm relaunch + CEF)
+    assert!(
+        shell_src.contains("authorize_local_browser_file_url(")
+            && shell_src.contains("display_filename_for_local_file_url("),
+        "shell.rs must authorize OS-launched local browser files and set clean filename tab titles"
+    );
+    assert!(
+        server_mod_src.contains("is_authorized_local_file_document_url("),
+        "server/mod.rs must permit explicitly authorized local file:/// documents in check_navigation_policy_lockfree"
+    );
+    assert!(
+        loop_src.contains("authorize_local_browser_file_url(")
+            && loop_src.contains("\"new_tab_title\": title"),
+        "windows_loop.rs must authorize local files in WinEvent::OpenExternalUrls and open them in the existing window"
+    );
+    assert!(
+        cef_src.contains("parse_command_line_launch_urls_with_cwd(")
+            && cef_src.contains("is_allowed_authorized_local_file_nav(")
+            && cef_src.contains("is_any_authorized_local_file_path_url("),
+        "cef_runtime.rs must resolve relaunch local files with cwd and allow only explicitly authorized local documents & same-dir subresources"
+    );
+}
+
+#[test]
+fn test_oauth_popup_cross_site_main_frame_cookie_and_challenge_fix() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let common_src = read_crate_file("src/common.rs");
+    let adblock_src = read_crate_file("src/adblock_cache.rs");
+
+    assert!(
+        cef_src.contains("let is_main_frame = req.resource_type() == ResourceType::MAIN_FRAME;")
+            && cef_src.contains("should_block_cookie_for_request(&doc_host, &req_host, &cookie_domain)")
+            && cef_src.contains("is_trusted_antibot_challenge_host(&doc_host)")
+            && cef_src.contains("/cdn-cgi/challenge-platform"),
+        "cef_runtime.rs must treat MAIN_FRAME target host as first-party during cross-site OAuth redirects, pass req_host to cookie policy, and skip FP spoofing on OAuth/Cloudflare challenge pages"
+    );
+    assert!(
+        common_src.contains("pub(crate) fn is_trusted_antibot_challenge_host(")
+            && common_src.contains("\"challenges.cloudflare.com\"")
+            && common_src.contains("\"canva.com\""),
+        "common.rs must exempt trusted anti-bot challenge hosts and Canva first-party ecosystem"
+    );
+    assert!(
+        adblock_src.contains("pub(crate) fn should_block_cookie_for_request(")
+            && adblock_src.contains("is_trusted_antibot_challenge_host(&req)"),
+        "adblock_cache.rs must expose request-aware cookie policy allowing embedded OAuth IdPs and anti-bot challenges"
+    );
+}
+
+
 

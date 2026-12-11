@@ -1681,6 +1681,14 @@
       return (rec && rec.name) ? rec.name : L("Image", "Image");
     }
     if (isInternalSettingsUrl(url)) return tabTitleForSection(sectionFromInternalUrl(url));
+    if (typeof url === "string" && /^file:\/\/\//i.test(url)) {
+      try {
+        const clean = url.split(/[?#]/)[0];
+        const seg = clean.split("/").filter(Boolean).pop();
+        if (seg) return decodeURIComponent(seg);
+      } catch (_) {}
+      return url;
+    }
     try {
       const u = new URL(url);
       const host = u.hostname.replace(/^www\./, "");
@@ -3822,7 +3830,7 @@
   // Opens a link in a deferred background tab (middle-click / Ctrl+click):
   // stays strictly on the current tab and NEVER loads or autoplays media until clicked!
   async function openBackgroundLazyTab(url, explicitTitle) {
-    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (!url || (!/^https?:\/\//i.test(url) && !/^file:\/\/\//i.test(url))) return;
     if (!bootInitialized) userMutatedTabsBeforeBoot = true;
     const openerId = activeTabId;
     const verdict = await checkNavigationAllowed(url);
@@ -4310,11 +4318,7 @@
     if (explicitTitle) {
       tab.title = explicitTitle;
     } else {
-      try {
-        tab.title = new URL(finalUrl).hostname.replace(/^www\./, "");
-      } catch (_) {
-        tab.title = finalUrl;
-      }
+      tab.title = deriveTitleFromUrl(finalUrl);
     }
     const shouldActivate = !(opts && opts.background);
     if (shouldActivate) {
@@ -6307,7 +6311,7 @@
       }
       return;
     }
-    if (msg.new_tab_url && /^https?:\/\//i.test(msg.new_tab_url)) {
+    if (msg.new_tab_url && (/^https?:\/\//i.test(msg.new_tab_url) || /^file:\/\/\//i.test(msg.new_tab_url))) {
       if (msg.new_tab_background) {
         openBackgroundLazyTab(msg.new_tab_url, msg.new_tab_title || "");
       } else {
@@ -6548,7 +6552,7 @@
         persistDirty = true;
       }
     }
-    if (msg.url && /^https?:\/\//i.test(msg.url) && targetTab.url) {
+    if (msg.url && (/^https?:\/\//i.test(msg.url) || /^file:\/\/\//i.test(msg.url)) && targetTab.url) {
       let urlChanged = false;
       if (targetTab.url !== msg.url) {
         urlChanged = true;

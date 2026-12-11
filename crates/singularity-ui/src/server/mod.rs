@@ -1046,6 +1046,12 @@ pub(crate) fn check_navigation_policy_lockfree(
     kill_switch: &singularity_net_mullvad::AtomicSocketKillSwitch,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if crate::common::starts_with_ignore_ascii_case(trimmed, "file:///")
+        && crate::default_browser::is_authorized_local_file_document_url(trimmed)
+    {
+        return Ok(trimmed.to_string());
+    }
     let scrubbed_url = UBlockNetworkEngine::scrub_tracking_query_params(raw_url);
     let (host, _port) =
         parse_http_url_authority(&scrubbed_url).map_err(|reason| reason.to_string())?;

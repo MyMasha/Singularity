@@ -1942,6 +1942,42 @@ pub(super) fn run_windows_frameless_browser(
                                     );
                                     continue;
                                 }
+                                if crate::common::starts_with_ignore_ascii_case(
+                                    raw_url.trim(),
+                                    "file:///",
+                                ) || !raw_url.contains("://")
+                                {
+                                    match crate::default_browser::authorize_local_browser_file_url(
+                                        &raw_url,
+                                    ) {
+                                        Some(canonical_file_url) => {
+                                            let title =
+                                                crate::default_browser::display_filename_for_local_file_url(
+                                                    &canonical_file_url,
+                                                )
+                                                .unwrap_or_default();
+                                            emit_ui_sync(
+                                                &st.ui_browser,
+                                                &serde_json::json!({
+                                                    "new_tab_url": canonical_file_url,
+                                                    "new_tab_title": title,
+                                                    "new_tab_background": false
+                                                }),
+                                            );
+                                        }
+                                        None => {
+                                            emit_ui_sync(
+                                                &st.ui_browser,
+                                                &serde_json::json!({
+                                                    "nav_blocked": true,
+                                                    "url": raw_url,
+                                                    "reason": "Local file cannot be opened (missing, unsupported type, or unsafe path)."
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
                                 match check_navigation_policy(&raw_url, &shared_shell) {
                                     Ok(scrubbed_url) => {
                                         emit_ui_sync(

@@ -9305,5 +9305,53 @@ fn test_split_bar_inset_zoom_popover_presets_and_qr_anchor_fix() {
     );
 }
 
+#[test]
+fn test_local_file_url_tab_opening_and_title_derivation() {
+    let js = app_js();
+
+    assert!(
+        js.contains("if (msg.new_tab_url && (/^https?:\\/\\//i.test(msg.new_tab_url) || /^file:\\/\\/\\//i.test(msg.new_tab_url)))"),
+        "app.js must accept Rust-authorized file:/// URLs in msg.new_tab_url"
+    );
+    assert!(
+        js.contains("if (!url || (!/^https?:\\/\\//i.test(url) && !/^file:\\/\\/\\//i.test(url))) return;"),
+        "openBackgroundLazyTab must accept authorized file:/// URLs"
+    );
+    assert!(
+        js.contains("if (msg.url && (/^https?:\\/\\//i.test(msg.url) || /^file:\\/\\/\\//i.test(msg.url)) && targetTab.url)"),
+        "app.js tab URL sync must accept file:/// URL updates from CEF"
+    );
+
+    let derive_fn = slice_between(&js, "function deriveTitleFromUrl(url) {", "let bookmarksBarTree = [];");
+    let probe = format!(
+        r#"
+function isInternalImageUrl() {{ return false; }}
+function isInternalSettingsUrl() {{ return false; }}
+function L(en) {{ return en; }}
+{derive_fn}
+const gotWin = deriveTitleFromUrl("file:///C:/Users/Alice/Desktop/My%20Report%20%28%C3%A9%29.html");
+if (gotWin !== "My Report (é).html") {{
+  throw new Error("Expected decoded filename, got: " + gotWin);
+}}
+const gotPdf = deriveTitleFromUrl("file:///D:/docs/spec.pdf#page=2");
+if (gotPdf !== "spec.pdf") {{
+  throw new Error("Expected spec.pdf without fragment, got: " + gotPdf);
+}}
+const gotWeb = deriveTitleFromUrl("https://www.canva.com/design");
+if (gotWeb !== "canva.com") {{
+  throw new Error("Expected canva.com, got: " + gotWeb);
+}}
+"#
+    );
+    let output = run_node_script(&probe).expect("node must be available");
+    assert!(
+        output.status.success(),
+        "deriveTitleFromUrl behavioral test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
 

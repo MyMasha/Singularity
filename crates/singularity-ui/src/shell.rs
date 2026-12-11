@@ -764,10 +764,15 @@ impl SingularityBrowserShell {
         let mut valid_urls: Vec<String> = Vec::with_capacity(urls.len().min(32));
         for raw in urls.iter().take(32) {
             let trimmed = raw.trim();
-            if crate::default_browser::is_safe_cli_launch_url(trimmed)
-                && !valid_urls.iter().any(|u| u == trimmed)
-            {
-                valid_urls.push(trimmed.to_string());
+            let resolved = if crate::default_browser::is_safe_cli_launch_url(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                crate::default_browser::authorize_local_browser_file_url(trimmed)
+            };
+            if let Some(u) = resolved {
+                if !valid_urls.iter().any(|existing| existing == &u) {
+                    valid_urls.push(u);
+                }
             }
         }
         if valid_urls.is_empty() {
@@ -783,13 +788,15 @@ impl SingularityBrowserShell {
         let first_idx = self.roaming.profile.saved_tabs.len();
         self.roaming.profile.saved_tabs.reserve(valid_urls.len());
         for url in valid_urls {
-            let title = url
-                .split("://")
-                .nth(1)
-                .and_then(|rest| rest.split('/').next())
-                .filter(|host| !host.is_empty())
-                .unwrap_or(url.as_str())
-                .to_string();
+            let title = crate::default_browser::display_filename_for_local_file_url(&url)
+                .unwrap_or_else(|| {
+                    url.split("://")
+                        .nth(1)
+                        .and_then(|rest| rest.split('/').next())
+                        .filter(|host| !host.is_empty())
+                        .unwrap_or(url.as_str())
+                        .to_string()
+                });
             self.roaming.profile.saved_tabs.push(SavedTabEntry {
                 title,
                 url,

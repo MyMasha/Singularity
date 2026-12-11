@@ -153,6 +153,10 @@ fn main() {
         singularity_ui::crash_guard::install_crash_handlers(
             &singularity_ui::resolve_roaming_singularity_dir(),
         );
+        #[cfg(target_os = "windows")]
+        {
+            let _ = singularity_ui::default_browser::register_default_browser_capabilities();
+        }
     }
 
     let detach_handoff_id = cli_flag_value(&args, "--detach-handoff");
@@ -292,7 +296,11 @@ fn parse_cli_launch_options(args: &[String]) -> (bool, bool, Vec<String>) {
             force_new_window = true;
         }
     }
-    let urls = singularity_ui::default_browser::extract_positional_launch_urls(args);
+    let cwd = std::env::current_dir().ok();
+    let urls = singularity_ui::default_browser::extract_positional_launch_urls_with_cwd(
+        args,
+        cwd.as_deref(),
+    );
     (is_private, force_new_window, urls)
 }
 

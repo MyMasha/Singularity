@@ -2983,14 +2983,22 @@ wrap_browser_process_handler! {
         fn on_already_running_app_relaunch(
             &self,
             command_line: Option<&mut CommandLine>,
-            _current_directory: Option<&CefString>,
+            current_directory: Option<&CefString>,
         ) -> ::std::os::raw::c_int {
             if let Some(ref cb) = self.on_relaunch {
                 let raw_cmdline = command_line
                     .map(|cmd| cef_str_userfree(cmd.command_line_string()))
                     .unwrap_or_default();
+                let cwd = current_directory
+                    .map(CefString::to_string)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
                 let (urls, force_new_window) =
-                    crate::default_browser::parse_command_line_launch_urls(&raw_cmdline);
+                    crate::default_browser::parse_command_line_launch_urls_with_cwd(
+                        &raw_cmdline,
+                        cwd.as_deref(),
+                    );
                 cb(urls, force_new_window);
                 1
             } else {
@@ -3526,15 +3534,58 @@ fn is_internal_or_non_network_cef_url(url: &str) -> bool {
         || starts_with_ignore_ascii_case(trimmed, "chrome-devtools://")
 }
 
+fn is_web_or_untrusted_origin_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    starts_with_ignore_ascii_case(trimmed, "http://")
+        || starts_with_ignore_ascii_case(trimmed, "https://")
+        || starts_with_ignore_ascii_case(trimmed, "ws://")
+        || starts_with_ignore_ascii_case(trimmed, "wss://")
+        || starts_with_ignore_ascii_case(trimmed, "data:")
+        || starts_with_ignore_ascii_case(trimmed, "blob:")
+}
+
+/// Strictly authorizes `file:///` navigations and same-directory subresources ONLY for local
+/// browser documents explicitly launched via the OS shell / CLI (`AUTHORIZED_LOCAL_BROWSER_FILES`),
+/// while unconditionally rejecting any `file:///` access initiated from an untrusted web origin.
+fn is_allowed_authorized_local_file_nav(
+    target_url: &str,
+    context_url: Option<&str>,
+    is_main_frame: bool,
+) -> bool {
+    let trimmed = target_url.trim();
+    if !starts_with_ignore_ascii_case(trimmed, "file:///") {
+        return false;
+    }
+    if let Some(ctx) = context_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_web_or_untrusted_origin_url(ctx) {
+            return false;
+        }
+        if !is_main_frame {
+            return crate::default_browser::is_authorized_local_file_subresource_url(trimmed, ctx);
+        }
+        if starts_with_ignore_ascii_case(ctx, "file:///") {
+            return crate::default_browser::is_authorized_local_file_document_url(trimmed)
+                && crate::default_browser::is_authorized_local_file_subresource_url(trimmed, ctx);
+        }
+    } else if !is_main_frame {
+        return false;
+    }
+    crate::default_browser::is_authorized_local_file_document_url(trimmed)
+}
+
 /// Fail-closed Mullvad Kill-Switch / Emergency Lockdown evaluation for CEF web requests.
-/// Permits UI shell (`is_ui`) and non-network internal schemes while enforcing
-/// `AtomicSocketKillSwitch::authorize_outbound_packet` (including LAN/RFC1918 & Cast policy).
+/// Permits UI shell (`is_ui`), non-network internal schemes, and explicitly authorized OS-launched
+/// local browser files while enforcing `AtomicSocketKillSwitch::authorize_outbound_packet`.
 fn is_url_blocked_by_kill_switch(
     is_ui: bool,
     url: &str,
     kill_switch: &AtomicSocketKillSwitch,
 ) -> bool {
-    if is_ui || is_internal_or_non_network_cef_url(url) {
+    if is_ui
+        || is_internal_or_non_network_cef_url(url)
+        || (starts_with_ignore_ascii_case(url.trim(), "file:///")
+            && crate::default_browser::is_any_authorized_local_file_path_url(url))
+    {
         return false;
     }
     if let Some((host, _)) = parse_http_or_ws_host_port(url, true) {
@@ -4101,6 +4152,16 @@ pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool
         .replace('\\', "/")
         .to_ascii_lowercase();
 
+    let query_lower = after_auth
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or("").to_ascii_lowercase())
+        .unwrap_or_default();
+    if query_lower.contains("client_id=")
+        && (query_lower.contains("redirect_uri=") || query_lower.contains("response_type="))
+    {
+        return true;
+    }
+
     if path_lower == "/connect/google"
         || path_lower.starts_with("/connect/google/")
         || path_lower.ends_with("/connect/google")
@@ -4108,9 +4169,28 @@ pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool
     {
         return true;
     }
-    path_lower
-        .split('/')
-        .any(|seg| matches!(seg, "auth" | "oauth" | "oauth2" | "login" | "signin" | "sso"))
+    path_lower.split('/').any(|seg| {
+        matches!(
+            seg,
+            "auth"
+                | "oauth"
+                | "oauth2"
+                | "login"
+                | "log-in"
+                | "signin"
+                | "sign-in"
+                | "signup"
+                | "sign-up"
+                | "sso"
+                | "authorize"
+                | "authenticate"
+                | "federated"
+                | "social-auth"
+                | "openid"
+                | "oidc"
+                | "saml"
+        )
+    })
 }
 
 wrap_life_span_handler! {
@@ -4538,6 +4618,13 @@ wrap_display_handler! {
                     url: u.clone(),
                 });
                 emit_security_info_for_browser(&self.cfg, browser, &u);
+            } else if starts_with_ignore_ascii_case(&u, "file:///")
+                && crate::default_browser::is_authorized_local_file_document_url(&u)
+            {
+                (self.cfg.sink)(CefCallbackEvent::AddressChanged {
+                    tab_id: self.cfg.tab_id,
+                    url: u,
+                });
             }
         }
 
@@ -4727,6 +4814,7 @@ wrap_load_handler! {
                 || starts_with_ignore_ascii_case(&u, "http://")
             {
                 let doc_host = parse_http_host_port(&u).map(|(h, _)| h).unwrap_or_default();
+                let is_cf_challenge = u.contains("/cdn-cgi/challenge-platform");
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
                     tab_id: self.cfg.tab_id,
                     url: u,
@@ -4739,10 +4827,20 @@ wrap_load_handler! {
                         let (cosmetic_css, fp_level, shields_enabled) =
                             crate::adblock_cache::cosmetic_css_and_fp_level_for_host(&doc_host);
                         if shields_enabled {
+                            // Never inject canvas/WebGL/navigator prototype overrides on OAuth
+                            // identity providers or Cloudflare/CAPTCHA verification challenges.
+                            let effective_fp = if is_cf_challenge
+                                || crate::common::is_trusted_oauth_identity_host(&doc_host)
+                                || crate::common::is_trusted_antibot_challenge_host(&doc_host)
+                            {
+                                singularity_core::FingerprintProtectionLevel::Off
+                            } else {
+                                fp_level
+                            };
                             if let Some(js) = crate::adblock_cache::build_shields_injection_script(
                                 &doc_host,
                                 &cosmetic_css,
-                                fp_level,
+                                effective_fp,
                             ) {
                                 let code = CefString::from(js.as_str());
                                 let src = CefString::from("singularity://init/shields_guard.js");
@@ -4751,6 +4849,13 @@ wrap_load_handler! {
                         }
                     }
                 }
+            } else if starts_with_ignore_ascii_case(&u, "file:///")
+                && crate::default_browser::is_authorized_local_file_document_url(&u)
+            {
+                (self.cfg.sink)(CefCallbackEvent::PageStarted {
+                    tab_id: self.cfg.tab_id,
+                    url: u,
+                });
             }
         }
 
@@ -4781,6 +4886,14 @@ wrap_load_handler! {
                 if !self.cfg.is_ui && self.cfg.tab_id != 0 {
                     emit_security_info_for_browser(&self.cfg, browser, &u);
                 }
+            } else if starts_with_ignore_ascii_case(&u, "file:///")
+                && crate::default_browser::is_authorized_local_file_document_url(&u)
+            {
+                (self.cfg.sink)(CefCallbackEvent::PageFinished {
+                    tab_id: self.cfg.tab_id,
+                    url: u,
+                    http_status: http_status_code,
+                });
             }
         }
 
@@ -4845,14 +4958,27 @@ fn should_allow_cef_cookie(
     if starts_with_ignore_ascii_case(&req_url, "chrome-extension://") {
         return 1;
     }
-    let first_party_url = cef_str_userfree(req.first_party_for_cookies());
-    if starts_with_ignore_ascii_case(&first_party_url, "chrome-extension://") {
-        return 1;
-    }
-    let mut doc_host = parse_http_host_port(&first_party_url)
+    let req_host = parse_http_host_port(&req_url)
         .map(|(h, _)| h)
         .unwrap_or_default();
-    if doc_host.is_empty() {
+    let is_main_frame = req.resource_type() == ResourceType::MAIN_FRAME;
+    let mut doc_host = if is_main_frame {
+        // For top-level document navigations (including cross-site links, OAuth/SSO 302
+        // redirects, and `form_post` callbacks such as `accounts.google.com -> canva.com`),
+        // the target request host IS the first-party document — never the previous page's
+        // referrer/frame URL, which would otherwise strip first-party session & Cloudflare
+        // clearance cookies under `BlockThirdParty` and cause HTTP 403 sign-in failures.
+        req_host.clone()
+    } else {
+        let first_party_url = cef_str_userfree(req.first_party_for_cookies());
+        if starts_with_ignore_ascii_case(&first_party_url, "chrome-extension://") {
+            return 1;
+        }
+        parse_http_host_port(&first_party_url)
+            .map(|(h, _)| h)
+            .unwrap_or_default()
+    };
+    if !is_main_frame && doc_host.is_empty() {
         let ref_url = cef_str_userfree(req.referrer_url());
         if starts_with_ignore_ascii_case(&ref_url, "chrome-extension://") {
             return 1;
@@ -4861,7 +4987,7 @@ fn should_allow_cef_cookie(
             doc_host = rh;
         }
     }
-    if doc_host.is_empty() {
+    if !is_main_frame && doc_host.is_empty() {
         if let Some(f) = frame {
             if f.is_valid() != 0 {
                 let frame_url = cef_str_userfree(f.url());
@@ -4874,7 +5000,7 @@ fn should_allow_cef_cookie(
             }
         }
     }
-    if doc_host.is_empty() {
+    if !is_main_frame && doc_host.is_empty() {
         if let Some(main_url) = browser
             .and_then(|b| b.main_frame())
             .filter(|f| f.is_valid() != 0)
@@ -4902,15 +5028,13 @@ fn should_allow_cef_cookie(
         .trim_start_matches('.')
         .to_string();
     if cookie_domain.is_empty() {
-        if let Some((rh, _)) = parse_http_host_port(&req_url) {
-            cookie_domain = rh;
-        }
+        cookie_domain = req_host.clone();
     }
     if cookie_domain.is_empty() {
         return 1;
     }
     crate::adblock_cache::ensure_synced(&cfg.shared_shell);
-    if crate::adblock_cache::should_block_cookie(&doc_host, &cookie_domain) {
+    if crate::adblock_cache::should_block_cookie_for_request(&doc_host, &req_host, &cookie_domain) {
         0
     } else {
         1
@@ -4990,7 +5114,36 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             }
             if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
-                return ReturnValue::CANCEL;
+                let is_main = req.resource_type() == ResourceType::MAIN_FRAME;
+                let ctx_url = {
+                    let fp = cef_str_userfree(req.first_party_for_cookies());
+                    if !fp.trim().is_empty() {
+                        Some(fp)
+                    } else {
+                        let rf = cef_str_userfree(req.referrer_url());
+                        if !rf.trim().is_empty() {
+                            Some(rf)
+                        } else if let Some(fu) = frame
+                            .as_deref()
+                            .filter(|f| f.is_valid() != 0)
+                            .map(|f| cef_str_userfree(f.url()))
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            Some(fu)
+                        } else {
+                            browser
+                                .as_deref()
+                                .and_then(|b| b.main_frame())
+                                .filter(|f| f.is_valid() != 0)
+                                .map(|f| cef_str_userfree(f.url()))
+                                .filter(|s| !s.trim().is_empty())
+                        }
+                    }
+                };
+                if !is_allowed_authorized_local_file_nav(&url, ctx_url.as_deref(), is_main) {
+                    return ReturnValue::CANCEL;
+                }
+                return ReturnValue::CONTINUE;
             }
             if self.cfg.is_blocked_by_kill_switch(&url) {
                 return ReturnValue::CANCEL;
@@ -5349,7 +5502,29 @@ wrap_request_handler! {
                     crate::server::ExternalProtocolVerdict::NotExternal => {}
                 }
                 if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
-                    return 1; // Cancel navigation to local IPC port or file://
+                    let ctx_url = {
+                        let rf = cef_str_userfree(req.referrer_url());
+                        if !rf.trim().is_empty() {
+                            Some(rf)
+                        } else if let Some(fu) = frame
+                            .as_deref()
+                            .filter(|f| f.is_valid() != 0)
+                            .map(|f| cef_str_userfree(f.url()))
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            Some(fu)
+                        } else {
+                            browser
+                                .as_deref()
+                                .and_then(|b| b.main_frame())
+                                .filter(|f| f.is_valid() != 0)
+                                .map(|f| cef_str_userfree(f.url()))
+                                .filter(|s| !s.trim().is_empty())
+                        }
+                    };
+                    if !is_allowed_authorized_local_file_nav(&url, ctx_url.as_deref(), is_main) {
+                        return 1; // Cancel navigation to local IPC port or unauthorized file://
+                    }
                 }
                 if self.cfg.is_blocked_by_kill_switch(&url) {
                     return 1; // Enforce Mullvad Kill-Switch / Emergency Lockdown on navigations & redirects
@@ -5436,15 +5611,34 @@ wrap_request_handler! {
                 }
                 crate::server::ExternalProtocolVerdict::NotExternal => {}
             }
-            if is_blocked_local_ipc_url(&url, self.cfg.bind_port)
-                || self.cfg.is_blocked_by_kill_switch(&url)
-            {
+            let mut local_file_allowed = false;
+            if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
+                let ctx_url = frame
+                    .as_deref()
+                    .filter(|f| f.is_valid() != 0)
+                    .map(|f| cef_str_userfree(f.url()))
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        browser
+                            .as_deref()
+                            .and_then(|b| b.main_frame())
+                            .filter(|f| f.is_valid() != 0)
+                            .map(|f| cef_str_userfree(f.url()))
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                if is_allowed_authorized_local_file_nav(&url, ctx_url.as_deref(), true) {
+                    local_file_allowed = true;
+                } else {
+                    return 1;
+                }
+            }
+            if self.cfg.is_blocked_by_kill_switch(&url) {
                 return 1;
             }
             if target_disposition == WindowOpenDisposition::CURRENT_TAB {
                 return 0;
             }
-            if parse_http_host_port(&url).is_some() {
+            if parse_http_host_port(&url).is_some() || local_file_allowed {
                 let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                     || is_ctrl_or_mbutton_down_cef();
                 (self.cfg.sink)(CefCallbackEvent::OpenNewTab {

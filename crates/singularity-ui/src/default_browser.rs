@@ -13,6 +13,10 @@
 
 use serde::Serialize;
 
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
 pub const WINDOWS_APP_REG_NAME: &str = "SingularityBrowser";
 pub const WINDOWS_PROG_ID_URL: &str = "SingularityURL";
 pub const WINDOWS_PROG_ID_HTML: &str = "SingularityHTML";
@@ -31,14 +35,32 @@ pub const SUPPORTED_URL_PROTOCOLS: &[&str] = &[
 ];
 
 pub const SUPPORTED_HTML_FILE_EXTENSIONS: &[&str] = &[
-    ".htm", ".html", ".shtml", ".xht", ".xhtml", ".mht", ".mhtml", ".svg", ".webp", ".avif", ".xml",
+    ".htm", ".html", ".shtml", ".xht", ".xhtm", ".xhtml", ".mht", ".mhtm", ".mhtml", ".svg",
+    ".svgz", ".webp", ".avif", ".xml",
 ];
 
 pub const SUPPORTED_PDF_FILE_EXTENSIONS: &[&str] = &[".pdf"];
 
 pub const SUPPORTED_FILE_EXTENSIONS: &[&str] = &[
-    ".htm", ".html", ".shtml", ".xht", ".xhtml", ".mht", ".mhtml", ".svg", ".webp", ".avif",
-    ".xml", ".pdf",
+    ".htm", ".html", ".shtml", ".xht", ".xhtm", ".xhtml", ".mht", ".mhtm", ".mhtml", ".svg",
+    ".svgz", ".webp", ".avif", ".xml", ".pdf",
+];
+
+/// File extensions that Singularity accepts when launched directly from the OS shell
+/// (Explorer double-click, "Open with Singularity", or CLI argument).
+/// Non-browser/system files (`.ini`, `.exe`, `.bat`, `/etc/passwd`, etc.) remain rejected.
+pub const ALLOWED_LOCAL_BROWSER_FILE_EXTENSIONS: &[&str] = &[
+    ".htm", ".html", ".shtml", ".xht", ".xhtm", ".xhtml", ".mht", ".mhtm", ".mhtml", ".svg",
+    ".svgz", ".webp", ".avif", ".xml", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
+];
+
+pub const SUPPORTED_MIME_ASSOCIATIONS: &[(&str, &str)] = &[
+    ("text/html", WINDOWS_PROG_ID_HTML),
+    ("application/xhtml+xml", WINDOWS_PROG_ID_HTML),
+    ("image/svg+xml", WINDOWS_PROG_ID_HTML),
+    ("image/webp", WINDOWS_PROG_ID_HTML),
+    ("image/avif", WINDOWS_PROG_ID_HTML),
+    ("application/pdf", WINDOWS_PROG_ID_PDF),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,9 +170,491 @@ pub fn is_safe_cli_launch_url(raw: &str) -> bool {
     crate::server::parse_http_url_authority(trimmed).is_ok()
 }
 
-/// Extracts safe external URLs (`http://`, `https://`, or safe `singularity://settings*`) from
+fn has_allowed_local_browser_file_extension(path_str: &str) -> bool {
+    let clean = path_str
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_str)
+        .trim_end_matches(['/', '\\']);
+    let file_name = clean.rsplit(['/', '\\']).next().unwrap_or("");
+    let Some(dot_idx) = file_name.rfind('.') else {
+        return false;
+    };
+    let ext = &file_name[dot_idx..];
+    ALLOWED_LOCAL_BROWSER_FILE_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+fn percent_decode_utf8_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 || b < 0x20 || b == 0x7F {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] < 0x20 || bytes[i] == 0x7F {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn encode_local_path_to_file_url(path_str: &str) -> Option<String> {
+    let normalized = path_str.replace('\\', "/");
+    let b = normalized.as_bytes();
+    let is_win_drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'/';
+    let is_unix_abs = normalized.starts_with('/') && !normalized.starts_with("//");
+    if !is_win_drive && !is_unix_abs {
+        return None;
+    }
+    let mut out = String::with_capacity(normalized.len() + 16);
+    if is_win_drive {
+        out.push_str("file:///");
+        out.push((b[0] as char).to_ascii_uppercase());
+        out.push(':');
+        for &ch in &normalized.as_bytes()[2..] {
+            if ch.is_ascii_alphanumeric() || matches!(ch, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(ch as char);
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(ch >> 4) as usize] as char);
+                out.push(HEX[(ch & 0x0F) as usize] as char);
+            }
+        }
+    } else {
+        out.push_str("file://");
+        for &ch in normalized.as_bytes() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(ch as char);
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(ch >> 4) as usize] as char);
+                out.push(HEX[(ch & 0x0F) as usize] as char);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn validate_local_os_path_syntax(path_str: &str) -> Option<String> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7F
+                || matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|')
+        })
+    {
+        return None;
+    }
+    // Strip Windows extended-length local drive prefix `\\?\C:\...` (rejecting UNC `\\?\UNC\...`)
+    let clean = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let rb = rest.as_bytes();
+        if rb.len() >= 3
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && (rb[2] == b'\\' || rb[2] == b'/')
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    if clean.starts_with(r"\\") || clean.starts_with("//") {
+        return None;
+    }
+    let normalized = clean.replace('\\', "/");
+    let nb = normalized.as_bytes();
+    let is_win_drive = nb.len() >= 3
+        && nb[0].is_ascii_alphabetic()
+        && nb[1] == b':'
+        && nb[2] == b'/';
+    let is_unix_abs = normalized.starts_with('/') && !normalized.starts_with("//");
+    if !is_win_drive && !is_unix_abs {
+        return None;
+    }
+    // Reject traversal (`..`) and Windows Alternate Data Streams (`:` after drive letter)
+    let tail = if is_win_drive {
+        &normalized[3..]
+    } else {
+        &normalized[1..]
+    };
+    if tail.is_empty() || tail.contains(':') {
+        return None;
+    }
+    for seg in tail.split('/') {
+        if seg == ".." {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+/// Decodes a strict local `file:///` URL (optionally carrying `?query` / `#fragment`) into an OS
+/// `PathBuf`. Rejects UNC shares (`file://host/...`, `file:////...`), traversal (`..`), NUL/control
+/// bytes, and Windows Alternate Data Streams.
+pub fn decode_cli_local_file_url_to_path(raw_url: &str) -> Option<PathBuf> {
+    let trimmed = raw_url.trim();
+    if trimmed.len() < 9 || trimmed.len() > 4096 {
+        return None;
+    }
+    if !trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:///"))
+    {
+        return None;
+    }
+    let after = &trimmed[8..];
+    if after.is_empty() || after.starts_with('/') || after.starts_with('\\') {
+        return None;
+    }
+    let path_part = after.split(['?', '#']).next().unwrap_or("");
+    if path_part.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_utf8_strict(path_part)?;
+    let db = decoded.as_bytes();
+    let is_win_drive = db.len() >= 3
+        && db[0].is_ascii_alphabetic()
+        && db[1] == b':'
+        && (db[2] == b'/' || db[2] == b'\\');
+    let os_path = if is_win_drive {
+        let valid = validate_local_os_path_syntax(&decoded)?;
+        #[cfg(target_os = "windows")]
+        {
+            PathBuf::from(valid.replace('/', r"\"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            PathBuf::from(valid)
+        }
+    } else {
+        let unix_candidate = format!("/{}", decoded);
+        let valid = validate_local_os_path_syntax(&unix_candidate)?;
+        PathBuf::from(valid)
+    };
+    Some(os_path)
+}
+
+/// Normalizes an OS-passed local browser file argument (either an absolute local file path such as
+/// `C:\Users\Alice\page.html` or a local `file:///C:/Users/Alice/page.html` URI) into a canonical
+/// `file:///...` URL, strictly allowlisting browser document/media extensions and rejecting UNC
+/// shares, traversal, Alternate Data Streams, and non-browser/system files (e.g. `.ini`, `/etc/passwd`).
+pub fn normalize_cli_local_browser_file_arg(raw: &str) -> Option<String> {
+    normalize_cli_local_browser_file_arg_with_cwd(raw, None)
+}
+
+pub fn normalize_cli_local_browser_file_arg_with_cwd(
+    raw: &str,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    // Case 1: Explicit `file:///` URI (must have an allowlisted browser extension)
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+    {
+        let path = decode_cli_local_file_url_to_path(trimmed)?;
+        let path_str = path.to_string_lossy();
+        if !has_allowed_local_browser_file_extension(&path_str) {
+            return None;
+        }
+        return encode_local_path_to_file_url(&path_str);
+    }
+    // Reject any other explicit URL scheme (e.g. `javascript:`, `data:`, `http:`, `ftp:`)
+    let tb = trimmed.as_bytes();
+    let looks_like_win_drive = tb.len() >= 3
+        && tb[0].is_ascii_alphabetic()
+        && tb[1] == b':'
+        && (tb[2] == b'\\' || tb[2] == b'/');
+    if !looks_like_win_drive && trimmed.contains("://") {
+        return None;
+    }
+    if !looks_like_win_drive {
+        if let Some((prefix, _)) = trimmed.split_once(':') {
+            if !prefix.is_empty()
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                return None;
+            }
+        }
+    }
+
+    // Case 2: Absolute local OS path
+    if let Some(valid_norm) = validate_local_os_path_syntax(trimmed) {
+        if !has_allowed_local_browser_file_extension(&valid_norm) {
+            return None;
+        }
+        return encode_local_path_to_file_url(&valid_norm);
+    }
+
+    // Case 3: Relative path resolved against explicit `cwd` (only when it exists as a regular file)
+    if let Some(base_dir) = cwd {
+        if !trimmed.starts_with('-')
+            && !trimmed.starts_with(r"\\")
+            && !trimmed.starts_with("//")
+            && has_allowed_local_browser_file_extension(trimmed)
+        {
+            let joined = base_dir.join(trimmed);
+            if joined.is_file() {
+                if let Ok(canon) = std::fs::canonicalize(&joined) {
+                    let canon_str = canon.to_string_lossy();
+                    if let Some(valid_norm) = validate_local_os_path_syntax(&canon_str) {
+                        if has_allowed_local_browser_file_extension(&valid_norm) {
+                            return encode_local_path_to_file_url(&valid_norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a clean display filename (e.g. `index.html`) from a local `file:///` URL.
+pub fn display_filename_for_local_file_url(url: &str) -> Option<String> {
+    let path = decode_cli_local_file_url_to_path(url)?;
+    let name = path.file_name()?.to_string_lossy().trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AuthorizedLocalFileEntry {
+    file_key: String,
+    dir_key: String,
+}
+
+const MAX_AUTHORIZED_LOCAL_FILES: usize = 128;
+
+fn authorized_local_files_store() -> &'static Mutex<VecDeque<AuthorizedLocalFileEntry>> {
+    static STORE: OnceLock<Mutex<VecDeque<AuthorizedLocalFileEntry>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn is_symlink_or_junction(meta: &std::fs::Metadata) -> bool {
+    // On Windows, `FileType::is_symlink()` detects both symlinks (`IO_REPARSE_TAG_SYMLINK`)
+    // and NTFS mount points/junctions (`IO_REPARSE_TAG_MOUNT_POINT`) without rejecting
+    // OneDrive cloud placeholder reparse points (`IO_REPARSE_TAG_CLOUD*`).
+    meta.file_type().is_symlink()
+}
+
+fn is_unc_canonical_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with(r"\\?\UNC\")
+        || s.starts_with(r"\\.\")
+        || (s.starts_with(r"\\") && !s.starts_with(r"\\?\"))
+        || s.starts_with("//")
+}
+
+fn normalize_path_compare_key(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let slashed = stripped.replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    {
+        slashed.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        slashed
+    }
+}
+
+fn canonicalize_regular_non_symlink_local_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::Prefix(pref) => {
+                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    return None;
+                }
+            }
+            Component::Normal(seg) if seg.to_string_lossy().contains(':') => return None,
+            _ => {}
+        }
+    }
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(anc).ok()?;
+        if is_symlink_or_junction(&meta) {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if is_unc_canonical_path(&canon) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Validates and registers a local browser document (`.html`, `.pdf`, `.svg`, `.webp`, etc.)
+/// passed via a trusted OS entry point (Explorer double-click / CLI cold launch / CEF relaunch).
+/// Returns the canonical `file:///...` URL on success, or `None` if the path is missing,
+/// disallowed, a symlink/junction, or a UNC share.
+pub fn authorize_local_browser_file_url(raw_arg_or_url: &str) -> Option<String> {
+    let normalized_url = normalize_cli_local_browser_file_arg(raw_arg_or_url)?;
+    let raw_path = decode_cli_local_file_url_to_path(&normalized_url)?;
+    let canon_file = canonicalize_regular_non_symlink_local_file(&raw_path)?;
+    let canon_str = canon_file.to_string_lossy();
+    let valid_norm = validate_local_os_path_syntax(&canon_str)?;
+    if !has_allowed_local_browser_file_extension(&valid_norm) {
+        return None;
+    }
+    let canon_dir = canon_file.parent()?.to_path_buf();
+    let canonical_url = encode_local_path_to_file_url(&valid_norm)?;
+    let file_key = normalize_path_compare_key(&canon_file);
+    let dir_key = normalize_path_compare_key(&canon_dir);
+
+    if let Ok(mut guard) = authorized_local_files_store().lock() {
+        if let Some(pos) = guard.iter().position(|e| e.file_key == file_key) {
+            guard.remove(pos);
+        }
+        while guard.len() >= MAX_AUTHORIZED_LOCAL_FILES {
+            guard.pop_front();
+        }
+        guard.push_back(AuthorizedLocalFileEntry { file_key, dir_key });
+    }
+    Some(canonical_url)
+}
+
+fn path_is_inside_dir_key(file_key: &str, dir_key: &str) -> bool {
+    let base = dir_key.trim_end_matches('/');
+    if base.is_empty() {
+        return false;
+    }
+    file_key.len() > base.len() + 1
+        && file_key.starts_with(base)
+        && file_key.as_bytes().get(base.len()) == Some(&b'/')
+}
+
+/// Returns `true` only if `url` is a local `file:///` document explicitly authorized by an OS
+/// launch (or another allowlisted browser document inside that authorized file's directory).
+pub fn is_authorized_local_file_document_url(url: &str) -> bool {
+    let Some(raw_path) = decode_cli_local_file_url_to_path(url) else {
+        return false;
+    };
+    let Some(canon_file) = canonicalize_regular_non_symlink_local_file(&raw_path) else {
+        return false;
+    };
+    let canon_str = canon_file.to_string_lossy();
+    if !has_allowed_local_browser_file_extension(&canon_str) {
+        return false;
+    }
+    let file_key = normalize_path_compare_key(&canon_file);
+    let Ok(guard) = authorized_local_files_store().lock() else {
+        return false;
+    };
+    guard.iter().any(|entry| {
+        entry.file_key == file_key || path_is_inside_dir_key(&file_key, &entry.dir_key)
+    })
+}
+
+/// Returns `true` only if `url` resolves to an explicitly authorized local file OR a regular
+/// non-symlink file inside an authorized local file's parent directory subtree (used to keep
+/// local-document assets exempted from network-level VPN kill-switch blocking).
+pub fn is_any_authorized_local_file_path_url(url: &str) -> bool {
+    let Some(raw_path) = decode_cli_local_file_url_to_path(url) else {
+        return false;
+    };
+    let Some(canon_file) = canonicalize_regular_non_symlink_local_file(&raw_path) else {
+        return false;
+    };
+    let file_key = normalize_path_compare_key(&canon_file);
+    let Ok(guard) = authorized_local_files_store().lock() else {
+        return false;
+    };
+    guard.iter().any(|entry| {
+        entry.file_key == file_key || path_is_inside_dir_key(&file_key, &entry.dir_key)
+    })
+}
+
+/// Returns `true` only if `subresource_url` is a local `file:///` asset (CSS/JS/image/font/etc.)
+/// requested by an already-authorized local `file:///` document AND residing strictly inside the
+/// same authorized parent directory subtree (no traversal, no symlinks, no UNC).
+pub fn is_authorized_local_file_subresource_url(
+    subresource_url: &str,
+    frame_or_first_party_url: &str,
+) -> bool {
+    let Some(frame_path) = decode_cli_local_file_url_to_path(frame_or_first_party_url) else {
+        return false;
+    };
+    let Some(canon_frame) = canonicalize_regular_non_symlink_local_file(&frame_path) else {
+        return false;
+    };
+    let Some(res_path) = decode_cli_local_file_url_to_path(subresource_url) else {
+        return false;
+    };
+    let Some(canon_res) = canonicalize_regular_non_symlink_local_file(&res_path) else {
+        return false;
+    };
+    let frame_key = normalize_path_compare_key(&canon_frame);
+    let res_key = normalize_path_compare_key(&canon_res);
+    let Ok(guard) = authorized_local_files_store().lock() else {
+        return false;
+    };
+    guard.iter().any(|entry| {
+        let frame_ok =
+            entry.file_key == frame_key || path_is_inside_dir_key(&frame_key, &entry.dir_key);
+        let res_ok = entry.file_key == res_key || path_is_inside_dir_key(&res_key, &entry.dir_key);
+        frame_ok && res_ok
+    })
+}
+
+/// Extracts safe external URLs (`http://`, `https://`, safe `singularity://settings*`, or
+/// allowlisted OS-launched local browser files such as `.html`, `.pdf`, `.svg`, `.webp`) from
 /// positional CLI arguments, skipping program name (`args[0]`), flags, and flag values.
 pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
+    extract_positional_launch_urls_with_cwd(args, None)
+}
+
+pub fn extract_positional_launch_urls_with_cwd(
+    args: &[String],
+    cwd: Option<&Path>,
+) -> Vec<String> {
     const VALUE_FLAGS: &[&str] = &[
         "--wait-pid",
         "--detach-handoff",
@@ -182,10 +686,17 @@ pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
                 continue;
             }
         }
-        if is_safe_cli_launch_url(arg) && !urls.iter().any(|u| u == arg) {
-            urls.push(arg.to_string());
-            if urls.len() >= 32 {
-                break;
+        let resolved = if is_safe_cli_launch_url(arg) {
+            Some(arg.to_string())
+        } else {
+            normalize_cli_local_browser_file_arg_with_cwd(arg, cwd)
+        };
+        if let Some(u) = resolved {
+            if !urls.iter().any(|existing| existing == &u) {
+                urls.push(u);
+                if urls.len() >= 32 {
+                    break;
+                }
             }
         }
         i += 1;
@@ -196,6 +707,13 @@ pub fn extract_positional_launch_urls(args: &[String]) -> Vec<String> {
 /// Parses a raw relaunch command line (from CEF `on_already_running_app_relaunch`) into
 /// `(urls_to_open, force_new_window)`.
 pub fn parse_command_line_launch_urls(cmdline: &str) -> (Vec<String>, bool) {
+    parse_command_line_launch_urls_with_cwd(cmdline, None)
+}
+
+pub fn parse_command_line_launch_urls_with_cwd(
+    cmdline: &str,
+    cwd: Option<&Path>,
+) -> (Vec<String>, bool) {
     let tokens = tokenize_command_line(cmdline);
     let mut force_new_window = false;
     for tok in tokens.iter().skip(1) {
@@ -206,7 +724,7 @@ pub fn parse_command_line_launch_urls(cmdline: &str) -> (Vec<String>, bool) {
             force_new_window = true;
         }
     }
-    let urls = extract_positional_launch_urls(&tokens);
+    let urls = extract_positional_launch_urls_with_cwd(&tokens, cwd);
     (urls, force_new_window)
 }
 
@@ -506,18 +1024,19 @@ mod win_impl {
     fn register_prog_id(
         prog_id: &str,
         friendly_type: &str,
-        is_url_protocol: bool,
         icon: &str,
         open_cmd: &str,
         app_desc: &str,
     ) {
         let cls = format!(r"Software\Classes\{}", prog_id);
         let _ = set_reg_sz(&cls, None, friendly_type);
-        if is_url_protocol {
-            let _ = set_reg_sz(&cls, Some("URL Protocol"), "");
-        }
+        // Never set "URL Protocol" on a ProgID class — Windows 11's Default Apps browser
+        // validator treats a ProgID carrying "URL Protocol" as an invalid URL association,
+        // causing the one-click "Set default" button to skip http/https/.html and only set .pdf.
+        delete_reg_value(&cls, "URL Protocol");
         let _ = set_reg_sz(&format!(r"{}\DefaultIcon", cls), None, icon);
         let app_key = format!(r"{}\Application", cls);
+        let _ = set_reg_sz(&app_key, Some("ApplicationCompany"), "Singularity Browser");
         let _ = set_reg_sz(&app_key, Some("ApplicationName"), "Singularity Browser");
         let _ = set_reg_sz(&app_key, Some("ApplicationDescription"), app_desc);
         let _ = set_reg_sz(&app_key, Some("ApplicationIcon"), icon);
@@ -527,6 +1046,7 @@ mod win_impl {
 
     pub fn register_default_browser_capabilities() -> Result<(), String> {
         let (exe, icon) = resolve_exe_and_icon()?;
+        let exe_quoted = format!("\"{}\"", exe.display());
         let open_cmd = format!("\"{}\" -- \"%1\"", exe.display());
         let app_desc = "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.";
         let client_root = format!(
@@ -544,32 +1064,38 @@ mod win_impl {
             return Err("Failed writing HKCU\\Software\\RegisteredApplications.".to_string());
         }
 
-        // 2. StartMenuInternet client + InstallInfo + Capabilities (complete URL & File associations)
+        // 2. StartMenuInternet client + InstallInfo + Capabilities (Chromium/Edge parity)
         let _ = set_reg_sz(&client_root, None, "Singularity Browser");
         let _ = set_reg_sz(&format!(r"{}\DefaultIcon", client_root), None, &icon);
+        // Bare quoted executable path (matching Chrome/Edge/Brave StartMenuInternet registration).
         let _ = set_reg_sz(
             &format!(r"{}\shell\open\command", client_root),
             None,
-            &open_cmd,
+            &exe_quoted,
         );
         let install_info = format!(r"{}\InstallInfo", client_root);
         let _ = set_reg_dword(&install_info, "IconsVisible", 1);
-        let _ = set_reg_sz(&install_info, Some("ReinstallCommand"), &open_cmd);
-        let _ = set_reg_sz(&install_info, Some("ShowIconsCommand"), &open_cmd);
-        let _ = set_reg_sz(&install_info, Some("HideIconsCommand"), &open_cmd);
+        let _ = set_reg_sz(&install_info, Some("ReinstallCommand"), &exe_quoted);
+        let _ = set_reg_sz(&install_info, Some("ShowIconsCommand"), &exe_quoted);
+        let _ = set_reg_sz(&install_info, Some("HideIconsCommand"), &exe_quoted);
 
+        let _ = set_reg_sz(cap_key, Some("ApplicationCompany"), "Singularity Browser");
         let _ = set_reg_sz(cap_key, Some("ApplicationName"), "Singularity Browser");
         let _ = set_reg_sz(cap_key, Some("ApplicationDescription"), app_desc);
         let _ = set_reg_sz(cap_key, Some("ApplicationIcon"), &icon);
+        let _ = set_reg_dword(cap_key, "Hidden", 0);
         let _ = set_reg_sz(
             &format!(r"{}\Startmenu", cap_key),
             Some("StartMenuInternet"),
             WINDOWS_APP_REG_NAME,
         );
 
+        // Map all browser URL protocols (http, https, ftp, mailto, read, webcal, singularity)
+        // to the unified HTML ProgID (`SingularityHTML`), matching Chromium (`ChromeHTML`) and
+        // Edge (`MSEdgeHTM`) so Windows 11's one-click "Set default" applies every browser setting.
         let url_assoc_key = format!(r"{}\URLAssociations", cap_key);
         for proto in SUPPORTED_URL_PROTOCOLS {
-            let _ = set_reg_sz(&url_assoc_key, Some(proto), WINDOWS_PROG_ID_URL);
+            let _ = set_reg_sz(&url_assoc_key, Some(proto), WINDOWS_PROG_ID_HTML);
         }
 
         let file_assoc_key = format!(r"{}\FileAssociations", cap_key);
@@ -589,19 +1115,16 @@ mod win_impl {
             delete_reg_value(&owp, WINDOWS_PROG_ID_HTML);
         }
 
-        // 3. Dedicated ProgIDs: SingularityURL, SingularityHTML, and SingularityPDF (Chromium parity)
-        register_prog_id(
-            WINDOWS_PROG_ID_URL,
-            "Singularity URL",
-            true,
-            &icon,
-            &open_cmd,
-            app_desc,
-        );
+        let mime_assoc_key = format!(r"{}\MIMEAssociations", cap_key);
+        for (mime, prog_id) in SUPPORTED_MIME_ASSOCIATIONS {
+            let _ = set_reg_sz(&mime_assoc_key, Some(mime), prog_id);
+        }
+
+        // 3. Dedicated ProgIDs: SingularityHTML (web & HTML), SingularityPDF (PDF), and
+        // legacy-compatible SingularityURL (cleaned of bogus "URL Protocol" for upgrades).
         register_prog_id(
             WINDOWS_PROG_ID_HTML,
             "Singularity HTML Document",
-            false,
             &icon,
             &open_cmd,
             app_desc,
@@ -609,14 +1132,24 @@ mod win_impl {
         register_prog_id(
             WINDOWS_PROG_ID_PDF,
             "Singularity PDF Document",
-            false,
+            &icon,
+            &open_cmd,
+            app_desc,
+        );
+        register_prog_id(
+            WINDOWS_PROG_ID_URL,
+            "Singularity URL",
             &icon,
             &open_cmd,
             app_desc,
         );
 
-        // Register `singularity:` URL Protocol so external `singularity://settings` links launch cleanly.
-        let _ = set_reg_sz(r"Software\Classes\singularity", None, "URL:Singularity Protocol");
+        // Register `singularity:` custom URI scheme so external `singularity://settings` links launch cleanly.
+        let _ = set_reg_sz(
+            r"Software\Classes\singularity",
+            None,
+            "URL:Singularity Protocol",
+        );
         let _ = set_reg_sz(r"Software\Classes\singularity", Some("URL Protocol"), "");
         let _ = set_reg_sz(r"Software\Classes\singularity\DefaultIcon", None, &icon);
         let _ = set_reg_sz(
@@ -625,14 +1158,26 @@ mod win_impl {
             &open_cmd,
         );
 
-        // 4. Applications\singularity.exe entry for "Open with" & Windows 11 Default Apps
+        // 4. Applications\singularity.exe & App Paths entries for "Open with" & Windows 11 Settings
         let app_cls = r"Software\Classes\Applications\singularity.exe";
         let _ = set_reg_sz(app_cls, Some("FriendlyAppName"), "Singularity Browser");
         let _ = set_reg_sz(&format!(r"{}\DefaultIcon", app_cls), None, &icon);
+        let app_meta = format!(r"{}\Application", app_cls);
+        let _ = set_reg_sz(&app_meta, Some("ApplicationCompany"), "Singularity Browser");
+        let _ = set_reg_sz(&app_meta, Some("ApplicationName"), "Singularity Browser");
+        let _ = set_reg_sz(&app_meta, Some("ApplicationDescription"), app_desc);
+        let _ = set_reg_sz(&app_meta, Some("ApplicationIcon"), &icon);
+        let _ = set_reg_sz(&app_meta, Some("AppUserModelId"), "Singularity.Browser");
         let _ = set_reg_sz(&format!(r"{}\shell\open\command", app_cls), None, &open_cmd);
         let supp_key = format!(r"{}\SupportedTypes", app_cls);
         for ext in SUPPORTED_FILE_EXTENSIONS {
             let _ = set_reg_sz(&supp_key, Some(ext), "");
+        }
+
+        let app_paths = r"Software\Microsoft\Windows\CurrentVersion\App Paths\singularity.exe";
+        let _ = set_reg_sz(app_paths, None, &exe.display().to_string());
+        if let Some(dir) = exe.parent() {
+            let _ = set_reg_sz(app_paths, Some("Path"), &dir.display().to_string());
         }
 
         // 5. Notify Windows Shell immediately so Default Apps reflects Singularity without restart
@@ -668,6 +1213,7 @@ mod win_impl {
                 r"Software\Classes\SingularityPDF",
                 r"Software\Classes\singularity",
                 r"Software\Classes\Applications\singularity.exe",
+                r"Software\Microsoft\Windows\CurrentVersion\App Paths\singularity.exe",
             ] {
                 let w = to_wide(tree);
                 let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
@@ -723,6 +1269,9 @@ mod win_impl {
 
     pub fn request_set_default_browser() -> Result<DefaultBrowserStatus, String> {
         register_default_browser_capabilities()?;
+        // Allow Windows Shell to flush the SHCNE_ASSOCCHANGED registry refresh before opening
+        // Default Apps so the one-click "Set default" banner sees all updated capabilities.
+        std::thread::sleep(std::time::Duration::from_millis(150));
         // Deep-link directly to Singularity Browser in Windows 11 Default Apps (one-click "Set default"),
         // falling back to the main Default Apps page on older Windows 10 builds.
         let deep_uri = format!(
@@ -954,5 +1503,107 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn test_parse_command_line_accepts_local_browser_files_and_rejects_unsafe_paths() {
+        let cmd_win = r#""C:\Users\Alice\AppData\Local\Programs\Singularity\singularity.exe" -- "C:\Users\Alice\Desktop\My Report (é).html" "D:\docs\manual.pdf" "C:\art\icon.svg""#;
+        let (urls, new_win) = parse_command_line_launch_urls(cmd_win);
+        assert!(!new_win);
+        assert_eq!(
+            urls,
+            vec![
+                "file:///C:/Users/Alice/Desktop/My%20Report%20%28%C3%A9%29.html".to_string(),
+                "file:///D:/docs/manual.pdf".to_string(),
+                "file:///C:/art/icon.svg".to_string(),
+            ]
+        );
+        assert_eq!(
+            display_filename_for_local_file_url(&urls[0]).as_deref(),
+            Some("My Report (é).html")
+        );
+
+        let cmd_unsafe = r#""C:\Singularity\singularity.exe" -- "\\server\share\page.html" "C:\foo\..\bar\page.html" "C:\foo\page.html:stream" "C:\Windows\System32\cmd.exe" "file://evil.example/a.html" "file:///C:/Windows/win.ini" "/etc/passwd""#;
+        let (bad_urls, _) = parse_command_line_launch_urls(cmd_unsafe);
+        assert!(
+            bad_urls.is_empty(),
+            "unsafe local paths must be rejected, got {:?}",
+            bad_urls
+        );
+    }
+
+    #[test]
+    fn test_authorize_local_browser_file_enforces_same_dir_and_rejects_escape_and_symlinks() {
+        let unique = format!(
+            "singularity_local_file_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let site_dir = root.join("site");
+        let assets_dir = site_dir.join("assets");
+        let sibling_dir = root.join("secret");
+        std::fs::create_dir_all(&assets_dir).expect("create assets_dir");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling_dir");
+
+        let index_html = site_dir.join("index.html");
+        let style_css = assets_dir.join("style.css");
+        let sibling_secret = sibling_dir.join("token.txt");
+        let parent_html = root.join("outside.html");
+        std::fs::write(&index_html, "<h1>Hello</h1>").expect("write index.html");
+        std::fs::write(&style_css, "body { color: white; }").expect("write style.css");
+        std::fs::write(&sibling_secret, "SECRET").expect("write token.txt");
+        std::fs::write(&parent_html, "<h1>Outside</h1>").expect("write outside.html");
+
+        let auth_url = authorize_local_browser_file_url(&index_html.to_string_lossy())
+            .expect("index.html should authorize");
+        assert!(auth_url.starts_with("file:///"));
+        assert!(is_authorized_local_file_document_url(&auth_url));
+        assert!(is_any_authorized_local_file_path_url(&auth_url));
+
+        let css_url = encode_local_path_to_file_url(&style_css.to_string_lossy()).expect("css url");
+        assert!(is_authorized_local_file_subresource_url(
+            &css_url, &auth_url
+        ));
+        assert!(is_any_authorized_local_file_path_url(&css_url));
+
+        // Web origin must NEVER be allowed to load local file subresources
+        assert!(!is_authorized_local_file_subresource_url(
+            &css_url,
+            "https://evil.example/page.html"
+        ));
+
+        // Sibling & parent directory escapes must be rejected
+        let secret_url =
+            encode_local_path_to_file_url(&sibling_secret.to_string_lossy()).expect("secret url");
+        let outside_url =
+            encode_local_path_to_file_url(&parent_html.to_string_lossy()).expect("outside url");
+        assert!(!is_authorized_local_file_subresource_url(
+            &secret_url,
+            &auth_url
+        ));
+        assert!(!is_authorized_local_file_document_url(&outside_url));
+        assert!(!is_any_authorized_local_file_path_url(&secret_url));
+
+        #[cfg(unix)]
+        {
+            let link_html = site_dir.join("symlink.html");
+            std::os::unix::fs::symlink(&parent_html, &link_html).expect("create symlink");
+            assert!(
+                authorize_local_browser_file_url(&link_html.to_string_lossy()).is_none(),
+                "symlink must not be authorized"
+            );
+            let link_url =
+                encode_local_path_to_file_url(&link_html.to_string_lossy()).expect("link url");
+            assert!(!is_authorized_local_file_document_url(&link_url));
+            assert!(!is_authorized_local_file_subresource_url(
+                &link_url, &auth_url
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

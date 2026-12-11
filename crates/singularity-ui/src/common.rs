@@ -270,6 +270,7 @@ pub(crate) fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> boo
             "protonvpn.com",
             "protonstatus.com",
         ],
+        &["canva.com", "canva-static.com", "canva.site", "canva.cn"],
     ];
     ECOSYSTEMS
         .iter()
@@ -278,7 +279,7 @@ pub(crate) fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> boo
 
 /// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
 /// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
-/// TikTok, Twitch, X, Discord, Proton) so SPA assets and logins remain functional.
+/// TikTok, Twitch, X, Discord, Proton, Canva) so SPA assets and logins remain functional.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
     let doc = normalize_domain_label(doc_host);
@@ -287,8 +288,8 @@ pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool
 }
 
 /// Returns `true` for exact trusted HTTPS OAuth/SSO identity provider hosts (Google Sign-In /
-/// GSI, Microsoft, Apple, Proton) whose embedded login widgets/iframes must not be broken by
-/// third-party tracker or cookie rules on external websites.
+/// GSI, Microsoft, Apple, Proton, Twitch, Spotify, OpenAI) whose embedded login widgets/iframes
+/// must not be broken by third-party tracker or cookie rules on external websites.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_trusted_oauth_identity_host(host: &str) -> bool {
     let norm = normalize_domain_label(host);
@@ -296,19 +297,47 @@ pub(crate) fn is_trusted_oauth_identity_host(host: &str) -> bool {
         norm.as_ref(),
         "accounts.google.com"
             | "accounts.youtube.com"
+            | "oauth2.googleapis.com"
             | "login.microsoftonline.com"
             | "login.live.com"
             | "appleid.apple.com"
             | "idmsa.apple.com"
             | "account.proton.me"
             | "pass.proton.me"
+            | "accounts.spotify.com"
+            | "id.twitch.tv"
+            | "passport.twitch.tv"
+            | "auth.openai.com"
+    )
+}
+
+/// Returns `true` for dedicated anti-bot / human-verification challenge hosts (Cloudflare
+/// Turnstile, hCaptcha, reCAPTCHA, Arkose) whose verification iframes and challenge cookies
+/// must not be stripped under third-party blocking during sign-in flows.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_trusted_antibot_challenge_host(host: &str) -> bool {
+    let norm = normalize_domain_label(host);
+    matches!(
+        norm.as_ref(),
+        "challenges.cloudflare.com"
+            | "hcaptcha.com"
+            | "newassets.hcaptcha.com"
+            | "js.hcaptcha.com"
+            | "imgs.hcaptcha.com"
+            | "api.hcaptcha.com"
+            | "recaptcha.net"
+            | "www.recaptcha.net"
+            | "arkoselabs.com"
+            | "client-api.arkoselabs.com"
+            | "cdn.arkoselabs.com"
     )
 }
 
 /// Returns `true` when an HTTPS subresource request belongs to an embedded OAuth / Sign-In
-/// with Google (GSI) flow:
+/// with Google (GSI) or anti-bot verification flow:
 /// 1. Direct HTTPS requests to a trusted OAuth identity host (e.g. `accounts.google.com/gsi/log`,
-///    `accounts.google.com/gsi/client`, `accounts.google.com/gsi/button`, `accounts.google.com/o/oauth2/*`).
+///    `accounts.google.com/gsi/client`, `accounts.google.com/gsi/button`, `accounts.google.com/o/oauth2/*`)
+///    or trusted anti-bot challenge host (`challenges.cloudflare.com`, `hcaptcha.com`, `recaptcha.net`).
 /// 2. Same-ecosystem HTTPS requests (e.g. `play.google.com/log?format=json&hasfast=true&authuser=0`
 ///    from `m=credential_button_library`) initiated from a trusted OAuth iframe (`frame_host` or
 ///    `referrer_host` is a trusted OAuth identity host), excluding dedicated ad/analytics subdomains.
@@ -330,7 +359,7 @@ pub(crate) fn is_exempt_oauth_or_gsi_subresource(
     {
         return false;
     }
-    if is_trusted_oauth_identity_host(&req_norm) {
+    if is_trusted_oauth_identity_host(&req_norm) || is_trusted_antibot_challenge_host(&req_norm) {
         return true;
     }
     for initiator in [frame_host, referrer_host].into_iter().flatten() {
