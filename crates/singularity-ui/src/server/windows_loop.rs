@@ -3859,6 +3859,31 @@ pub(super) fn run_windows_frameless_browser(
                             if let Some(ref u) = live_url {
                                 if st.tab_last_urls.get(&tab_id).map(String::as_str) != Some(u.as_str()) {
                                     st.tab_last_urls.insert(tab_id, u.clone());
+                                    st.tab_nav_history
+                                        .entry(tab_id)
+                                        .or_insert_with(TabNavHistory::new_with_home)
+                                        .record_url(u);
+                                    let drm_service = if st
+                                        .tab_browsers
+                                        .get(&tab_id)
+                                        .map(|b| b.is_drm())
+                                        .unwrap_or(false)
+                                    {
+                                        crate::drm_webview::drm_service_label(u)
+                                    } else {
+                                        None
+                                    };
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &UiTabUrlSync {
+                                            tab_id,
+                                            url: u,
+                                            drm_service,
+                                        },
+                                    );
+                                    if tab_id == st.active_tab_id {
+                                        emit_tab_nav_state(st, tab_id);
+                                    }
                                 }
                                 if tab_id == st.active_tab_id
                                     && !cef_runtime::is_blocked_local_ipc_url(u, bind_port)

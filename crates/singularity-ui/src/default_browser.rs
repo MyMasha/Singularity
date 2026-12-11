@@ -258,17 +258,11 @@ fn encode_local_path_to_file_url(path_str: &str) -> Option<String> {
 
 fn validate_local_os_path_syntax(path_str: &str) -> Option<String> {
     let trimmed = path_str.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.bytes().any(|b| {
-            b < 0x20
-                || b == 0x7F
-                || matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|')
-        })
-    {
+    if trimmed.is_empty() || trimmed.len() > 2048 {
         return None;
     }
-    // Strip Windows extended-length local drive prefix `\\?\C:\...` (rejecting UNC `\\?\UNC\...`)
+    // Strip Windows extended-length local drive prefix `\\?\C:\...` FIRST (rejecting UNC
+    // `\\?\UNC\...`) so the `?` in `\\?\` is not rejected by the illegal-filename-char check below.
     let clean = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         let rb = rest.as_bytes();
         if rb.len() >= 3
@@ -283,6 +277,13 @@ fn validate_local_os_path_syntax(path_str: &str) -> Option<String> {
     } else {
         trimmed
     };
+    if clean.bytes().any(|b| {
+        b < 0x20
+            || b == 0x7F
+            || matches!(b, b'"' | b'*' | b'?' | b'<' | b'>' | b'|')
+    }) {
+        return None;
+    }
     if clean.starts_with(r"\\") || clean.starts_with("//") {
         return None;
     }
@@ -503,7 +504,10 @@ fn canonicalize_regular_non_symlink_local_file(path: &Path) -> Option<PathBuf> {
         match comp {
             Component::ParentDir => return None,
             Component::Prefix(pref) => {
-                if !matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                if !matches!(
+                    pref.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                ) {
                     return None;
                 }
             }
@@ -1523,13 +1527,19 @@ mod tests {
             Some("My Report (é).html")
         );
 
-        let cmd_unsafe = r#""C:\Singularity\singularity.exe" -- "\\server\share\page.html" "C:\foo\..\bar\page.html" "C:\foo\page.html:stream" "C:\Windows\System32\cmd.exe" "file://evil.example/a.html" "file:///C:/Windows/win.ini" "/etc/passwd""#;
+        let cmd_unsafe = r#""C:\Singularity\singularity.exe" -- "\\server\share\page.html" "\\?\UNC\server\share\page.html" "\\?\C:\foo\bad?.html" "C:\foo\..\bar\page.html" "C:\foo\page.html:stream" "C:\Windows\System32\cmd.exe" "file://evil.example/a.html" "file:///C:/Windows/win.ini" "/etc/passwd""#;
         let (bad_urls, _) = parse_command_line_launch_urls(cmd_unsafe);
         assert!(
             bad_urls.is_empty(),
             "unsafe local paths must be rejected, got {:?}",
             bad_urls
         );
+        assert_eq!(
+            validate_local_os_path_syntax(r"\\?\C:\Users\Alice\Desktop\page.html").as_deref(),
+            Some("C:/Users/Alice/Desktop/page.html")
+        );
+        assert!(validate_local_os_path_syntax(r"\\?\UNC\server\share\page.html").is_none());
+        assert!(validate_local_os_path_syntax(r"\\?\C:\Users\Alice\bad?.html").is_none());
     }
 
     #[test]

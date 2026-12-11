@@ -3616,13 +3616,22 @@
     }
   }
 
+  function isOmnibarActivelyEditing(omni) {
+    if (!omni) return false;
+    // In dual-HWND CEF desktop mode (`ui_browser` + child `tab_browser`), moving OS focus
+    // into the web page sets `document.hasFocus() === false` while leaving
+    // `document.activeElement === omni`. Only suppress URL bar sync while the UI shell itself
+    // genuinely holds OS keyboard focus.
+    return document.activeElement === omni && (typeof document.hasFocus !== "function" || document.hasFocus());
+  }
+
   function showBlockedNavigationState(url, reason) {
     const msg = L("Navigation blocked: ", "Navigation bloquée : ")
       + (reason || L("Blocked by security policy", "Bloqué par la politique de sécurité"));
     showToast(msg, null, 5200);
     const cur = getActiveTab();
     const omni = document.getElementById("omnibar-input");
-    if (omni && document.activeElement !== omni && cur) {
+    if (omni && !isOmnibarActivelyEditing(omni) && cur) {
       omni.value = cur.url || "";
     }
   }
@@ -3748,7 +3757,7 @@
         if (imgStageEl) imgStageEl.classList.remove("open");
         if (checkedUrl && targetTab.url !== checkedUrl) {
           targetTab.url = checkedUrl;
-          if (omni && document.activeElement !== omni) omni.value = checkedUrl;
+          if (omni && !isOmnibarActivelyEditing(omni)) omni.value = checkedUrl;
           if (targetTab.id === activeTabId) {
             updateDrmBadge(targetTab);
             if (typeof window.__sgUpdateSiteSecurityIndicator === "function") {
@@ -4434,6 +4443,10 @@
 
   function navigateInput(raw) {
     if (!raw) return;
+    const omniEl = document.getElementById("omnibar-input");
+    if (omniEl && document.activeElement === omniEl && typeof omniEl.blur === "function") {
+      omniEl.blur();
+    }
     const val = raw.trim();
     if (!val || val === "singularity://newtab" || val === "about:newtab" || val === "about:blank") {
       openHomeInActiveTab();
@@ -6521,7 +6534,7 @@
         if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
         if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
         const omni = document.getElementById("omnibar-input");
-        if (omni && document.activeElement !== omni) omni.value = msg.url;
+        if (omni && !isOmnibarActivelyEditing(omni)) omni.value = msg.url;
         renderTabs(true);
         updateBookmarkStarState();
         updateDrmBadge(targetTab);
@@ -6580,7 +6593,7 @@
       }
       if (targetTab.id === activeTabId) {
         const omni = document.getElementById("omnibar-input");
-        if (document.activeElement !== omni) omni.value = msg.url;
+        if (!isOmnibarActivelyEditing(omni)) omni.value = msg.url;
         updateBookmarkStarState();
         updateDrmBadge(targetTab);
         if (urlChanged && typeof window.__sgSyncOmnibarRightIndicators === "function") {
@@ -8010,7 +8023,7 @@
         active.url = internalUrlForSection(sec);
         active.title = tabTitleForSection(sec);
         const omni = document.getElementById("omnibar-input");
-        if (omni && document.activeElement !== omni) omni.value = active.url;
+        if (omni && !isOmnibarActivelyEditing(omni)) omni.value = active.url;
         renderTabs(false);
       }
     }

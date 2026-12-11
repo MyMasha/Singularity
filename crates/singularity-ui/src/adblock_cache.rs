@@ -45,8 +45,7 @@ fn mirror_lock() -> &'static RwLock<Option<AdblockMirror>> {
 }
 
 #[inline]
-fn read_mirror() -> RwLockReadGuard<'static, Option<AdblockMirror>> {
-    let lock = mirror_lock();
+fn read_rwlock_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|e| {
         lock.clear_poison();
         e.into_inner()
@@ -54,12 +53,21 @@ fn read_mirror() -> RwLockReadGuard<'static, Option<AdblockMirror>> {
 }
 
 #[inline]
-fn write_mirror() -> RwLockWriteGuard<'static, Option<AdblockMirror>> {
-    let lock = mirror_lock();
+fn write_rwlock_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| {
         lock.clear_poison();
         e.into_inner()
     })
+}
+
+#[inline]
+fn read_mirror() -> RwLockReadGuard<'static, Option<AdblockMirror>> {
+    read_rwlock_recover(mirror_lock())
+}
+
+#[inline]
+fn write_mirror() -> RwLockWriteGuard<'static, Option<AdblockMirror>> {
+    write_rwlock_recover(mirror_lock())
 }
 
 fn publish_mirror(shell_key: usize, generation: u64, engine: Arc<UBlockNetworkEngine>) {
@@ -844,14 +852,28 @@ mod tests {
         ensure_synced(&shell);
         assert!(with_mirrored_engine(|_| true).unwrap_or(false));
 
-        // Poison the mirror RwLock from a panicking thread and verify automatic recovery.
+        // Deterministically verify read/write RwLock poison recovery via the shared helpers
+        // (immune to unrelated parallel tests calling `sync_from_engine()` on the global mirror).
+        let isolated_lock = Arc::new(RwLock::new(41u64));
+        let lock_for_thread = Arc::clone(&isolated_lock);
+        let isolated_poison = std::thread::spawn(move || {
+            let mut w = lock_for_thread.write().unwrap();
+            *w = 42;
+            panic!("simulated isolated writer panic");
+        })
+        .join();
+        assert!(isolated_poison.is_err());
+        assert!(isolated_lock.is_poisoned());
+        assert_eq!(*read_rwlock_recover(&isolated_lock), 42);
+        assert!(!isolated_lock.is_poisoned());
+
+        // Also poison the live mirror RwLock and verify `ensure_synced` recovers cleanly.
         let poison_res = std::thread::spawn(|| {
             let _w = mirror_lock().write().unwrap();
             panic!("simulated mirror writer panic");
         })
         .join();
         assert!(poison_res.is_err());
-        assert!(mirror_lock().is_poisoned());
         invalidate();
         ensure_synced(&shell);
         assert!(!mirror_lock().is_poisoned());

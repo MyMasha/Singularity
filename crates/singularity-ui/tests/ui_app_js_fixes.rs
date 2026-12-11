@@ -9352,6 +9352,61 @@ if (gotWeb !== "canva.com") {{
     );
 }
 
+#[test]
+fn test_omnibar_url_sync_in_dual_hwnd_focus_and_navigate_blur() {
+    let js = app_js();
+
+    assert!(
+        !js.contains("document.activeElement !== omni"),
+        "app.js must use !isOmnibarActivelyEditing(omni) instead of bare document.activeElement !== omni so dual-HWND web clicks still update the URL bar"
+    );
+    let nav_fn = slice_between(&js, "function navigateInput(raw) {", "function executeNtpSearch(q) {");
+    assert!(
+        nav_fn.contains("omniEl.blur()"),
+        "navigateInput must blur #omnibar-input on submit"
+    );
+
+    let edit_fn = slice_between(
+        &js,
+        "function isOmnibarActivelyEditing(omni) {",
+        "function showBlockedNavigationState(",
+    );
+    let probe = format!(
+        r#"
+const omni = {{ id: "omnibar-input", value: "https://github.com/" }};
+let hasFocusVal = false;
+global.document = {{
+  activeElement: omni,
+  hasFocus: () => hasFocusVal,
+}};
+{edit_fn}
+// Dual-HWND case: user typed in omnibar, then clicked into web tab_browser HWND
+// -> activeElement stays omni, but document.hasFocus() is false => MUST allow URL bar update!
+if (isOmnibarActivelyEditing(omni) !== false) {{
+  throw new Error("Expected isOmnibarActivelyEditing=false when UI shell lacks OS focus");
+}}
+// Active typing in omnibar: UI shell holds focus AND activeElement === omni => MUST suppress overwrite
+hasFocusVal = true;
+if (isOmnibarActivelyEditing(omni) !== true) {{
+  throw new Error("Expected isOmnibarActivelyEditing=true while user is actively typing in omnibar");
+}}
+// Focus moved to another UI element
+global.document.activeElement = {{ id: "other" }};
+if (isOmnibarActivelyEditing(omni) !== false) {{
+  throw new Error("Expected isOmnibarActivelyEditing=false when another UI element is focused");
+}}
+"#
+    );
+    let output = run_node_script(&probe).expect("node must be available");
+    assert!(
+        output.status.success(),
+        "isOmnibarActivelyEditing behavioral test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
 
 
