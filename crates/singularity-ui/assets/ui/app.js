@@ -11025,7 +11025,10 @@
       stencil: false,
       alpha: false,
       premultipliedAlpha: false,
-      powerPreference: "high-performance"
+      // Always prefer the integrated GPU on hybrid-GPU laptops (Optimus / Switchable Graphics):
+      // keeping a "high-performance" WebGL2 context alive prevents the discrete GPU from entering
+      // D3cold sleep, draining 10-25W continuously during YouTube playback and background idle.
+      powerPreference: "low-power"
     };
     const gl = canvas.getContext("webgl2", ctxOpts) || canvas.getContext("webgl", ctxOpts);
     if (!gl) { initCanvas2DFallback(canvas); return; }
@@ -12025,26 +12028,36 @@
     setInterval(() => {
       if (document.hidden) return;
       const nowMs = Date.now();
-      const intervalMs = powerSaverMode ? 30000 : 10000;
+      const intervalMs = powerSaverMode ? 60000 : 15000;
       if (nowMs - lastHeaderPollMs >= intervalMs) {
         lastHeaderPollMs = nowMs;
         refreshHeaderState(false);
       }
-    }, 10000);
-    // Keep exact SPA URLs (YouTube watch?v=..., Twitch, Discord) synced with minimal IPC overhead
+    }, 15000);
+    // Fallback SPA URL sync (CEF on_address_change pushes SPA URLs natively; keep polling ultra-low-frequency)
     setInterval(() => {
       if (document.hidden) return;
       const nowMs = Date.now();
-      const intervalMs = powerSaverMode ? 24000 : 8000;
+      const intervalMs = powerSaverMode ? 60000 : 20000;
       if (nowMs - lastTabUrlSyncMs < intervalMs) return;
       lastTabUrlSyncMs = nowMs;
       const t = getActiveTab();
       if (t && t.url && !isInternalUiUrl(t.url) && !anyModalOpen()) {
         sendNativeIpc({ cmd: "sync_tab_url", tab_id: t.id });
       }
-    }, 8000);
+    }, 20000);
     // Periodically unload inactive tabs from RAM according to the active 4-mode RAM policy
-    setInterval(sweepInactiveTabsForRam, 30000);
+    setInterval(() => {
+      if (document.hidden) {
+        let liveBg = 0;
+        for (let i = 0; i < tabs.length; i++) {
+          const tb = tabs[i];
+          if (tb && tb.id !== activeTabId && !tb.unloaded && !isInternalUiUrl(tb.url)) liveBg++;
+        }
+        if (liveBg === 0) return;
+      }
+      sweepInactiveTabsForRam();
+    }, 30000);
   } else {
     // Lightweight state hydration for ?popover=1 (theme, language, surface mode)
     apiFetch("/api/state").then(r => r.json()).then(st => {
@@ -17276,6 +17289,7 @@
         [L("2m Sleep · Max 2 BG", "Veille 2 min · Max 2"), powerSaverMode],
         [L("1Hz Idle · 0.5Hz Min", "1 Hz repos · 0,5 Hz min"), powerSaverMode],
         [L("No Speculative Preload", "Préchargement coupé"), powerSaverMode],
+        [L("HW Video · No Ambient", "Vidéo HW · Sans Ambient"), powerSaverMode],
       ];
       features.forEach(([label, on]) => {
         pills.appendChild(el("span", on ? "eco-pill active" : "eco-pill", (on ? "✓ " : "○ ") + label));

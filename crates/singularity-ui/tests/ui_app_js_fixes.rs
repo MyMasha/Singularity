@@ -9607,6 +9607,217 @@ assert.strictEqual(
     );
 }
 
+#[test]
+fn test_laptop_battery_low_power_gpu_and_youtube_power_saver_optimizer() {
+    let js = app_js();
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+
+    // 1. WebGL2 Black Hole context MUST request "low-power" (never "high-performance")
+    //    so hybrid-GPU laptops never wake or pin the discrete GPU.
+    let bh_init = slice_between(
+        &js,
+        "function initBlackHoleRenderer() {",
+        "const vsSource =",
+    );
+    assert!(
+        bh_init.contains("powerPreference: \"low-power\"")
+            && !bh_init.contains("powerPreference: \"high-performance\""),
+        "initBlackHoleRenderer() must use powerPreference: \"low-power\" so laptops do not wake the discrete GPU"
+    );
+
+    // 2. Behavioral Node VM test for POWER_SAVER_MEDIA_OPTIMIZER_JS & 15s throttled PASSIVE_MEDIA_PROGRESS_OBSERVER_JS
+    let optimizer_js = slice_between(
+        &cef_src,
+        "const POWER_SAVER_MEDIA_OPTIMIZER_JS: &str = r#\"",
+        "\"#;\n\n/// Lightweight passive renderer observer for exact HTML5/YouTube",
+    )
+    .trim_start_matches("const POWER_SAVER_MEDIA_OPTIMIZER_JS: &str = r#\"");
+    let media_observer_js = slice_between(
+        &cef_src,
+        "const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#\"",
+        "\"#;\n\n/// Passive link-intent observer",
+    )
+    .trim_start_matches("const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#\"");
+
+    let probe = format!(
+        r##"
+"use strict";
+const assert = require("assert");
+const vm = require("vm");
+
+(async () => {{
+  // A. POWER_SAVER_MEDIA_OPTIMIZER_JS: YouTube Ambient Mode CSS + SW AV1 -> HW VP9/H.264 steering
+  const headChildren = [];
+  const byIdMap = new Map();
+  const fakeHead = {{
+    appendChild(node) {{
+      node.parentNode = fakeHead;
+      headChildren.push(node);
+      if (node.id) byIdMap.set(node.id, node);
+      return node;
+    }},
+    removeChild(node) {{
+      const idx = headChildren.indexOf(node);
+      if (idx >= 0) headChildren.splice(idx, 1);
+      if (node.id) byIdMap.delete(node.id);
+    }}
+  }};
+  let av1HardwareCapable = false;
+  const sandbox = {{
+    __sgPowerSaverActive: false,
+    location: {{ hostname: "www.youtube.com" }},
+    document: {{
+      head: fakeHead,
+      documentElement: fakeHead,
+      getElementById: (id) => byIdMap.get(id) || null,
+      createElement: (tag) => ({{
+        tagName: String(tag).toUpperCase(),
+        id: "",
+        textContent: "",
+        parentNode: null,
+        remove() {{ if (this.parentNode) this.parentNode.removeChild(this); }}
+      }}),
+      addEventListener: () => {{}}
+    }},
+    navigator: {{
+      mediaCapabilities: {{
+        decodingInfo: async (cfg) => {{
+          const ct = (cfg && cfg.video && cfg.video.contentType) || "";
+          if (ct.includes("av01")) {{
+            return {{ supported: true, smooth: true, powerEfficient: av1HardwareCapable }};
+          }}
+          return {{ supported: true, smooth: true, powerEfficient: true }};
+        }}
+      }}
+    }},
+    Object,
+    String,
+    Promise
+  }};
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext({opt_json}, sandbox);
+
+  // Power Saver OFF: no Ambient CSS injected, SW AV1 passes through untouched
+  assert.strictEqual(byIdMap.has("__sg_power_saver_media_css"), false, "no ambient CSS when Power Saver OFF");
+  const swAv1Off = await sandbox.navigator.mediaCapabilities.decodingInfo({{
+    type: "media-source",
+    video: {{ contentType: 'video/mp4; codecs="av01.0.05M.08"' }}
+  }});
+  assert.strictEqual(swAv1Off.supported, true, "Power Saver OFF must not block AV1");
+
+  // Power Saver ON: Ambient Mode CSS injected + SW AV1 blocked so YouTube picks HW VP9/H.264
+  sandbox.__sgSetPowerSaver(true);
+  assert.strictEqual(byIdMap.has("__sg_power_saver_media_css"), true, "Power Saver ON must inject YouTube ambient kill CSS");
+  assert.ok(byIdMap.get("__sg_power_saver_media_css").textContent.includes(".ytp-cinematics-canvas"));
+
+  const swAv1On = await sandbox.navigator.mediaCapabilities.decodingInfo({{
+    type: "media-source",
+    video: {{ contentType: 'video/mp4; codecs="av01.0.05M.08"' }}
+  }});
+  assert.strictEqual(swAv1On.supported, false, "Power Saver ON must steer SW AV1 (powerEfficient=false) away");
+
+  // Hardware AV1 (powerEfficient=true) must stay supported even in Power Saver ON
+  av1HardwareCapable = true;
+  const hwAv1On = await sandbox.navigator.mediaCapabilities.decodingInfo({{
+    type: "media-source",
+    video: {{ contentType: 'video/mp4; codecs="av01.0.05M.08"' }}
+  }});
+  assert.strictEqual(hwAv1On.supported, true, "Hardware AV1 (powerEfficient=true) must remain enabled");
+  av1HardwareCapable = false;
+
+  // VP9 remains supported in Power Saver ON
+  const vp9On = await sandbox.navigator.mediaCapabilities.decodingInfo({{
+    type: "media-source",
+    video: {{ contentType: 'video/webm; codecs="vp09.00.51.08.01.01.01.01.00"' }}
+  }});
+  assert.strictEqual(vp9On.supported, true, "VP9 must remain supported");
+
+  // Power Saver OFF again: Ambient CSS removed and decodingInfo restored
+  sandbox.__sgSetPowerSaver(false);
+  assert.strictEqual(byIdMap.has("__sg_power_saver_media_css"), false, "Power Saver OFF must remove ambient CSS");
+  const swAv1OffAgain = await sandbox.navigator.mediaCapabilities.decodingInfo({{
+    type: "media-source",
+    video: {{ contentType: 'video/mp4; codecs="av01.0.05M.08"' }}
+  }});
+  assert.strictEqual(swAv1OffAgain.supported, true);
+
+  // B. PASSIVE_MEDIA_PROGRESS_OBSERVER_JS throttles continuous timeupdate to >= 15s checkpoints
+  const reports = [];
+  const docListeners = new Map();
+  let fakeNow = 10000;
+  const fakeVideo = {{ tagName: "VIDEO", duration: 600, currentTime: 10, paused: false, ended: false }};
+  const mSandbox = {{
+    __sg_media_report: (raw) => reports.push(JSON.parse(raw)),
+    __sgResumeSeeking: false,
+    location: {{ href: "https://www.youtube.com/watch?v=test1234567" }},
+    window: {{ scrollY: 0 }},
+    Date: {{ now: () => fakeNow }},
+    document: {{
+      visibilityState: "visible",
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [fakeVideo],
+      addEventListener: (ev, fn) => {{
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      }}
+    }},
+    addEventListener: () => {{}},
+    setTimeout,
+    clearTimeout,
+    Number,
+    Math,
+    JSON,
+    Object,
+    String,
+    Array,
+    isFinite
+  }};
+  mSandbox.globalThis = mSandbox;
+  vm.runInNewContext({media_json}, mSandbox);
+
+  // Initial timeupdate at 10s emits first checkpoint
+  (docListeners.get("timeupdate") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 1);
+  assert.strictEqual(reports[0].ms, 10000);
+
+  // 5 seconds later -> must NOT emit (under 15s periodic delta)
+  fakeNow += 5000;
+  fakeVideo.currentTime = 15;
+  (docListeners.get("timeupdate") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 1, "periodic timeupdate must not wake IPC every few seconds");
+
+  // 16 seconds after initial -> emits next periodic checkpoint
+  fakeNow += 11000;
+  fakeVideo.currentTime = 26;
+  (docListeners.get("timeupdate") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 2, "periodic timeupdate emits at >= 15s delta");
+  assert.strictEqual(reports[1].ms, 26000);
+
+  // Pause at 27.5s -> MUST emit immediately regardless of 15s periodic throttle!
+  fakeVideo.currentTime = 27.5;
+  fakeVideo.paused = true;
+  (docListeners.get("pause") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 3, "pause must still report exact timestamp immediately");
+  assert.strictEqual(reports[2].ms, 27500);
+
+  console.log("BATTERY_OPTIMIZER_JS_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"##,
+        opt_json = serde_json::to_string(optimizer_js).unwrap(),
+        media_json = serde_json::to_string(media_observer_js).unwrap(),
+    );
+
+    let output = run_node_script(&probe).expect("node must be available");
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("BATTERY_OPTIMIZER_JS_OK"),
+        "Battery optimizer JS behavioral test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 
 
 

@@ -803,8 +803,13 @@ pub(super) fn run_windows_frameless_browser(
         }
     };
 
+    let cef_pump_epoch = std::time::Instant::now();
     let cef_pump_immediate_queued = Arc::new(AtomicBool::new(false));
+    let cef_pump_scheduled_deadline_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let power_saver_atomic = Arc::new(AtomicBool::new(initial_power_saver));
     let pump_queued_cb = Arc::clone(&cef_pump_immediate_queued);
+    let pump_deadline_cb = Arc::clone(&cef_pump_scheduled_deadline_ms);
+    let pump_eco_cb = Arc::clone(&power_saver_atomic);
     let pump_proxy = proxy.clone();
     let relaunch_proxy = proxy.clone();
     let cef_guard_res = CefRuntimeGuard::initialize(
@@ -815,11 +820,37 @@ pub(super) fn run_windows_frameless_browser(
         enable_widevine_drm,
         Arc::new(move |delay_ms| {
             if delay_ms <= 0 {
+                pump_deadline_cb.store(0, Ordering::Release);
                 if !pump_queued_cb.swap(true, Ordering::AcqRel) {
                     let _ = pump_proxy.send_event(WinEvent::CefPump(0));
                 }
             } else {
-                let _ = pump_proxy.send_event(WinEvent::CefPump(delay_ms));
+                let eco = pump_eco_cb.load(Ordering::Relaxed);
+                let raw_delay = delay_ms as u64;
+                // In Power Saver mode, coalesce tiny 1-15ms renderer timer requests to >= 16ms
+                // so video playback and idle tabs do not wake the main loop at 120-240 Hz.
+                let eff_delay = if eco { raw_delay.max(16) } else { raw_delay };
+                let coalesce_ms: u64 = if eco { 12 } else { 3 };
+                let now_ms = cef_pump_epoch.elapsed().as_millis() as u64;
+                let target_ms = now_ms.saturating_add(eff_delay);
+                let mut cur = pump_deadline_cb.load(Ordering::Acquire);
+                loop {
+                    if cur <= target_ms.saturating_add(coalesce_ms) {
+                        break;
+                    }
+                    match pump_deadline_cb.compare_exchange_weak(
+                        cur,
+                        target_ms,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            let _ = pump_proxy.send_event(WinEvent::CefPump(eff_delay as i64));
+                            break;
+                        }
+                        Err(observed) => cur = observed,
+                    }
+                }
             }
         }),
         Arc::new(move |urls, force_new_window| {
@@ -1216,8 +1247,11 @@ pub(super) fn run_windows_frameless_browser(
         .lock()
         .map(|s| s.private_browsing_active)
         .unwrap_or(false);
+    const POWER_SAVER_TAB_ENABLE_JS: &str = "globalThis.__sgPowerSaverActive=true;if(typeof globalThis.__sgSetPowerSaver==='function')globalThis.__sgSetPowerSaver(true);";
+    const POWER_SAVER_TAB_DISABLE_JS: &str = "globalThis.__sgPowerSaverActive=false;if(typeof globalThis.__sgSetPowerSaver==='function')globalThis.__sgSetPowerSaver(false);";
     let mut power_saver_mode = initial_power_saver;
     let _ = set_win32_process_eco_qos(power_saver_mode);
+    let mut last_eco_qos_refresh_at = std::time::Instant::now();
     let mut last_power_poll_at = std::time::Instant::now()
         .checked_sub(Duration::from_secs(25))
         .unwrap_or_else(std::time::Instant::now);
@@ -1300,6 +1334,7 @@ pub(super) fn run_windows_frameless_browser(
         match event {
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 cef_pump_immediate_queued.store(false, Ordering::Release);
+                cef_pump_scheduled_deadline_ms.store(u64::MAX, Ordering::Release);
                 cef_runtime::pump_cef_message_loop();
                 if has_active_toast {
                     tick_window_toasts(&mut windows, &shared_shell);
@@ -1365,22 +1400,38 @@ pub(super) fn run_windows_frameless_browser(
                             };
                             if should_apply {
                                 power_saver_mode = auto_engaged;
+                                power_saver_atomic.store(auto_engaged, Ordering::Release);
                                 auto_toggled_to = Some(auto_engaged);
                                 let _ = set_win32_process_eco_qos(auto_engaged);
+                                last_eco_qos_refresh_at = now;
                                 if let Ok(mut shell) = shared_shell.lock() {
                                     shell.roaming.profile.power_saver_mode = auto_engaged;
                                     shell.sync_power_saver_runtime();
                                     shell.roaming.schedule_save_profile();
                                 }
+                                let tab_ps_js = if auto_engaged {
+                                    POWER_SAVER_TAB_ENABLE_JS
+                                } else {
+                                    POWER_SAVER_TAB_DISABLE_JS
+                                };
                                 for st in windows.values_mut() {
                                     st.power_saver_mode = auto_engaged;
                                     st.sync_layout();
+                                    for b in st.tab_browsers.values() {
+                                        b.evaluate_script(tab_ps_js);
+                                    }
                                 }
                                 if auto_engaged {
                                     cef_runtime::trim_process_working_set();
                                 }
                             }
                         }
+                    }
+                    // Periodically re-apply Windows 11 EcoQoS while Power Saver is active so
+                    // CEF renderer / GPU / utility subprocesses spawned after startup inherit it.
+                    if power_saver_mode && auto_toggled_to.is_none() {
+                        let _ = set_win32_process_eco_qos(true);
+                        last_eco_qos_refresh_at = now;
                     }
                     let telemetry_changed = last_emitted_power_telemetry != Some(telemetry);
                     if telemetry_changed || auto_toggled_to.is_some() {
@@ -1420,6 +1471,7 @@ pub(super) fn run_windows_frameless_browser(
                 }
                 if now >= next_cef_pump {
                     cef_pump_immediate_queued.store(false, Ordering::Release);
+                    cef_pump_scheduled_deadline_ms.store(u64::MAX, Ordering::Release);
                     cef_runtime::pump_cef_message_loop();
                     let after = std::time::Instant::now();
                     if scheduled_cef_pump.is_some_and(|t| t <= after) {
@@ -1826,8 +1878,12 @@ pub(super) fn run_windows_frameless_browser(
             }
             Event::UserEvent(win_evt) => match win_evt {
                 WinEvent::CefPump(delay_ms) => {
+                    // Pure CEF message-pump wakeups are not OS mouse/window input events — avoid
+                    // polling Win32 GetAsyncKeyState on every renderer timer wakeup.
+                    woke_for_os_event = false;
                     if delay_ms <= 0 {
                         cef_pump_immediate_queued.store(false, Ordering::Release);
+                        cef_pump_scheduled_deadline_ms.store(u64::MAX, Ordering::Release);
                         cef_runtime::pump_cef_message_loop();
                         let after = std::time::Instant::now();
                         if scheduled_cef_pump.is_some_and(|t| t <= after) {
@@ -2688,6 +2744,13 @@ pub(super) fn run_windows_frameless_browser(
                             } else if let Some(b) = st.tab_browsers.get(&tab_id) {
                                 b.cache_hwnd(hwnd);
                                 st.layout_cache.invalidate_tab(Some(tab_id));
+                                if power_saver_mode
+                                    && tab_id != 9999
+                                    && last_eco_qos_refresh_at.elapsed() >= Duration::from_secs(2)
+                                {
+                                    let _ = set_win32_process_eco_qos(true);
+                                    last_eco_qos_refresh_at = std::time::Instant::now();
+                                }
                                 if tab_id == 9999 {
                                     if let Some(ref mut sm) = smoke_tracker {
                                         if !sm.smoke_tab_closed {
@@ -3403,6 +3466,8 @@ pub(super) fn run_windows_frameless_browser(
                         } else {
                             return;
                         };
+                        let prev_sec = st.tab_media_times.get(&tab_id).copied().unwrap_or(0);
+                        let prev_scroll = st.tab_scroll_ys.get(&tab_id).copied().unwrap_or(0);
                         let time_sec = (media_time_ms / 1000).min(864_000);
                         if reset && media_time_ms < 1000 {
                             st.tab_media_times_ms.remove(&tab_id);
@@ -3416,18 +3481,30 @@ pub(super) fn run_windows_frameless_browser(
                         if scroll_y > 0 {
                             st.tab_scroll_ys.insert(tab_id, scroll_y);
                         }
-                        emit_ui_sync(
-                            &st.ui_browser,
-                            &UiMediaStateSync {
-                                tab_id,
-                                media_time_sec: if reset && media_time_ms < 1000 {
-                                    0
-                                } else {
-                                    time_sec
+                        let should_sync_ui = reset
+                            || (time_sec >= 1 && (prev_sec == 0 || time_sec.abs_diff(prev_sec) >= 15))
+                            || (scroll_y > 0 && scroll_y.abs_diff(prev_scroll) >= 120);
+                        if should_sync_ui {
+                            emit_ui_sync(
+                                &st.ui_browser,
+                                &UiMediaStateSync {
+                                    tab_id,
+                                    media_time_sec: if reset && media_time_ms < 1000 {
+                                        0
+                                    } else {
+                                        time_sec
+                                    },
+                                    scroll_y,
                                 },
-                                scroll_y,
-                            },
-                        );
+                            );
+                        }
+                        let media_flush_min = if reset {
+                            Duration::from_secs(4)
+                        } else if power_saver_mode {
+                            Duration::from_secs(60)
+                        } else {
+                            Duration::from_secs(30)
+                        };
                         let mut should_flush_checkpoint = false;
                         {
                             let mut shell = shared_shell
@@ -3447,7 +3524,7 @@ pub(super) fn run_windows_frameless_browser(
                                         scroll_y,
                                     );
                                 if (meta_changed || saved_changed)
-                                    && last_media_disk_flush.elapsed() >= Duration::from_secs(4)
+                                    && last_media_disk_flush.elapsed() >= media_flush_min
                                 {
                                     should_flush_checkpoint = true;
                                     if meta_changed {
@@ -3706,6 +3783,11 @@ pub(super) fn run_windows_frameless_browser(
                             return;
                         }
                         if let Some(st) = windows.get_mut(&wid) {
+                            if power_saver_mode {
+                                if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                    b.evaluate_script(POWER_SAVER_TAB_ENABLE_JS);
+                                }
+                            }
                             let was_audible = shared_shell
                                 .lock()
                                 .ok()
@@ -7796,16 +7878,26 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::SetPowerSaver { enabled } => {
                                 power_saver_mode = enabled;
+                                power_saver_atomic.store(enabled, Ordering::Release);
                                 manual_power_saver_override = Some(enabled);
                                 let _ = set_win32_process_eco_qos(enabled);
+                                last_eco_qos_refresh_at = std::time::Instant::now();
                                 if let Ok(mut shell) = shared_shell.lock() {
                                     shell.roaming.profile.power_saver_mode = enabled;
                                     shell.sync_power_saver_runtime();
                                     shell.roaming.schedule_save_profile();
                                 }
+                                let tab_ps_js = if enabled {
+                                    POWER_SAVER_TAB_ENABLE_JS
+                                } else {
+                                    POWER_SAVER_TAB_DISABLE_JS
+                                };
                                 for (&other_wid, st) in windows.iter_mut() {
                                     st.power_saver_mode = enabled;
                                     st.sync_layout();
+                                    for b in st.tab_browsers.values() {
+                                        b.evaluate_script(tab_ps_js);
+                                    }
                                     if other_wid != wid {
                                         emit_ui_sync(
                                             &st.ui_browser,

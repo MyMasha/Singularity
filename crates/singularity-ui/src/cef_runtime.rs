@@ -2730,6 +2730,88 @@ const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str = r#"(function(){
   }, true);
 })();"#;
 
+/// Power Saver media optimizer injected at document-start on main HTTP(S) web frames.
+/// Active only when `globalThis.__sgPowerSaverActive === true` (live-toggleable via `__sgSetPowerSaver`):
+/// 1. Disables YouTube's GPU-intensive Ambient Mode blurred canvas (`#cinematics` / `.ytp-cinematics-canvas`).
+/// 2. Steers players away from CPU software AV1 decoding (`powerEfficient === false`) toward
+///    hardware-accelerated VP9/H.264 while preserving true hardware AV1 (`powerEfficient === true`).
+const POWER_SAVER_MEDIA_OPTIMIZER_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgPowerSaverMediaOptimizerInstalled) return;
+  try { Object.defineProperty(globalThis, '__sgPowerSaverMediaOptimizerInstalled', { value: true, configurable: false }); } catch (_) {}
+
+  const STYLE_ID = '__sg_power_saver_media_css';
+  const YT_AMBIENT_CSS = '#cinematics,#cinematics-container,.ytp-cinematics-canvas,ytd-watch-flexy #cinematics{display:none!important;visibility:hidden!important;opacity:0!important;}';
+  let domReadyHooked = false;
+
+  const isYoutubeHost = () => {
+    try {
+      const h = String((globalThis.location && globalThis.location.hostname) || '').toLowerCase();
+      return h === 'youtube.com' || h.endsWith('.youtube.com');
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const syncAmbientCss = (enabled) => {
+    try {
+      if (typeof document === 'undefined' || !document) return;
+      const existing = typeof document.getElementById === 'function' ? document.getElementById(STYLE_ID) : null;
+      if (!enabled || !isYoutubeHost()) {
+        if (existing && typeof existing.remove === 'function') existing.remove();
+        else if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+        return;
+      }
+      if (existing) return;
+      const parent = document.head || document.documentElement;
+      if (!parent) {
+        if (!domReadyHooked && typeof document.addEventListener === 'function') {
+          domReadyHooked = true;
+          document.addEventListener('DOMContentLoaded', () => {
+            domReadyHooked = false;
+            syncAmbientCss(!!globalThis.__sgPowerSaverActive);
+          }, { once: true });
+        }
+        return;
+      }
+      const st = document.createElement('style');
+      st.id = STYLE_ID;
+      st.textContent = YT_AMBIENT_CSS;
+      parent.appendChild(st);
+    } catch (_) {}
+  };
+
+  try {
+    const mc = globalThis.navigator && globalThis.navigator.mediaCapabilities;
+    if (mc && typeof mc.decodingInfo === 'function' && !mc.__sgWrappedDecodingInfo) {
+      const origDecodingInfo = mc.decodingInfo.bind(mc);
+      const av1Re = /(?:^|[\s,;"'])av01(?:\b|[.\s,;"'])/i;
+      mc.decodingInfo = function(config) {
+        const resPromise = origDecodingInfo(config);
+        if (!globalThis.__sgPowerSaverActive) return resPromise;
+        const ct = config && config.video && typeof config.video.contentType === 'string'
+          ? config.video.contentType
+          : '';
+        if (!ct || !av1Re.test(ct)) return resPromise;
+        return Promise.resolve(resPromise).then((res) => {
+          if (globalThis.__sgPowerSaverActive && res && res.supported && res.powerEfficient === false) {
+            return Object.assign({}, res, { supported: false, smooth: false, powerEfficient: false });
+          }
+          return res;
+        });
+      };
+      try { Object.defineProperty(mc, '__sgWrappedDecodingInfo', { value: true, configurable: false }); } catch (_) {}
+    }
+  } catch (_) {}
+
+  globalThis.__sgSetPowerSaver = function(enabled) {
+    globalThis.__sgPowerSaverActive = !!enabled;
+    syncAmbientCss(!!enabled);
+  };
+
+  syncAmbientCss(!!globalThis.__sgPowerSaverActive);
+})();"#;
+
 /// Lightweight passive renderer observer for exact HTML5/YouTube video playback position & scroll.
 /// Emits `sg_media_progress` via `__sg_media_report` on media/tab-switch events (zero idle polling)
 /// so RAM unloading and session restore always reposition invisibly to the exact video second.
@@ -2744,6 +2826,7 @@ const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#"(function(){
   let lastSentMs = -1;
   let lastSentScrollY = -1;
   let lastSentUrl = '';
+  let lastTimeUpdateCheckMs = 0;
   let scrollTimer = 0;
 
   const isAdShowing = () => {
@@ -2825,8 +2908,8 @@ const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#"(function(){
       if (!force) {
         const mediaDelta = media ? Math.abs(ms - lastSentMs) : 0;
         const scrollDelta = Math.abs(sy - lastSentScrollY);
-        const mediaChanged = media && ms >= 500 && (lastSentMs < 0 || mediaDelta >= 1000);
-        const scrollChanged = sy >= 40 && (lastSentScrollY < 0 || scrollDelta >= 80);
+        const mediaChanged = media && ms >= 500 && (lastSentMs < 0 || mediaDelta >= 15000);
+        const scrollChanged = sy >= 40 && (lastSentScrollY < 0 || scrollDelta >= 120);
         if (!mediaChanged && !scrollChanged) return;
       } else if (!reset && ms < 500 && sy < 40) {
         return;
@@ -2840,7 +2923,11 @@ const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#"(function(){
   const isMediaNode = (el) => !!(el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO'));
 
   document.addEventListener('timeupdate', (ev) => {
-    if (isMediaNode(ev && ev.target)) emitProgress(false, false);
+    if (!isMediaNode(ev && ev.target)) return;
+    const nowMs = Date.now();
+    if (nowMs - lastTimeUpdateCheckMs < 2000) return;
+    lastTimeUpdateCheckMs = nowMs;
+    emitProgress(false, false);
   }, true);
 
   document.addEventListener('pause', (ev) => {
@@ -2873,7 +2960,7 @@ const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#"(function(){
     scrollTimer = setTimeout(() => {
       scrollTimer = 0;
       emitProgress(false, false);
-    }, 750);
+    }, 1000);
   }, { passive: true });
 })();"#;
 
@@ -3323,6 +3410,10 @@ wrap_render_process_handler! {
                                     CefString::from("singularity://init/link_intent_observer.js");
                                 frame.execute_java_script(Some(&code), Some(&src_url), 0);
                             }
+                            let ps_code = CefString::from(POWER_SAVER_MEDIA_OPTIMIZER_JS);
+                            let ps_src_url =
+                                CefString::from("singularity://init/power_saver_media.js");
+                            frame.execute_java_script(Some(&ps_code), Some(&ps_src_url), 0);
                         }
                     }
                 }
@@ -3515,7 +3606,12 @@ wrap_app! {
             // With `FedCm` disabled, Google Identity Services (`gsi/client` & `gsi/button`)
             // cleanly falls back to the standard OAuth popup + `window.opener.postMessage` flow.
             let mut disable_feats = "BackForwardCache,RenderDocument,FedCm,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
-            let mut enable_feats = "PlatformHEVCDecoderSupport".to_string();
+            // CEF Alloy does not receive Chrome Finch trials, so explicitly enable Windows laptop
+            // battery-critical features: zero-copy DirectComposition Multi-Plane Video Overlays
+            // (bypasses DWM GPU shader compositing during YouTube playback), D3D11 HW video decode,
+            // Windows 11 EcoQoS for background renderers, native Win32 occlusion tracking (suspends
+            // painting when covered by another window), and intensive 1-min background timer throttling.
+            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
             if let Some(roaming_dir) = self.extensions_dir.as_ref().and_then(|d| d.parent()) {
                 let flags_toml = roaming_dir.join("flags.toml");

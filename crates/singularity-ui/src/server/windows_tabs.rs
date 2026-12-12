@@ -170,6 +170,12 @@ pub(super) fn spawn_content_tab(
         let _ = tab_proxy.send_event(WinEvent::CefCallback(win_id, evt));
     });
 
+    let power_saver_init = if st.power_saver_mode {
+        Some("globalThis.__sgPowerSaverActive=true;")
+    } else {
+        None
+    };
+
     if let Ok(browser_handle) = cef_runtime::spawn_cef_child_browser(
         st.window.hwnd(),
         0,
@@ -181,7 +187,7 @@ pub(super) fn spawn_content_tab(
         false,
         tab_id,
         bind_port,
-        None,
+        power_saver_init,
         resume_script.as_deref(),
         req_ctx,
         sink,

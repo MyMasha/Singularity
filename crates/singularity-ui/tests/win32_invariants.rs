@@ -1949,6 +1949,64 @@ fn test_tab_title_persistence_and_invisible_video_resume_invariants() {
     );
 }
 
+#[test]
+fn test_laptop_battery_youtube_power_optimizations_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. CEF Alloy explicitly enables Windows HW video overlays, D3D11 video decoder,
+    //    background EcoQoS, native Win32 occlusion tracking, and intensive timer throttling.
+    for feat in [
+        "PlatformHEVCDecoderSupport",
+        "DirectCompositionVideoOverlays",
+        "D3D11VideoDecoder",
+        "UseEcoQoSForBackgroundProcess",
+        "CalculateNativeWinOcclusion",
+        "IntensiveWakeUpThrottling",
+        "QuickIntensiveTimerThrottlingAfterLoading",
+    ] {
+        assert!(
+            cef_src.contains(feat),
+            "cef_runtime.rs must enable Chromium battery/video feature `{feat}`"
+        );
+    }
+
+    // 2. Power Saver media optimizer & throttled passive media observer in cef_runtime.rs
+    assert!(
+        cef_src.contains("const POWER_SAVER_MEDIA_OPTIMIZER_JS: &str =")
+            && cef_src.contains("singularity://init/power_saver_media.js")
+            && cef_src.contains("ytp-cinematics-canvas")
+            && cef_src.contains("mediaDelta >= 15000")
+            && cef_src.contains("nowMs - lastTimeUpdateCheckMs < 2000"),
+        "cef_runtime.rs must inject POWER_SAVER_MEDIA_OPTIMIZER_JS and throttle periodic media checkpoints to 15s"
+    );
+
+    // 3. Initial Power Saver flag passed at document-start for new content tabs
+    assert!(
+        tabs_src.contains("globalThis.__sgPowerSaverActive=true;")
+            && tabs_src.contains("power_saver_init"),
+        "windows_tabs.rs must pass initial power_saver_init script when spawning tabs in Power Saver mode"
+    );
+
+    // 4. windows_loop.rs: coalesced CefPump deadlines, zero XButton polling on CefPump wakeups,
+    //    periodic + on-spawn EcoQoS refresh for new CEF subprocesses, live tab Power Saver sync,
+    //    and throttled MediaProgressChanged UI sync / SSD flushes.
+    assert!(
+        loop_src.contains("cef_pump_scheduled_deadline_ms")
+            && loop_src.contains("power_saver_atomic")
+            && loop_src.contains("pump_deadline_cb.compare_exchange_weak")
+            && loop_src.contains("woke_for_os_event = false;")
+            && loop_src.contains("last_eco_qos_refresh_at")
+            && loop_src.contains("if power_saver_mode && auto_toggled_to.is_none()")
+            && loop_src.contains("POWER_SAVER_TAB_ENABLE_JS")
+            && loop_src.contains("POWER_SAVER_TAB_DISABLE_JS")
+            && loop_src.contains("let should_sync_ui = reset")
+            && loop_src.contains("Duration::from_secs(60)"),
+        "windows_loop.rs must coalesce CefPump, refresh EcoQoS for newly spawned child processes, sync live tabs, and throttle media UI/SSD flushes"
+    );
+}
+
 
 
 
