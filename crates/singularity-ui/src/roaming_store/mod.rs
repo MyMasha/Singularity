@@ -694,17 +694,16 @@ pub fn is_placeholder_tab_title(url: &str, title: &str) -> bool {
         };
         let host = host_port.split(':').next().unwrap_or(host_port);
         let bare_host = host.strip_prefix("www.").unwrap_or(host);
-        if !host.is_empty() {
-            if t_low == host
+        if !host.is_empty()
+            && (t_low == host
                 || t_low == bare_host
                 || t_low == host_port
                 || t_low.starts_with(&format!("{}/", host))
                 || t_low.starts_with(&format!("{}/", bare_host))
                 || t_low.starts_with(&format!("{}?", host))
-                || t_low.starts_with(&format!("{}?", bare_host))
-            {
-                return true;
-            }
+                || t_low.starts_with(&format!("{}?", bare_host)))
+        {
+            return true;
         }
         let is_youtube_host = matches!(
             bare_host,
@@ -2315,7 +2314,7 @@ impl RoamingSingularityStore {
             .iter()
             .map(|(k, v)| (v.updated_unix, k.clone()))
             .collect();
-        keys_by_age.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        keys_by_age.sort_unstable_by_key(|a| a.0);
         let excess = self
             .tab_metadata
             .len()
@@ -2503,6 +2502,7 @@ impl RoamingSingularityStore {
     /// 1. Records real titles and media progress from `tabs` into `tab_metadata`.
     /// 2. Repairs any placeholder title (e.g. `"youtube.com"`) or missing timestamp in `tabs`
     ///    from `tab_metadata`.
+    ///
     /// Returns `true` if `tab_metadata` changed and should be saved to `tab_titles.json`.
     pub fn ingest_saved_tabs_into_metadata(&mut self, tabs: &mut [SavedTabEntry]) -> bool {
         let mut metadata_dirty = false;
@@ -2522,15 +2522,15 @@ impl RoamingSingularityStore {
                     .and_then(|e| e.media_time_ms)
                     .unwrap_or(0);
                 // Preserve finer sub-second precision when seconds match, otherwise record incoming sec
-                if existing_ms / 1000 != sec {
-                    if self.record_tab_media_progress(
+                if existing_ms / 1000 != sec
+                    && self.record_tab_media_progress(
                         &tab.url,
                         sec.saturating_mul(1000),
                         tab.scroll_y.unwrap_or(0),
                         false,
-                    ) {
-                        metadata_dirty = true;
-                    }
+                    )
+                {
+                    metadata_dirty = true;
                 }
             } else if let Some(ms) = self.lookup_tab_media_time_ms(&tab.url) {
                 let sec = ms / 1000;
