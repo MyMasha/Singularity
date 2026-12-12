@@ -3269,3 +3269,148 @@ fn test_wave2_merged_modules_preserve_all_exports_and_catalog_integrity() {
     assert!(routes_internal.contains("/api/flags/set"));
 }
 
+#[test]
+fn test_tab_titles_json_persistence_and_youtube_placeholder_protection() {
+    use singularity_ui::{
+        canonical_tab_metadata_key, is_placeholder_tab_title, RoamingSingularityStore,
+        SavedTabEntry,
+    };
+
+    enable_headless_test_keyfile();
+
+    // 1. Canonical key unifies YouTube watch/youtu.be/mobile/transient query parameters
+    assert_eq!(
+        canonical_tab_metadata_key(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&pp=ygULcmljaw%3D%3D&list=PL1"
+        ),
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(
+        canonical_tab_metadata_key("https://youtu.be/dQw4w9WgXcQ?si=abc123&t=99"),
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(
+        canonical_tab_metadata_key("https://m.youtube.com/watch?v=dQw4w9WgXcQ"),
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(
+        canonical_tab_metadata_key("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RD1"),
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(
+        canonical_tab_metadata_key("https://www.youtube.com/shorts/AbCdEf12345?feature=share"),
+        "https://www.youtube.com/shorts/AbCdEf12345"
+    );
+
+    // 2. Placeholder detection rejects domain/URL/generic YouTube shell titles on video pages
+    let yt_watch = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    assert!(is_placeholder_tab_title(yt_watch, "youtube.com"));
+    assert!(is_placeholder_tab_title(yt_watch, "www.youtube.com"));
+    assert!(is_placeholder_tab_title(
+        yt_watch,
+        "www.youtube.com/watch?v=dQw4w9WgXcQ"
+    ));
+    assert!(is_placeholder_tab_title(yt_watch, "YouTube"));
+    assert!(is_placeholder_tab_title(yt_watch, "(4) YouTube"));
+    assert!(is_placeholder_tab_title(yt_watch, "YouTube · En attente"));
+    assert!(is_placeholder_tab_title(yt_watch, "YouTube · Standby"));
+    assert!(!is_placeholder_tab_title(
+        yt_watch,
+        "Rick Astley - Never Gonna Give You Up - YouTube"
+    ));
+    assert!(!is_placeholder_tab_title(
+        yt_watch,
+        "(2) Rick Astley - Never Gonna Give You Up - YouTube"
+    ));
+    // On YouTube homepage "/", "YouTube" is a legitimate page title
+    assert!(!is_placeholder_tab_title("https://www.youtube.com/", "YouTube"));
+
+    // 3. Persistent tab_titles.json + .bak recovery + saved_tabs enrichment on reopen
+    let test_dir = std::env::temp_dir().join(format!(
+        "singularity_tab_titles_json_test_{}_{}",
+        std::process::id(),
+        roaming_store::unix_now()
+    ));
+    let _ = std::fs::remove_dir_all(&test_dir);
+
+    {
+        let mut store =
+            RoamingSingularityStore::open_at(test_dir.clone()).expect("open fresh store");
+        // Placeholder titles must NOT be recorded
+        assert!(!store.record_tab_title(yt_watch, "youtube.com"));
+        assert!(!store.record_tab_title(yt_watch, "YouTube"));
+        // Real video title & exact ms position MUST be recorded
+        assert!(store.record_tab_title(
+            yt_watch,
+            "Rick Astley - Never Gonna Give You Up - YouTube"
+        ));
+        assert!(store.record_tab_media_progress(
+            "https://youtu.be/dQw4w9WgXcQ?t=10",
+            142_750,
+            240,
+            false
+        ));
+        // Attempting to overwrite with a placeholder must fail and keep the real title
+        assert!(!store.record_tab_title(yt_watch, "youtube.com"));
+        assert_eq!(
+            store.lookup_tab_title("https://www.youtube.com/watch?v=dQw4w9WgXcQ&pp=xyz"),
+            Some("Rick Astley - Never Gonna Give You Up - YouTube")
+        );
+        assert_eq!(
+            store.lookup_tab_media_time_ms(yt_watch),
+            Some(142_750)
+        );
+        store.save_tab_metadata().expect("save tab_titles.json");
+        assert!(store.tab_titles_file_path().is_file());
+        assert!(store.tab_titles_file_path().with_extension("json.bak").is_file());
+
+        // Simulate saved_tabs degraded to placeholder "youtube.com" and missing media_time_sec
+        store.profile.saved_tabs = vec![SavedTabEntry {
+            title: "youtube.com".into(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL999".into(),
+            media_time_sec: None,
+            scroll_y: None,
+            group_id: None,
+            favicon_url: None,
+            pinned: false,
+        }];
+        store.save_profile().expect("save degraded profile");
+    }
+
+    // Corrupt primary tab_titles.json to verify crash-proof .bak recovery
+    std::fs::write(test_dir.join("tab_titles.json"), b"{corrupt-json")
+        .expect("corrupt primary tab_titles.json");
+
+    {
+        let mut recovered =
+            RoamingSingularityStore::open_at(test_dir.clone()).expect("reopen store");
+        assert_eq!(recovered.profile.saved_tabs.len(), 1);
+        assert_eq!(
+            recovered.profile.saved_tabs[0].title,
+            "Rick Astley - Never Gonna Give You Up - YouTube",
+            "boot must enrich placeholder youtube.com title from tab_titles.json"
+        );
+        assert_eq!(
+            recovered.profile.saved_tabs[0].media_time_sec,
+            Some(142),
+            "boot must restore saved media_time_sec from tab_titles.json"
+        );
+        assert_eq!(recovered.profile.saved_tabs[0].scroll_y, Some(240));
+
+        // Explicit reset clears media timestamp while keeping title
+        assert!(recovered.record_tab_media_progress(yt_watch, 0, 0, true));
+        assert_eq!(recovered.lookup_tab_media_time_ms(yt_watch), None);
+        assert_eq!(
+            recovered.lookup_tab_title(yt_watch),
+            Some("Rick Astley - Never Gonna Give You Up - YouTube")
+        );
+
+        // Clear browsing data wipes tab_titles.json cleanly
+        recovered.clear_tab_metadata().expect("clear tab metadata");
+        assert!(!recovered.tab_titles_file_path().exists());
+    }
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+

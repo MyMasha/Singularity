@@ -43,6 +43,8 @@ const LEGACY_IPC_MESSAGE_NAME: &str = "singularity_ipc";
 const EXT_BRIDGE_MESSAGE_NAME: &str = "sg_ext_bridge";
 const PW_FORM_MESSAGE_NAME: &str = "sg_pw_form_submit";
 const AUDIO_STATE_MESSAGE_NAME: &str = "sg_audio_state";
+const MEDIA_PROGRESS_MESSAGE_NAME: &str = "sg_media_progress";
+const LINK_INTENT_MESSAGE_NAME: &str = "sg_link_intent";
 const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = "sg_page_html_snapshot";
 const PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME: &str = "sg_req_page_html_snapshot";
 const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
@@ -283,6 +285,20 @@ pub enum CefCallbackEvent {
         tab_id: u64,
         audible: bool,
     },
+    MediaProgressChanged {
+        tab_id: u64,
+        url: String,
+        media_time_ms: u64,
+        scroll_y: u32,
+        paused: bool,
+        reset: bool,
+    },
+    LinkIntentCaptured {
+        tab_id: u64,
+        kind: String,
+        href: String,
+        title: String,
+    },
     CloseExtensionPopup,
     PageContextMenu {
         tab_id: u64,
@@ -521,6 +537,34 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .debug_struct("AudioPlayingChanged")
                 .field("tab_id", tab_id)
                 .field("audible", audible)
+                .finish(),
+            Self::MediaProgressChanged {
+                tab_id,
+                url,
+                media_time_ms,
+                scroll_y,
+                paused,
+                reset,
+            } => f
+                .debug_struct("MediaProgressChanged")
+                .field("tab_id", tab_id)
+                .field("url", url)
+                .field("media_time_ms", media_time_ms)
+                .field("scroll_y", scroll_y)
+                .field("paused", paused)
+                .field("reset", reset)
+                .finish(),
+            Self::LinkIntentCaptured {
+                tab_id,
+                kind,
+                href,
+                title,
+            } => f
+                .debug_struct("LinkIntentCaptured")
+                .field("tab_id", tab_id)
+                .field("kind", kind)
+                .field("href", href)
+                .field("title", title)
                 .finish(),
             Self::CloseExtensionPopup => f.write_str("CloseExtensionPopup"),
             Self::PageContextMenu {
@@ -1920,6 +1964,171 @@ wrap_v8_handler! {
     }
 }
 
+wrap_v8_handler! {
+    struct SingularityMediaProgressV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_media_report" {
+                return 0;
+            }
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if !payload.is_empty() && payload.len() <= 256 {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = parse_http_host_port(&frame_url).is_some()
+                                && !is_blocked_local_ipc_url(&frame_url, 0)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        let bid = b.identifier();
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui
+                                                        && !cfg.is_ext_popup
+                                                        && (cfg.ui_port == 0
+                                                            || !is_blocked_local_ipc_url(
+                                                                &frame_url,
+                                                                cfg.ui_port,
+                                                            ))
+                                                })
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(MEDIA_PROGRESS_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(payload.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct SingularityLinkIntentV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_link_intent" {
+                return 0;
+            }
+            let (kind, href, title) = match arguments {
+                Some(args) if args.len() >= 3 => {
+                    let k = args[0]
+                        .as_ref()
+                        .filter(|v| v.is_string() != 0)
+                        .map(|v| cef_str_userfree(v.string_value()))
+                        .unwrap_or_default();
+                    let u = args[1]
+                        .as_ref()
+                        .filter(|v| v.is_string() != 0)
+                        .map(|v| cef_str_userfree(v.string_value()))
+                        .unwrap_or_default();
+                    let t = args[2]
+                        .as_ref()
+                        .filter(|v| v.is_string() != 0)
+                        .map(|v| cef_str_userfree(v.string_value()))
+                        .unwrap_or_default();
+                    (k, u, t)
+                }
+                _ => (String::new(), String::new(), String::new()),
+            };
+            if (kind == "bg_click" || kind == "context_link")
+                && !href.is_empty()
+                && href.len() <= 2048
+                && parse_http_host_port(&href).is_some()
+                && title.len() <= 512
+            {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = parse_http_host_port(&frame_url).is_some()
+                                && !is_blocked_local_ipc_url(&frame_url, 0)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        let bid = b.identifier();
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui
+                                                        && !cfg.is_ext_popup
+                                                        && (cfg.ui_port == 0
+                                                            || !is_blocked_local_ipc_url(
+                                                                &frame_url,
+                                                                cfg.ui_port,
+                                                            ))
+                                                })
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(LINK_INTENT_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(0, Some(&CefString::from(kind.as_str())));
+                                        let _ = args.set_string(1, Some(&CefString::from(href.as_str())));
+                                        let _ = args.set_string(2, Some(&CefString::from(title.as_str())));
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
 thread_local! {
     static PENDING_SNAPSHOT_REQUEST_ID: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -2521,6 +2730,222 @@ const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str = r#"(function(){
   }, true);
 })();"#;
 
+/// Lightweight passive renderer observer for exact HTML5/YouTube video playback position & scroll.
+/// Emits `sg_media_progress` via `__sg_media_report` on media/tab-switch events (zero idle polling)
+/// so RAM unloading and session restore always reposition invisibly to the exact video second.
+const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgMediaProgressObserverInstalled) return;
+  try { Object.defineProperty(globalThis, '__sgMediaProgressObserverInstalled', { value: true, configurable: false }); } catch (_) {}
+  const sendMedia = globalThis.__sg_media_report;
+  try { delete globalThis.__sg_media_report; } catch (_) {}
+  if (typeof sendMedia !== 'function') return;
+
+  let lastSentMs = -1;
+  let lastSentScrollY = -1;
+  let lastSentUrl = '';
+  let scrollTimer = 0;
+
+  const isAdShowing = () => {
+    try {
+      return !!document.querySelector('.html5-video-player.ad-showing, .html5-video-player.ad-interrupting');
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const readBestMedia = () => {
+    try {
+      const yp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+      if (yp) {
+        if (isAdShowing()) return null;
+        try {
+          const vd = typeof yp.getVideoData === 'function' ? yp.getVideoData() : null;
+          if (vd && vd.isLive) return null;
+        } catch (_) {}
+        const mainVid = typeof yp.querySelector === 'function' ? yp.querySelector('video.html5-main-video, video') : null;
+        let dur = 0;
+        let cur = 0;
+        try { if (typeof yp.getDuration === 'function') dur = Number(yp.getDuration()) || 0; } catch (_) {}
+        try { if (typeof yp.getCurrentTime === 'function') cur = Number(yp.getCurrentTime()) || 0; } catch (_) {}
+        if ((!isFinite(dur) || dur <= 0) && mainVid && isFinite(mainVid.duration)) dur = Number(mainVid.duration) || 0;
+        if ((!isFinite(cur) || cur <= 0) && mainVid && isFinite(mainVid.currentTime)) cur = Number(mainVid.currentTime) || 0;
+        if (isFinite(dur) && dur >= 3 && isFinite(cur) && cur >= 0) {
+          let paused = mainVid ? !!mainVid.paused : false;
+          try { if (!mainVid && typeof yp.getPlayerState === 'function') paused = yp.getPlayerState() !== 1; } catch (_) {}
+          return { ms: Math.floor(cur * 1000), durMs: Math.floor(dur * 1000), paused };
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const nodes = document.querySelectorAll('video, audio');
+      let best = null;
+      let bestScore = -1;
+      for (let i = 0; i < nodes.length; i++) {
+        const m = nodes[i];
+        if (!m || !isFinite(m.duration) || m.duration < 3) continue;
+        if (!isFinite(m.currentTime) || m.currentTime < 0) continue;
+        const playing = !m.paused && !m.ended;
+        const score = (playing ? 1000000 : 0) + (m.currentTime > 0 ? 100000 : 0) + Math.min(m.duration, 86400);
+        if (score > bestScore) {
+          bestScore = score;
+          best = { ms: Math.floor(m.currentTime * 1000), durMs: Math.floor(m.duration * 1000), paused: !playing };
+        }
+      }
+      return best;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const emitProgress = (force, resetFlag) => {
+    try {
+      if (globalThis.__sgResumeSeeking && !resetFlag) return;
+      if (isAdShowing() && !resetFlag) return;
+      const curUrl = String(location.href || '');
+      if (curUrl !== lastSentUrl) {
+        lastSentUrl = curUrl;
+        lastSentMs = -1;
+        lastSentScrollY = -1;
+      }
+      const sy = Math.max(0, Math.min(10000000, Math.floor(window.scrollY || 0)));
+      const media = resetFlag ? null : readBestMedia();
+      let ms = 0;
+      let paused = 1;
+      let reset = resetFlag ? 1 : 0;
+      if (media) {
+        ms = Math.max(0, Math.min(864000000, media.ms));
+        paused = media.paused ? 1 : 0;
+        if (media.durMs >= 10000 && ms >= media.durMs - 1500) {
+          ms = 0;
+          reset = 1;
+        }
+      }
+      if (!force) {
+        const mediaDelta = media ? Math.abs(ms - lastSentMs) : 0;
+        const scrollDelta = Math.abs(sy - lastSentScrollY);
+        const mediaChanged = media && ms >= 500 && (lastSentMs < 0 || mediaDelta >= 1000);
+        const scrollChanged = sy >= 40 && (lastSentScrollY < 0 || scrollDelta >= 80);
+        if (!mediaChanged && !scrollChanged) return;
+      } else if (!reset && ms < 500 && sy < 40) {
+        return;
+      }
+      lastSentMs = ms;
+      lastSentScrollY = sy;
+      sendMedia(JSON.stringify({ ms, sy, p: paused, r: reset }));
+    } catch (_) {}
+  };
+
+  const isMediaNode = (el) => !!(el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO'));
+
+  document.addEventListener('timeupdate', (ev) => {
+    if (isMediaNode(ev && ev.target)) emitProgress(false, false);
+  }, true);
+
+  document.addEventListener('pause', (ev) => {
+    if (isMediaNode(ev && ev.target)) emitProgress(true, false);
+  }, true);
+
+  document.addEventListener('seeked', (ev) => {
+    const el = ev && ev.target;
+    if (!isMediaNode(el)) return;
+    if (globalThis.__sgResumeSeeking) return;
+    const t = Number(el.currentTime || 0);
+    if (isFinite(t) && t < 2) emitProgress(true, true);
+    else emitProgress(true, false);
+  }, true);
+
+  document.addEventListener('ended', (ev) => {
+    if (isMediaNode(ev && ev.target)) emitProgress(true, true);
+  }, true);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') emitProgress(true, false);
+  }, true);
+
+  globalThis.addEventListener('pagehide', () => emitProgress(true, false), true);
+  globalThis.addEventListener('beforeunload', () => emitProgress(true, false), true);
+  globalThis.addEventListener('yt-navigate-start', () => emitProgress(true, false), true);
+
+  globalThis.addEventListener('scroll', () => {
+    if (scrollTimer) return;
+    scrollTimer = setTimeout(() => {
+      scrollTimer = 0;
+      emitProgress(false, false);
+    }, 750);
+  }, { passive: true });
+})();"#;
+
+/// Passive link-intent observer capturing the real link/video title on middle-click, Ctrl/Cmd+click,
+/// and right-click so lazy background tabs immediately display the actual video/page title.
+const PASSIVE_LINK_INTENT_OBSERVER_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgLinkIntentObserverInstalled) return;
+  try { Object.defineProperty(globalThis, '__sgLinkIntentObserverInstalled', { value: true, configurable: false }); } catch (_) {}
+  const sendIntent = globalThis.__sg_link_intent;
+  try { delete globalThis.__sg_link_intent; } catch (_) {}
+  if (typeof sendIntent !== 'function') return;
+
+  const cleanText = (raw) => {
+    if (!raw) return '';
+    const s = String(raw).replace(/\s+/g, ' ').trim();
+    if (!s || /^\d{1,2}(:\d{2}){1,2}$/.test(s)) return '';
+    return s.slice(0, 200);
+  };
+
+  const extractTitleForAnchor = (a) => {
+    if (!a) return '';
+    const directTitle = cleanText(a.getAttribute && a.getAttribute('title'));
+    if (directTitle) return directTitle;
+    try {
+      const card = a.closest && a.closest(
+        'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ytd-grid-video-renderer, ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer, yt-lockup-view-model, ytd-reel-item-renderer'
+      );
+      if (card) {
+        const titleEl = card.querySelector(
+          '#video-title, #video-title-link, yt-formatted-string#video-title, a.yt-lockup-metadata-view-model-wiz__title, .yt-lockup-metadata-view-model__title, h3 a[title], h3'
+        );
+        if (titleEl) {
+          const ct = cleanText((titleEl.getAttribute && titleEl.getAttribute('title')) || titleEl.textContent);
+          if (ct) return ct;
+        }
+      }
+    } catch (_) {}
+    const txt = cleanText(a.innerText || a.textContent);
+    if (txt) return txt;
+    const aria = cleanText(a.getAttribute && a.getAttribute('aria-label'));
+    if (aria) return aria;
+    return '';
+  };
+
+  const reportFromEvent = (ev, kind) => {
+    try {
+      const target = ev && ev.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const a = target.closest('a[href]');
+      if (!a || !a.href || !/^https?:\/\//i.test(a.href)) return;
+      const title = extractTitleForAnchor(a);
+      sendIntent(kind, a.href.slice(0, 2048), title);
+    } catch (_) {}
+  };
+
+  document.addEventListener('mousedown', (ev) => {
+    if (!ev) return;
+    if (ev.button === 1 || (ev.button === 0 && (ev.ctrlKey || ev.metaKey))) {
+      reportFromEvent(ev, 'bg_click');
+    }
+  }, true);
+
+  document.addEventListener('auxclick', (ev) => {
+    if (ev && ev.button === 1) reportFromEvent(ev, 'bg_click');
+  }, true);
+
+  document.addEventListener('contextmenu', (ev) => {
+    reportFromEvent(ev, 'context_link');
+  }, true);
+})();"#;
+
 /// Lightweight passive renderer observer for active tab audio (`<audio>` / `<video>` + WebAudio).
 /// Emits `sg_audio_state` via `__sg_audio_report` only on audible state transitions (zero polling).
 const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str = r#"(function(){
@@ -2864,6 +3289,38 @@ wrap_render_process_handler! {
                                 let code = CefString::from(PASSIVE_AUDIO_STATE_OBSERVER_JS);
                                 let src_url =
                                     CefString::from("singularity://init/audio_observer.js");
+                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                            }
+                            let mut media_handler = SingularityMediaProgressV8Handler::new();
+                            let media_fn_name = CefString::from("__sg_media_report");
+                            if let Some(mut media_fn) = v8_value_create_function(
+                                Some(&media_fn_name),
+                                Some(&mut media_handler),
+                            ) {
+                                let _ = global.set_value_bykey(
+                                    Some(&media_fn_name),
+                                    Some(&mut media_fn),
+                                    V8Propertyattribute::default(),
+                                );
+                                let code = CefString::from(PASSIVE_MEDIA_PROGRESS_OBSERVER_JS);
+                                let src_url =
+                                    CefString::from("singularity://init/media_progress_observer.js");
+                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                            }
+                            let mut link_handler = SingularityLinkIntentV8Handler::new();
+                            let link_fn_name = CefString::from("__sg_link_intent");
+                            if let Some(mut link_fn) = v8_value_create_function(
+                                Some(&link_fn_name),
+                                Some(&mut link_handler),
+                            ) {
+                                let _ = global.set_value_bykey(
+                                    Some(&link_fn_name),
+                                    Some(&mut link_fn),
+                                    V8Propertyattribute::default(),
+                                );
+                                let code = CefString::from(PASSIVE_LINK_INTENT_OBSERVER_JS);
+                                let src_url =
+                                    CefString::from("singularity://init/link_intent_observer.js");
                                 frame.execute_java_script(Some(&code), Some(&src_url), 0);
                             }
                         }
@@ -7573,6 +8030,118 @@ wrap_client! {
                     tab_id: self.cfg.tab_id,
                     audible,
                 });
+                return 1;
+            }
+
+            // 3b. Passive Media Progress & Scroll Observer (`sg_media_progress`):
+            //     Records exact video playback position & scroll per tab (including background tabs)
+            //     using the browser-authoritative main frame URL so RAM unloading never loses progress.
+            if msg_name == MEDIA_PROGRESS_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if is_blocked_local_ipc_url(&frame_url, self.cfg.bind_port)
+                    || parse_http_host_port(&frame_url).is_none()
+                {
+                    return 1;
+                }
+                let raw = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if raw.is_empty() || raw.len() > 256 {
+                    return 1;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let media_time_ms = v
+                        .get("ms")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0)
+                        .min(864_000_000);
+                    let scroll_y = v
+                        .get("sy")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0)
+                        .min(10_000_000) as u32;
+                    let paused = v.get("p").and_then(|x| x.as_u64()).unwrap_or(0) != 0;
+                    let reset = v.get("r").and_then(|x| x.as_u64()).unwrap_or(0) != 0;
+                    (self.cfg.sink)(CefCallbackEvent::MediaProgressChanged {
+                        tab_id: self.cfg.tab_id,
+                        url: frame_url,
+                        media_time_ms,
+                        scroll_y,
+                        paused,
+                        reset,
+                    });
+                }
+                return 1;
+            }
+
+            // 3c. Passive Link Intent Observer (`sg_link_intent`):
+            //     Captures clicked/right-clicked link titles so deferred background tabs (e.g. YouTube)
+            //     immediately show the real video title before being loaded.
+            if msg_name == LINK_INTENT_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if is_blocked_local_ipc_url(&frame_url, self.cfg.bind_port)
+                    || parse_http_host_port(&frame_url).is_none()
+                {
+                    return 1;
+                }
+                let (kind, href, title) = match msg.argument_list() {
+                    Some(args) if args.size() >= 3 => (
+                        cef_str_userfree(args.string(0)),
+                        cef_str_userfree(args.string(1)),
+                        cef_str_userfree(args.string(2)),
+                    ),
+                    _ => return 1,
+                };
+                if (kind == "bg_click" || kind == "context_link")
+                    && !href.is_empty()
+                    && href.len() <= 2048
+                    && parse_http_host_port(&href).is_some()
+                    && !is_blocked_local_ipc_url(&href, self.cfg.bind_port)
+                {
+                    let clean_title: String = title
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                    (self.cfg.sink)(CefCallbackEvent::LinkIntentCaptured {
+                        tab_id: self.cfg.tab_id,
+                        kind,
+                        href,
+                        title: clean_title,
+                    });
+                }
                 return 1;
             }
 

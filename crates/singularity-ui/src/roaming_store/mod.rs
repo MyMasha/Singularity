@@ -526,6 +526,243 @@ pub fn normalize_url_without_media_time(url: &str) -> String {
     out
 }
 
+const MAX_TAB_METADATA_ENTRIES: usize = 2000;
+const MAX_TAB_METADATA_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+fn default_tab_metadata_version() -> u32 {
+    1
+}
+
+/// Persistent per-URL tab metadata cached in `%APPDATA%\.singularity\tab_titles.json`
+/// so unloaded/sleeping or restored tabs always keep their real video/page title and
+/// exact media playback position instead of degrading to domain placeholders like `youtube.com`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabMetadataEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<u32>,
+    #[serde(default)]
+    pub updated_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TabMetadataFile {
+    #[serde(default = "default_tab_metadata_version")]
+    version: u32,
+    #[serde(default)]
+    entries: HashMap<String, TabMetadataEntry>,
+}
+
+fn is_valid_youtube_id(id: &str) -> bool {
+    (6..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Computes a stable canonical lookup key for tab titles and media positions.
+/// YouTube watch / youtu.be / shorts / live URLs normalize to their canonical video URL
+/// so transient query parameters (`t=`, `pp=`, `si=`, `feature=`, `list=`, etc.) still match
+/// the exact saved video title and playback position.
+pub fn canonical_tab_metadata_key(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_hash = trimmed.split_once('#').map_or(trimmed, |(b, _)| b);
+    let after_scheme = without_hash
+        .strip_prefix("https://")
+        .or_else(|| without_hash.strip_prefix("http://"))
+        .or_else(|| {
+            let lower = to_ascii_lowercase_cow(without_hash);
+            if lower.starts_with("https://") {
+                Some(&without_hash[8..])
+            } else if lower.starts_with("http://") {
+                Some(&without_hash[7..])
+            } else {
+                None
+            }
+        });
+    if let Some(rest) = after_scheme {
+        let (host_port, path_and_query) = match rest.find(['/', '?']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host_lower = to_ascii_lowercase_cow(host_port);
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_and_query, None),
+        };
+        if matches!(
+            host_lower.as_ref(),
+            "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com"
+        ) {
+            let path_lower = to_ascii_lowercase_cow(path);
+            if path_lower == "/watch" || path_lower == "/watch/" {
+                if let Some(q) = query {
+                    for pair in q.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k.eq_ignore_ascii_case("v") && is_valid_youtube_id(v) {
+                                let canon_host = if host_lower.as_ref() == "music.youtube.com" {
+                                    "music.youtube.com"
+                                } else {
+                                    "www.youtube.com"
+                                };
+                                return format!("https://{}/watch?v={}", canon_host, v);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(seg) = path.strip_prefix("/shorts/").or_else(|| {
+                path_lower
+                    .strip_prefix("/shorts/")
+                    .map(|_| &path["/shorts/".len()..])
+            }) {
+                let id = seg.split('/').next().unwrap_or("");
+                if is_valid_youtube_id(id) {
+                    return format!("https://www.youtube.com/shorts/{}", id);
+                }
+            } else if let Some(seg) = path.strip_prefix("/live/").or_else(|| {
+                path_lower
+                    .strip_prefix("/live/")
+                    .map(|_| &path["/live/".len()..])
+            }) {
+                let id = seg.split('/').next().unwrap_or("");
+                if is_valid_youtube_id(id) {
+                    return format!("https://www.youtube.com/live/{}", id);
+                }
+            }
+        } else if host_lower.as_ref() == "youtu.be" || host_lower.as_ref() == "www.youtu.be" {
+            let id = path.trim_start_matches('/').split('/').next().unwrap_or("");
+            if is_valid_youtube_id(id) {
+                return format!("https://www.youtube.com/watch?v={}", id);
+            }
+        }
+    }
+    normalize_url_without_media_time(trimmed)
+}
+
+fn strip_leading_notification_badge(title_lower: &str) -> &str {
+    let bytes = title_lower.as_bytes();
+    if bytes.first() == Some(&b'(') {
+        if let Some(close_idx) = bytes.iter().position(|&b| b == b')') {
+            if close_idx > 1 && bytes[1..close_idx].iter().all(|b| b.is_ascii_digit()) {
+                return title_lower[close_idx + 1..].trim_start();
+            }
+        }
+    }
+    title_lower
+}
+
+/// Returns `true` when `title` is a transient/placeholder/domain-only label (such as
+/// `"youtube.com"`, `"www.youtube.com/watch?v=..."`, `"YouTube"`, or `"YouTube · En attente"`)
+/// rather than a real document/video title.
+pub fn is_placeholder_tab_title(url: &str, title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let t_low = trimmed.to_lowercase();
+    if matches!(
+        t_low.as_str(),
+        "new tab"
+            | "nouvel onglet"
+            | "about:blank"
+            | "loading..."
+            | "chargement..."
+            | "youtube · standby"
+            | "youtube · en attente"
+    ) {
+        return true;
+    }
+    if t_low.starts_with("http://")
+        || t_low.starts_with("https://")
+        || t_low.starts_with("file:///")
+    {
+        return true;
+    }
+
+    let u_trim = url.trim();
+    let u_low = to_ascii_lowercase_cow(u_trim);
+    let after_scheme = u_low
+        .strip_prefix("https://")
+        .or_else(|| u_low.strip_prefix("http://"));
+    if let Some(rest) = after_scheme {
+        let (host_port, path_and_query) = match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        let bare_host = host.strip_prefix("www.").unwrap_or(host);
+        if !host.is_empty() {
+            if t_low == host
+                || t_low == bare_host
+                || t_low == host_port
+                || t_low.starts_with(&format!("{}/", host))
+                || t_low.starts_with(&format!("{}/", bare_host))
+                || t_low.starts_with(&format!("{}?", host))
+                || t_low.starts_with(&format!("{}?", bare_host))
+            {
+                return true;
+            }
+        }
+        let is_youtube_host = matches!(
+            bare_host,
+            "youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
+        );
+        if is_youtube_host {
+            let path = path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("");
+            let is_specific_yt_page = bare_host == "youtu.be" && path.len() > 1
+                || path.starts_with("/watch")
+                || path.starts_with("/shorts/")
+                || path.starts_with("/live/")
+                || path.starts_with("/embed/")
+                || path.starts_with("/playlist")
+                || path.starts_with("/@")
+                || path.starts_with("/channel/")
+                || path.starts_with("/c/")
+                || path.starts_with("/user/")
+                || path.starts_with("/results");
+            if is_specific_yt_page {
+                let stripped = strip_leading_notification_badge(&t_low);
+                if matches!(
+                    stripped,
+                    "youtube" | "youtube music" | "youtube.com" | "youtu.be"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Sanitize a tab title before persisting to `tab_titles.json`.
+fn sanitize_tab_title_for_store(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn load_tab_metadata_file(root_dir: &Path) -> HashMap<String, TabMetadataEntry> {
+    let path = root_dir.join("tab_titles.json");
+    for candidate in [path.clone(), path.with_extension("json.bak")] {
+        if let Ok(raw) = read_regular_file_bounded(&candidate, MAX_TAB_METADATA_JSON_BYTES) {
+            if let Ok(parsed) = serde_json::from_slice::<TabMetadataFile>(&raw) {
+                return parsed.entries;
+            }
+        }
+    }
+    HashMap::new()
+}
+
 /// Injects an exact video playback timestamp into supported video URLs (YouTube watch/youtu.be,
 /// Twitch VODs) when restoring a tab after shutdown/crash or RAM unload. For all other sites,
 /// returns the original URL unchanged (handled by the universal HTML5 `<video>` resume seeker).
@@ -1000,6 +1237,7 @@ pub struct RoamingSingularityStore {
     master_key: [u8; 32],
     pub profile: UserProfile,
     pub tokens: RoamingTokensPlaintext,
+    pub tab_metadata: HashMap<String, TabMetadataEntry>,
     deleted_token_ids: HashMap<String, u64>,
 }
 
@@ -1273,7 +1511,8 @@ impl RoamingSingularityStore {
             }
         }
 
-        let store = Self {
+        let tab_metadata = load_tab_metadata_file(&root_dir);
+        let mut store = Self {
             root_dir,
             window_id,
             ui_slot_lock_path: None,
@@ -1286,8 +1525,15 @@ impl RoamingSingularityStore {
             master_key: *master_key,
             profile,
             tokens,
+            tab_metadata,
             deleted_token_ids: HashMap::new(),
         };
+        if !store.profile.saved_tabs.is_empty() && !store.tab_metadata.is_empty() {
+            let mut enriched = store.profile.saved_tabs.clone();
+            if store.enrich_saved_tabs_from_metadata(&mut enriched) {
+                store.profile.saved_tabs = enriched;
+            }
+        }
 
         if !store.tokens_file_path().exists() {
             let _lock = InterProcessFileLock::acquire(&store.root_dir.join(".tokens.lock"))?;
@@ -2037,9 +2283,12 @@ impl RoamingSingularityStore {
         scroll_y: u32,
     ) -> bool {
         let norm_target = normalize_url_without_media_time(url);
+        let canon_target = canonical_tab_metadata_key(url);
         let mut changed = false;
         for entry in &mut self.profile.saved_tabs {
-            if normalize_url_without_media_time(&entry.url) == norm_target {
+            if normalize_url_without_media_time(&entry.url) == norm_target
+                || canonical_tab_metadata_key(&entry.url) == canon_target
+            {
                 let next_time = if time_sec >= 2 { Some(time_sec) } else { entry.media_time_sec };
                 let next_scroll = if scroll_y > 0 { Some(scroll_y) } else { entry.scroll_y };
                 if entry.media_time_sec != next_time || entry.scroll_y != next_scroll {
@@ -2051,6 +2300,292 @@ impl RoamingSingularityStore {
             }
         }
         changed
+    }
+
+    pub fn tab_titles_file_path(&self) -> PathBuf {
+        self.root_dir.join("tab_titles.json")
+    }
+
+    fn prune_tab_metadata_if_needed(&mut self) {
+        if self.tab_metadata.len() <= MAX_TAB_METADATA_ENTRIES {
+            return;
+        }
+        let mut keys_by_age: Vec<(u64, String)> = self
+            .tab_metadata
+            .iter()
+            .map(|(k, v)| (v.updated_unix, k.clone()))
+            .collect();
+        keys_by_age.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let excess = self
+            .tab_metadata
+            .len()
+            .saturating_sub(MAX_TAB_METADATA_ENTRIES);
+        for (_, k) in keys_by_age.into_iter().take(excess) {
+            self.tab_metadata.remove(&k);
+        }
+    }
+
+    /// Records a real (non-placeholder) page/video title for `url` in `tab_metadata`
+    /// and repairs any matching `profile.saved_tabs` entry whose title was a placeholder.
+    pub fn record_tab_title(&mut self, url: &str, title: &str) -> bool {
+        if url.trim().is_empty() || is_placeholder_tab_title(url, title) {
+            return false;
+        }
+        let clean_title = sanitize_tab_title_for_store(title);
+        if clean_title.is_empty() || is_placeholder_tab_title(url, &clean_title) {
+            return false;
+        }
+        let key = canonical_tab_metadata_key(url);
+        if key.is_empty() {
+            return false;
+        }
+        let now = unix_now();
+        let mut changed = false;
+        let entry = self.tab_metadata.entry(key.clone()).or_default();
+        if entry.title != clean_title {
+            entry.title = clean_title.clone();
+            entry.updated_unix = now;
+            changed = true;
+        } else if entry.updated_unix == 0 {
+            entry.updated_unix = now;
+        }
+        for saved in &mut self.profile.saved_tabs {
+            if canonical_tab_metadata_key(&saved.url) == key
+                && (saved.title != clean_title
+                    && (saved.title.trim().is_empty()
+                        || is_placeholder_tab_title(&saved.url, &saved.title)))
+            {
+                saved.title = clean_title.clone();
+            }
+        }
+        if changed {
+            self.prune_tab_metadata_if_needed();
+        }
+        changed
+    }
+
+    /// Records exact video playback position (`media_time_ms`) and scroll offset in `tab_metadata`
+    /// (persisted to `tab_titles.json`) and keeps `profile.saved_tabs` in sync.
+    pub fn record_tab_media_progress(
+        &mut self,
+        url: &str,
+        media_time_ms: u64,
+        scroll_y: u32,
+        reset_media: bool,
+    ) -> bool {
+        let key = canonical_tab_metadata_key(url);
+        if key.is_empty() {
+            return false;
+        }
+        let clamped_ms = media_time_ms.min(864_000_000);
+        let clamped_scroll = scroll_y.min(10_000_000);
+        let now = unix_now();
+        let mut changed = false;
+
+        let entry = self.tab_metadata.entry(key.clone()).or_default();
+        if reset_media && clamped_ms < 1000 {
+            if entry.media_time_ms.is_some() {
+                entry.media_time_ms = None;
+                entry.updated_unix = now;
+                changed = true;
+            }
+        } else if clamped_ms >= 500 {
+            let prev = entry.media_time_ms.unwrap_or(0);
+            if prev.abs_diff(clamped_ms) >= 500 || entry.media_time_ms.is_none() {
+                entry.media_time_ms = Some(clamped_ms);
+                entry.updated_unix = now;
+                changed = true;
+            }
+        }
+        if clamped_scroll > 0 && entry.scroll_y != Some(clamped_scroll) {
+            entry.scroll_y = Some(clamped_scroll);
+            entry.updated_unix = now;
+            changed = true;
+        }
+
+        for saved in &mut self.profile.saved_tabs {
+            if canonical_tab_metadata_key(&saved.url) == key {
+                if reset_media && clamped_ms < 1000 {
+                    saved.media_time_sec = None;
+                } else if clamped_ms >= 1000 {
+                    saved.media_time_sec = Some(clamped_ms / 1000);
+                }
+                if clamped_scroll > 0 {
+                    saved.scroll_y = Some(clamped_scroll);
+                }
+            }
+        }
+
+        if changed {
+            self.prune_tab_metadata_if_needed();
+        }
+        changed
+    }
+
+    /// Looks up the best saved non-placeholder title for `url` from `tab_titles.json`
+    /// (falling back to bookmarks & profile history).
+    pub fn lookup_tab_title(&self, url: &str) -> Option<&str> {
+        let key = canonical_tab_metadata_key(url);
+        if let Some(entry) = self.tab_metadata.get(&key) {
+            let t = entry.title.trim();
+            if !t.is_empty() && !is_placeholder_tab_title(url, t) {
+                return Some(t);
+            }
+        }
+        for bm in &self.profile.bookmarks {
+            if canonical_tab_metadata_key(&bm.url) == key {
+                let t = bm.title.trim();
+                if !t.is_empty() && !is_placeholder_tab_title(url, t) {
+                    return Some(t);
+                }
+            }
+        }
+        for h in &self.profile.history {
+            if canonical_tab_metadata_key(&h.url) == key {
+                let t = h.title.trim();
+                if !t.is_empty() && !is_placeholder_tab_title(url, t) {
+                    return Some(t);
+                }
+            }
+        }
+        None
+    }
+
+    /// Looks up the saved exact playback timestamp (in milliseconds) for `url` from `tab_titles.json`.
+    pub fn lookup_tab_media_time_ms(&self, url: &str) -> Option<u64> {
+        let key = canonical_tab_metadata_key(url);
+        self.tab_metadata
+            .get(&key)
+            .and_then(|e| e.media_time_ms)
+            .filter(|&ms| ms >= 500)
+    }
+
+    /// Looks up the saved vertical scroll position for `url` from `tab_titles.json`.
+    pub fn lookup_tab_scroll_y(&self, url: &str) -> Option<u32> {
+        let key = canonical_tab_metadata_key(url);
+        self.tab_metadata
+            .get(&key)
+            .and_then(|e| e.scroll_y)
+            .filter(|&sy| sy > 0)
+    }
+
+    /// Replaces any missing/placeholder titles (e.g. `"youtube.com"`, `"YouTube"`) and fills
+    /// missing `media_time_sec` / `scroll_y` on `tabs` using persisted `tab_titles.json` metadata.
+    pub fn enrich_saved_tabs_from_metadata(&self, tabs: &mut [SavedTabEntry]) -> bool {
+        let mut modified = false;
+        for tab in tabs {
+            if tab.title.trim().is_empty() || is_placeholder_tab_title(&tab.url, &tab.title) {
+                if let Some(real_title) = self.lookup_tab_title(&tab.url) {
+                    tab.title = real_title.to_string();
+                    modified = true;
+                }
+            }
+            if tab.media_time_sec.is_none() {
+                if let Some(ms) = self.lookup_tab_media_time_ms(&tab.url) {
+                    let sec = ms / 1000;
+                    if sec >= 1 {
+                        tab.media_time_sec = Some(sec);
+                        modified = true;
+                    }
+                }
+            }
+            if tab.scroll_y.is_none() {
+                if let Some(sy) = self.lookup_tab_scroll_y(&tab.url) {
+                    tab.scroll_y = Some(sy);
+                    modified = true;
+                }
+            }
+        }
+        modified
+    }
+
+    /// Bidirectional sync used when persisting `saved_tabs`:
+    /// 1. Records real titles and media progress from `tabs` into `tab_metadata`.
+    /// 2. Repairs any placeholder title (e.g. `"youtube.com"`) or missing timestamp in `tabs`
+    ///    from `tab_metadata`.
+    /// Returns `true` if `tab_metadata` changed and should be saved to `tab_titles.json`.
+    pub fn ingest_saved_tabs_into_metadata(&mut self, tabs: &mut [SavedTabEntry]) -> bool {
+        let mut metadata_dirty = false;
+        for tab in tabs {
+            if !tab.title.trim().is_empty() && !is_placeholder_tab_title(&tab.url, &tab.title) {
+                if self.record_tab_title(&tab.url, &tab.title) {
+                    metadata_dirty = true;
+                }
+            } else if let Some(real_title) = self.lookup_tab_title(&tab.url) {
+                tab.title = real_title.to_string();
+            }
+            if let Some(sec) = tab.media_time_sec.filter(|&s| s >= 1) {
+                let key = canonical_tab_metadata_key(&tab.url);
+                let existing_ms = self
+                    .tab_metadata
+                    .get(&key)
+                    .and_then(|e| e.media_time_ms)
+                    .unwrap_or(0);
+                // Preserve finer sub-second precision when seconds match, otherwise record incoming sec
+                if existing_ms / 1000 != sec {
+                    if self.record_tab_media_progress(
+                        &tab.url,
+                        sec.saturating_mul(1000),
+                        tab.scroll_y.unwrap_or(0),
+                        false,
+                    ) {
+                        metadata_dirty = true;
+                    }
+                }
+            } else if let Some(ms) = self.lookup_tab_media_time_ms(&tab.url) {
+                let sec = ms / 1000;
+                if sec >= 1 {
+                    tab.media_time_sec = Some(sec);
+                }
+            }
+            if tab.scroll_y.is_none() {
+                if let Some(sy) = self.lookup_tab_scroll_y(&tab.url) {
+                    tab.scroll_y = Some(sy);
+                }
+            }
+        }
+        metadata_dirty
+    }
+
+    fn serialize_tab_metadata_bytes(&self) -> Result<Vec<u8>, String> {
+        let payload = TabMetadataFile {
+            version: default_tab_metadata_version(),
+            entries: self.tab_metadata.clone(),
+        };
+        serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("Tab metadata serialization error: {}", e))
+    }
+
+    /// Synchronously writes `tab_titles.json` (plus `.bak` crash mirror).
+    pub fn save_tab_metadata(&self) -> Result<(), String> {
+        let path = self.tab_titles_file_path();
+        self.invalidate_atomic_file_write(&path);
+        let bytes = self.serialize_tab_metadata_bytes()?;
+        if !file_bytes_equal(&path, &bytes) {
+            atomic_write(&path, &bytes)?;
+        }
+        let bak = path.with_extension("json.bak");
+        if !file_bytes_equal(&bak, &bytes) {
+            let _ = atomic_write(&bak, &bytes);
+        }
+        Ok(())
+    }
+
+    /// Schedules an off-lock atomic write of `tab_titles.json` (+ `.bak`).
+    pub fn schedule_save_tab_metadata(&self) {
+        if let Ok(bytes) = self.serialize_tab_metadata_bytes() {
+            self.schedule_atomic_file_write(self.tab_titles_file_path(), bytes, true);
+        }
+    }
+
+    /// Clears all persisted tab titles & media timestamps (called on full Clear Browsing Data).
+    pub fn clear_tab_metadata(&mut self) -> Result<(), String> {
+        self.tab_metadata.clear();
+        let path = self.tab_titles_file_path();
+        self.invalidate_atomic_file_write(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.bak"));
+        Ok(())
     }
 
     pub fn save_settings_toml(&self, toml_content: &str) -> Result<(), String> {

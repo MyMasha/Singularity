@@ -9406,6 +9406,208 @@ if (isOmnibarActivelyEditing(omni) !== false) {{
     );
 }
 
+#[test]
+fn test_youtube_title_preservation_and_invisible_video_resume_js_behavior() {
+    let js = app_js();
+    let cef_src = read_ui_asset("src/cef_runtime.rs");
+
+    let helpers_block = slice_between(
+        &js,
+        "  function normalizeUrlNoTime(raw) {",
+        "  function copySensitiveToClipboard(",
+    );
+    let derive_fn = slice_between(
+        &js,
+        "  function deriveTitleFromUrl(url) {",
+        "  let bookmarksBarTree = [];",
+    );
+    let media_observer_js = slice_between(
+        &cef_src,
+        "const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#\"",
+        "\"#;\n\n/// Passive link-intent observer",
+    )
+    .trim_start_matches("const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str = r#\"");
+    let link_observer_js = slice_between(
+        &cef_src,
+        "const PASSIVE_LINK_INTENT_OBSERVER_JS: &str = r#\"",
+        "\"#;\n\n/// Lightweight passive renderer observer for active tab audio",
+    )
+    .trim_start_matches("const PASSIVE_LINK_INTENT_OBSERVER_JS: &str = r#\"");
+
+    let probe = format!(
+        r##"
+const assert = require("assert");
+const vm = require("vm");
+
+function L(en, fr) {{ return en; }}
+function isInternalImageUrl() {{ return false; }}
+function isInternalSettingsUrl() {{ return false; }}
+
+{helpers_block}
+{derive_fn}
+
+// 1. Canonical URL keys + placeholder title guard + tabTitleCache
+const ytUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+assert.strictEqual(
+  canonicalTabUrlKey("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=95s&pp=abc"),
+  ytUrl
+);
+assert.strictEqual(
+  canonicalTabUrlKey("https://youtu.be/dQw4w9WgXcQ?si=xyz"),
+  ytUrl
+);
+assert.strictEqual(isPlaceholderTabTitle(ytUrl, "youtube.com"), true);
+assert.strictEqual(isPlaceholderTabTitle(ytUrl, "www.youtube.com/watch?v=dQw4w9WgXcQ"), true);
+assert.strictEqual(isPlaceholderTabTitle(ytUrl, "YouTube"), true);
+assert.strictEqual(isPlaceholderTabTitle(ytUrl, "(5) YouTube"), true);
+assert.strictEqual(isPlaceholderTabTitle(ytUrl, "YouTube · En attente"), true);
+assert.strictEqual(isPlaceholderTabTitle("https://www.youtube.com/", "YouTube"), false);
+assert.strictEqual(isPlaceholderTabTitle(ytUrl, "Never Gonna Give You Up - YouTube"), false);
+
+rememberTabTitle(ytUrl, "youtube.com");
+assert.strictEqual(lookupRememberedTabTitle(ytUrl), "", "placeholder must never enter tabTitleCache");
+rememberTabTitle(ytUrl, "Never Gonna Give You Up - YouTube");
+assert.strictEqual(
+  deriveTitleFromUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=142s"),
+  "Never Gonna Give You Up - YouTube",
+  "deriveTitleFromUrl must resolve real title from tabTitleCache instead of youtube.com / Standby"
+);
+
+// 2. PASSIVE_MEDIA_PROGRESS_OBSERVER_JS behavioral test in sandboxed VM
+{{
+  const reports = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let adActive = false;
+  const fakeVideo = {{
+    tagName: "VIDEO",
+    duration: 300,
+    currentTime: 142.75,
+    paused: false,
+    ended: false
+  }};
+  const fakePlayer = {{
+    getDuration: () => fakeVideo.duration,
+    getCurrentTime: () => fakeVideo.currentTime,
+    getPlayerState: () => (fakeVideo.paused ? 2 : 1),
+    getVideoData: () => ({{ isLive: false }}),
+    querySelector: () => fakeVideo
+  }};
+  const sandbox = {{
+    __sg_media_report: (raw) => reports.push(JSON.parse(raw)),
+    __sgResumeSeeking: false,
+    location: {{ href: ytUrl }},
+    window: {{ scrollY: 180 }},
+    document: {{
+      visibilityState: "visible",
+      getElementById: (id) => (id === "movie_player" ? fakePlayer : null),
+      querySelector: (sel) => (sel.includes("ad-showing") ? (adActive ? fakePlayer : null) : null),
+      querySelectorAll: () => [fakeVideo],
+      addEventListener: (ev, fn) => {{
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      }}
+    }},
+    addEventListener: (ev, fn) => {{
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    }},
+    setTimeout,
+    clearTimeout,
+    Number,
+    Math,
+    JSON,
+    Object,
+    String,
+    Array,
+    isFinite
+  }};
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext({media_obs_json}, sandbox);
+  assert.strictEqual(sandbox.__sg_media_report, undefined, "bridge must delete __sg_media_report from globalThis");
+
+  // Ad showing -> must NOT report ad timestamp
+  adActive = true;
+  (docListeners.get("pause") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 0, "must ignore video time while ad is showing");
+
+  // Resume seeking lock -> must NOT report 0 during wake-up seek
+  adActive = false;
+  sandbox.__sgResumeSeeking = true;
+  (docListeners.get("pause") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 0, "must not report progress while __sgResumeSeeking is active");
+
+  // Normal tab switch (visibilitychange -> hidden) captures exact ms immediately!
+  sandbox.__sgResumeSeeking = false;
+  sandbox.document.visibilityState = "hidden";
+  (docListeners.get("visibilitychange") || []).forEach(fn => fn({{}}));
+  assert.strictEqual(reports.length, 1);
+  assert.strictEqual(reports[0].ms, 142750);
+  assert.strictEqual(reports[0].sy, 180);
+  assert.strictEqual(reports[0].r, 0);
+
+  // Ended event sends reset flag
+  (docListeners.get("ended") || []).forEach(fn => fn({{ target: fakeVideo }}));
+  assert.strictEqual(reports.length, 2);
+  assert.strictEqual(reports[1].ms, 0);
+  assert.strictEqual(reports[1].r, 1);
+}}
+
+// 3. PASSIVE_LINK_INTENT_OBSERVER_JS captures YouTube card #video-title on middle-click
+{{
+  const intents = [];
+  const docListeners = new Map();
+  const titleNode = {{
+    getAttribute: (k) => (k === "title" ? "My Awesome Rust Video" : null),
+    textContent: "My Awesome Rust Video"
+  }};
+  const fakeCard = {{
+    querySelector: () => titleNode
+  }};
+  const fakeAnchor = {{
+    href: ytUrl,
+    getAttribute: () => null,
+    innerText: "12:34",
+    closest: (sel) => (sel.includes("ytd-rich-item-renderer") ? fakeCard : null)
+  }};
+  const fakeTarget = {{
+    closest: (sel) => (sel === "a[href]" ? fakeAnchor : null)
+  }};
+  const sandbox = {{
+    __sg_link_intent: (kind, href, title) => intents.push({{ kind, href, title }}),
+    document: {{
+      addEventListener: (ev, fn) => {{
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      }}
+    }},
+    Object,
+    String
+  }};
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext({link_obs_json}, sandbox);
+  assert.strictEqual(sandbox.__sg_link_intent, undefined, "bridge must delete __sg_link_intent from globalThis");
+  (docListeners.get("mousedown") || []).forEach(fn => fn({{ button: 1, target: fakeTarget }}));
+  assert.strictEqual(intents.length, 1);
+  assert.strictEqual(intents[0].kind, "bg_click");
+  assert.strictEqual(intents[0].href, ytUrl);
+  assert.strictEqual(intents[0].title, "My Awesome Rust Video");
+}}
+"##,
+        media_obs_json = serde_json::to_string(media_observer_js).unwrap(),
+        link_obs_json = serde_json::to_string(link_observer_js).unwrap(),
+    );
+
+    let output = run_node_script(&probe).expect("node must be available");
+    assert!(
+        output.status.success(),
+        "YouTube title & media observer behavioral test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+
 
 
 

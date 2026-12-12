@@ -1051,11 +1051,13 @@ pub(super) struct BrowserWindowState {
     pub(super) tab_is_loading: HashMap<u64, bool>,
     pub(super) tab_last_urls: HashMap<u64, String>,
     pub(super) tab_last_titles: HashMap<u64, String>,
+    pub(super) tab_last_title_urls: HashMap<u64, String>,
     pub(super) tab_security_info: HashMap<u64, SiteSecurityInfo>,
     pub(super) tab_last_zoom_hosts: HashMap<u64, String>,
     pub(super) blocked_ads_by_tab: HashMap<u64, (u32, Vec<String>)>,
     pub(super) tab_nav_history: HashMap<u64, TabNavHistory>,
     pub(super) tab_media_times: HashMap<u64, u64>,
+    pub(super) tab_media_times_ms: HashMap<u64, u64>,
     pub(super) tab_scroll_ys: HashMap<u64, u32>,
     pub(super) tab_bg_intents: HashMap<u64, BgLinkIntent>,
     pub(super) last_favicon_at: HashMap<u64, std::time::Instant>,
@@ -2007,209 +2009,376 @@ pub(super) fn build_resume_init_script(
     resume_scroll_y: Option<u32>,
     start_paused: bool,
 ) -> Option<String> {
-    let target_sec = resume_time_sec.unwrap_or(0).min(864_000);
+    let resume_ms = resume_time_sec.filter(|&s| s >= 1).map(|s| s.saturating_mul(1000));
+    build_resume_init_script_exact(target_url, resume_ms, resume_scroll_y, start_paused, false)
+}
+
+pub(super) fn build_resume_init_script_exact(
+    target_url: &str,
+    resume_time_ms: Option<u64>,
+    resume_scroll_y: Option<u32>,
+    start_paused: bool,
+    strip_injected_t: bool,
+) -> Option<String> {
+    let target_ms = resume_time_ms.unwrap_or(0).min(864_000_000);
     let target_scroll = resume_scroll_y.unwrap_or(0).min(10_000_000);
-    if !start_paused && target_sec < 3 && target_scroll < 40 {
+    if !start_paused && target_ms < 500 && target_scroll < 40 {
         return None;
     }
+    let target_sec_js = format!("{:.3}", (target_ms as f64) / 1000.0);
     let expected_norm = normalize_url_without_media_time(target_url);
     let expected_json = serde_json::to_string(&expected_norm).ok()?;
     let nonce_key = format!("__singularity_resumed_{}", random_hex::<8>());
     let nonce_json = serde_json::to_string(&nonce_key).ok()?;
     let start_paused_js = if start_paused { "true" } else { "false" };
+    let strip_injected_t_js = if strip_injected_t { "true" } else { "false" };
     Some(format!(
         r##"(function(){{
   if (window.top !== window) return;
   const expectedNorm = {expected_json};
   const nonceKey = {nonce_json};
-  const targetSec = {target_sec};
+  const targetSec = {target_sec_js};
   const targetScroll = {target_scroll};
   const startPaused = {start_paused_js};
+  const stripInjectedT = {strip_injected_t_js};
   function normUrl(raw) {{
-try {{
-  const u = new URL(raw);
-  u.searchParams.delete("t");
-  u.searchParams.delete("time_continue");
-  u.searchParams.delete("start");
-  u.hash = "";
-  return u.toString();
-}} catch (_) {{ return String(raw || ""); }}
+    try {{
+      const u = new URL(raw);
+      u.searchParams.delete("t");
+      u.searchParams.delete("time_continue");
+      u.searchParams.delete("start");
+      u.hash = "";
+      return u.toString();
+    }} catch (_) {{ return String(raw || ""); }}
   }}
   function matchesTargetPage() {{
-const cur = String(location.href || "");
-if (!cur || !expectedNorm) return false;
-if (normUrl(cur) === expectedNorm) return true;
-try {{
-  const a = new URL(expectedNorm);
-  const b = new URL(cur);
-  if (a.origin !== b.origin || a.pathname !== b.pathname) return false;
-  const av = a.searchParams.get("v");
-  if (av !== null) return av === b.searchParams.get("v");
-  return true;
-}} catch (_) {{ return false; }}
+    const cur = String(location.href || "");
+    if (!cur || !expectedNorm) return false;
+    if (normUrl(cur) === expectedNorm) return true;
+    try {{
+      const a = new URL(expectedNorm);
+      const b = new URL(cur);
+      if (a.origin !== b.origin || a.pathname !== b.pathname) return false;
+      const av = a.searchParams.get("v");
+      if (av !== null) return av === b.searchParams.get("v");
+      return true;
+    }} catch (_) {{ return false; }}
   }}
   if (!matchesTargetPage()) return;
   try {{
-if (window.sessionStorage && sessionStorage.getItem(nonceKey) === "1") return;
-if (window.sessionStorage) sessionStorage.setItem(nonceKey, "1");
+    if (window.sessionStorage && sessionStorage.getItem(nonceKey) === "1") return;
+    if (window.sessionStorage) sessionStorage.setItem(nonceKey, "1");
   }} catch (_) {{}}
-  let mediaDone = targetSec < 3;
+
+  const needSeek = targetSec >= 0.5;
+  let mediaSettled = !needSeek;
+  let firstSeekAt = 0;
   let scrollDone = targetScroll < 40;
   let userPlayIntent = !startPaused;
+  let userSeekInteracted = false;
+  let urlCleaned = !stripInjectedT;
   const nativePlay = (typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.play === "function")
     ? HTMLMediaElement.prototype.play
     : null;
   let patchedPlay = null;
   let attempts = 0;
 
-  function restoreOrigPlay() {{
-if (nativePlay && patchedPlay && typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype) {{
-  try {{
-    if (HTMLMediaElement.prototype.play === patchedPlay) {{
-      HTMLMediaElement.prototype.play = nativePlay;
+  // Stealth visual + audio mask: hides only the <video> frame & mutes momentarily while
+  // repositioning from 0:00 (or stale YouTube server history) to targetSec so the user
+  // never sees a frame jump or hears an audio blip.
+  const MASK_STYLE_ID = "__sg-resume-mask-style";
+  const maskedAudioMap = new WeakMap();
+  const maskedMediaSet = new Set();
+  let maskActive = false;
+
+  function installStealthMask() {{
+    if (!needSeek || maskActive || userSeekInteracted) return;
+    maskActive = true;
+    globalThis.__sgResumeSeeking = true;
+    try {{
+      if (!document.getElementById(MASK_STYLE_ID)) {{
+        const st = document.createElement("style");
+        st.id = MASK_STYLE_ID;
+        st.textContent = "video.html5-main-video,#movie_player video,video[data-sg-resume-mask='1']{{opacity:0 !important;transition:none !important;}}";
+        (document.head || document.documentElement).appendChild(st);
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function muteForSeek(m) {{
+    if (!m || !maskActive || maskedAudioMap.has(m)) return;
+    try {{
+      maskedAudioMap.set(m, !!m.muted);
+      maskedMediaSet.add(m);
+      if (m.tagName === "VIDEO") m.setAttribute("data-sg-resume-mask", "1");
+      if (!m.muted) m.muted = true;
+    }} catch (_) {{}}
+  }}
+
+  function releaseStealthMask() {{
+    if (!maskActive) return;
+    maskActive = false;
+    try {{
+      const st = document.getElementById(MASK_STYLE_ID);
+      if (st) st.remove();
+    }} catch (_) {{}}
+    for (const m of Array.from(maskedMediaSet)) {{
+      try {{
+        if (m.tagName === "VIDEO") m.removeAttribute("data-sg-resume-mask");
+        if (maskedAudioMap.has(m)) {{
+          const origMuted = maskedAudioMap.get(m);
+          maskedAudioMap.delete(m);
+          if (m.muted !== origMuted) m.muted = origMuted;
+        }}
+      }} catch (_) {{}}
     }}
-  }} catch (_) {{}}
-}}
+    maskedMediaSet.clear();
+  }}
+
+  function cleanInjectedUrlTimestamp() {{
+    if (urlCleaned || !matchesTargetPage()) return;
+    urlCleaned = true;
+    try {{
+      const u = new URL(location.href);
+      if (u.searchParams.has("t")) {{
+        u.searchParams.delete("t");
+        if (window.history && typeof window.history.replaceState === "function") {{
+          window.history.replaceState(window.history.state, "", u.toString());
+        }}
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function finishMediaResume() {{
+    mediaSettled = true;
+    globalThis.__sgResumeSeeking = false;
+    releaseStealthMask();
+    cleanInjectedUrlTimestamp();
+  }}
+
+  if (needSeek) {{
+    installStealthMask();
+    setTimeout(releaseStealthMask, 2400);
+  }}
+
+  function restoreOrigPlay() {{
+    if (nativePlay && patchedPlay && typeof HTMLMediaElement !== "undefined" && HTMLMediaElement.prototype) {{
+      try {{
+        if (HTMLMediaElement.prototype.play === patchedPlay) {{
+          HTMLMediaElement.prototype.play = nativePlay;
+        }}
+      }} catch (_) {{}}
+    }}
   }}
 
   function isAdShowing() {{
-return !!document.querySelector(".html5-video-player.ad-showing, .html5-video-player.ad-interrupting");
+    return !!document.querySelector(".html5-video-player.ad-showing, .html5-video-player.ad-interrupting");
+  }}
+
+  function getYtPlayer() {{
+    return document.getElementById("movie_player") || document.querySelector(".html5-video-player");
+  }}
+
+  function seekElementAndYt(m) {{
+    const yp = getYtPlayer();
+    if (yp && typeof yp.seekTo === "function") {{
+      try {{ yp.seekTo(targetSec, true); }} catch (_) {{}}
+    }}
+    try {{
+      if (Math.abs(m.currentTime - targetSec) > 0.5) {{
+        m.currentTime = targetSec;
+      }}
+    }} catch (_) {{}}
   }}
 
   function tryApplyMedia() {{
-if (mediaDone) return;
-if (!matchesTargetPage()) {{ mediaDone = true; return; }}
-if (isAdShowing()) return;
-const list = document.querySelectorAll("video, audio");
-for (let i = 0; i < list.length; i++) {{
-  const m = list[i];
-  if (!m || !isFinite(m.duration) || m.duration < 15) continue;
-  if (targetSec < m.duration - 2) {{
-    if (Math.abs(m.currentTime - targetSec) > 2) {{
-      try {{ m.currentTime = targetSec; }} catch (_) {{}}
+    if (mediaSettled) return;
+    if (!matchesTargetPage() || userSeekInteracted) {{ finishMediaResume(); return; }}
+    if (isAdShowing()) {{ releaseStealthMask(); return; }}
+    const yp = getYtPlayer();
+    if (yp) {{
+      try {{
+        const vd = typeof yp.getVideoData === "function" ? yp.getVideoData() : null;
+        if (vd && vd.isLive) {{ finishMediaResume(); return; }}
+      }} catch (_) {{}}
     }}
-    mediaDone = true;
-    return;
-  }}
-}}
+    const mainYtVid = yp && typeof yp.querySelector === "function" ? yp.querySelector("video.html5-main-video, video") : null;
+    const candidates = mainYtVid ? [mainYtVid] : Array.from(document.querySelectorAll("video, audio"));
+    for (let i = 0; i < candidates.length; i++) {{
+      const m = candidates[i];
+      if (!m || !isFinite(m.duration) || m.duration < 3) continue;
+      if (targetSec >= m.duration - 1) {{
+        finishMediaResume();
+        return;
+      }}
+      const diff = Math.abs(m.currentTime - targetSec);
+      if (diff > 0.85) {{
+        muteForSeek(m);
+        seekElementAndYt(m);
+        if (!firstSeekAt) firstSeekAt = Date.now();
+        return;
+      }}
+      // Positioned accurately at targetSec!
+      if (m.readyState >= 2) {{
+        releaseStealthMask();
+      }}
+      if (!firstSeekAt) firstSeekAt = Date.now();
+      // Keep anti-snapback guard alive briefly (2.2s) so YouTube's async watch-history init
+      // cannot snap the video back to 0:00 or a stale server timestamp.
+      if (Date.now() - firstSeekAt >= 2200) {{
+        finishMediaResume();
+      }}
+      return;
+    }}
   }}
 
   function tryApplyScroll() {{
-if (scrollDone) return;
-if (!matchesTargetPage()) {{ scrollDone = true; return; }}
-if (window.scrollY < 40 && document.documentElement.scrollHeight > targetScroll + 80) {{
-  window.scrollTo(0, targetScroll);
-  scrollDone = true;
-}}
+    if (scrollDone) return;
+    if (!matchesTargetPage()) {{ scrollDone = true; return; }}
+    if (window.scrollY < 40 && document.documentElement.scrollHeight > targetScroll + 80) {{
+      window.scrollTo(0, targetScroll);
+      scrollDone = true;
+    }}
   }}
 
   function pauseAllMediaAndYt() {{
-if (userPlayIntent) return;
-if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
-const yp = document.getElementById("movie_player") || document.querySelector(".html5-video-player");
-if (yp && typeof yp.pauseVideo === "function") {{
-  try {{ yp.pauseVideo(); }} catch (_) {{}}
-}}
-const list = document.querySelectorAll("video, audio");
-for (let i = 0; i < list.length; i++) {{
-  const m = list[i];
-  if (m && !m.paused) {{
-    try {{ m.pause(); }} catch (_) {{}}
-  }}
-}}
-tryApplyMedia();
+    if (userPlayIntent) return;
+    if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
+    const yp = getYtPlayer();
+    if (yp && typeof yp.pauseVideo === "function") {{
+      try {{ yp.pauseVideo(); }} catch (_) {{}}
+    }}
+    const list = document.querySelectorAll("video, audio");
+    for (let i = 0; i < list.length; i++) {{
+      const m = list[i];
+      if (m && !m.paused) {{
+        try {{ m.pause(); }} catch (_) {{}}
+      }}
+    }}
+    tryApplyMedia();
   }}
 
   function onMediaPlayEvent(e) {{
-if (userPlayIntent) return;
-if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
-const m = e && e.target;
-if (m && typeof m.pause === "function") {{
-  try {{ m.pause(); }} catch (_) {{}}
-}}
-pauseAllMediaAndYt();
+    if (userPlayIntent) return;
+    if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
+    const m = e && e.target;
+    if (m && typeof m.pause === "function") {{
+      try {{ m.pause(); }} catch (_) {{}}
+    }}
+    pauseAllMediaAndYt();
+  }}
+
+  function onUserSeekCancel(e) {{
+    if (!e || e.isTrusted === false) return;
+    const k = String(e.key || "").toLowerCase();
+    if (e.type === "keydown" && !(k === "arrowleft" || k === "arrowright" || k === "j" || k === "l" || k === "home" || k === "end" || (k >= "0" && k <= "9"))) {{
+      return;
+    }}
+    if (e.type === "pointerdown" || e.type === "mousedown" || e.type === "touchstart") {{
+      const tgt = e.target;
+      if (!tgt || !tgt.closest || !tgt.closest(".ytp-progress-bar-container,.ytp-progress-bar,video,input[type='range'],[role='slider']")) {{
+        return;
+      }}
+    }}
+    userSeekInteracted = true;
+    finishMediaResume();
   }}
 
   function onUserKeyUnlock(e) {{
-if (userPlayIntent || !e || e.isTrusted === false) return;
-const k = String(e.key || "").toLowerCase();
-const code = String(e.code || "");
-if (code === "Space" || e.key === " " || k === "k" || e.key === "Enter" || e.key === "MediaPlayPause" || e.key === "MediaPlay") {{
-  unlockStartPaused();
-}}
+    if (userPlayIntent || !e || e.isTrusted === false) return;
+    const k = String(e.key || "").toLowerCase();
+    const code = String(e.code || "");
+    if (code === "Space" || e.key === " " || k === "k" || e.key === "Enter" || e.key === "MediaPlayPause" || e.key === "MediaPlay") {{
+      unlockStartPaused();
+    }}
   }}
 
   function onUserPointerUnlock(e) {{
-if (userPlayIntent || !e || e.isTrusted === false) return;
-if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
-const tgt = e.target;
-if (!tgt || !tgt.closest) return;
-const anchor = tgt.closest("a[href]");
-if (anchor && anchor.href && normUrl(anchor.href) !== expectedNorm) {{
-  unlockStartPaused();
-  return;
-}}
-if (tgt.closest("video,audio,#movie_player,.html5-video-player,button,[role='button'],[class*='player'],[id*='player'],[class*='play'],[id*='play'],[aria-label*='Play' i],[aria-label*='Lire' i],[aria-label*='Lecture' i]")) {{
-  unlockStartPaused();
-}}
+    if (userPlayIntent || !e || e.isTrusted === false) return;
+    if (!matchesTargetPage()) {{ unlockStartPaused(); return; }}
+    const tgt = e.target;
+    if (!tgt || !tgt.closest) return;
+    const anchor = tgt.closest("a[href]");
+    if (anchor && anchor.href && normUrl(anchor.href) !== expectedNorm) {{
+      unlockStartPaused();
+      return;
+    }}
+    if (tgt.closest("video,audio,#movie_player,.html5-video-player,button,[role='button'],[class*='player'],[id*='player'],[class*='play'],[id*='play'],[aria-label*='Play' i],[aria-label*='Lire' i],[aria-label*='Lecture' i]")) {{
+      unlockStartPaused();
+    }}
   }}
 
   function unlockStartPaused() {{
-if (userPlayIntent) return;
-userPlayIntent = true;
-window.__singularityStartPausedLock = false;
-restoreOrigPlay();
-document.removeEventListener("play", onMediaPlayEvent, true);
-document.removeEventListener("playing", onMediaPlayEvent, true);
-window.removeEventListener("keydown", onUserKeyUnlock, true);
-window.removeEventListener("pointerdown", onUserPointerUnlock, true);
-window.removeEventListener("mousedown", onUserPointerUnlock, true);
-window.removeEventListener("touchstart", onUserPointerUnlock, true);
-window.removeEventListener("click", onUserPointerUnlock, true);
-if (!mediaDone) tryApplyMedia();
+    if (userPlayIntent) return;
+    userPlayIntent = true;
+    window.__singularityStartPausedLock = false;
+    restoreOrigPlay();
+    document.removeEventListener("play", onMediaPlayEvent, true);
+    document.removeEventListener("playing", onMediaPlayEvent, true);
+    window.removeEventListener("keydown", onUserKeyUnlock, true);
+    window.removeEventListener("pointerdown", onUserPointerUnlock, true);
+    window.removeEventListener("mousedown", onUserPointerUnlock, true);
+    window.removeEventListener("touchstart", onUserPointerUnlock, true);
+    window.removeEventListener("click", onUserPointerUnlock, true);
+    if (!mediaSettled) tryApplyMedia();
   }}
 
   if (startPaused) {{
-window.__singularityStartPausedLock = true;
-window.__singularityUnlockStartPaused = unlockStartPaused;
-if (nativePlay) {{
-  patchedPlay = function() {{
-    if (!userPlayIntent && matchesTargetPage()) {{
-      try {{ this.pause(); }} catch (_) {{}}
-      setTimeout(pauseAllMediaAndYt, 0);
-      return Promise.reject(new DOMException("Singularity restored tab starts paused until user plays", "NotAllowedError"));
+    window.__singularityStartPausedLock = true;
+    window.__singularityUnlockStartPaused = unlockStartPaused;
+    if (nativePlay) {{
+      patchedPlay = function() {{
+        if (!userPlayIntent && matchesTargetPage()) {{
+          try {{ this.pause(); }} catch (_) {{}}
+          setTimeout(pauseAllMediaAndYt, 0);
+          return Promise.reject(new DOMException("Singularity restored tab starts paused until user plays", "NotAllowedError"));
+        }}
+        return nativePlay.apply(this, arguments);
+      }};
+      HTMLMediaElement.prototype.play = patchedPlay;
     }}
-    return nativePlay.apply(this, arguments);
-  }};
-  HTMLMediaElement.prototype.play = patchedPlay;
-}}
-document.addEventListener("play", onMediaPlayEvent, true);
-document.addEventListener("playing", onMediaPlayEvent, true);
-window.addEventListener("keydown", onUserKeyUnlock, true);
-window.addEventListener("pointerdown", onUserPointerUnlock, true);
-window.addEventListener("mousedown", onUserPointerUnlock, true);
-window.addEventListener("touchstart", onUserPointerUnlock, true);
-window.addEventListener("click", onUserPointerUnlock, true);
+    document.addEventListener("play", onMediaPlayEvent, true);
+    document.addEventListener("playing", onMediaPlayEvent, true);
+    window.addEventListener("keydown", onUserKeyUnlock, true);
+    window.addEventListener("pointerdown", onUserPointerUnlock, true);
+    window.addEventListener("mousedown", onUserPointerUnlock, true);
+    window.addEventListener("touchstart", onUserPointerUnlock, true);
+    window.addEventListener("click", onUserPointerUnlock, true);
+  }}
+
+  if (needSeek) {{
+    window.addEventListener("keydown", onUserSeekCancel, true);
+    window.addEventListener("pointerdown", onUserSeekCancel, true);
+    window.addEventListener("touchstart", onUserSeekCancel, true);
+    window.addEventListener("yt-navigate-start", finishMediaResume, true);
+    window.addEventListener("popstate", finishMediaResume, true);
   }}
 
   document.addEventListener("loadedmetadata", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
   document.addEventListener("loadeddata", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
   document.addEventListener("canplay", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
+  document.addEventListener("seeked", function(e) {{
+    const m = e && e.target;
+    if (m && (m.tagName === "VIDEO" || m.tagName === "AUDIO") && Math.abs(m.currentTime - targetSec) <= 1.2) {{
+      releaseStealthMask();
+    }}
+  }}, true);
   document.addEventListener("playing", tryApplyMedia, true);
   window.addEventListener("load", function() {{
-tryApplyMedia();
-if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
-setTimeout(tryApplyScroll, 350);
+    tryApplyMedia();
+    if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
+    setTimeout(tryApplyScroll, 350);
   }}, {{ once: true }});
   const timer = setInterval(function() {{
-attempts++;
-tryApplyMedia();
-tryApplyScroll();
-if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
-if ((mediaDone && scrollDone && (!startPaused || userPlayIntent)) || attempts >= 30) {{
-  clearInterval(timer);
-}}
-  }}, 500);
+    attempts++;
+    tryApplyMedia();
+    tryApplyScroll();
+    if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
+    if ((mediaSettled && scrollDone && (!startPaused || userPlayIntent)) || attempts >= 45) {{
+      finishMediaResume();
+      clearInterval(timer);
+    }}
+  }}, 250);
 }})();"##
     ))
 }
@@ -2423,11 +2592,13 @@ pub(super) fn create_browser_window(
         tab_is_loading: HashMap::new(),
         tab_last_urls: HashMap::new(),
         tab_last_titles: HashMap::new(),
+        tab_last_title_urls: HashMap::new(),
         tab_security_info: HashMap::new(),
         tab_last_zoom_hosts: HashMap::new(),
         blocked_ads_by_tab: HashMap::new(),
         tab_nav_history: HashMap::new(),
         tab_media_times: HashMap::new(),
+        tab_media_times_ms: HashMap::new(),
         tab_scroll_ys: HashMap::new(),
         tab_bg_intents: HashMap::new(),
         last_favicon_at: HashMap::new(),

@@ -1056,6 +1056,110 @@
     }
   }
 
+  function canonicalTabUrlKey(raw) {
+    try {
+      const u = new URL(raw);
+      const host = u.hostname.toLowerCase();
+      if (host === "www.youtube.com" || host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
+        const pathLow = u.pathname.toLowerCase();
+        if (pathLow === "/watch" || pathLow === "/watch/") {
+          const vid = u.searchParams.get("v");
+          if (vid && /^[A-Za-z0-9_-]{6,32}$/.test(vid)) {
+            const canonHost = host === "music.youtube.com" ? "music.youtube.com" : "www.youtube.com";
+            return `https://${canonHost}/watch?v=${vid}`;
+          }
+        } else if (pathLow.startsWith("/shorts/")) {
+          const id = u.pathname.slice(8).split("/")[0] || "";
+          if (/^[A-Za-z0-9_-]{6,32}$/.test(id)) return `https://www.youtube.com/shorts/${id}`;
+        } else if (pathLow.startsWith("/live/")) {
+          const id = u.pathname.slice(6).split("/")[0] || "";
+          if (/^[A-Za-z0-9_-]{6,32}$/.test(id)) return `https://www.youtube.com/live/${id}`;
+        }
+      } else if (host === "youtu.be" || host === "www.youtu.be") {
+        const id = u.pathname.replace(/^\/+/, "").split("/")[0] || "";
+        if (/^[A-Za-z0-9_-]{6,32}$/.test(id)) return `https://www.youtube.com/watch?v=${id}`;
+      }
+    } catch (_) {}
+    return normalizeUrlNoTime(raw);
+  }
+
+  function isPlaceholderTabTitle(url, title) {
+    const trimmed = String(title || "").trim();
+    if (!trimmed) return true;
+    const tLow = trimmed.toLowerCase();
+    if (
+      tLow === "new tab"
+      || tLow === "nouvel onglet"
+      || tLow === "about:blank"
+      || tLow === "loading..."
+      || tLow === "chargement..."
+      || tLow === "youtube · standby"
+      || tLow === "youtube · en attente"
+    ) {
+      return true;
+    }
+    if (/^(https?:\/\/|file:\/\/\/)/i.test(trimmed)) return true;
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      const bareHost = host.replace(/^www\./, "");
+      if (
+        tLow === host
+        || tLow === bareHost
+        || tLow.startsWith(host + "/")
+        || tLow.startsWith(bareHost + "/")
+        || tLow.startsWith(host + "?")
+        || tLow.startsWith(bareHost + "?")
+      ) {
+        return true;
+      }
+      if (bareHost === "youtube.com" || bareHost === "m.youtube.com" || bareHost === "music.youtube.com" || bareHost === "youtu.be") {
+        const p = u.pathname.toLowerCase();
+        const isSpecificYt = (bareHost === "youtu.be" && p.length > 1)
+          || p.startsWith("/watch")
+          || p.startsWith("/shorts/")
+          || p.startsWith("/live/")
+          || p.startsWith("/embed/")
+          || p.startsWith("/playlist")
+          || p.startsWith("/@")
+          || p.startsWith("/channel/")
+          || p.startsWith("/c/")
+          || p.startsWith("/user/")
+          || p.startsWith("/results");
+        if (isSpecificYt) {
+          const stripped = tLow.replace(/^\(\d+\)\s*/, "");
+          if (stripped === "youtube" || stripped === "youtube music" || stripped === "youtube.com" || stripped === "youtu.be") {
+            return true;
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  const tabTitleCache = new Map();
+  const MAX_TAB_TITLE_CACHE = 2000;
+
+  function rememberTabTitle(url, title) {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    const clean = String(title || "").trim();
+    if (!clean || isPlaceholderTabTitle(url, clean)) return;
+    const key = canonicalTabUrlKey(url);
+    if (!key) return;
+    if (tabTitleCache.has(key)) tabTitleCache.delete(key);
+    tabTitleCache.set(key, clean);
+    if (tabTitleCache.size > MAX_TAB_TITLE_CACHE) {
+      const oldest = tabTitleCache.keys().next().value;
+      if (oldest !== undefined) tabTitleCache.delete(oldest);
+    }
+  }
+
+  function lookupRememberedTabTitle(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return "";
+    const key = canonicalTabUrlKey(url);
+    return key ? (tabTitleCache.get(key) || "") : "";
+  }
+
   function copySensitiveToClipboard(secret, label) {
     if (!navigator.clipboard || !navigator.clipboard.writeText) {
       showToast(L("Clipboard unavailable", "Presse-papiers indisponible"));
@@ -1492,8 +1596,16 @@
     const activeWebIdx = Math.max(0, webTabs.findIndex(t => t.id === activeTabId));
     const usedGroupIds = new Set();
     const clean = webTabs.map(t => {
-      const entry = { title: t.title || t.url, url: t.url, pinned: !!t.pinned };
-      if (t.mediaTimeSec && t.mediaTimeSec >= 2) entry.media_time_sec = Math.floor(t.mediaTimeSec);
+      let bestTitle = t.title || "";
+      const isPh = typeof isPlaceholderTabTitle === "function" ? isPlaceholderTabTitle(t.url, bestTitle) : false;
+      if (!bestTitle || isPh) {
+        const cached = typeof lookupRememberedTabTitle === "function" ? lookupRememberedTabTitle(t.url) : "";
+        if (cached) bestTitle = cached;
+      } else if (typeof rememberTabTitle === "function") {
+        rememberTabTitle(t.url, bestTitle);
+      }
+      const entry = { title: bestTitle || t.url, url: t.url, pinned: !!t.pinned };
+      if (t.mediaTimeSec && t.mediaTimeSec >= 1) entry.media_time_sec = Math.floor(t.mediaTimeSec);
       if (t.scrollY && t.scrollY > 0) entry.scroll_y = Math.floor(t.scrollY);
       if (t.groupId && !t.pinned) {
         entry.group_id = t.groupId;
@@ -1689,6 +1801,8 @@
       } catch (_) {}
       return url;
     }
+    const remembered = typeof lookupRememberedTabTitle === "function" ? lookupRememberedTabTitle(url) : "";
+    if (remembered) return remembered;
     try {
       const u = new URL(url);
       const host = u.hostname.replace(/^www\./, "");
@@ -3683,7 +3797,7 @@
         url: targetTab.url,
         web_visible: true,
         overlay_open: overlayFlag,
-        resume_time_sec: targetTab.mediaTimeSec >= 3 ? Math.floor(targetTab.mediaTimeSec) : null,
+        resume_time_sec: targetTab.mediaTimeSec >= 1 ? Math.floor(targetTab.mediaTimeSec) : null,
         resume_scroll_y: targetTab.scrollY >= 40 ? Math.floor(targetTab.scrollY) : null,
         start_paused: shouldStartPaused
       });
@@ -3849,8 +3963,12 @@
     }
     const finalUrl = verdict.url;
     const id = nextTabId++;
-    const title = (explicitTitle && explicitTitle.trim())
-      ? explicitTitle.trim()
+    const rawExplicit = (explicitTitle && explicitTitle.trim()) ? explicitTitle.trim() : "";
+    if (rawExplicit && !isPlaceholderTabTitle(finalUrl, rawExplicit)) {
+      rememberTabTitle(finalUrl, rawExplicit);
+    }
+    const title = (rawExplicit && !isPlaceholderTabTitle(finalUrl, rawExplicit))
+      ? rawExplicit
       : deriveTitleFromUrl(finalUrl);
     const activeIdx = tabs.findIndex(t => t.id === openerId);
     const opener = activeIdx >= 0 ? tabs[activeIdx] : null;
@@ -3863,6 +3981,7 @@
     tabs.splice(insertIdx, 0, {
       id,
       title,
+      titleUrl: canonicalTabUrlKey(finalUrl),
       url: finalUrl,
       mediaTimeSec: 0,
       scrollY: 0,
@@ -3907,12 +4026,17 @@
       if (prev) prev.lastActiveAt = Date.now();
       const id = nextTabId++;
       const isPinned = !!(opts && opts.pinned);
-      const label = (initialTitle && initialTitle.trim())
-        ? initialTitle.trim()
+      const rawInit = (initialTitle && initialTitle.trim()) ? initialTitle.trim() : "";
+      if (finalUrl && rawInit && !isPlaceholderTabTitle(finalUrl, rawInit)) {
+        rememberTabTitle(finalUrl, rawInit);
+      }
+      const label = (rawInit && (!finalUrl || !isPlaceholderTabTitle(finalUrl, rawInit)))
+        ? rawInit
         : (finalUrl ? deriveTitleFromUrl(finalUrl) : L("New Tab", "Nouvel onglet"));
       const entry = {
         id,
         title: label,
+        titleUrl: finalUrl ? canonicalTabUrlKey(finalUrl) : "",
         url: finalUrl || "",
         mediaTimeSec: 0,
         scrollY: 0,
@@ -4315,7 +4439,9 @@
     }
     const finalUrl = verdict.url;
 
-    if (normalizeUrlNoTime(tab.url) !== normalizeUrlNoTime(finalUrl)) {
+    const urlKeyFn = typeof canonicalTabUrlKey === "function" ? canonicalTabUrlKey : normalizeUrlNoTime;
+    const sameCanonicalUrl = urlKeyFn(tab.url) === urlKeyFn(finalUrl);
+    if (!sameCanonicalUrl) {
       releaseLocalImageForTab(tab);
       tab.mediaTimeSec = 0;
       tab.scrollY = 0;
@@ -4324,10 +4450,14 @@
     tab.url = finalUrl;
     if (privateMode) tab.isPrivate = true;
     tab.lastActiveAt = Date.now();
-    if (explicitTitle) {
+    const isPhFn = typeof isPlaceholderTabTitle === "function" ? isPlaceholderTabTitle : () => false;
+    if (explicitTitle && !isPhFn(finalUrl, explicitTitle)) {
       tab.title = explicitTitle;
-    } else {
+      tab.titleUrl = urlKeyFn(finalUrl);
+      if (typeof rememberTabTitle === "function") rememberTabTitle(finalUrl, explicitTitle);
+    } else if (!sameCanonicalUrl || !tab.title || isPhFn(finalUrl, tab.title)) {
       tab.title = deriveTitleFromUrl(finalUrl);
+      tab.titleUrl = urlKeyFn(finalUrl);
     }
     const shouldActivate = !(opts && opts.background);
     if (shouldActivate) {
@@ -5212,6 +5342,7 @@
       if (protectPinned && t.pinned) continue;
       if (protectAudible && t.audible) continue;
       if (now - (t.lastActiveAt || now) >= thresholdMs) {
+        if (typeof rememberTabTitle === "function") rememberTabTitle(t.url, t.title);
         t.unloaded = true;
         sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
         unloadedNow++;
@@ -5226,6 +5357,7 @@
       const excess = liveBackground.length - maxBg;
       for (let i = 0; i < excess; i++) {
         const victim = liveBackground[i];
+        if (typeof rememberTabTitle === "function") rememberTabTitle(victim.url, victim.title);
         victim.unloaded = true;
         sendNativeIpc({ cmd: "unload_tab", tab_id: victim.id });
         unloadedNow++;
@@ -5233,6 +5365,7 @@
     }
     if (unloadedNow > 0) {
       renderTabs(false);
+      if (typeof persistOpenTabsIfEnabled === "function") persistOpenTabsIfEnabled(true);
     }
   }
 
@@ -5242,11 +5375,13 @@
     for (const t of tabs) {
       if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
       if (protectPinned && t.pinned) continue;
+      if (typeof rememberTabTitle === "function") rememberTabTitle(t.url, t.title);
       t.unloaded = true;
       sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
       count++;
     }
     renderTabs(false);
+    if (count > 0 && typeof persistOpenTabsIfEnabled === "function") persistOpenTabsIfEnabled(true);
     showToast(count > 0
       ? L(`${count} inactive tab(s) unloaded from RAM`, `${count} onglet(s) inactif(s) déchargé(s) de la RAM`)
       : L("No inactive tabs to unload", "Aucun onglet inactif à décharger"));
@@ -6519,6 +6654,7 @@
       releaseLocalImageForTab(targetTab);
       targetTab.url = msg.url;
       targetTab.title = deriveTitleFromUrl(msg.url);
+      targetTab.titleUrl = canonicalTabUrlKey(msg.url);
       targetTab.unloaded = false;
       if (targetTab.id === activeTabId) {
         const tutorialOpen = anyModalOpen();
@@ -6555,6 +6691,14 @@
       if (msg.unloaded) {
         targetTab.isLoading = false;
         targetTab.audible = false;
+        if (targetTab.url && isPlaceholderTabTitle(targetTab.url, targetTab.title)) {
+          const cached = lookupRememberedTabTitle(targetTab.url);
+          if (cached) {
+            targetTab.title = cached;
+            targetTab.titleUrl = canonicalTabUrlKey(targetTab.url);
+            persistDirty = true;
+          }
+        }
       }
       pillDirty = true;
     }
@@ -6577,9 +6721,17 @@
           hostChanged = prevParsed.hostname !== nextParsed.hostname;
           originChanged = prevParsed.origin !== nextParsed.origin;
         } catch (_) {}
-        if (normalizeUrlNoTime(targetTab.url) !== normalizeUrlNoTime(msg.url)) {
+        const prevCanon = canonicalTabUrlKey(targetTab.url);
+        const nextCanon = canonicalTabUrlKey(msg.url);
+        if (prevCanon !== nextCanon) {
           targetTab.mediaTimeSec = 0;
           targetTab.scrollY = 0;
+          const cachedForNext = lookupRememberedTabTitle(msg.url);
+          if (cachedForNext && targetTab.title !== cachedForNext) {
+            targetTab.title = cachedForNext;
+            targetTab.titleUrl = nextCanon;
+            pillDirty = true;
+          }
         }
         if (hostChanged) {
           targetTab.faviconUrl = "";
@@ -6611,10 +6763,15 @@
         window.__sgUpdateSiteSecurityIndicator(targetTab);
       }
     }
-    if (typeof msg.media_time_sec === "number" && msg.media_time_sec >= 2) {
+    if (typeof msg.media_time_sec === "number" && msg.media_time_sec >= 0) {
       const sec = Math.floor(msg.media_time_sec);
-      if (targetTab.mediaTimeSec !== sec) {
-        targetTab.mediaTimeSec = sec;
+      if (sec >= 1) {
+        if (targetTab.mediaTimeSec !== sec) {
+          targetTab.mediaTimeSec = sec;
+          persistDirty = true;
+        }
+      } else if (sec === 0 && msg.scroll_y !== undefined && targetTab.mediaTimeSec !== 0) {
+        targetTab.mediaTimeSec = 0;
         persistDirty = true;
       }
     }
@@ -6627,10 +6784,30 @@
     }
     if (msg.title && msg.title.trim() && targetTab.url) {
       const cleanTitle = msg.title.trim();
-      if (targetTab.title !== cleanTitle) {
-        targetTab.title = cleanTitle;
-        pillDirty = true;
-        persistDirty = true;
+      const urlKey = canonicalTabUrlKey(targetTab.url);
+      const incomingPlaceholder = isPlaceholderTabTitle(targetTab.url, cleanTitle);
+      if (incomingPlaceholder) {
+        const hasRealCurrent = !!targetTab.title
+          && !isPlaceholderTabTitle(targetTab.url, targetTab.title)
+          && (!targetTab.titleUrl || targetTab.titleUrl === urlKey);
+        if (!hasRealCurrent) {
+          const cached = lookupRememberedTabTitle(targetTab.url);
+          const nextTitle = cached || cleanTitle;
+          if (targetTab.title !== nextTitle) {
+            targetTab.title = nextTitle;
+            targetTab.titleUrl = urlKey;
+            pillDirty = true;
+            if (cached) persistDirty = true;
+          }
+        }
+      } else {
+        rememberTabTitle(targetTab.url, cleanTitle);
+        targetTab.titleUrl = urlKey;
+        if (targetTab.title !== cleanTitle) {
+          targetTab.title = cleanTitle;
+          pillDirty = true;
+          persistDirty = true;
+        }
       }
     }
     if (persistDirty) {
@@ -10648,22 +10825,31 @@
             0,
             Math.min(Math.floor(Number(st.active_tab_index || 0)), st.saved_tabs.length - 1)
           );
-          const restoredTabs = st.saved_tabs.map((t, idx) => ({
-            id: nextTabId++,
-            title: t.title || deriveTitleFromUrl(t.url),
-            url: t.url,
-            mediaTimeSec: Math.max(0, Math.floor(Number(t.media_time_sec || 0))),
-            scrollY: Math.max(0, Math.floor(Number(t.scroll_y || 0))),
-            groupId: (!t.pinned && t.group_id && validGroupIds.has(t.group_id)) ? t.group_id : null,
-            faviconUrl: (t.favicon_url && /^https?:\/\//i.test(t.favicon_url)) ? t.favicon_url : "",
-            lastActiveAt: now,
-            unloaded: hadUserTabs ? true : (idx !== savedActiveIdx),
-            pinned: !!t.pinned,
-            startPaused: !isDetachedHandoff,
-            isPrivate: !!privateMode,
-            drmEngine: false,
-            drmService: null
-          }));
+          const restoredTabs = st.saved_tabs.map((t, idx) => {
+            if (t.title && !isPlaceholderTabTitle(t.url, t.title)) {
+              rememberTabTitle(t.url, t.title);
+            }
+            const resolvedTitle = (t.title && !isPlaceholderTabTitle(t.url, t.title))
+              ? t.title
+              : (lookupRememberedTabTitle(t.url) || t.title || deriveTitleFromUrl(t.url));
+            return {
+              id: nextTabId++,
+              title: resolvedTitle,
+              titleUrl: canonicalTabUrlKey(t.url),
+              url: t.url,
+              mediaTimeSec: Math.max(0, Math.floor(Number(t.media_time_sec || 0))),
+              scrollY: Math.max(0, Math.floor(Number(t.scroll_y || 0))),
+              groupId: (!t.pinned && t.group_id && validGroupIds.has(t.group_id)) ? t.group_id : null,
+              faviconUrl: (t.favicon_url && /^https?:\/\//i.test(t.favicon_url)) ? t.favicon_url : "",
+              lastActiveAt: now,
+              unloaded: hadUserTabs ? true : (idx !== savedActiveIdx),
+              pinned: !!t.pinned,
+              startPaused: !isDetachedHandoff,
+              isPrivate: !!privateMode,
+              drmEngine: false,
+              drmService: null
+            };
+          });
           if (hadUserTabs) {
             tabs = tabs.concat(restoredTabs);
             pruneEmptyGroups();
@@ -18733,7 +18919,8 @@
         let hasContextualTop = false;
 
         if (linkUrl) {
-          addPageRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, active: false }, true));
+          const linkTitle = String(p.link_title || "").trim();
+          addPageRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, title: linkTitle, active: false }, true));
           addPageRow(L("Open link in new window", "Ouvrir le lien dans une nouvelle fenêtre"), "", () => sendPopoverAction("open_url_new_window", { url: linkUrl }, true));
           addPageRow(L("Open link in private window", "Ouvrir le lien dans une fenêtre privée"), "", () => sendPopoverAction("open_url_private_window", { url: linkUrl }, true));
           addPageRow(L("Copy link address", "Copier l'adresse du lien"), "", () => sendPopoverAction("copy_text_value", { text: linkUrl }, true));
@@ -19864,8 +20051,9 @@
         }
         case "open_url_new_tab":
           if (p.url) {
-            if (p.active === false) openBackgroundLazyTab(String(p.url), "");
-            else createNewTab(String(p.url), "");
+            const linkTitle = typeof p.title === "string" ? p.title.trim() : "";
+            if (p.active === false) openBackgroundLazyTab(String(p.url), linkTitle);
+            else createNewTab(String(p.url), linkTitle);
           }
           break;
         case "open_url_new_window":

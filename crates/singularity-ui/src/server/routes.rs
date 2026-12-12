@@ -2489,14 +2489,14 @@ fn dispatch_extensions_and_browsing_routes(
                     let valid_group_ids: HashSet<&str> =
                         clean_groups.iter().map(|g| g.id.as_str()).collect();
 
-                    let clean_tabs: Vec<SavedTabEntry> = tabs
+                    let mut clean_tabs: Vec<SavedTabEntry> = tabs
                         .into_iter()
                         .filter(|t| parse_http_url_authority(&t.url).is_ok())
                         .take(128)
                         .map(|mut t| {
                             t.media_time_sec = t
                                 .media_time_sec
-                                .filter(|&s| s >= 2)
+                                .filter(|&s| s >= 1)
                                 .map(|s| s.min(864_000));
                             t.scroll_y = t
                                 .scroll_y
@@ -2530,6 +2530,11 @@ fn dispatch_extensions_and_browsing_routes(
                     let off_lock_persist: Option<(PathBuf, String)> = {
                         let mut shell = lock_recover(shell_mutex);
                         cfg.set_private_browsing_hint(shell.private_browsing_active);
+                        if !shell.private_browsing_active
+                            && shell.roaming.ingest_saved_tabs_into_metadata(&mut clean_tabs)
+                        {
+                            shell.roaming.schedule_save_tab_metadata();
+                        }
                         if shell.private_browsing_active || !shell.roaming.profile.restore_session {
                             None
                         } else if let Some(wid) = req_win_id {

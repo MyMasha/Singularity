@@ -44,10 +44,25 @@ pub(super) fn spawn_content_tab(
         .round() as u32)
         .min(phys.height.max(1))
         .min(i32::MAX as u32);
-    let effective_url: Cow<'_, str> = match resume_time_sec.filter(|&t| t >= 3) {
+    let exact_resume_ms = st
+        .tab_media_times_ms
+        .get(&tab_id)
+        .copied()
+        .filter(|&ms| ms >= 500)
+        .or_else(|| {
+            resume_time_sec
+                .filter(|&s| s >= 1)
+                .map(|s| s.saturating_mul(1000))
+        });
+    let effective_url: Cow<'_, str> = match exact_resume_ms
+        .map(|ms| ms / 1000)
+        .filter(|&t| t >= 3)
+    {
         Some(t) => Cow::Owned(apply_media_timestamp_to_url(url, t)),
         None => Cow::Borrowed(url),
     };
+    let strip_injected_t = effective_url.as_ref() != url
+        && normalize_url_without_media_time(url) == url.split('#').next().unwrap_or(url);
 
     let want_drm = should_tab_use_drm(st, tab_id, effective_url.as_ref(), enable_widevine_drm);
     let mut drm_fallback = false;
@@ -133,8 +148,13 @@ pub(super) fn spawn_content_tab(
         }
     }
 
-    let resume_script =
-        build_resume_init_script(url, resume_time_sec, resume_scroll_y, start_paused);
+    let resume_script = build_resume_init_script_exact(
+        url,
+        exact_resume_ms,
+        resume_scroll_y,
+        start_paused,
+        strip_injected_t,
+    );
 
     let req_ctx = if is_private {
         if incognito_ctx.is_none() {

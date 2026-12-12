@@ -1882,5 +1882,73 @@ fn test_oauth_popup_cross_site_main_frame_cookie_and_challenge_fix() {
     );
 }
 
+#[test]
+fn test_tab_title_persistence_and_invisible_video_resume_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. CEF passive media progress + link intent observers
+    assert!(
+        cef_src.contains("const MEDIA_PROGRESS_MESSAGE_NAME: &str = \"sg_media_progress\";")
+            && cef_src.contains("const LINK_INTENT_MESSAGE_NAME: &str = \"sg_link_intent\";")
+            && cef_src.contains("struct SingularityMediaProgressV8Handler;")
+            && cef_src.contains("if fn_name != \"__sg_media_report\"")
+            && cef_src.contains("struct SingularityLinkIntentV8Handler;")
+            && cef_src.contains("if fn_name != \"__sg_link_intent\"")
+            && cef_src.contains("const PASSIVE_MEDIA_PROGRESS_OBSERVER_JS: &str =")
+            && cef_src.contains("const PASSIVE_LINK_INTENT_OBSERVER_JS: &str =")
+            && cef_src.contains("CefCallbackEvent::MediaProgressChanged {")
+            && cef_src.contains("CefCallbackEvent::LinkIntentCaptured {"),
+        "cef_runtime.rs must wire passive __sg_media_report and __sg_link_intent observers and emit MediaProgressChanged / LinkIntentCaptured"
+    );
+
+    // 2. Stealth invisible video repositioning in build_resume_init_script_exact
+    assert!(
+        state_src.contains("pub(super) tab_last_title_urls: HashMap<u64, String>,")
+            && state_src.contains("pub(super) tab_media_times_ms: HashMap<u64, u64>,")
+            && state_src.contains("pub(super) fn build_resume_init_script_exact(")
+            && state_src.contains("__sg-resume-mask-style")
+            && state_src.contains("installStealthMask")
+            && state_src.contains("releaseStealthMask")
+            && state_src.contains("yp.seekTo(targetSec, true)")
+            && state_src.contains("cleanInjectedUrlTimestamp")
+            && state_src.contains("globalThis.__sgResumeSeeking"),
+        "windows_state.rs must track exact ms timestamps, title URLs, and apply stealth visual/audio masking + YouTube seekTo + URL cleanup on resume"
+    );
+    assert!(
+        tabs_src.contains("build_resume_init_script_exact(")
+            && tabs_src.contains("strip_injected_t"),
+        "windows_tabs.rs must pass exact ms timestamp and strip_injected_t to build_resume_init_script_exact"
+    );
+
+    // 3. windows_loop.rs handles MediaProgressChanged for ALL live tabs (including background),
+    //    protects TitleChanged from placeholder overwrites, persists tab_titles.json on UnloadTab/close,
+    //    restores exact ms + title on ActivateTab, and resolves link_title on PageContextMenu.
+    let media_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::MediaProgressChanged {",
+        "CefCallbackEvent::LinkIntentCaptured {",
+    );
+    assert!(
+        media_arm.contains("st.tab_media_times_ms.insert(tab_id, media_time_ms)")
+            && media_arm.contains("record_tab_media_progress(")
+            && media_arm.contains("schedule_save_tab_metadata()")
+            && !media_arm.contains("tab_id != st.active_tab_id"),
+        "MediaProgressChanged must persist progress for any live tab (active or background)"
+    );
+    assert!(
+        loop_src.contains("is_placeholder_tab_title(u, &title)")
+            && loop_src.contains("shell.roaming.record_tab_title(u, &effective_title)")
+            && loop_src.contains(".lookup_tab_media_time_ms(")
+            && loop_src.contains("shell.roaming.save_tab_metadata()")
+            && loop_src.contains("shell.roaming.clear_tab_metadata()")
+            && loop_src.contains("\"link_title\": link_title"),
+        "windows_loop.rs must guard placeholder titles, persist/lookup tab_titles.json, attach link_title, and clear on reset"
+    );
+}
+
+
 
 

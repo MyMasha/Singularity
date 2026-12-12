@@ -53,11 +53,12 @@ pub use profiles::{
 };
 pub use pwa::{InstalledPwa, PwaRegistry, WebAppManifest};
 pub use roaming_store::{
-    apply_media_timestamp_to_url, classify_auth_cookie, classify_tracker_or_malicious_cookie,
-    ensure_roaming_dir_initialized, is_protected_session_or_functional_cookie, is_valid_theme_id,
+    apply_media_timestamp_to_url, canonical_tab_metadata_key, classify_auth_cookie,
+    classify_tracker_or_malicious_cookie, ensure_roaming_dir_initialized,
+    is_placeholder_tab_title, is_protected_session_or_functional_cookie, is_valid_theme_id,
     normalize_url_without_media_time, resolve_roaming_singularity_dir, CookieThreatKind,
     EncryptedAuthTokenRecord, RoamingSingularityStore, SavedTabEntry, SavedTabGroup,
-    WindowGeometry, WindowRestorePayload, WindowSessionFile,
+    TabMetadataEntry, WindowGeometry, WindowRestorePayload, WindowSessionFile,
 };
 pub use server::{
     run_interactive_browser_app, run_interactive_browser_app_with_smoke, CefSmokeTestOptions,

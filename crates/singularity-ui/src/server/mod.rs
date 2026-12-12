@@ -19,7 +19,10 @@ use crate::cef_runtime::{
 };
 use crate::extensions;
 #[cfg(target_os = "windows")]
-use crate::roaming_store::{apply_media_timestamp_to_url, normalize_url_without_media_time};
+use crate::roaming_store::{
+    apply_media_timestamp_to_url, canonical_tab_metadata_key, is_placeholder_tab_title,
+    normalize_url_without_media_time,
+};
 use crate::roaming_store::{
     is_valid_language, is_valid_theme_id, is_valid_window_id, unix_now, BookmarkEntry,
     EncryptedAuthTokenRecord, SavedTabEntry, SavedTabGroup, TabHandoffPayload, WindowGeometry,
