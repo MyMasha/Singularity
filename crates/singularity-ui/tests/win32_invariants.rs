@@ -2143,7 +2143,7 @@ fn test_v3036_pdf_viewer_and_exact_popover_anchoring_invariants() {
         .next()
         .unwrap_or(on_before_browse);
     assert!(
-        on_before_browse_body.contains("is_safe_non_unc_local_pdf_path")
+        on_before_browse_body.contains("is_safe_non_unc_local_browser_doc_path")
             && on_before_browse_body.contains("authorize_local_browser_file_url")
             && on_before_browse_body.contains("if !is_allowed_authorized_local_file_nav(&url, None, true)"),
         "on_before_browse must allow authorized main-frame local PDF/HTML documents instead of returning 1 unconditionally (blank white PDF regression)"
@@ -2169,4 +2169,44 @@ fn test_v3036_pdf_viewer_and_exact_popover_anchoring_invariants() {
         "windows_loop.rs must anchor floating popovers & extension popups directly under trigger buttons via live css_to_phys and Win32 work-area bounds"
     );
 }
+
+#[test]
+fn test_v3037_local_html_navigation_subresources_drag_and_restore_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let routes_src = read_crate_file("src/server/routes.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. CEF accepts dragged local HTML/PDF/SVG docs, tracks browser-initiated file:/// loads
+    //    (preventing stale previous tab frame.url() cancellation), and falls back to active_local_file_doc_url
+    //    for local subresources under Chromium 150 opaque file:/// origins.
+    assert!(
+        cef_src.contains("fn is_safe_non_unc_local_browser_doc_path(")
+            && cef_src.contains("is_safe_non_unc_local_browser_doc_path(p)")
+            && cef_src.contains("browser_initiated_local_file:")
+            && cef_src.contains("active_local_file_doc:")
+            && cef_src.contains("fn matches_browser_initiated_local_file(")
+            && cef_src.contains("fn active_local_file_doc_url(")
+            && cef_src.contains("self.mark_local_file_nav(url);")
+            && cef_src.contains("self.refresh_local_file_nav_for_reload();"),
+        "cef_runtime.rs must support dragged local HTML docs, browser-initiated file:/// navigation over existing tabs, and opaque-origin local subresources"
+    );
+
+    // 2. Trusted UI shell navigation (/api/navigate_check, NavigateWeb, ActivateTab, and saved_tabs restore)
+    //    authorizes valid allowlisted local file:/// documents without permitting unsafe files.
+    let nav_check = routes_src
+        .split("\"/api/navigate_check\" => {")
+        .nth(1)
+        .expect("/api/navigate_check arm must exist");
+    let nav_check_body = nav_check.split("\"/api/updater/check\"").next().unwrap_or(nav_check);
+    assert!(
+        nav_check_body.contains("authorize_local_browser_file_url("),
+        "/api/navigate_check must authorize valid allowlisted local browser documents requested by the trusted UI shell"
+    );
+    assert!(
+        loop_src.contains("for tab in &p_sess.saved_tabs")
+            && loop_src.contains("for tab in &rp.tabs"),
+        "windows_loop.rs must re-authorize restored local file:/// tabs on startup and multi-window restore"
+    );
+}
+
 

@@ -170,7 +170,7 @@ pub fn is_safe_cli_launch_url(raw: &str) -> bool {
     crate::server::parse_http_url_authority(trimmed).is_ok()
 }
 
-fn has_allowed_local_browser_file_extension(path_str: &str) -> bool {
+pub(crate) fn has_allowed_local_browser_file_extension(path_str: &str) -> bool {
     let stripped = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
     let clean = stripped
         .split(['?', '#'])

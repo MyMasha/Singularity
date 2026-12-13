@@ -4406,7 +4406,17 @@ fn dispatch_vault_and_misc_routes(
                 return Some(r);
             }
             let raw_url = params.get("url").map(String::as_str).unwrap_or("");
-            match check_navigation_policy(raw_url, shell_mutex) {
+            let trimmed_url = raw_url.trim();
+            let effective_url = if crate::common::starts_with_ignore_ascii_case(
+                trimmed_url,
+                "file:///",
+            ) {
+                crate::default_browser::authorize_local_browser_file_url(trimmed_url)
+                    .unwrap_or_else(|| trimmed_url.to_string())
+            } else {
+                raw_url.to_string()
+            };
+            match check_navigation_policy(&effective_url, shell_mutex) {
                 Ok(allowed_url) => HttpResponse::json(
                     "200 OK",
                     &serde_json::json!({

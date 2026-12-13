@@ -4633,7 +4633,7 @@
       return;
     }
     let url = val;
-    let isDirectUrl = /^https?:\/\//i.test(url);
+    let isDirectUrl = /^(https?:\/\/|file:\/\/\/)/i.test(url);
     if (!isDirectUrl) {
       const kwUrl = resolveKeywordPrefixSearch(url);
       if (kwUrl) {

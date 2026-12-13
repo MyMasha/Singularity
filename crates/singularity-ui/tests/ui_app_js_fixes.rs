@@ -10086,3 +10086,14 @@ console.log("POPOVER_ANCHOR_AND_SVG_OK");
     );
 }
 
+#[test]
+fn test_v3037_omnibar_preserves_direct_file_urls() {
+    let js = app_js();
+    let nav_fn = slice_between(&js, "function navigateInput(raw) {", "  // ");
+    assert!(
+        nav_fn.contains("let isDirectUrl = /^(https?:\\/\\/|file:\\/\\/\\/)/i.test(url);"),
+        "navigateInput must recognize file:/// as a direct URL instead of prepending https://"
+    );
+}
+
+

@@ -737,6 +737,11 @@ pub(super) fn run_windows_frameless_browser(
                 restored_windows_count: shell.roaming.restored_windows_count,
             }
         };
+        for tab in &p_sess.saved_tabs {
+            if crate::common::starts_with_ignore_ascii_case(tab.url.trim(), "file:///") {
+                let _ = crate::default_browser::authorize_local_browser_file_url(tab.url.trim());
+            }
+        }
         let restore_ids = if launched_private {
             Vec::new()
         } else {
@@ -1064,6 +1069,13 @@ pub(super) fn run_windows_frameless_browser(
                     &root_dir, &rid,
                 )
             {
+                for tab in &rp.tabs {
+                    if crate::common::starts_with_ignore_ascii_case(tab.url.trim(), "file:///") {
+                        let _ = crate::default_browser::authorize_local_browser_file_url(
+                            tab.url.trim(),
+                        );
+                    }
+                }
                 let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
                 let sess = WindowTabSession {
                     saved_tabs: rp.tabs,
@@ -5296,7 +5308,18 @@ pub(super) fn run_windows_frameless_browser(
                                         }
                                     }
                                 }
-                                let scrubbed_url = match check_navigation_policy(&url, &shared_shell) {
+                                let nav_url = if crate::common::starts_with_ignore_ascii_case(
+                                    url.trim(),
+                                    "file:///",
+                                ) {
+                                    crate::default_browser::authorize_local_browser_file_url(
+                                        url.trim(),
+                                    )
+                                    .unwrap_or_else(|| url.trim().to_string())
+                                } else {
+                                    url.clone()
+                                };
+                                let scrubbed_url = match check_navigation_policy(&nav_url, &shared_shell) {
                                     Ok(u) => u,
                                     Err(reason) => {
                                         if let Some(st) = windows.get(&wid) {
@@ -5580,7 +5603,18 @@ pub(super) fn run_windows_frameless_browser(
                                                 );
                                             }
                                         } else if !url.trim().is_empty() {
-                                            match check_navigation_policy(&url, &shared_shell) {
+                                            let nav_url = if crate::common::starts_with_ignore_ascii_case(
+                                                url.trim(),
+                                                "file:///",
+                                            ) {
+                                                crate::default_browser::authorize_local_browser_file_url(
+                                                    url.trim(),
+                                                )
+                                                .unwrap_or_else(|| url.trim().to_string())
+                                            } else {
+                                                url.clone()
+                                            };
+                                            match check_navigation_policy(&nav_url, &shared_shell) {
                                                 Ok(scrubbed_url) => {
                                                     let (disk_media_ms, disk_scroll, disk_title) =
                                                         shared_shell

@@ -926,7 +926,7 @@ fn is_safe_non_unc_local_image_path(raw: &str) -> Option<PathBuf> {
     Some(p.to_path_buf())
 }
 
-fn is_safe_non_unc_local_pdf_path(raw: &str) -> Option<PathBuf> {
+fn is_safe_non_unc_local_browser_doc_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 1024
@@ -936,8 +936,7 @@ fn is_safe_non_unc_local_pdf_path(raw: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let ext = Path::new(trimmed).extension().and_then(|e| e.to_str())?;
-    if !ext.eq_ignore_ascii_case("pdf") {
+    if !crate::default_browser::has_allowed_local_browser_file_extension(trimmed) {
         return None;
     }
     let p = Path::new(trimmed);
@@ -964,6 +963,16 @@ fn is_safe_non_unc_local_pdf_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     Some(p.to_path_buf())
+}
+
+#[allow(dead_code)]
+fn is_safe_non_unc_local_pdf_path(raw: &str) -> Option<PathBuf> {
+    let path = is_safe_non_unc_local_browser_doc_path(raw)?;
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if !ext.eq_ignore_ascii_case("pdf") {
+        return None;
+    }
+    Some(path)
 }
 
 /// Pure policy gate for `SingularityDragHandler::on_drag_enter` on `ui_browser`.
@@ -4502,9 +4511,58 @@ struct ClientConfig {
     no_gesture_urls: Arc<Mutex<HashMap<String, u64>>>,
     last_drag_files: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>,
     last_drag_data_image: Arc<Mutex<Option<(std::time::Instant, String)>>>,
+    browser_initiated_local_file: Arc<Mutex<Option<(std::time::Instant, String)>>>,
+    active_local_file_doc: Arc<Mutex<Option<String>>>,
+}
+
+fn normalize_local_file_nav_match_key(url: &str) -> Option<String> {
+    let path = crate::default_browser::decode_cli_local_file_url_to_path(url)?;
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Some(stripped.replace('\\', "/").to_ascii_lowercase())
 }
 
 impl ClientConfig {
+    fn mark_browser_initiated_local_file(&self, url: &str) {
+        if let Some(key) = normalize_local_file_nav_match_key(url) {
+            if let Ok(mut g) = self.browser_initiated_local_file.lock() {
+                *g = Some((std::time::Instant::now(), key));
+            }
+        } else if let Ok(mut g) = self.browser_initiated_local_file.lock() {
+            *g = None;
+        }
+    }
+
+    fn matches_browser_initiated_local_file(&self, url: &str) -> bool {
+        let Some(want_key) = normalize_local_file_nav_match_key(url) else {
+            return false;
+        };
+        let Ok(mut guard) = self.browser_initiated_local_file.lock() else {
+            return false;
+        };
+        if let Some((ts, ref key)) = *guard {
+            if ts.elapsed() > std::time::Duration::from_secs(15) {
+                *guard = None;
+                return false;
+            }
+            return key == &want_key;
+        }
+        false
+    }
+
+    fn set_active_local_file_doc(&self, url: Option<String>) {
+        if let Ok(mut g) = self.active_local_file_doc.lock() {
+            *g = url;
+        }
+    }
+
+    fn active_local_file_doc_url(&self) -> Option<String> {
+        self.active_local_file_doc
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
     fn record_drag_files(&self, paths: Vec<PathBuf>) {
         if let Ok(mut g) = self.last_drag_files.lock() {
             *g = if paths.is_empty() {
@@ -4663,6 +4721,8 @@ impl ClientConfig {
             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
             last_drag_files: Arc::new(Mutex::new(None)),
             last_drag_data_image: Arc::new(Mutex::new(None)),
+            browser_initiated_local_file: Arc::new(Mutex::new(None)),
+            active_local_file_doc: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -5320,6 +5380,7 @@ wrap_display_handler! {
             if starts_with_ignore_ascii_case(&u, "https://")
                 || starts_with_ignore_ascii_case(&u, "http://")
             {
+                self.cfg.set_active_local_file_doc(None);
                 (self.cfg.sink)(CefCallbackEvent::AddressChanged {
                     tab_id: self.cfg.tab_id,
                     url: u.clone(),
@@ -5328,6 +5389,7 @@ wrap_display_handler! {
             } else if starts_with_ignore_ascii_case(&u, "file:///")
                 && crate::default_browser::is_authorized_local_file_document_url(&u)
             {
+                self.cfg.set_active_local_file_doc(Some(u.clone()));
                 (self.cfg.sink)(CefCallbackEvent::AddressChanged {
                     tab_id: self.cfg.tab_id,
                     url: u,
@@ -5520,6 +5582,7 @@ wrap_load_handler! {
             } else if starts_with_ignore_ascii_case(&u, "https://")
                 || starts_with_ignore_ascii_case(&u, "http://")
             {
+                self.cfg.set_active_local_file_doc(None);
                 let doc_host = parse_http_host_port(&u).map(|(h, _)| h).unwrap_or_default();
                 let is_cf_challenge = u.contains("/cdn-cgi/challenge-platform");
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
@@ -5559,6 +5622,7 @@ wrap_load_handler! {
             } else if starts_with_ignore_ascii_case(&u, "file:///")
                 && crate::default_browser::is_authorized_local_file_document_url(&u)
             {
+                self.cfg.set_active_local_file_doc(Some(u.clone()));
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
                     tab_id: self.cfg.tab_id,
                     url: u,
@@ -5824,29 +5888,44 @@ wrap_resource_request_handler! {
             }
             if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
                 let is_main = req.resource_type() == ResourceType::MAIN_FRAME;
-                let ctx_url = {
+                let rf = cef_str_userfree(req.referrer_url());
+                let is_useful_ctx = |s: &str| {
+                    let t = s.trim();
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("about:blank")
+                        && !t.eq_ignore_ascii_case("about:srcdoc")
+                        && !t.eq_ignore_ascii_case("null")
+                };
+                let ctx_url = if is_main
+                    && rf.trim().is_empty()
+                    && self.cfg.matches_browser_initiated_local_file(&url)
+                {
+                    None
+                } else {
                     let fp = cef_str_userfree(req.first_party_for_cookies());
-                    if !fp.trim().is_empty() {
+                    if is_useful_ctx(&fp) {
                         Some(fp)
+                    } else if is_useful_ctx(&rf) {
+                        Some(rf)
+                    } else if let Some(fu) = frame
+                        .as_deref()
+                        .filter(|f| f.is_valid() != 0)
+                        .map(|f| cef_str_userfree(f.url()))
+                        .filter(|s| is_useful_ctx(s))
+                    {
+                        Some(fu)
+                    } else if let Some(mu) = browser
+                        .as_deref()
+                        .and_then(|b| b.main_frame())
+                        .filter(|f| f.is_valid() != 0)
+                        .map(|f| cef_str_userfree(f.url()))
+                        .filter(|s| is_useful_ctx(s))
+                    {
+                        Some(mu)
+                    } else if !is_main {
+                        self.cfg.active_local_file_doc_url()
                     } else {
-                        let rf = cef_str_userfree(req.referrer_url());
-                        if !rf.trim().is_empty() {
-                            Some(rf)
-                        } else if let Some(fu) = frame
-                            .as_deref()
-                            .filter(|f| f.is_valid() != 0)
-                            .map(|f| cef_str_userfree(f.url()))
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            Some(fu)
-                        } else {
-                            browser
-                                .as_deref()
-                                .and_then(|b| b.main_frame())
-                                .filter(|f| f.is_valid() != 0)
-                                .map(|f| cef_str_userfree(f.url()))
-                                .filter(|s| !s.trim().is_empty())
-                        }
+                        None
                     }
                 };
                 if !is_allowed_authorized_local_file_nav(&url, ctx_url.as_deref(), is_main) {
@@ -6175,16 +6254,18 @@ wrap_request_handler! {
                                 });
                                 return 1;
                             }
-                        } else if decoded_str
-                            .rsplit('.')
-                            .next()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-                        {
+                        } else if crate::default_browser::has_allowed_local_browser_file_extension(
+                            &decoded_str,
+                        ) {
                             if let Some(matched_path) = self.cfg.consume_matching_drag_file(&decoded)
                             {
-                                let _ = crate::default_browser::authorize_local_browser_file_url(
+                                if crate::default_browser::authorize_local_browser_file_url(
                                     &matched_path.to_string_lossy(),
-                                );
+                                )
+                                .is_some()
+                                {
+                                    self.cfg.mark_browser_initiated_local_file(&url);
+                                }
                             }
                         }
                     }
@@ -6229,25 +6310,41 @@ wrap_request_handler! {
                     crate::server::ExternalProtocolVerdict::NotExternal => {}
                 }
                 if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
-                    let ctx_url = {
-                        let rf = cef_str_userfree(req.referrer_url());
-                        if !rf.trim().is_empty() {
-                            Some(rf)
-                        } else if let Some(fu) = frame
-                            .as_deref()
-                            .filter(|f| f.is_valid() != 0)
-                            .map(|f| cef_str_userfree(f.url()))
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            Some(fu)
-                        } else {
-                            browser
-                                .as_deref()
-                                .and_then(|b| b.main_frame())
-                                .filter(|f| f.is_valid() != 0)
-                                .map(|f| cef_str_userfree(f.url()))
-                                .filter(|s| !s.trim().is_empty())
-                        }
+                    let rf = cef_str_userfree(req.referrer_url());
+                    let is_useful_ctx = |s: &str| {
+                        let t = s.trim();
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("about:blank")
+                            && !t.eq_ignore_ascii_case("about:srcdoc")
+                            && !t.eq_ignore_ascii_case("null")
+                    };
+                    let ctx_url = if is_main
+                        && is_redirect == 0
+                        && rf.trim().is_empty()
+                        && self.cfg.matches_browser_initiated_local_file(&url)
+                    {
+                        None
+                    } else if is_useful_ctx(&rf) {
+                        Some(rf)
+                    } else if let Some(fu) = frame
+                        .as_deref()
+                        .filter(|f| f.is_valid() != 0)
+                        .map(|f| cef_str_userfree(f.url()))
+                        .filter(|s| is_useful_ctx(s))
+                    {
+                        Some(fu)
+                    } else if let Some(mu) = browser
+                        .as_deref()
+                        .and_then(|b| b.main_frame())
+                        .filter(|f| f.is_valid() != 0)
+                        .map(|f| cef_str_userfree(f.url()))
+                        .filter(|s| is_useful_ctx(s))
+                    {
+                        Some(mu)
+                    } else if !is_main {
+                        self.cfg.active_local_file_doc_url()
+                    } else {
+                        None
                     };
                     if !is_allowed_authorized_local_file_nav(&url, ctx_url.as_deref(), is_main) {
                         return 1; // Cancel navigation to local IPC port or unauthorized file://
@@ -7448,7 +7545,7 @@ wrap_drag_handler! {
                     .iter()
                     .filter_map(|p| {
                         is_safe_non_unc_local_image_path(p)
-                            .or_else(|| is_safe_non_unc_local_pdf_path(p))
+                            .or_else(|| is_safe_non_unc_local_browser_doc_path(p))
                     })
                     .collect();
                 self.cfg.record_drag_files(valid_paths);
@@ -8504,9 +8601,25 @@ wrap_client! {
 pub struct CefBrowserHandle {
     browser: Browser,
     cached_hwnd: Cell<isize>,
+    browser_initiated_local_file: Arc<Mutex<Option<(std::time::Instant, String)>>>,
+    active_local_file_doc: Arc<Mutex<Option<String>>>,
 }
 
 impl CefBrowserHandle {
+    fn mark_local_file_nav(&self, url: &str) {
+        if starts_with_ignore_ascii_case(url.trim(), "file:///") {
+            if let Some(key) = normalize_local_file_nav_match_key(url) {
+                if let Ok(mut g) = self.browser_initiated_local_file.lock() {
+                    *g = Some((std::time::Instant::now(), key));
+                }
+                return;
+            }
+        }
+        if let Ok(mut g) = self.browser_initiated_local_file.lock() {
+            *g = None;
+        }
+    }
+
     pub fn cache_hwnd(&self, hwnd: isize) {
         if hwnd != 0 {
             self.cached_hwnd.set(hwnd);
@@ -8586,6 +8699,7 @@ impl CefBrowserHandle {
     }
 
     pub fn load_url(&self, url: &str) {
+        self.mark_local_file_nav(url);
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
         }
@@ -8637,7 +8751,21 @@ impl CefBrowserHandle {
         true
     }
 
+    fn refresh_local_file_nav_for_reload(&self) {
+        if let Some(u) = self.url().or_else(|| {
+            self.active_local_file_doc
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        }) {
+            if starts_with_ignore_ascii_case(u.trim(), "file:///") {
+                self.mark_local_file_nav(&u);
+            }
+        }
+    }
+
     pub fn reload(&self) {
+        self.refresh_local_file_nav_for_reload();
         self.browser.reload();
     }
 
@@ -8867,6 +8995,7 @@ impl CefBrowserHandle {
     }
 
     pub fn reload_ignore_cache(&self) {
+        self.refresh_local_file_nav_for_reload();
         self.browser.reload_ignore_cache();
     }
 
@@ -8948,6 +9077,25 @@ fn spawn_cef_child_browser_inner(
         )
     };
 
+    let browser_initiated_local_file = Arc::new(Mutex::new(
+        if !is_ui && !is_ext_popup && starts_with_ignore_ascii_case(url.trim(), "file:///") {
+            normalize_local_file_nav_match_key(url).map(|key| (std::time::Instant::now(), key))
+        } else {
+            None
+        },
+    ));
+    let active_local_file_doc = Arc::new(Mutex::new(
+        if !is_ui
+            && !is_ext_popup
+            && starts_with_ignore_ascii_case(url.trim(), "file:///")
+            && crate::default_browser::is_authorized_local_file_document_url(url.trim())
+        {
+            Some(url.trim().to_string())
+        } else {
+            None
+        },
+    ));
+
     let cfg = ClientConfig {
         is_ui,
         is_ext_popup,
@@ -8966,6 +9114,8 @@ fn spawn_cef_child_browser_inner(
         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
         last_drag_files: Arc::new(Mutex::new(None)),
         last_drag_data_image: Arc::new(Mutex::new(None)),
+        browser_initiated_local_file: Arc::clone(&browser_initiated_local_file),
+        active_local_file_doc: Arc::clone(&active_local_file_doc),
     };
     let mut client = SingularityCefClient::new(cfg);
 
@@ -9037,6 +9187,8 @@ fn spawn_cef_child_browser_inner(
     let handle = CefBrowserHandle {
         browser,
         cached_hwnd: Cell::new(0),
+        browser_initiated_local_file,
+        active_local_file_doc,
     };
     if !is_ui && !is_ext_popup {
         handle.set_visible(false);
