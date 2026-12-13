@@ -926,6 +926,46 @@ fn is_safe_non_unc_local_image_path(raw: &str) -> Option<PathBuf> {
     Some(p.to_path_buf())
 }
 
+fn is_safe_non_unc_local_pdf_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+    let ext = Path::new(trimmed).extension().and_then(|e| e.to_str())?;
+    if !ext.eq_ignore_ascii_case("pdf") {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let mut saw_disk_prefix = false;
+    let mut saw_root_dir = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::RootDir => saw_root_dir = true,
+            std::path::Component::Prefix(pref) => {
+                if matches!(pref.kind(), std::path::Prefix::Disk(_)) {
+                    saw_disk_prefix = true;
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_disk_prefix || !saw_root_dir {
+        return None;
+    }
+    if trimmed.get(2..).is_some_and(|rest| rest.contains(':')) {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
 /// Pure policy gate for `SingularityDragHandler::on_drag_enter` on `ui_browser`.
 /// Allows links/fragments (validated by `wireUiBrowserDropGuard` + `classify_ui_browser_navigation`),
 /// allows local image files matching `is_allowed_local_image_ext`, and immediately cancels
@@ -1312,6 +1352,7 @@ pub(crate) fn is_blocked_local_ipc_url(nav_url: &str, bind_port: u16) -> bool {
     } else if scheme.eq_ignore_ascii_case("data")
         || scheme.eq_ignore_ascii_case("javascript")
         || scheme.eq_ignore_ascii_case("chrome-extension")
+        || scheme.eq_ignore_ascii_case("chrome-untrusted")
         || scheme.eq_ignore_ascii_case("mailto")
         || scheme.eq_ignore_ascii_case("tel")
     {
@@ -3618,7 +3659,10 @@ wrap_app! {
             // - `MemoryPurgeInBackground`: triggers V8/Blink/PartitionAlloc purge when backgrounded
             // - `ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes` & `FreezeFramesOnVisibility`:
             //   throttles/freezes off-screen & hidden cross-origin iframes (ads/embeds/widgets) to ~0% CPU
-            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,ProcessPerSiteUpToMainFrameThreshold,MemoryPurgeInBackground,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes,FreezeFramesOnVisibility".to_string();
+            // - Modern Chromium 150 PDF Viewer (`PdfOopif`, `PdfCr23`, `PdfSearchify`, `PdfUseSkiaRenderer`,
+            //   `PdfUseShowSaveFilePicker`): isolated out-of-process PDFium iframe, refreshed CR23 dark UI,
+            //   built-in OCR search, GPU Skia vector rendering, and native Save As picker.
+            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,ProcessPerSiteUpToMainFrameThreshold,MemoryPurgeInBackground,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes,FreezeFramesOnVisibility,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
             if let Some(roaming_dir) = self.extensions_dir.as_ref().and_then(|d| d.parent()) {
                 let flags_toml = roaming_dir.join("flags.toml");
@@ -4161,6 +4205,7 @@ pub fn apply_global_proxy_config(
 fn is_internal_or_non_network_cef_url(url: &str) -> bool {
     let trimmed = url.trim();
     starts_with_ignore_ascii_case(trimmed, "chrome-extension://")
+        || starts_with_ignore_ascii_case(trimmed, "chrome-untrusted://")
         || trimmed.eq_ignore_ascii_case("about:blank")
         || trimmed.eq_ignore_ascii_case("about:srcdoc")
         || starts_with_ignore_ascii_case(trimmed, "data:")
@@ -4168,6 +4213,26 @@ fn is_internal_or_non_network_cef_url(url: &str) -> bool {
         || starts_with_ignore_ascii_case(trimmed, "javascript:")
         || starts_with_ignore_ascii_case(trimmed, "devtools://")
         || starts_with_ignore_ascii_case(trimmed, "chrome-devtools://")
+}
+
+fn is_chrome_pdf_viewer_context_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    starts_with_ignore_ascii_case(
+        trimmed,
+        "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/",
+    ) || starts_with_ignore_ascii_case(trimmed, "chrome-untrusted://")
+}
+
+fn is_local_pdf_file_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !starts_with_ignore_ascii_case(trimmed, "file:///") {
+        return false;
+    }
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    path_part
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
 }
 
 fn is_web_or_untrusted_origin_url(url: &str) -> bool {
@@ -4197,6 +4262,9 @@ fn is_allowed_authorized_local_file_nav(
             return false;
         }
         if !is_main_frame {
+            if is_chrome_pdf_viewer_context_url(ctx) && is_local_pdf_file_url(trimmed) {
+                return crate::default_browser::is_authorized_local_file_document_url(trimmed);
+            }
             return crate::default_browser::is_authorized_local_file_subresource_url(trimmed, ctx);
         }
         if starts_with_ignore_ascii_case(ctx, "file:///") {
@@ -4204,7 +4272,10 @@ fn is_allowed_authorized_local_file_nav(
                 && crate::default_browser::is_authorized_local_file_subresource_url(trimmed, ctx);
         }
     } else if !is_main_frame {
-        return false;
+        // Chromium's PdfOopif / MimeHandlerView stream loader may request the explicitly authorized
+        // local `.pdf` subresource without populating a referrer/first-party URL.
+        return is_local_pdf_file_url(trimmed)
+            && crate::default_browser::is_authorized_local_file_document_url(trimmed);
     }
     crate::default_browser::is_authorized_local_file_document_url(trimmed)
 }
@@ -5746,7 +5817,9 @@ wrap_resource_request_handler! {
                 }
                 return ReturnValue::CONTINUE;
             }
-            if starts_with_ignore_ascii_case(&url, "chrome-extension://") {
+            if starts_with_ignore_ascii_case(&url, "chrome-extension://")
+                || starts_with_ignore_ascii_case(&url, "chrome-untrusted://")
+            {
                 return ReturnValue::CONTINUE;
             }
             if is_blocked_local_ipc_url(&url, self.cfg.bind_port) {
@@ -6081,25 +6154,43 @@ wrap_request_handler! {
             if let Some(req) = request {
                 let url = cef_str_userfree(req.url());
                 let is_main = frame.as_ref().map(|f| f.is_main() != 0).unwrap_or(true);
-                // SECURITY: If the user dropped a local PC image onto a web tab and the page did
-                // not consume the drop, Chromium attempts default main-frame `file://` navigation.
-                // We STILL cancel `file://` unconditionally (`return 1`), and ONLY if the exact
-                // path matches a recent OS-level `on_drag_enter` event on this tab do we hand it
-                // off to Rust's hardened local-media bridge (`OpenDroppedLocalImage`).
+                // SECURITY: If the user dropped a local PC image or PDF onto a web tab and the page
+                // did not consume the drop, Chromium attempts default main-frame `file://` navigation.
+                // - Matched dragged local image -> hand off to hardened OLED image viewer (`return 1`).
+                // - Matched dragged local PDF -> explicitly authorize it so Chromium's built-in
+                //   PDFium viewer renders it cleanly (`return 0`).
+                // - Already OS/CLI-authorized local document (`.pdf`, `.html`, etc.) -> fall through
+                //   to `is_allowed_authorized_local_file_nav` so it renders instead of blanking out!
+                // - Any other `file:` navigation -> strictly cancel (`return 1`).
                 if is_main && is_redirect == 0 && starts_with_ignore_ascii_case(url.trim(), "file:")
                 {
                     if let Some(decoded) = decode_local_file_url_to_path(&url) {
-                        if is_allowed_local_image_ext(&decoded.to_string_lossy()) {
+                        let decoded_str = decoded.to_string_lossy();
+                        if is_allowed_local_image_ext(&decoded_str) {
                             if let Some(matched_path) = self.cfg.consume_matching_drag_file(&decoded)
                             {
                                 (self.cfg.sink)(CefCallbackEvent::OpenDroppedLocalImage {
                                     tab_id: self.cfg.tab_id,
                                     path: matched_path,
                                 });
+                                return 1;
+                            }
+                        } else if decoded_str
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                        {
+                            if let Some(matched_path) = self.cfg.consume_matching_drag_file(&decoded)
+                            {
+                                let _ = crate::default_browser::authorize_local_browser_file_url(
+                                    &matched_path.to_string_lossy(),
+                                );
                             }
                         }
                     }
-                    return 1;
+                    if !is_allowed_authorized_local_file_nav(&url, None, true) {
+                        return 1;
+                    }
                 }
                 if is_main
                     && is_redirect == 0
@@ -7355,7 +7446,10 @@ wrap_drag_handler! {
                 let raw_paths = extract_cef_string_list(&mut path_list, 16);
                 let valid_paths: Vec<PathBuf> = raw_paths
                     .iter()
-                    .filter_map(|p| is_safe_non_unc_local_image_path(p))
+                    .filter_map(|p| {
+                        is_safe_non_unc_local_image_path(p)
+                            .or_else(|| is_safe_non_unc_local_pdf_path(p))
+                    })
                     .collect();
                 self.cfg.record_drag_files(valid_paths);
             } else if is_link || is_fragment {

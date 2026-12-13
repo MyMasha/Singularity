@@ -7239,14 +7239,18 @@
       return;
     }
     let anchorX = null;
+    let anchorBottom = null;
     if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
       const r = anchorEl.getBoundingClientRect();
       if (r && isFinite(r.right) && r.right > 0) anchorX = r.right;
+      if (r && isFinite(r.bottom) && r.bottom > 0) anchorBottom = r.bottom;
     }
     sendNativeIpc({
       cmd: "toggle_extension_popup",
       ext_id: ext.id,
       anchor_x: anchorX,
+      anchor_bottom: anchorBottom,
+      viewport_w: window.innerWidth || null,
       open_options: !!openOptions
     });
   }
@@ -15573,7 +15577,7 @@
     byId("btn-qr-share")?.addEventListener("click", (e) => {
       if (typeof window.__sgOpenFloatingPopover === "function") {
         const t = getActiveTab();
-        window.__sgOpenFloatingPopover(e.currentTarget, "qr", 290, 320, { url: (t && t.url) || "https://singularity.browser" });
+        window.__sgOpenFloatingPopover(e.currentTarget, "qr", 290, 320, { url: (t && t.url) || "https://singularity.browser" }, { alignCenter: true });
       } else {
         openPopover("qr");
       }
@@ -17515,12 +17519,22 @@
       const anchorCorner = typeof options.anchorCorner === "string" && options.anchorCorner.trim()
         ? options.anchorCorner.trim()
         : null;
+      const alignMode = options.alignLeft ? "left" : (options.alignCenter ? "center" : "right");
       let ax = typeof options.anchorX === "number" ? options.anchorX : 12;
       let ay = typeof options.anchorY === "number" ? options.anchorY : 82;
+      let anchorRect = null;
+      const vw = (typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth > 0)
+        ? window.innerWidth
+        : 0;
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
         const r = anchorEl.getBoundingClientRect();
-        const rawAx = options.alignLeft ? r.left : (r.right - w);
-        ax = Math.round(Math.max(8, Math.min(Math.max(8, window.innerWidth - w - 8), rawAx)));
+        if (r && isFinite(r.left) && isFinite(r.right) && isFinite(r.bottom) && (r.width > 0 || r.right > 0)) {
+          anchorRect = { left: r.left, right: r.right, bottom: r.bottom };
+        }
+        const rawAx = options.alignLeft
+          ? r.left
+          : (options.alignCenter ? (r.left + (r.width || 0) / 2 - w / 2) : (r.right - w));
+        ax = Math.round(Math.max(8, Math.min(Math.max(8, (vw || 1280) - w - 8), rawAx)));
         if (nativeMode) {
           // Native WS_POPUP floating popover is a separate Win32 window clamped to the full monitor
           // in `windows_loop.rs`: NEVER clamp against `window.innerHeight` (only 80px in bar-only)!
@@ -17549,6 +17563,13 @@
           height: h,
           auto_dismiss: options.autoDismiss !== false,
           ...(anchorCorner ? { anchor_corner: anchorCorner } : {}),
+          ...(anchorRect ? {
+            anchor_left: anchorRect.left,
+            anchor_right: anchorRect.right,
+            anchor_bottom: anchorRect.bottom,
+            align: alignMode
+          } : {}),
+          ...(vw > 0 ? { viewport_w: vw } : {}),
           payload: enrichedPayload
         });
         return;
@@ -18330,7 +18351,10 @@
             } else {
               const ph = el("span", "");
               ph.style.cssText = "width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-secondary);flex-shrink:0;";
-              const puzSvg = mkSvgPaths(["M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"], "1.65");
+              const puzSvg = mkSvgPaths([
+                "M14 3h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
+                "M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"
+              ], "1.75");
               puzSvg.style.cssText = "width:14px;height:14px;display:block;";
               ph.appendChild(puzSvg);
               ic.appendChild(ph);
@@ -18642,19 +18666,47 @@
             if (m.artist) card.appendChild(el("div", "sg-pop-sub", m.artist));
 
             const ctrls = el("div", "sg-dl-actions");
-            const ctl = (label, action, value) => {
-              const b = mkBtn("sg-dl-act", label, () => {
+            const MEDIA_ICONS = {
+              toggle: ["M5 5l7 7-7 7V5z", "M15 5v14", "M19 5v14"],
+              replay: ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5"],
+              volOn: ["M11 5L6 9H2v6h4l5 4V5z", "M15.54 8.46a5 5 0 0 1 0 7.07", "M19.07 4.93a10 10 0 0 1 0 14.14"],
+              volMuted: ["M11 5L6 9H2v6h4l5 4V5z", "M22 9l-6 6", "M16 9l6 6"],
+              close: ["M18 6L6 18", "M6 6l12 12"]
+            };
+            const mkMediaSvg = (paths) => {
+              const s = mkSvgPaths(paths, "1.8");
+              s.style.cssText = "width:13px;height:13px;display:block;flex-shrink:0;";
+              return s;
+            };
+            const ctlIcon = (iconKey, title, action, value) => {
+              const b = mkBtn("sg-dl-act", "", () => {
                 if (action === "toggle_mute") {
                   m.muted = !m.muted;
-                  b.textContent = m.muted ? "🔊" : "🔇";
+                  b.replaceChildren(mkMediaSvg(m.muted ? MEDIA_ICONS.volMuted : MEDIA_ICONS.volOn));
+                  const nextTitle = m.muted ? L("Unmute", "Réactiver le son") : L("Mute", "Couper le son");
+                  b.title = nextTitle;
+                  b.setAttribute("aria-label", nextTitle);
                 }
                 sendPopoverAction("media_control", { tab_id: m.tab_id, action, value }, false);
-              });
+              }, { title, ariaLabel: true, style: "display:inline-flex;align-items:center;justify-content:center;gap:4px;" });
+              b.appendChild(mkMediaSvg(MEDIA_ICONS[iconKey]));
               return b;
             };
-            const closeTabBtn = ctl("✕ " + L("Close", "Fermer"), "close");
-            closeTabBtn.style.marginLeft = "auto";
-            ctrls.append(ctl("⏯", "toggle"), ctl("-10s", "seek_rel", -10), ctl("↺", "replay"), ctl("+10s", "seek_rel", 10), ctl(m.muted ? "🔊" : "🔇", "toggle_mute"), closeTabBtn);
+            const ctlText = (label, action, value) => mkBtn("sg-dl-act", label, () => {
+              sendPopoverAction("media_control", { tab_id: m.tab_id, action, value }, false);
+            });
+            const closeTabBtn = mkBtn("sg-dl-act", "", () => {
+              sendPopoverAction("media_control", { tab_id: m.tab_id, action: "close" }, false);
+            }, { title: L("Close tab", "Fermer l'onglet"), style: "margin-left:auto;display:inline-flex;align-items:center;gap:4px;" });
+            closeTabBtn.append(mkMediaSvg(MEDIA_ICONS.close), el("span", "", L("Close", "Fermer")));
+            ctrls.append(
+              ctlIcon("toggle", L("Play / Pause", "Lecture / Pause"), "toggle"),
+              ctlText("-10s", "seek_rel", -10),
+              ctlIcon("replay", L("Replay", "Rejouer"), "replay"),
+              ctlText("+10s", "seek_rel", 10),
+              ctlIcon(m.muted ? "volMuted" : "volOn", m.muted ? L("Unmute", "Réactiver le son") : L("Mute", "Couper le son"), "toggle_mute"),
+              closeTabBtn
+            );
             card.appendChild(ctrls);
 
             const volRow = el("div", "");
@@ -18864,32 +18916,37 @@
 
         const mkIcon = (paths) => {
           const wrap = el("span", "sg-bm-ico");
-          wrap.appendChild(mkSvgPaths(paths, "1.8"));
+          wrap.appendChild(mkSvgPaths(paths, "1.75"));
           return wrap;
         };
 
         const ICONS = {
-          newTab: ["M12 5v14", "M5 12h14", "M4 4h16v16H4z"],
-          newWin: ["M3 5h18v14H3z", "M3 9h18", "M12 12v4", "M10 14h4"],
-          privWin: ["M3 5h18v14H3z", "M7 13a2 2 0 1 0 4 0a2 2 0 1 0-4 0", "M13 13a2 2 0 1 0 4 0a2 2 0 1 0-4 0", "M5 9h14"],
-          shield: ["M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"],
-          vault: ["M7 11V8a5 5 0 0 1 10 0v3", "M5 11h14v9H5z", "M12 15v2"],
-          vpn: ["M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20", "M2 12h20", "M12 2a15 15 0 0 1 0 20", "M12 2a15 15 0 0 0 0 20"],
-          sidebar: ["M3 4h18v16H3z", "M9 4v16"],
-          key: ["M7 14a4 4 0 1 1 3.4-6.1L21 8v3h-2v2h-2v2h-3l-2.6-2.1A4 4 0 0 1 7 14z"],
-          history: ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M12 7v5l3 2"],
-          bookmarks: ["M6 3h12v18l-6-4-6 4V3z"],
-          downloads: ["M12 3v12", "M7 10l5 5 5-5", "M4 19h16"],
-          extensions: ["M14 4a2 2 0 1 1 4 0v2h2v5h-2a2 2 0 1 0 0 4h2v5h-5v-2a2 2 0 1 0-4 0v2H6v-5H4a2 2 0 1 1 0-4h2V6h8V4z"],
-          trash: ["M4 7h16", "M9 7V4h6v3", "M6 7l1 13h10l1-13"],
-          zoom: ["M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14", "M21 21l-4.35-4.35", "M11 8v6", "M8 11h6"],
-          print: ["M6 9V3h12v6", "M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2", "M6 14h12v7H6z"],
-          find: ["M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14", "M21 21l-4.35-4.35"],
-          reader: ["M4 5h6a3 3 0 0 1 3 3v12a2 2 0 0 0-2-2H4V5z", "M20 5h-6a3 3 0 0 0-3 3v12a2 2 0 0 1 2-2h7V5z"],
-          tools: ["M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2-2 1.3-3.3z"],
-          help: ["M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20", "M9.5 9a2.5 2.5 0 0 1 5 .5c0 2-2.5 2-2.5 4", "M12 17h.01"],
-          settings: ["M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8", "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2 3.46-.08-.03a1.65 1.65 0 0 0-1.82.33l-.06.06h-4l-.06-.06a1.65 1.65 0 0 0-1.82-.33l-.08.03-2-3.46.06-.06a1.65 1.65 0 0 0 .33-1.82V13l-2-1 2-1v-2a1.65 1.65 0 0 0-.33-1.82l-.06-.06 2-3.46.08.03a1.65 1.65 0 0 0 1.82-.33L10 3h4l.06.06a1.65 1.65 0 0 0 1.82.33l.08-.03 2 3.46-.06.06a1.65 1.65 0 0 0-.33 1.82V11l2 1-2 1v2z"],
-          quit: ["M18 6L6 18", "M6 6l12 12"],
+          newTab: ["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M8 12h8", "M12 8v8"],
+          newWin: ["M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "M2 8h20", "M6 6h.01", "M10 6h.01"],
+          privWin: ["M3 11h18", "M5 11l1.8-5.4A2 2 0 0 1 8.7 4h6.6a2 2 0 0 1 1.9 1.6L19 11", "M7.5 14a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M16.5 14a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M10.5 17h3"],
+          shield: ["M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z", "M9 12l2 2 4-4"],
+          vault: ["M5 10h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z", "M7 10V7a5 5 0 0 1 10 0v3", "M12 15a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"],
+          vpn: ["M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20z", "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20z", "M2 12h20"],
+          sidebar: ["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M9 3v18"],
+          key: ["M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z", "M16.5 7.5a.5.5 0 1 0 0 .01"],
+          history: ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5", "M12 7v5l4 2"],
+          bookmarks: ["M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"],
+          downloads: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5", "M12 15V3"],
+          extensions: ["M15 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z", "M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"],
+          trash: ["M3 6h18", "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6", "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2", "M10 11v6", "M14 11v6"],
+          zoom: ["M11 3a8 8 0 1 0 0 16 8 8 0 1 0 0-16z", "M21 21l-4.35-4.35", "M11 8v6", "M8 11h6"],
+          fullscreen: ["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"],
+          print: ["M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2", "M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6", "M7 14h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"],
+          pdf: ["M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4", "M12 18v-6", "M9 15l3 3 3-3"],
+          find: ["M11 3a8 8 0 1 0 0 16 8 8 0 1 0 0-16z", "M21 21l-4.3-4.3"],
+          reader: ["M12 7v14", "M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"],
+          tools: ["M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"],
+          devtools: ["M18 16l4-4-4-4", "M6 8l-4 4 4 4", "M14.5 4l-5 16"],
+          sync: ["M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8", "M21 3v5h-5", "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16", "M8 16H3v5"],
+          perf: ["M12 14l4-4", "M3.34 19a10 10 0 1 1 17.32 0"],
+          help: ["M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20z", "M12 16v-4", "M12 8h.01"],
+          settings: ["M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z", "M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6z"],
+          quit: ["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "M16 17l5-5-5-5", "M21 12H9"],
           plus: ["M12 5v14", "M5 12h14"]
         };
 
@@ -19080,7 +19137,11 @@
           sendPopoverAction("zoom_in", {}, false);
         }, { title: L("Zoom in", "Zoom avant") }));
         zCtrls.appendChild(el("span", "sg-bm-zoom-div"));
-        zCtrls.appendChild(mkBtn("sg-bm-zoom-btn", "⛶", () => sendPopoverAction("toggle_fullscreen", {}, true), { title: L("Fullscreen (F11)", "Plein écran (F11)") }));
+        const fsBtn = mkBtn("sg-bm-zoom-btn", "", () => sendPopoverAction("toggle_fullscreen", {}, true), { title: L("Fullscreen (F11)", "Plein écran (F11)"), ariaLabel: true });
+        const fsSvg = mkSvgPaths(ICONS.fullscreen, "1.8");
+        fsSvg.style.cssText = "width:13px;height:13px;display:block;";
+        fsBtn.appendChild(fsSvg);
+        zCtrls.appendChild(fsBtn);
         zRow.appendChild(zLeft);
         zRow.appendChild(zCtrls);
         body.appendChild(zRow);
@@ -19088,14 +19149,14 @@
 
         // Section 6 — Print, Find, Reader, More tools
         addRow("print", L("Print...", "Imprimer..."), "Ctrl+P", "print_page");
-        addRow("print", L("Export as PDF...", "Exporter en PDF..."), "", "export_pdf");
+        addRow("pdf", L("Export as PDF...", "Exporter en PDF..."), "", "export_pdf");
         addRow("find", L("Find in page...", "Rechercher dans la page"), "Ctrl+F", "find_in_page");
         addRow("reader", L("Reader Mode", "Mode Lecture"), "", "open_reader_mode");
         addExpandRow("tools", L("More tools", "Plus d'outils"), (sub) => {
-          addSubRow(sub, L("Developer Tools", "Outils de développement"), "F12", () => sendPopoverAction("devtools_toggle", {}, true), { iconKey: "tools" });
+          addSubRow(sub, L("Developer Tools", "Outils de développement"), "F12", () => sendPopoverAction("devtools_toggle", {}, true), { iconKey: "devtools" });
           addSubRow(sub, L("Command Palette", "Palette de commandes"), "Ctrl+K", () => sendPopoverAction("open_command_palette", {}, true), { iconKey: "find" });
-          addSubRow(sub, L("Sync & Devices", "Synchronisation"), "", () => sendPopoverAction("open_settings", { section: "sync" }, true), { iconKey: "vpn" });
-          addSubRow(sub, L("Performance & RAM", "Performances & RAM"), "", () => sendPopoverAction("open_settings", { section: "performance" }, true), { iconKey: "shield" });
+          addSubRow(sub, L("Sync & Devices", "Synchronisation"), "", () => sendPopoverAction("open_settings", { section: "sync" }, true), { iconKey: "sync" });
+          addSubRow(sub, L("Performance & RAM", "Performances & RAM"), "", () => sendPopoverAction("open_settings", { section: "performance" }, true), { iconKey: "perf" });
         });
         addSep();
 
@@ -21837,14 +21898,14 @@
           enabled: host ? !isDomainInList(host, adblockDisabledDomains) : true,
           count: st ? st.count : 0,
           recent: st ? st.recent : []
-        });
+        }, { alignCenter: true });
       });
 
       byId("btn-addr-vault-key")?.addEventListener("click", (e) => {
         const tab = getActiveTab();
         const prompt = tab ? passwordPromptByTab.get(tab.id) : null;
         if (prompt) {
-          openFloatingPopover(e.currentTarget, "password_save", 352, prompt.suggest_never ? 316 : 264, prompt, { autoDismiss: false });
+          openFloatingPopover(e.currentTarget, "password_save", 352, prompt.suggest_never ? 316 : 264, prompt, { autoDismiss: false, alignCenter: true });
         } else if (tab && tab.url && !isInternalUiUrl(tab.url)) {
           const afState = autofillMatchesByTab.get(tab.id);
           openFloatingPopover(e.currentTarget, "vault_autofill", 340, 290, {
@@ -21854,7 +21915,7 @@
             safe: afState ? afState.safe : isSafeClientAutofillUrl(tab.url),
             locked: afState ? !!afState.locked : lastKnownVaultLocked,
             matches: (afState && afState.url === tab.url && Array.isArray(afState.matches)) ? afState.matches : []
-          });
+          }, { alignCenter: true });
         } else {
           openSheet("vault");
         }
@@ -21870,7 +21931,7 @@
           host: activeTabHost()
         };
         window.__sgLastZoomPopPayload = zoomPayload;
-        openFloatingPopover(e.currentTarget, "zoom_control", 248, 156, zoomPayload);
+        openFloatingPopover(e.currentTarget, "zoom_control", 248, 156, zoomPayload, { alignCenter: true });
       });
 
       byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {

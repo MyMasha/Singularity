@@ -2116,3 +2116,57 @@ fn test_zero_reload_cdp_freeze_and_brave_grade_perf_invariants() {
         "server/mod.rs vault watchdog must skip locking shared_shell when vault is locked or before deadline"
     );
 }
+
+#[test]
+fn test_v3036_pdf_viewer_and_exact_popover_anchoring_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. Modern Chromium 150 PDFium viewer features enabled & chrome-untrusted allowed
+    assert!(
+        cef_src.contains("PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker")
+            && cef_src.contains("fn is_chrome_pdf_viewer_context_url(")
+            && cef_src.contains("fn is_local_pdf_file_url(")
+            && cef_src.contains("fn is_safe_non_unc_local_pdf_path(")
+            && cef_src.contains("chrome-untrusted://"),
+        "cef_runtime.rs must enable modern Chromium 150 PDF viewer features and permit PdfOopif chrome-untrusted + authorized local PDFs"
+    );
+
+    // 2. on_before_browse MUST NOT unconditionally cancel authorized main-frame local PDF/HTML file: navigations
+    let on_before_browse = cef_src
+        .split("fn on_before_browse(")
+        .nth(1)
+        .expect("on_before_browse must exist in cef_runtime.rs");
+    let on_before_browse_body = on_before_browse
+        .split("fn get_resource_request_handler(")
+        .next()
+        .unwrap_or(on_before_browse);
+    assert!(
+        on_before_browse_body.contains("is_safe_non_unc_local_pdf_path")
+            && on_before_browse_body.contains("authorize_local_browser_file_url")
+            && on_before_browse_body.contains("if !is_allowed_authorized_local_file_nav(&url, None, true)"),
+        "on_before_browse must allow authorized main-frame local PDF/HTML documents instead of returning 1 unconditionally (blank white PDF regression)"
+    );
+
+    // 3. Exact anchor_left/anchor_right/anchor_bottom/viewport_w/align IPC + Win32 work-area + atomic SetWindowPos
+    assert!(
+        state_src.contains("anchor_left: Option<f64>")
+            && state_src.contains("anchor_right: Option<f64>")
+            && state_src.contains("anchor_bottom: Option<f64>")
+            && state_src.contains("viewport_w: Option<f64>")
+            && state_src.contains("align: Option<String>")
+            && state_src.contains("pub(super) fn get_win32_client_screen_rect(")
+            && state_src.contains("pub(super) fn get_win32_monitor_work_area(")
+            && state_src.contains("pub(super) fn set_floating_popover_bounds_win32("),
+        "windows_state.rs must expose exact popover anchor fields and Win32 client/work-area/atomic-SetWindowPos helpers"
+    );
+    assert!(
+        loop_src.contains("get_win32_client_screen_rect(main_hwnd)")
+            && loop_src.contains("get_win32_monitor_work_area(main_hwnd)")
+            && loop_src.contains("set_floating_popover_bounds_win32(")
+            && loop_src.contains("let css_to_phys ="),
+        "windows_loop.rs must anchor floating popovers & extension popups directly under trigger buttons via live css_to_phys and Win32 work-area bounds"
+    );
+}
+

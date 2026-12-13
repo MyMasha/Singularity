@@ -175,6 +175,10 @@ pub(super) enum UiIpcCmd {
         #[serde(default)]
         anchor_x: Option<f64>,
         #[serde(default)]
+        anchor_bottom: Option<f64>,
+        #[serde(default)]
+        viewport_w: Option<f64>,
+        #[serde(default)]
         open_options: bool,
     },
     ShowExtensionContextMenu {
@@ -349,6 +353,16 @@ pub(super) enum UiIpcCmd {
         auto_dismiss: Option<bool>,
         #[serde(default)]
         anchor_corner: Option<String>,
+        #[serde(default)]
+        anchor_left: Option<f64>,
+        #[serde(default)]
+        anchor_right: Option<f64>,
+        #[serde(default)]
+        anchor_bottom: Option<f64>,
+        #[serde(default)]
+        viewport_w: Option<f64>,
+        #[serde(default)]
+        align: Option<String>,
         #[serde(default)]
         payload: serde_json::Value,
     },
@@ -856,6 +870,151 @@ pub(super) fn hide_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+    }
+}
+
+/// Returns `(client_screen_x, client_screen_y, client_width, client_height)` in exact physical
+/// screen pixels for `hwnd` via Win32 `GetClientRect` + `ClientToScreen`.
+pub(super) fn get_win32_client_screen_rect(
+    hwnd: *mut core::ffi::c_void,
+) -> Option<(i32, i32, i32, i32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClientRect(hwnd: *mut core::ffi::c_void, lp_rect: *mut WinRect) -> i32;
+        fn ClientToScreen(hwnd: *mut core::ffi::c_void, lp_point: *mut WinPoint) -> i32;
+    }
+    let mut rc = WinRect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut pt = WinPoint { x: 0, y: 0 };
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        if ClientToScreen(hwnd, &mut pt) == 0 {
+            return None;
+        }
+    }
+    let w = rc.right.saturating_sub(rc.left);
+    let h = rc.bottom.saturating_sub(rc.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((pt.x, pt.y, w, h))
+}
+
+/// Returns `(work_x, work_y, work_w, work_h)` of the monitor work area (`rcWork`, excluding
+/// the Windows taskbar) containing `hwnd` via `MonitorFromWindow` + `GetMonitorInfoW`.
+pub(super) fn get_win32_monitor_work_area(
+    hwnd: *mut core::ffi::c_void,
+) -> Option<(i32, i32, i32, i32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(hwnd: *mut core::ffi::c_void, dw_flags: u32) -> *mut core::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let mut mi = MonitorInfo {
+        cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+        rc_monitor: WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rc_work: WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dw_flags: 0,
+    };
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() || GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+    }
+    let w = mi.rc_work.right.saturating_sub(mi.rc_work.left);
+    let h = mi.rc_work.bottom.saturating_sub(mi.rc_work.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((mi.rc_work.left, mi.rc_work.top, w, h))
+}
+
+/// Atomically moves and sizes a frameless `WS_POPUP` floating popover in physical screen pixels
+/// via a single `SetWindowPos` call (avoids two-step `set_inner_size` + `set_outer_position` drift).
+pub(super) fn set_floating_popover_bounds_win32(
+    hwnd: *mut core::ffi::c_void,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            x,
+            y,
+            w.clamp(1, i32::MAX as u32) as i32,
+            h.clamp(1, i32::MAX as u32) as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }

@@ -9982,3 +9982,107 @@ console.log("ZERO_RELOAD_FREEZE_AND_WEBGL_OK");
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn test_v3036_popover_anchor_rect_and_clean_svg_icons() {
+    let js = app_js();
+    let body = read_ui_asset("assets/ui/body.html");
+
+    // 1. Clean Lucide SVG icons in main_menu, media hub, and settings sidebar (no broken blobs/emojis)
+    let main_menu = slice_between(&js, "else if (kind === \"main_menu\") {", "// --- POPOVER 10:");
+    assert!(
+        main_menu.contains("M12.22 2h-.44a2 2 0 0 0-2 2v.18")
+            && !main_menu.contains("V13l-2-1 2-1v-2"),
+        "main_menu settings icon must use official Lucide gear path instead of broken melted figure-8 path"
+    );
+    assert!(
+        main_menu.contains("pdf: [\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"")
+            && main_menu.contains("addRow(\"pdf\", L(\"Export as PDF...\", \"Exporter en PDF...\")")
+            && main_menu.contains("fullscreen: [\"M15 3h6v6\"")
+            && !main_menu.contains("\"⛶\""),
+        "main_menu must use dedicated pdf icon for Export as PDF and crisp fullscreen SVG instead of unicode glyph"
+    );
+    assert!(
+        main_menu.contains("devtools: [\"M18 16l4-4-4-4\"")
+            && main_menu.contains("sync: [\"M3 12a9 9 0 0 1 9-9")
+            && main_menu.contains("perf: [\"M12 14l4-4\""),
+        "main_menu More tools submenu must have dedicated Lucide devtools/sync/perf icons"
+    );
+
+    let media_hub = slice_between(&js, "else if (kind === \"media\") {", "// --- POPOVER 8:");
+    assert!(
+        media_hub.contains("const MEDIA_ICONS = {")
+            && !media_hub.contains("\"🔊\"")
+            && !media_hub.contains("\"🔇\"")
+            && !media_hub.contains("\"⏯\""),
+        "Media Hub popover must use monochrome SVG icons instead of raw emoji buttons"
+    );
+
+    assert!(
+        !body.contains("M19.439 7.85c-.049.322")
+            && body.contains("id=\"stab-extensions\"")
+            && body.contains("id=\"stab-settings\"")
+            && body.contains("line x1=\"14\" x2=\"14\" y1=\"2\" y2=\"6\""),
+        "Settings sidebar must use crisp Lucide blocks for Extensions and sliders-horizontal with knobs for Advanced"
+    );
+
+    // 2. Node behavioral verification of openFloatingPopover exact trigger-button rect & align modes
+    let open_fn = slice_between(
+        &js,
+        "function openFloatingPopover(anchorEl, kind, width, height, payload, opts) {",
+        "function updateFloatingPopoverPayload(",
+    );
+    let script = format!(
+        r#"
+const assert = require("assert");
+const sent = [];
+const currentLang = "fr";
+const activeSurfaceMode = "oled";
+const activeThemeId = "void";
+function hasNativeIpc() {{ return true; }}
+function sendNativeIpc(msg) {{ sent.push(msg); }}
+global.window = {{ innerWidth: 1600, innerHeight: 80 }};
+
+{open_fn}
+
+// A) Right-aligned main menu button near right edge -> anchors right edge flush with trigger button
+const menuBtn = {{ getBoundingClientRect: () => ({{ left: 1554, right: 1586, top: 44, bottom: 72, width: 32, height: 28 }}) }};
+openFloatingPopover(menuBtn, "main_menu", 368, 620, {{}});
+assert.strictEqual(sent.length, 1);
+assert.strictEqual(sent[0].cmd, "open_floating_popover");
+assert.strictEqual(sent[0].align, "right");
+assert.strictEqual(sent[0].anchor_left, 1554);
+assert.strictEqual(sent[0].anchor_right, 1586);
+assert.strictEqual(sent[0].anchor_bottom, 72);
+assert.strictEqual(sent[0].viewport_w, 1600);
+assert.strictEqual(sent[0].anchor_x, 1586 - 368);
+
+// B) Center-aligned omnibar shield button -> align = "center"
+const shieldBtn = {{ getBoundingClientRect: () => ({{ left: 820, right: 850, top: 44, bottom: 72, width: 30, height: 28 }}) }};
+openFloatingPopover(shieldBtn, "adblock", 336, 360, {{}}, {{ alignCenter: true }});
+assert.strictEqual(sent[1].align, "center");
+assert.strictEqual(sent[1].anchor_left, 820);
+assert.strictEqual(sent[1].anchor_right, 850);
+assert.strictEqual(sent[1].anchor_x, Math.round(820 + 15 - 168));
+
+// C) Left-aligned site info button -> align = "left"
+const siteBtn = {{ getBoundingClientRect: () => ({{ left: 260, right: 288, top: 44, bottom: 72, width: 28, height: 28 }}) }};
+openFloatingPopover(siteBtn, "site_info", 344, 420, {{}}, {{ alignLeft: true }});
+assert.strictEqual(sent[2].align, "left");
+assert.strictEqual(sent[2].anchor_left, 260);
+assert.strictEqual(sent[2].anchor_x, 260);
+
+console.log("POPOVER_ANCHOR_AND_SVG_OK");
+"#
+    );
+
+    let out = run_node_script(&script).expect("node execution for v3.0.36 popover anchor test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("POPOVER_ANCHOR_AND_SVG_OK"),
+        "v3.0.36 popover anchor & SVG behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
