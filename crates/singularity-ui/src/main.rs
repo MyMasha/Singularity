@@ -31,6 +31,16 @@ fn main() {
         }
     }
 
+    if has_cli_flag(&args, "--mullvad-direct-proxy") {
+        let allowlist_path = cli_flag_value(&args, "--allowlist")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("mullvad_bypass_allowlist.json"));
+        let parent_pid = cli_flag_value(&args, "--parent-pid")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        singularity_ui::mullvad_cli::run_mullvad_direct_proxy_helper(allowlist_path, parent_pid);
+    }
+
     if has_cli_flag(&args, "--version") || has_cli_flag(&args, "-V") {
         println!("Singularity Browser v{}", env!("CARGO_PKG_VERSION"));
         return;

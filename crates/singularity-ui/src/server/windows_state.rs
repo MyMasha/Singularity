@@ -69,6 +69,7 @@ pub(super) enum WinEvent {
         tab_id: u64,
         path: String,
     },
+    ApplyCefProxyConfig(crate::mullvad_cli::CefProxySpec),
 }
 
 #[derive(Debug, Deserialize)]

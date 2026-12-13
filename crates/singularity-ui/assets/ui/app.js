@@ -17282,7 +17282,7 @@
 
       const pills = el("div", "eco-summary-pills");
       const features = [
-        [L("Windows EcoQoS", "EcoQoS Windows"), powerSaverMode],
+        [L("BG EcoQoS (Race-to-Idle)", "EcoQoS arrière-plan"), powerSaverMode],
         [L("0% Idle GPU Shader", "Shader GPU 0 % en pause"), powerSaverMode],
         [L("No Blur / FX", "Sans flou / effets"), powerSaverMode],
         [L("Hide BG Tabs", "Onglets masqués"), powerSaverMode],
@@ -18558,43 +18558,131 @@
         ]);
         if (mySeq !== popoverRenderSeq) return;
         const linked = !!(det.mullvad_linked || st.mullvad_linked);
+        const daemonConnected = !!det.daemon_connected;
+        const daemonState = String(det.daemon_state || "unavailable");
         const bypassList = Array.isArray(st.mullvad_bypass_domains) ? st.mullvad_bypass_domains : [];
         const curDomain = String(p.domain || "");
-        const mutateMullvad = async (url, reqBody) => {
-          await apiPost(url, reqBody).catch(() => {});
-          sendPopoverAction("mullvad_updated", {}, false);
-          if (mySeq === popoverRenderSeq) renderPopoverContent(root, "mullvad", p);
+        const feedbackEl = el("div", "sg-pop-sub", "");
+        feedbackEl.style.cssText = "display:none;color:#f59e0b;padding:2px 2px 0;font-size:11.5px;";
+
+        const mutateMullvad = async (url, reqBody, triggerBtn) => {
+          if (triggerBtn) {
+            triggerBtn.disabled = true;
+            triggerBtn.textContent = "…";
+          }
+          try {
+            const resp = await apiPost(url, reqBody).then(r => r.json()).catch(() => ({ ok: false, error: L("Network error", "Erreur réseau") }));
+            if (resp && resp.ok === false) {
+              feedbackEl.textContent = String(resp.error || L("Operation failed", "Opération échouée"));
+              feedbackEl.style.display = "block";
+              if (triggerBtn) triggerBtn.disabled = false;
+              return;
+            }
+            sendPopoverAction("mullvad_updated", {}, false);
+            if (mySeq === popoverRenderSeq) renderPopoverContent(root, "mullvad", p);
+          } catch (_) {
+            feedbackEl.textContent = L("Unable to reach Mullvad service", "Impossible de joindre le service Mullvad");
+            feedbackEl.style.display = "block";
+            if (triggerBtn) triggerBtn.disabled = false;
+          }
         };
 
-        const pcCard = el("div", "sg-pop-card");
-        const pcRow = el("div", "");
-        pcRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;";
-        const pcTxt = el("div", "");
-        pcTxt.style.cssText = "min-width:0;flex:1;overflow:hidden;";
-        const pcSub = el("div", "sg-pop-sub", linked ? "SOCKS5h 10.64.0.1:1080" : (det.path || L("Connect via Mullvad desktop client", "Connexion via le client Mullvad PC")));
-        pcSub.style.wordBreak = "break-all";
-        pcTxt.append(
-          el("div", "sg-dl-name", det.detected ? L("Mullvad VPN PC detected", "Mullvad VPN PC détecté") : L("Link Local Mullvad VPN", "Lier Mullvad VPN local")),
-          pcSub
+        // 1. Real Mullvad VPN Desktop Tunnel Connect / Disconnect + Location Selector
+        const vpnCard = el("div", "sg-pop-card");
+        const vpnRow = el("div", "");
+        vpnRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;";
+        const vpnTxt = el("div", "");
+        vpnTxt.style.cssText = "min-width:0;flex:1;overflow:hidden;";
+        const vpnTitleText = !det.detected
+          ? L("Mullvad VPN not detected", "Mullvad VPN non détecté")
+          : daemonConnected
+            ? L("Mullvad VPN Connected", "Mullvad VPN Connecté")
+            : daemonState === "connecting"
+              ? L("Mullvad VPN Connecting…", "Connexion Mullvad…")
+              : L("Mullvad VPN Disconnected", "Mullvad VPN Déconnecté");
+        const vpnSubText = !det.detected
+          ? L("Install Mullvad VPN desktop app to control tunnel here", "Installe l'app Mullvad VPN PC pour contrôler le tunnel ici")
+          : daemonConnected
+            ? [det.daemon_location, det.daemon_relay, det.daemon_ipv4].filter(Boolean).join(" · ") || "WireGuard Tunnel Active"
+            : (det.daemon_raw || L("Click ON to connect your Mullvad VPN", "Clique sur ON pour activer Mullvad VPN"));
+        const vpnSub = el("div", "sg-pop-sub", vpnSubText);
+        vpnSub.style.wordBreak = "break-word";
+        vpnTxt.append(el("div", "sg-dl-name", vpnTitleText), vpnSub);
+        const vpnToggleBtn = mkBtn(
+          "toggle-pill" + (daemonConnected ? " on" : ""),
+          daemonConnected ? "ON" : "OFF",
+          () => {
+            const loc = locSel ? String(locSel.value || "auto") : "auto";
+            if (daemonConnected) {
+              mutateMullvad("/api/mullvad/cli_disconnect", {}, vpnToggleBtn);
+            } else {
+              mutateMullvad("/api/mullvad/cli_connect", { location: loc }, vpnToggleBtn);
+            }
+          }
         );
-        pcRow.append(pcTxt, mkBtn("toggle-pill" + (linked ? " on" : ""), linked ? "ON" : "OFF", () => mutateMullvad("/api/mullvad/link_local", { linked: !linked })));
-        pcCard.appendChild(pcRow);
-        body.appendChild(pcCard);
+        if (!det.detected) vpnToggleBtn.disabled = true;
+        vpnRow.append(vpnTxt, vpnToggleBtn);
+        vpnCard.appendChild(vpnRow);
 
+        const locRow = el("div", "");
+        locRow.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:8px;";
+        const locSel = el("select", "engine-pill-select");
+        locSel.style.cssText = "flex:1;min-width:0;height:28px;font-size:11.5px;";
+        [
+          ["auto", L("Location: Auto", "Pays : Auto")],
+          ["fr", "France (FR)"],
+          ["ch", L("Switzerland (CH)", "Suisse (CH)")],
+          ["de", L("Germany (DE)", "Allemagne (DE)")],
+          ["nl", L("Netherlands (NL)", "Pays-Bas (NL)")],
+          ["se", L("Sweden (SE)", "Suède (SE)")],
+          ["gb", "UK (GB)"],
+          ["us", "USA (US)"],
+          ["ca", "Canada (CA)"],
+          ["jp", L("Japan (JP)", "Japon (JP)")],
+        ].forEach(([val, lbl]) => {
+          const opt = el("option", "", lbl);
+          opt.value = val;
+          locSel.appendChild(opt);
+        });
+        if (det.daemon_relay && /^[a-z]{2}-/i.test(det.daemon_relay)) {
+          const cc = det.daemon_relay.slice(0, 2).toLowerCase();
+          if ([...locSel.options].some(o => o.value === cc)) locSel.value = cc;
+        }
+        const locApplyBtn = mkBtn("btn-subtle", L("Switch", "Changer"), () => {
+          mutateMullvad("/api/mullvad/cli_connect", { location: String(locSel.value || "auto") }, locApplyBtn);
+        }, { style: "height:28px;padding:0 10px;font-size:11.5px;flex-shrink:0;" });
+        if (!det.detected) { locSel.disabled = true; locApplyBtn.disabled = true; }
+        locRow.append(locSel, locApplyBtn);
+        vpnCard.appendChild(locRow);
+        vpnCard.appendChild(feedbackEl);
+        body.appendChild(vpnCard);
+
+        // 2. Quick 1-click exclusion for current site
         if (curDomain) {
           const alreadyBypassed = isDomainInList(curDomain, bypassList);
-          body.appendChild(mkBtn(
+          const siteBtn = mkBtn(
             alreadyBypassed ? "btn-subtle" : "btn-gold",
             alreadyBypassed ? L(`Re-enable VPN on ${curDomain}`, `Réactiver le VPN sur ${curDomain}`) : L(`Exclude ${curDomain} from VPN`, `Exclure ${curDomain} du VPN`),
-            () => mutateMullvad("/api/mullvad/bypass", { action: alreadyBypassed ? "remove" : "add", domain: curDomain }),
+            () => mutateMullvad("/api/mullvad/bypass", { action: alreadyBypassed ? "remove" : "add", domain: curDomain }, siteBtn),
             { style: "width:100%;height:31px;" }
-          ));
+          );
+          body.appendChild(siteBtn);
         }
 
+        // 3. Per-domain Split-Tunnel Exclusions list + live direct-proxy status
         const excCard = el("div", "sg-pop-card");
-        excCard.appendChild(el("div", "sg-dl-name", L("Split-Tunnel Bypass Domains", "Exceptions VPN par domaine")));
+        const excHead = el("div", "sg-dl-name", L("Excluded Sites (Bypass VPN)", "Sites exclus du VPN (IP directe)"));
+        excCard.appendChild(excHead);
+        if (bypassList.length > 0) {
+          const stLine = det.direct_proxy_active && det.split_tunnel_registered
+            ? L(`✓ Split-tunnel direct proxy active (127.0.0.1:${det.direct_proxy_port})`, `✓ Split-tunnel actif · IP directe (port ${det.direct_proxy_port})`)
+            : det.direct_proxy_active
+              ? L(`Direct proxy running (port ${det.direct_proxy_port}) · enable Mullvad Split Tunnel`, `Proxy direct actif (port ${det.direct_proxy_port}) · activer Split Tunnel dans Mullvad`)
+              : L("Applying browser bypass rules…", "Règles d'exclusion navigateur actives");
+          excCard.appendChild(el("div", "sg-pop-sub", stLine));
+        }
         const addRow = el("div", "");
-        addRow.style.cssText = "display:flex;gap:6px;";
+        addRow.style.cssText = "display:flex;gap:6px;margin-top:6px;";
         const domInp = el("input", "text-field");
         domInp.style.flex = "1";
         domInp.style.minWidth = "0";
@@ -18621,6 +18709,21 @@
         }
         excCard.appendChild(chips);
         body.appendChild(excCard);
+
+        // 4. Optional Browser SOCKS5h Proxy (10.64.0.1:1080)
+        const pcCard = el("div", "sg-pop-card");
+        const pcRow = el("div", "");
+        pcRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;";
+        const pcTxt = el("div", "");
+        pcTxt.style.cssText = "min-width:0;flex:1;overflow:hidden;";
+        pcTxt.append(
+          el("div", "sg-dl-name", L("Browser SOCKS5h Proxy", "Proxy navigateur SOCKS5h")),
+          el("div", "sg-pop-sub", linked ? L("Active · 10.64.0.1:1080", "Actif · 10.64.0.1:1080") : L("Optional in-tunnel proxy (10.64.0.1:1080)", "Proxy optionnel dans le tunnel (10.64.0.1:1080)"))
+        );
+        const linkBtn = mkBtn("toggle-pill" + (linked ? " on" : ""), linked ? "ON" : "OFF", () => mutateMullvad("/api/mullvad/link_local", { linked: !linked }, linkBtn));
+        pcRow.append(pcTxt, linkBtn);
+        pcCard.appendChild(pcRow);
+        body.appendChild(pcCard);
 
         hasFooter = true;
         footer.appendChild(mkBtn("sg-pop-item", L("Full VPN & WireGuard settings", "Paramètres complets VPN & WireGuard"), () => sendPopoverAction("open_settings", { section: "mullvad" }, true)));
@@ -20231,6 +20334,54 @@
     // ------------------------------------------------------------------------
     // 6. SETTINGS EXTENDED PANELS (DOWNLOADS, MULLVAD BYPASS, VAULT NEVER, KEYBINDS)
     // ------------------------------------------------------------------------
+    let mullvadDaemonConnected = false;
+    async function refreshMullvadCliSettingsStatus() {
+      const det = await apiFetch("/api/mullvad/detect_local").then(r => r.json()).catch(() => null);
+      if (!det || det.ok === false) return;
+      mullvadDaemonConnected = !!det.daemon_connected;
+      if (typeof det.detected === "boolean") mullvadPcDetected = det.detected;
+      if (typeof det.path === "string") mullvadPcPath = det.path;
+      const cliBtn = byId("btn-mv-cli-toggle");
+      const cliTitle = byId("mv-cli-status-title");
+      const cliDesc = byId("mv-cli-status-desc");
+      const cliSel = byId("sel-mv-cli-location");
+      if (cliBtn) {
+        cliBtn.classList.toggle("on", mullvadDaemonConnected);
+        cliBtn.textContent = mullvadDaemonConnected ? "ON" : "OFF";
+        cliBtn.disabled = !mullvadPcDetected;
+      }
+      if (cliSel) {
+        cliSel.disabled = !mullvadPcDetected;
+        if (det.daemon_relay && /^[a-z]{2}-/i.test(det.daemon_relay)) {
+          const cc = det.daemon_relay.slice(0, 2).toLowerCase();
+          if ([...cliSel.options].some(o => o.value === cc)) {
+            cliSel.value = cc;
+            if (window.__sgRefreshSelect) window.__sgRefreshSelect(cliSel);
+          }
+        }
+      }
+      if (cliTitle) {
+        cliTitle.textContent = !mullvadPcDetected
+          ? L("Mullvad VPN (Not Installed)", "Mullvad VPN (Non installé)")
+          : mullvadDaemonConnected
+            ? L("Mullvad VPN — Connected", "Mullvad VPN — Connecté")
+            : L("Mullvad VPN — Disconnected", "Mullvad VPN — Déconnecté");
+      }
+      if (cliDesc) {
+        cliDesc.textContent = !mullvadPcDetected
+          ? L("Install the official Mullvad VPN desktop app to toggle VPN directly from Singularity.", "Installe l'app officielle Mullvad VPN PC pour activer/désactiver le VPN depuis Singularity.")
+          : mullvadDaemonConnected
+            ? ([det.daemon_location, det.daemon_relay, det.daemon_ipv4].filter(Boolean).join(" · ") || L("WireGuard tunnel active", "Tunnel WireGuard actif"))
+            : (det.daemon_raw || L("Click ON to connect Mullvad VPN from Singularity.", "Clique sur ON pour activer Mullvad VPN depuis Singularity."));
+      }
+      const rtDesc = byId("mv-bypass-runtime-desc");
+      if (rtDesc && mullvadBypassDomains.length > 0) {
+        rtDesc.textContent = det.direct_proxy_active && det.split_tunnel_registered
+          ? L(`✓ Split-tunnel direct proxy active (127.0.0.1:${det.direct_proxy_port}) — excluded sites use your real ISP IP.`, `✓ Split-tunnel actif (port ${det.direct_proxy_port}) — les sites exclus utilisent ton IP directe.`)
+          : L("Websites listed here bypass the Mullvad tunnel directly via split-tunnel (e.g. netflix.com, banking sites).", "Les sites listés ici contournent le tunnel Mullvad via split-tunnel (ex : netflix.com, banques).");
+      }
+    }
+
     function renderMullvadExtendedSettings() {
       const pcBtn = byId("btn-mv-link-pc");
       const pcTitle = byId("mv-pc-detect-title");
@@ -20275,6 +20426,7 @@
           });
         }
       }
+      refreshMullvadCliSettingsStatus();
     }
 
     let shieldsListsLoading = false;
@@ -21605,7 +21757,7 @@
       });
 
       byId("btn-v3-vpn-shield")?.addEventListener("click", (e) => {
-        openFloatingPopover(e.currentTarget, "mullvad", 350, 390, { domain: activeTabHost() });
+        openFloatingPopover(e.currentTarget, "mullvad", 360, 470, { domain: activeTabHost() });
       });
 
       byId("btn-main-menu")?.addEventListener("click", (e) => {
@@ -21679,6 +21831,42 @@
         autoOpenSafeExtensions = Array.isArray(r.auto_open_safe_extensions) ? r.auto_open_safe_extensions : exts;
         renderDownloadsSettings();
         showToast(L("Auto-open extensions updated", "Extensions à ouverture auto mises à jour"));
+      });
+
+      // Real Mullvad VPN Desktop CLI Connect / Disconnect & Location switch (#pane-mullvad)
+      const toggleMullvadCliVpn = async () => {
+        const btn = byId("btn-mv-cli-toggle");
+        const loc = byId("sel-mv-cli-location")?.value || "auto";
+        if (btn) { btn.disabled = true; btn.textContent = "…"; }
+        try {
+          const r = mullvadDaemonConnected
+            ? await apiPostJson("/api/mullvad/cli_disconnect", {}, { ok: false })
+            : await apiPostJson("/api/mullvad/cli_connect", { location: loc }, { ok: false });
+          if (r && r.ok !== false) {
+            mullvadDaemonConnected = !!r.daemon_connected;
+            await refreshMullvadCliSettingsStatus();
+            showToast(mullvadDaemonConnected
+              ? L(`Mullvad VPN connected (${r.daemon_location || r.daemon_relay || "active"})`, `Mullvad VPN connecté (${r.daemon_location || r.daemon_relay || "actif"})`)
+              : L("Mullvad VPN disconnected", "Mullvad VPN déconnecté"));
+          } else {
+            await refreshMullvadCliSettingsStatus();
+            showToast((r && r.error) || L("Unable to toggle Mullvad VPN", "Impossible de basculer Mullvad VPN"));
+          }
+        } finally {
+          if (btn) btn.disabled = !mullvadPcDetected;
+        }
+      };
+      byId("btn-mv-cli-toggle")?.addEventListener("click", toggleMullvadCliVpn);
+      byId("sel-mv-cli-location")?.addEventListener("change", async () => {
+        if (!mullvadDaemonConnected) return;
+        const loc = byId("sel-mv-cli-location")?.value || "auto";
+        const r = await apiPostJson("/api/mullvad/cli_connect", { location: loc }, { ok: false });
+        await refreshMullvadCliSettingsStatus();
+        if (r && r.ok !== false) {
+          showToast(L(`Switched Mullvad location (${r.daemon_location || loc.toUpperCase()})`, `Localisation Mullvad changée (${r.daemon_location || loc.toUpperCase()})`));
+        } else {
+          showToast((r && r.error) || L("Failed to switch Mullvad location", "Échec du changement de localisation Mullvad"));
+        }
       });
 
       // Mullvad PC Link + Split-Tunnel Settings controls

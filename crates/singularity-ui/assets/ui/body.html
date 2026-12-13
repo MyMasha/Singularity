@@ -1674,8 +1674,29 @@
             <div class="sg-card">
               <div class="sg-row">
                 <div class="sg-row-text">
+                  <div class="sg-row-title" id="mv-cli-status-title">Mullvad VPN (Desktop Tunnel)</div>
+                  <div class="sg-row-desc" id="mv-cli-status-desc">Connect or disconnect your local Mullvad VPN client directly from Singularity.</div>
+                </div>
+                <div class="sg-row-ctrl" style="display:flex;align-items:center;gap:8px;">
+                  <select id="sel-mv-cli-location" class="engine-pill-select" aria-label="Mullvad location">
+                    <option value="auto">Auto</option>
+                    <option value="fr">France (FR)</option>
+                    <option value="ch">Switzerland (CH)</option>
+                    <option value="de">Germany (DE)</option>
+                    <option value="nl">Netherlands (NL)</option>
+                    <option value="se">Sweden (SE)</option>
+                    <option value="gb">UK (GB)</option>
+                    <option value="us">USA (US)</option>
+                    <option value="ca">Canada (CA)</option>
+                    <option value="jp">Japan (JP)</option>
+                  </select>
+                  <button type="button" class="toggle-pill" id="btn-mv-cli-toggle">OFF</button>
+                </div>
+              </div>
+              <div class="sg-row">
+                <div class="sg-row-text">
                   <div class="sg-row-title" id="mv-pc-detect-title" data-i18n="mv_pc_detect_title">Local Mullvad VPN PC Client</div>
-                  <div class="sg-row-desc" id="mv-pc-detect-desc" data-i18n="mv_pc_detect_desc">Link Singularity directly to your installed Mullvad VPN desktop app (SOCKS5h 10.64.0.1:1080).</div>
+                  <div class="sg-row-desc" id="mv-pc-detect-desc" data-i18n="mv_pc_detect_desc">Route browser traffic through Mullvad in-tunnel SOCKS5h proxy (10.64.0.1:1080).</div>
                 </div>
                 <div class="sg-row-ctrl">
                   <button type="button" class="toggle-pill" id="btn-mv-link-pc">OFF</button>
@@ -1683,7 +1704,7 @@
               </div>
               <div class="sg-row-col">
                 <div class="sg-subhead" data-i18n="mv_bypass_title">VPN Split-Tunnel Bypass Domains (Direct Connection)</div>
-                <div class="sg-row-desc" data-i18n="mv_bypass_desc">Websites listed here bypass the Mullvad tunnel directly (e.g. netflix.com, banking sites).</div>
+                <div class="sg-row-desc" id="mv-bypass-runtime-desc" data-i18n="mv_bypass_desc">Websites listed here bypass the Mullvad tunnel directly via split-tunnel (e.g. netflix.com, banking sites).</div>
                 <div class="sg-inline-form">
                   <input id="mv-bypass-input" class="text-field" style="flex:1;min-width:200px;" type="text" placeholder="Domain to exclude from VPN (e.g. netflix.com)" data-i18n-placeholder="mv_bypass_ph" />
                   <button type="button" id="btn-mv-bypass-add" class="btn-gold" data-i18n="btn_add">Add</button>

@@ -1989,21 +1989,70 @@ fn test_laptop_battery_youtube_power_optimizations_invariants() {
         "windows_tabs.rs must pass initial power_saver_init script when spawning tabs in Power Saver mode"
     );
 
-    // 4. windows_loop.rs: coalesced CefPump deadlines, zero XButton polling on CefPump wakeups,
-    //    periodic + on-spawn EcoQoS refresh for new CEF subprocesses, live tab Power Saver sync,
-    //    and throttled MediaProgressChanged UI sync / SSD flushes.
+    // 4. windows_loop.rs: coalesced CefPump deadlines (only stretching when minimized+Power Saver),
+    //    zero XButton polling on CefPump wakeups, minimized-only process-tree EcoQoS (never throttling
+    //    foreground work onto E-cores), live tab Power Saver sync, and throttled MediaProgressChanged.
     assert!(
         loop_src.contains("cef_pump_scheduled_deadline_ms")
             && loop_src.contains("power_saver_atomic")
+            && loop_src.contains("all_minimized_atomic")
+            && loop_src.contains("let eco_minimized =")
             && loop_src.contains("pump_deadline_cb.compare_exchange_weak")
             && loop_src.contains("woke_for_os_event = false;")
-            && loop_src.contains("last_eco_qos_refresh_at")
-            && loop_src.contains("if power_saver_mode && auto_toggled_to.is_none()")
+            && loop_src.contains("let want_tree_eco_qos = power_saver_mode && all_minimized;")
+            && loop_src.contains("eco_qos_currently_applied")
             && loop_src.contains("POWER_SAVER_TAB_ENABLE_JS")
             && loop_src.contains("POWER_SAVER_TAB_DISABLE_JS")
             && loop_src.contains("let should_sync_ui = reset")
             && loop_src.contains("Duration::from_secs(60)"),
-        "windows_loop.rs must coalesce CefPump, refresh EcoQoS for newly spawned child processes, sync live tabs, and throttle media UI/SSD flushes"
+        "windows_loop.rs must coalesce CefPump without throttling foreground, scope process-tree EcoQoS to minimized Power Saver, sync live tabs, and throttle media UI/SSD flushes"
+    );
+}
+
+#[test]
+fn test_mullvad_cli_and_live_cef_split_tunnel_proxy_invariants() {
+    let main_src = read_crate_file("src/main.rs");
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let routes_src = read_crate_file("src/server/routes.rs");
+
+    // 1. Direct-bypass helper CLI runs before libcef.dll is touched
+    assert!(
+        main_src.contains("\"--mullvad-direct-proxy\"")
+            && main_src.contains("run_mullvad_direct_proxy_helper("),
+        "main.rs must handle --mullvad-direct-proxy before CEF initialization"
+    );
+
+    // 2. Live CEF RequestContext proxy preference applier (system / fixed_servers / pac_script)
+    assert!(
+        cef_src.contains("pub fn apply_proxy_config_to_request_context(")
+            && cef_src.contains("pub fn apply_global_proxy_config(")
+            && cef_src.contains("request_context_get_global_context()")
+            && cef_src.contains("ctx.set_preference(")
+            && cef_src.contains("\"pac_script\"")
+            && cef_src.contains("\"pac_url\""),
+        "cef_runtime.rs must apply live CEF proxy preferences via RequestContext::set_preference"
+    );
+
+    // 3. WinEvent::ApplyCefProxyConfig hook, startup sync, and clean shutdown in windows_loop.rs
+    assert!(
+        state_src.contains("ApplyCefProxyConfig(crate::mullvad_cli::CefProxySpec)")
+            && loop_src.contains("crate::mullvad_cli::register_cef_proxy_hook(")
+            && loop_src.contains("WinEvent::ApplyCefProxyConfig(spec) =>")
+            && loop_src.contains("cef_runtime::apply_global_proxy_config(&spec)")
+            && loop_src.contains("crate::mullvad_cli::shutdown_direct_proxy_helper()"),
+        "windows_loop.rs must wire register_cef_proxy_hook, ApplyCefProxyConfig, and helper teardown"
+    );
+
+    // 4. routes.rs exposes real Mullvad CLI connect/disconnect and syncs bypass runtime on mutations
+    assert!(
+        routes_src.contains("\"/api/mullvad/cli_connect\"")
+            && routes_src.contains("\"/api/mullvad/cli_disconnect\"")
+            && routes_src.contains("crate::mullvad_cli::connect_mullvad_cli(")
+            && routes_src.contains("crate::mullvad_cli::disconnect_mullvad_cli()")
+            && routes_src.contains("crate::mullvad_cli::sync_mullvad_bypass_runtime("),
+        "routes.rs must expose /api/mullvad/cli_connect, /api/mullvad/cli_disconnect, and live bypass runtime sync"
     );
 }
 

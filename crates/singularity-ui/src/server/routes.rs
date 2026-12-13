@@ -3178,6 +3178,9 @@ fn dispatch_mullvad_and_adblock_routes(
                 return Some(r);
             }
             let (detected, path) = detect_local_mullvad_vpn_cross_platform();
+            let cli_status = crate::mullvad_cli::query_mullvad_cli_status();
+            let (direct_active, direct_port, split_reg) =
+                crate::mullvad_cli::current_direct_proxy_status();
             let (mullvad_linked, strict_killswitch) = {
                 let shell = lock_recover(shell_mutex);
                 (
@@ -3185,17 +3188,106 @@ fn dispatch_mullvad_and_adblock_routes(
                     shell.core.mullvad_vpn.kill_switch().is_strict_enabled(),
                 )
             };
+            let eff_detected = detected || cli_status.cli_found;
+            let eff_path = path.or_else(|| cli_status.cli_path.clone());
             HttpResponse::json(
                 "200 OK",
                 &serde_json::json!({
                     "ok": true,
-                    "detected": detected,
-                    "path": path,
+                    "detected": eff_detected,
+                    "path": eff_path,
                     "mullvad_linked": mullvad_linked,
                     "strict_killswitch": strict_killswitch,
-                    "socks5_proxy": "10.64.0.1:1080"
+                    "socks5_proxy": "10.64.0.1:1080",
+                    "daemon_state": cli_status.state,
+                    "daemon_connected": cli_status.connected,
+                    "daemon_relay": cli_status.relay,
+                    "daemon_location": cli_status.location,
+                    "daemon_ipv4": cli_status.ipv4,
+                    "daemon_raw": cli_status.raw_status,
+                    "direct_proxy_active": direct_active,
+                    "direct_proxy_port": direct_port,
+                    "split_tunnel_registered": split_reg
                 }),
             )
+        }
+        "/api/mullvad/cli_connect" => {
+            let body = match require_post_json(req) {
+                Ok(b) => b,
+                Err(r) => return Some(r),
+            };
+            let location = body
+                .get("location")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match crate::mullvad_cli::connect_mullvad_cli(location) {
+                Ok(cli_status) => {
+                    let (root_dir, linked, bypass_domains) = {
+                        let shell = lock_recover(shell_mutex);
+                        (
+                            shell.roaming.root_dir().to_path_buf(),
+                            shell.roaming.profile.mullvad_linked,
+                            shell.roaming.profile.mullvad_bypass_domains.clone(),
+                        )
+                    };
+                    let runtime = crate::mullvad_cli::sync_mullvad_bypass_runtime(
+                        &root_dir,
+                        linked,
+                        &bypass_domains,
+                    );
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "daemon_state": cli_status.state,
+                            "daemon_connected": cli_status.connected,
+                            "daemon_relay": cli_status.relay,
+                            "daemon_location": cli_status.location,
+                            "daemon_ipv4": cli_status.ipv4,
+                            "daemon_raw": cli_status.raw_status,
+                            "direct_proxy_active": runtime.direct_proxy_active,
+                            "direct_proxy_port": runtime.direct_proxy_port,
+                            "split_tunnel_registered": runtime.split_tunnel_registered,
+                            "cef_proxy_mode": runtime.cef_proxy_mode
+                        }),
+                    )
+                }
+                Err(err) => json_ok_err("400 Bad Request", &err),
+            }
+        }
+        "/api/mullvad/cli_disconnect" => {
+            if let Err(r) = require_post_json(req) {
+                return Some(r);
+            }
+            match crate::mullvad_cli::disconnect_mullvad_cli() {
+                Ok(cli_status) => {
+                    let (root_dir, linked, bypass_domains) = {
+                        let shell = lock_recover(shell_mutex);
+                        (
+                            shell.roaming.root_dir().to_path_buf(),
+                            shell.roaming.profile.mullvad_linked,
+                            shell.roaming.profile.mullvad_bypass_domains.clone(),
+                        )
+                    };
+                    let runtime = crate::mullvad_cli::sync_mullvad_bypass_runtime(
+                        &root_dir,
+                        linked,
+                        &bypass_domains,
+                    );
+                    HttpResponse::json(
+                        "200 OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "daemon_state": cli_status.state,
+                            "daemon_connected": cli_status.connected,
+                            "daemon_raw": cli_status.raw_status,
+                            "cef_proxy_mode": runtime.cef_proxy_mode
+                        }),
+                    )
+                }
+                Err(err) => json_ok_err("400 Bad Request", &err),
+            }
         }
         "/api/mullvad/link_local" => {
             let body = match require_post_json(req) {
@@ -3209,7 +3301,7 @@ fn dispatch_mullvad_and_adblock_routes(
                 .unwrap_or(true);
             let strict_ks_opt = body.get("strict_killswitch").and_then(|v| v.as_bool());
             let (detected, path) = detect_local_mullvad_vpn_cross_platform();
-            let effective_strict = {
+            let (effective_strict, root_dir, bypass_domains) = {
                 let mut shell = lock_recover(shell_mutex);
                 shell.roaming.profile.mullvad_linked = linked;
                 if linked {
@@ -3239,8 +3331,17 @@ fn dispatch_mullvad_and_adblock_routes(
                     let _ = apply_strict_killswitch_pref(&mut shell, strict, true);
                 }
                 let _ = shell.roaming.save_profile();
-                shell.core.mullvad_vpn.kill_switch().is_strict_enabled()
+                (
+                    shell.core.mullvad_vpn.kill_switch().is_strict_enabled(),
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.mullvad_bypass_domains.clone(),
+                )
             };
+            let runtime = crate::mullvad_cli::sync_mullvad_bypass_runtime(
+                &root_dir,
+                linked,
+                &bypass_domains,
+            );
             HttpResponse::json(
                 "200 OK",
                 &serde_json::json!({
@@ -3249,7 +3350,12 @@ fn dispatch_mullvad_and_adblock_routes(
                     "detected": detected,
                     "path": path,
                     "socks5_proxy": if linked { "10.64.0.1:1080" } else { "" },
-                    "strict_killswitch": effective_strict
+                    "strict_killswitch": effective_strict,
+                    "direct_proxy_active": runtime.direct_proxy_active,
+                    "direct_proxy_port": runtime.direct_proxy_port,
+                    "split_tunnel_registered": runtime.split_tunnel_registered,
+                    "cef_proxy_mode": runtime.cef_proxy_mode,
+                    "warning": runtime.warning
                 }),
             )
         }
@@ -3272,6 +3378,8 @@ fn dispatch_mullvad_and_adblock_routes(
                         shell.core.mullvad_vpn.split_tunnel_domain_rules().len(),
                     )
                 };
+                let (direct_active, direct_port, split_reg) =
+                    crate::mullvad_cli::current_direct_proxy_status();
                 HttpResponse::json(
                     "200 OK",
                     &serde_json::json!({
@@ -3279,7 +3387,10 @@ fn dispatch_mullvad_and_adblock_routes(
                         "action": "list",
                         "domains": domains,
                         "bypass_domains": domains,
-                        "split_tunnel_rules_count": rules_count
+                        "split_tunnel_rules_count": rules_count,
+                        "direct_proxy_active": direct_active,
+                        "direct_proxy_port": direct_port,
+                        "split_tunnel_registered": split_reg
                     }),
                 )
             } else if action.eq_ignore_ascii_case("add") {
@@ -3289,7 +3400,7 @@ fn dispatch_mullvad_and_adblock_routes(
                         "Invalid or disallowed domain for Mullvad split-tunnel bypass.",
                     ));
                 };
-                let res: Result<(bool, Vec<String>), &'static str> = {
+                let res: Result<(bool, Vec<String>, PathBuf, bool), &'static str> = {
                     let mut shell = lock_recover(shell_mutex);
                     let already = shell
                         .roaming
@@ -3309,21 +3420,36 @@ fn dispatch_mullvad_and_adblock_routes(
                         }
                         sync_mullvad_bypass_rules(&mut shell, None);
                         let _ = shell.roaming.save_profile();
-                        Ok((!already, shell.roaming.profile.mullvad_bypass_domains.clone()))
+                        Ok((
+                            !already,
+                            shell.roaming.profile.mullvad_bypass_domains.clone(),
+                            shell.roaming.root_dir().to_path_buf(),
+                            shell.roaming.profile.mullvad_linked,
+                        ))
                     }
                 };
                 match res {
-                    Ok((added, domains)) => HttpResponse::json(
-                        "200 OK",
-                        &serde_json::json!({
-                            "ok": true,
-                            "action": "add",
-                            "domain": norm_domain,
-                            "added": added,
-                            "domains": domains,
-                            "bypass_domains": domains
-                        }),
-                    ),
+                    Ok((added, domains, root_dir, linked)) => {
+                        let runtime = crate::mullvad_cli::sync_mullvad_bypass_runtime(
+                            &root_dir, linked, &domains,
+                        );
+                        HttpResponse::json(
+                            "200 OK",
+                            &serde_json::json!({
+                                "ok": true,
+                                "action": "add",
+                                "domain": norm_domain,
+                                "added": added,
+                                "domains": domains,
+                                "bypass_domains": domains,
+                                "direct_proxy_active": runtime.direct_proxy_active,
+                                "direct_proxy_port": runtime.direct_proxy_port,
+                                "split_tunnel_registered": runtime.split_tunnel_registered,
+                                "cef_proxy_mode": runtime.cef_proxy_mode,
+                                "warning": runtime.warning
+                            }),
+                        )
+                    }
                     Err(msg) => json_ok_err("400 Bad Request", msg),
                 }
             } else if action.eq_ignore_ascii_case("remove") {
@@ -3339,7 +3465,7 @@ fn dispatch_mullvad_and_adblock_routes(
                         "Missing domain to remove from Mullvad bypass list.",
                     ));
                 }
-                let (removed, domains) = {
+                let (removed, domains, root_dir, linked) = {
                     let mut shell = lock_recover(shell_mutex);
                     let before = shell.roaming.profile.mullvad_bypass_domains.len();
                     shell
@@ -3350,8 +3476,15 @@ fn dispatch_mullvad_and_adblock_routes(
                     let removed = shell.roaming.profile.mullvad_bypass_domains.len() < before;
                     sync_mullvad_bypass_rules(&mut shell, Some(&norm_domain));
                     let _ = shell.roaming.save_profile();
-                    (removed, shell.roaming.profile.mullvad_bypass_domains.clone())
+                    (
+                        removed,
+                        shell.roaming.profile.mullvad_bypass_domains.clone(),
+                        shell.roaming.root_dir().to_path_buf(),
+                        shell.roaming.profile.mullvad_linked,
+                    )
                 };
+                let runtime =
+                    crate::mullvad_cli::sync_mullvad_bypass_runtime(&root_dir, linked, &domains);
                 HttpResponse::json(
                     "200 OK",
                     &serde_json::json!({
@@ -3360,7 +3493,12 @@ fn dispatch_mullvad_and_adblock_routes(
                         "domain": norm_domain,
                         "removed": removed,
                         "domains": domains,
-                        "bypass_domains": domains
+                        "bypass_domains": domains,
+                        "direct_proxy_active": runtime.direct_proxy_active,
+                        "direct_proxy_port": runtime.direct_proxy_port,
+                        "split_tunnel_registered": runtime.split_tunnel_registered,
+                        "cef_proxy_mode": runtime.cef_proxy_mode,
+                        "warning": runtime.warning
                     }),
                 )
             } else {

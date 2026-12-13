@@ -4073,6 +4073,82 @@ pub fn create_isolated_request_context(cache_path: &Path) -> Option<RequestConte
     request_context_create_context(Some(&settings), None)
 }
 
+/// Applies a live Chromium `"proxy"` preference (`system`, `fixed_servers`, or `pac_script`) to
+/// the given CEF `RequestContext` without restarting the browser. Must run on the CEF UI thread.
+pub fn apply_proxy_config_to_request_context(
+    ctx: &RequestContext,
+    spec: &crate::mullvad_cli::CefProxySpec,
+) -> Result<(), String> {
+    let mut dict = dictionary_value_create()
+        .ok_or_else(|| "CEF dictionary_value_create returned None".to_string())?;
+    match spec {
+        crate::mullvad_cli::CefProxySpec::System => {
+            let _ = dict.set_string(
+                Some(&CefString::from("mode")),
+                Some(&CefString::from("system")),
+            );
+        }
+        crate::mullvad_cli::CefProxySpec::FixedServers {
+            server,
+            bypass_list,
+        } => {
+            let _ = dict.set_string(
+                Some(&CefString::from("mode")),
+                Some(&CefString::from("fixed_servers")),
+            );
+            let _ = dict.set_string(
+                Some(&CefString::from("server")),
+                Some(&CefString::from(server.as_str())),
+            );
+            if !bypass_list.is_empty() {
+                let _ = dict.set_string(
+                    Some(&CefString::from("bypass_list")),
+                    Some(&CefString::from(bypass_list.as_str())),
+                );
+            }
+        }
+        crate::mullvad_cli::CefProxySpec::PacScript { pac_url } => {
+            let _ = dict.set_string(
+                Some(&CefString::from("mode")),
+                Some(&CefString::from("pac_script")),
+            );
+            let _ = dict.set_string(
+                Some(&CefString::from("pac_url")),
+                Some(&CefString::from(pac_url.as_str())),
+            );
+        }
+    }
+    let mut val =
+        value_create().ok_or_else(|| "CEF value_create returned None".to_string())?;
+    if val.set_dictionary(Some(&mut dict)) == 0 {
+        return Err("CEF Value::set_dictionary failed".to_string());
+    }
+    let mut err_str = CefString::default();
+    let ok = ctx.set_preference(
+        Some(&CefString::from("proxy")),
+        Some(&mut val),
+        Some(&mut err_str),
+    );
+    if ok == 0 {
+        let detail = err_str.to_string();
+        return Err(if detail.is_empty() {
+            "CEF set_preference('proxy') returned 0".to_string()
+        } else {
+            detail
+        });
+    }
+    Ok(())
+}
+
+/// Applies a live Chromium `"proxy"` preference to CEF's global default `RequestContext`.
+pub fn apply_global_proxy_config(
+    spec: &crate::mullvad_cli::CefProxySpec,
+) -> Result<(), String> {
+    let ctx = request_context_get_global_context()
+        .ok_or_else(|| "CEF request_context_get_global_context returned None".to_string())?;
+    apply_proxy_config_to_request_context(&ctx, spec)
+}
+
 /// Returns `true` for internal/in-memory browser schemes that never emit outbound network traffic
 /// (must only be called AFTER `is_blocked_local_ipc_url` has rejected `file://` and local-IPC blobs).
 fn is_internal_or_non_network_cef_url(url: &str) -> bool {

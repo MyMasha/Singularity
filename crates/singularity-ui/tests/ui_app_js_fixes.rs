@@ -9818,6 +9818,39 @@ const vm = require("vm");
     );
 }
 
+#[test]
+fn test_mullvad_real_cli_toggle_and_site_exclusion_ui() {
+    let js = app_js();
+    let html = read_ui_asset("assets/ui/body.html");
+
+    // 1. Settings #pane-mullvad includes real Mullvad desktop tunnel toggle & country selector
+    assert!(
+        html.contains("id=\"btn-mv-cli-toggle\"")
+            && html.contains("id=\"sel-mv-cli-location\"")
+            && html.contains("id=\"mv-cli-status-title\"")
+            && html.contains("id=\"mv-bypass-runtime-desc\""),
+        "body.html must expose Mullvad desktop CLI connect/disconnect toggle and location selector"
+    );
+
+    // 2. Popover & Settings wire real /api/mullvad/cli_connect, /api/mullvad/cli_disconnect,
+    //    /api/mullvad/bypass, and live split-tunnel direct-proxy feedback.
+    let mv_pop = slice_between(&js, "else if (kind === \"mullvad\") {", "// --- POPOVER 9:");
+    assert!(
+        mv_pop.contains("/api/mullvad/cli_connect")
+            && mv_pop.contains("/api/mullvad/cli_disconnect")
+            && mv_pop.contains("/api/mullvad/bypass")
+            && mv_pop.contains("det.daemon_connected")
+            && mv_pop.contains("det.direct_proxy_active")
+            && mv_pop.contains("det.split_tunnel_registered"),
+        "Mullvad popover must wire real CLI connect/disconnect, site bypass, and live split-tunnel status"
+    );
+    assert!(
+        js.contains("toggleMullvadCliVpn")
+            && js.contains("refreshMullvadCliSettingsStatus"),
+        "Settings must wire toggleMullvadCliVpn and refreshMullvadCliSettingsStatus"
+    );
+}
+
 
 
 

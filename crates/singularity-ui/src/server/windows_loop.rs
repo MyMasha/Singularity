@@ -667,6 +667,12 @@ pub(super) fn run_windows_frameless_browser(
     crate::api_v3::register_cef_cookie_control_hook(Arc::new(WindowsCefCookieControlHook {
         proxy: proxy.clone(),
     }));
+    {
+        let proxy_cfg_proxy = proxy.clone();
+        crate::mullvad_cli::register_cef_proxy_hook(Arc::new(move |spec| {
+            let _ = proxy_cfg_proxy.send_event(WinEvent::ApplyCefProxyConfig(spec));
+        }));
+    }
 
     let launched_private = smoke_opt.is_none()
         && std::env::args()
@@ -807,9 +813,11 @@ pub(super) fn run_windows_frameless_browser(
     let cef_pump_immediate_queued = Arc::new(AtomicBool::new(false));
     let cef_pump_scheduled_deadline_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let power_saver_atomic = Arc::new(AtomicBool::new(initial_power_saver));
+    let all_minimized_atomic = Arc::new(AtomicBool::new(false));
     let pump_queued_cb = Arc::clone(&cef_pump_immediate_queued);
     let pump_deadline_cb = Arc::clone(&cef_pump_scheduled_deadline_ms);
     let pump_eco_cb = Arc::clone(&power_saver_atomic);
+    let pump_min_cb = Arc::clone(&all_minimized_atomic);
     let pump_proxy = proxy.clone();
     let relaunch_proxy = proxy.clone();
     let cef_guard_res = CefRuntimeGuard::initialize(
@@ -825,12 +833,18 @@ pub(super) fn run_windows_frameless_browser(
                     let _ = pump_proxy.send_event(WinEvent::CefPump(0));
                 }
             } else {
-                let eco = pump_eco_cb.load(Ordering::Relaxed);
+                let eco_minimized =
+                    pump_eco_cb.load(Ordering::Relaxed) && pump_min_cb.load(Ordering::Relaxed);
                 let raw_delay = delay_ms as u64;
-                // In Power Saver mode, coalesce tiny 1-15ms renderer timer requests to >= 16ms
-                // so video playback and idle tabs do not wake the main loop at 120-240 Hz.
-                let eff_delay = if eco { raw_delay.max(16) } else { raw_delay };
-                let coalesce_ms: u64 = if eco { 12 } else { 3 };
+                // Only stretch tiny renderer timer delays when ALL windows are minimized in Power
+                // Saver mode; while visible, never delay Chromium past vsync (avoids missed-frame
+                // catch-up CPU spikes) and keep a tight 2ms dedup window.
+                let eff_delay = if eco_minimized {
+                    raw_delay.max(16)
+                } else {
+                    raw_delay
+                };
+                let coalesce_ms: u64 = if eco_minimized { 12 } else { 2 };
                 let now_ms = cef_pump_epoch.elapsed().as_millis() as u64;
                 let target_ms = now_ms.saturating_add(eff_delay);
                 let mut cur = pump_deadline_cb.load(Ordering::Acquire);
@@ -1250,8 +1264,36 @@ pub(super) fn run_windows_frameless_browser(
     const POWER_SAVER_TAB_ENABLE_JS: &str = "globalThis.__sgPowerSaverActive=true;if(typeof globalThis.__sgSetPowerSaver==='function')globalThis.__sgSetPowerSaver(true);";
     const POWER_SAVER_TAB_DISABLE_JS: &str = "globalThis.__sgPowerSaverActive=false;if(typeof globalThis.__sgSetPowerSaver==='function')globalThis.__sgSetPowerSaver(false);";
     let mut power_saver_mode = initial_power_saver;
-    let _ = set_win32_process_eco_qos(power_saver_mode);
+    // Do NOT force Windows 11 EcoQoS onto active foreground browser/GPU/tab processes:
+    // throttling foreground work onto low-clock E-cores raises CPU % and breaks race-to-idle.
+    // Chromium's native `UseEcoQoSForBackgroundProcess` handles background tabs while visible,
+    // and we engage full process-tree EcoQoS only when all windows are minimized in Power Saver.
+    let mut eco_qos_currently_applied = false;
     let mut last_eco_qos_refresh_at = std::time::Instant::now();
+    if smoke_tracker.is_none() {
+        let (init_mv_linked, init_mv_bypass, init_mv_root) = shared_shell
+            .lock()
+            .map(|s| {
+                (
+                    s.roaming.profile.mullvad_linked,
+                    s.roaming.profile.mullvad_bypass_domains.clone(),
+                    s.roaming.root_dir().to_path_buf(),
+                )
+            })
+            .unwrap_or_else(|_| (false, Vec::new(), root_dir.clone()));
+        if init_mv_linked || !init_mv_bypass.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("singularity-mullvad-init".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let _ = crate::mullvad_cli::sync_mullvad_bypass_runtime(
+                        &init_mv_root,
+                        init_mv_linked,
+                        &init_mv_bypass,
+                    );
+                });
+        }
+    }
     let mut last_power_poll_at = std::time::Instant::now()
         .checked_sub(Duration::from_secs(25))
         .unwrap_or_else(std::time::Instant::now);
@@ -1289,6 +1331,13 @@ pub(super) fn run_windows_frameless_browser(
     event_loop.run(move |event, elwt, control_flow| {
         let now_tick = std::time::Instant::now();
         let all_minimized = windows.values().all(|st| st.was_minimized);
+        all_minimized_atomic.store(all_minimized, Ordering::Relaxed);
+        let want_tree_eco_qos = power_saver_mode && all_minimized;
+        if want_tree_eco_qos != eco_qos_currently_applied {
+            let _ = set_win32_process_eco_qos(want_tree_eco_qos);
+            eco_qos_currently_applied = want_tree_eco_qos;
+            last_eco_qos_refresh_at = now_tick;
+        }
         let has_pending_popover_reveal = windows.values().any(|st| {
             st.floating_popover
                 .as_ref()
@@ -1402,8 +1451,12 @@ pub(super) fn run_windows_frameless_browser(
                                 power_saver_mode = auto_engaged;
                                 power_saver_atomic.store(auto_engaged, Ordering::Release);
                                 auto_toggled_to = Some(auto_engaged);
-                                let _ = set_win32_process_eco_qos(auto_engaged);
-                                last_eco_qos_refresh_at = now;
+                                let next_tree_eco = auto_engaged && all_minimized;
+                                if next_tree_eco != eco_qos_currently_applied {
+                                    let _ = set_win32_process_eco_qos(next_tree_eco);
+                                    eco_qos_currently_applied = next_tree_eco;
+                                    last_eco_qos_refresh_at = now;
+                                }
                                 if let Ok(mut shell) = shared_shell.lock() {
                                     shell.roaming.profile.power_saver_mode = auto_engaged;
                                     shell.sync_power_saver_runtime();
@@ -1421,16 +1474,19 @@ pub(super) fn run_windows_frameless_browser(
                                         b.evaluate_script(tab_ps_js);
                                     }
                                 }
-                                if auto_engaged {
-                                    cef_runtime::trim_process_working_set();
-                                }
                             }
                         }
                     }
-                    // Periodically re-apply Windows 11 EcoQoS while Power Saver is active so
-                    // CEF renderer / GPU / utility subprocesses spawned after startup inherit it.
-                    if power_saver_mode && auto_toggled_to.is_none() {
+                    // While minimized in Power Saver mode, periodically refresh EcoQoS so any
+                    // background CEF child process inherits Efficiency Mode without throttling foreground.
+                    if power_saver_mode
+                        && all_minimized
+                        && auto_toggled_to.is_none()
+                        && now.saturating_duration_since(last_eco_qos_refresh_at)
+                            >= Duration::from_secs(30)
+                    {
                         let _ = set_win32_process_eco_qos(true);
+                        eco_qos_currently_applied = true;
                         last_eco_qos_refresh_at = now;
                     }
                     let telemetry_changed = last_emitted_power_telemetry != Some(telemetry);
@@ -2510,6 +2566,15 @@ pub(super) fn run_windows_frameless_browser(
                     }
                     cef_runtime::pump_cef_message_loop();
                 }
+                WinEvent::ApplyCefProxyConfig(spec) => {
+                    if let Err(err) = cef_runtime::apply_global_proxy_config(&spec) {
+                        eprintln!("[singularity-mullvad] Failed applying global CEF proxy pref: {err}");
+                    }
+                    if let Some(ref inc_ctx) = incognito_ctx {
+                        let _ = cef_runtime::apply_proxy_config_to_request_context(inc_ctx, &spec);
+                    }
+                    cef_runtime::pump_cef_message_loop();
+                }
                 WinEvent::DownloadDirPicked { win_id, path } => {
                     if let Some(clean_dir) = validate_picked_download_dir(&path) {
                         {
@@ -2744,13 +2809,6 @@ pub(super) fn run_windows_frameless_browser(
                             } else if let Some(b) = st.tab_browsers.get(&tab_id) {
                                 b.cache_hwnd(hwnd);
                                 st.layout_cache.invalidate_tab(Some(tab_id));
-                                if power_saver_mode
-                                    && tab_id != 9999
-                                    && last_eco_qos_refresh_at.elapsed() >= Duration::from_secs(2)
-                                {
-                                    let _ = set_win32_process_eco_qos(true);
-                                    last_eco_qos_refresh_at = std::time::Instant::now();
-                                }
                                 if tab_id == 9999 {
                                     if let Some(ref mut sm) = smoke_tracker {
                                         if !sm.smoke_tab_closed {
@@ -7880,8 +7938,12 @@ pub(super) fn run_windows_frameless_browser(
                                 power_saver_mode = enabled;
                                 power_saver_atomic.store(enabled, Ordering::Release);
                                 manual_power_saver_override = Some(enabled);
-                                let _ = set_win32_process_eco_qos(enabled);
-                                last_eco_qos_refresh_at = std::time::Instant::now();
+                                let next_tree_eco = enabled && all_minimized;
+                                if next_tree_eco != eco_qos_currently_applied {
+                                    let _ = set_win32_process_eco_qos(next_tree_eco);
+                                    eco_qos_currently_applied = next_tree_eco;
+                                    last_eco_qos_refresh_at = std::time::Instant::now();
+                                }
                                 if let Ok(mut shell) = shared_shell.lock() {
                                     shell.roaming.profile.power_saver_mode = enabled;
                                     shell.sync_power_saver_runtime();
@@ -7904,9 +7966,6 @@ pub(super) fn run_windows_frameless_browser(
                                             &serde_json::json!({ "power_saver_mode": enabled }),
                                         );
                                     }
-                                }
-                                if enabled {
-                                    cef_runtime::trim_process_working_set();
                                 }
                             }
                             UiIpcCmd::OpenPrivateWindow => {
@@ -8194,6 +8253,7 @@ pub(super) fn run_windows_frameless_browser(
                         crate::crash_guard::mark_clean_shutdown(&root_dir);
                     }
                 }
+                crate::mullvad_cli::shutdown_direct_proxy_helper();
                 if had_open_windows {
                     let drained: Vec<BrowserWindowState> =
                         windows.drain().map(|(_, st)| st).collect();
