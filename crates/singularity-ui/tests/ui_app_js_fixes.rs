@@ -9851,8 +9851,134 @@ fn test_mullvad_real_cli_toggle_and_site_exclusion_ui() {
     );
 }
 
+#[test]
+fn test_zero_reload_freeze_and_lazy_webgl_release_behavior() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
 
+    // 1. Frozen tab styling, WEBGL_lose_context release, and lazy startup init exist
+    assert!(
+        css.contains(".tab-pill.frozen")
+            && js.contains("WEBGL_lose_context")
+            && js.contains("cmd: \"purge_ui_memory\"")
+            && js.contains("cmd: \"freeze_tab\""),
+        "UI must wire .tab-pill.frozen CSS, WEBGL_lose_context release, purge_ui_memory, and freeze_tab IPC"
+    );
 
+    // 2. Behavioral Node test: zero-reload freeze (45s Normal / 20s Eco, 0% unload) + lazy WebGL2 teardown/re-init
+    let sweep_fn = slice_between(
+        &js,
+        "function maxActiveBackgroundTabsForMode()",
+        "function unloadInactiveTabsNow()",
+    );
+    let susp_fn = slice_between(
+        &js,
+        "function setBlackHoleSuspended(susp) {",
+        "function anyModalOpen() {",
+    );
 
+    let script = format!(
+        r#"
+"use strict";
+const assert = require("assert");
 
+let tabUnloadMode = "medium";
+let tabUnloadEffectiveSeconds = 900;
+let powerSaverMode = false;
+let activeTabId = 1;
+let visualRegistryState = {{
+  "performance.tabs.freeze_exceptions_pinned": true,
+  "performance.tabs.freeze_exceptions_audible": true,
+}};
+const ipcLog = [];
+let renderCalls = 0;
+function isInternalUiUrl(u) {{ return !u || u.startsWith("singularity://"); }}
+function sendNativeIpc(msg) {{ ipcLog.push(msg); }}
+function renderTabs() {{ renderCalls++; }}
 
+{sweep_fn}
+
+const now = Date.now();
+var tabs = [
+  {{ id: 1, url: "https://youtube.com/watch?v=active", lastActiveAt: now, unloaded: false, frozen: false }},
+  {{ id: 2, url: "https://github.com/idle-50s", lastActiveAt: now - 50000, unloaded: false, frozen: false }},
+  {{ id: 3, url: "https://docs.rs/idle-25s", lastActiveAt: now - 25000, unloaded: false, frozen: false }},
+  {{ id: 4, url: "https://music.example/playing", lastActiveAt: now - 90000, audible: true, unloaded: false, frozen: false }},
+  {{ id: 5, url: "https://mail.example/pinned", lastActiveAt: now - 90000, pinned: true, unloaded: false, frozen: false }},
+  {{ id: 6, url: "https://loading.example/page", lastActiveAt: now - 90000, isLoading: true, unloaded: false, frozen: false }},
+];
+
+// Normal mode (45s freeze): only tab 2 freezes with ZERO unloads!
+const n1 = freezeInactiveTabsZeroReload(false);
+assert.strictEqual(n1, 1, "Normal mode must freeze only >=45s idle unprotected tab");
+assert.strictEqual(tabs.find(t => t.id === 2).frozen, true);
+assert.strictEqual(tabs.find(t => t.id === 2).unloaded, false, "freezing must NOT unload/reload tab");
+assert.strictEqual(tabs.find(t => t.id === 3).frozen, false, "25s tab must stay warm in Normal mode");
+assert.strictEqual(tabs.find(t => t.id === 4).frozen, false, "audible tab must never freeze");
+assert.strictEqual(tabs.find(t => t.id === 5).frozen, false, "pinned tab must never freeze when protected");
+assert.strictEqual(tabs.find(t => t.id === 6).frozen, false, "loading tab must never freeze");
+assert.deepStrictEqual(ipcLog, [{{ cmd: "freeze_tab", tab_id: 2 }}]);
+
+// Power Saver mode (20s freeze): tab 3 (25s idle) now freezes with ZERO reload!
+powerSaverMode = true;
+const n2 = freezeInactiveTabsZeroReload(false);
+assert.strictEqual(n2, 1, "Power Saver mode must freeze >=20s idle tab");
+assert.strictEqual(tabs.find(t => t.id === 3).frozen, true);
+assert.strictEqual(tabs.find(t => t.id === 3).unloaded, false);
+assert.strictEqual(ipcLog.filter(m => m.cmd === "unload_tab").length, 0, "zero full unloads happened");
+
+// Verify setBlackHoleSuspended idle WebGL2 release + purge_ui_memory + lazy re-init
+let bhSuspended = false;
+let bhCanvasSizeDirty = false;
+let bhReleaseTimer = null;
+let bhRendererActive = true;
+let releaseCalls = 0;
+let initCalls = 0;
+let resumeCalls = 0;
+let scheduledFn = null;
+let scheduledDelay = -1;
+const origSetTimeout = global.setTimeout;
+const origClearTimeout = global.clearTimeout;
+global.setTimeout = (fn, ms) => {{ scheduledFn = fn; scheduledDelay = ms; return 42; }};
+global.clearTimeout = () => {{ scheduledFn = null; }};
+const fakeCanvas = {{ style: {{}}, width: 1280, height: 720 }};
+const fakeVig = {{ style: {{}} }};
+global.document = {{
+  getElementById: (id) => id === "singularity-canvas" ? fakeCanvas : (id === "cinema-vignette" ? fakeVig : null),
+}};
+function bhReleaseFn() {{ releaseCalls++; bhRendererActive = false; }}
+function bhResumeFn() {{ resumeCalls++; }}
+function initBlackHoleRenderer() {{ initCalls++; bhRendererActive = true; }}
+
+{susp_fn}
+
+setBlackHoleSuspended(true);
+assert.strictEqual(fakeCanvas.width, 1);
+assert.strictEqual(fakeCanvas.height, 1);
+assert.strictEqual(scheduledDelay, 2000, "Power Saver must schedule 2s WebGL2 release");
+assert.strictEqual(typeof scheduledFn, "function");
+scheduledFn();
+assert.strictEqual(releaseCalls, 1, "idle timer must release WebGL2 context");
+assert.strictEqual(bhRendererActive, false);
+assert.ok(ipcLog.some(m => m.cmd === "purge_ui_memory"), "idle suspend must trigger purge_ui_memory IPC");
+
+setBlackHoleSuspended(false);
+assert.strictEqual(initCalls, 1, "returning to New Tab must lazily re-init WebGL2 after release");
+assert.strictEqual(bhRendererActive, true);
+assert.strictEqual(resumeCalls, 0);
+
+global.setTimeout = origSetTimeout;
+global.clearTimeout = origClearTimeout;
+console.log("ZERO_RELOAD_FREEZE_AND_WEBGL_OK");
+"#
+    );
+
+    let out = run_node_script(&script).expect("node execution for zero-reload freeze");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("ZERO_RELOAD_FREEZE_AND_WEBGL_OK"),
+        "zero-reload freeze / lazy WebGL2 behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -5514,6 +5514,7 @@ pub(super) fn run_windows_frameless_browser(
                                         st.touch_hot_tab(tab_id);
                                     }
 
+                                    let was_frozen = st.frozen_tabs.remove(&tab_id);
                                     let mut emitted_nav_state = false;
                                     if st.web_visible {
                                         if let Some(existing) = st.tab_browsers.get(&tab_id) {
@@ -5521,7 +5522,17 @@ pub(super) fn run_windows_frameless_browser(
                                             let is_drm = existing.is_drm();
                                             let can_back = existing.can_go_back();
                                             let can_fwd = existing.can_go_forward();
-                                            if let Some(live_url) = read_live_http_url(existing) {
+                                            let live_http_url = read_live_http_url(existing);
+                                            if was_frozen && !is_drm {
+                                                let wake_url = live_http_url
+                                                    .clone()
+                                                    .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
+                                                    .unwrap_or_else(|| url.clone());
+                                                cef_runtime::unfreeze_tab_via_cdp(
+                                                    tab_id, wake_url, bind_port,
+                                                );
+                                            }
+                                            if let Some(live_url) = live_http_url {
                                                 st.tab_last_urls.insert(tab_id, live_url.clone());
                                                 st.tab_nav_history
                                                     .entry(tab_id)
@@ -5542,6 +5553,7 @@ pub(super) fn run_windows_frameless_browser(
                                                         "can_go_back": can_back,
                                                         "can_go_forward": can_fwd,
                                                         "unloaded": false,
+                                                        "frozen": false,
                                                         "ram_active_count": st.tab_browsers.len()
                                                     }),
                                                 );
@@ -5783,7 +5795,9 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::CloseTab { tab_id } => {
                                 cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
+                                cef_runtime::forget_frozen_tab_target(tab_id);
                                 if let Some(st) = windows.get_mut(&wid) {
+                                    st.frozen_tabs.remove(&tab_id);
                                     if tab_id == st.active_tab_id && st.html_fullscreen {
                                         st.html_fullscreen = false;
                                         if !st.user_f11_fullscreen {
@@ -5849,6 +5863,8 @@ pub(super) fn run_windows_frameless_browser(
                                     {
                                         return;
                                     }
+                                    st.frozen_tabs.remove(&tab_id);
+                                    cef_runtime::forget_frozen_tab_target(tab_id);
                                     cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
                                     if let Some(b) = st.tab_browsers.remove(&tab_id) {
                                         let exact_url = read_live_http_url(&b)
@@ -5945,6 +5961,7 @@ pub(super) fn run_windows_frameless_browser(
                                         let mut payload = serde_json::json!({
                                             "tab_id": tab_id,
                                             "unloaded": true,
+                                            "frozen": false,
                                             "is_loading": false,
                                             "audible": false,
                                             "ram_active_count": st.tab_browsers.len()
@@ -5973,6 +5990,50 @@ pub(super) fn run_windows_frameless_browser(
                                         emit_ui_sync(&st.ui_browser, &payload);
                                     }
                                 }
+                            }
+                            UiIpcCmd::FreezeTab { tab_id } => {
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    if tab_id == st.active_tab_id
+                                        && st.web_visible
+                                        && !st.overlay_open
+                                    {
+                                        return;
+                                    }
+                                    if st
+                                        .split_layout
+                                        .as_ref()
+                                        .is_some_and(|tree| tree.leaf_tab_ids().contains(&tab_id))
+                                    {
+                                        return;
+                                    }
+                                    if st.loading_tabs.contains(&tab_id)
+                                        || st.frozen_tabs.contains(&tab_id)
+                                    {
+                                        return;
+                                    }
+                                    let target_url = if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                        if b.is_drm() {
+                                            return;
+                                        }
+                                        read_live_http_url(b)
+                                            .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
+                                    } else {
+                                        return;
+                                    };
+                                    let Some(url) = target_url else {
+                                        return;
+                                    };
+                                    // Transition the tab out of the Win32-visible `keep_hot` pool (`SW_HIDE`)
+                                    // to release its GPU Viz surface/VRAM even in Normal mode, then purge
+                                    // V8/Blink/PartitionAlloc memory and freeze its Page Lifecycle state via CDP
+                                    // (0% background CPU, <10ms instant wake, 0% network reload!).
+                                    st.frozen_tabs.insert(tab_id);
+                                    st.sync_layout();
+                                    cef_runtime::freeze_tab_via_cdp(tab_id, url, bind_port);
+                                }
+                            }
+                            UiIpcCmd::PurgeUiMemory => {
+                                cef_runtime::purge_ui_shell_memory_via_cdp(bind_port);
                             }
                             UiIpcCmd::ToggleTabDrm { tab_id } => {
                                 let is_private = shared_shell

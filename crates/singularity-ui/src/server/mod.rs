@@ -634,6 +634,8 @@ pub fn run_interactive_browser_app_with_smoke(
     );
 
     // Lightweight background watchdog: enforces vault auto-lock in RAM every 15s even with zero HTTP traffic.
+    // Lock-free fast-path: skip acquiring `shared_shell` completely when the vault is already locked
+    // or has no finite auto-lock deadline (zero background mutex contention or wakeups at idle).
     {
         let guard_shell = Arc::clone(&shared_shell);
         let guard_cfg = cfg.clone();
@@ -642,6 +644,13 @@ pub fn run_interactive_browser_app_with_smoke(
             .stack_size(512 * 1024)
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(15));
+                let deadline = guard_cfg.vault_autolock_deadline_unix();
+                if deadline == 0 || deadline == u64::MAX || !guard_cfg.is_vault_unlocked_hint() {
+                    continue;
+                }
+                if unix_now() < deadline {
+                    continue;
+                }
                 let mut shell = lock_recover(&guard_shell);
                 enforce_vault_auto_lock_and_sync(&mut shell, &guard_cfg);
             });

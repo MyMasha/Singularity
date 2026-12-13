@@ -2056,6 +2056,63 @@ fn test_mullvad_cli_and_live_cef_split_tunnel_proxy_invariants() {
     );
 }
 
+#[test]
+fn test_zero_reload_cdp_freeze_and_brave_grade_perf_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let mod_src = read_crate_file("src/server/mod.rs");
 
+    // 1. Brave-grade Chromium memory & CPU features + zero-copy rasterization
+    assert!(
+        cef_src.contains("\"enable-zero-copy\"")
+            && cef_src.contains("ProcessPerSiteUpToMainFrameThreshold")
+            && cef_src.contains("MemoryPurgeInBackground")
+            && cef_src.contains("ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes")
+            && cef_src.contains("FreezeFramesOnVisibility"),
+        "cef_runtime.rs must enable zero-copy and Brave-grade Chromium memory/CPU saving features"
+    );
 
+    // 2. Zero-reload native Chromium CDP tab freezing + safe GC + race-free instant unfreeze
+    //    (must use HeapProfiler.collectGarbage, NEVER destructive Memory.forciblyPurgeJavaScriptMemory!)
+    assert!(
+        cef_src.contains("pub fn freeze_tab_via_cdp(")
+            && cef_src.contains("pub fn unfreeze_tab_via_cdp(")
+            && cef_src.contains("pub fn forget_frozen_tab_target(")
+            && cef_src.contains("pub fn purge_ui_shell_memory_via_cdp(")
+            && cef_src.contains("\"HeapProfiler.collectGarbage\"")
+            && !cef_src.contains("\"Memory.forciblyPurgeJavaScriptMemory\"")
+            && cef_src.contains("\"Page.setWebLifecycleState\"")
+            && cef_src.contains("\"state\": \"frozen\"")
+            && cef_src.contains("\"state\": \"active\""),
+        "cef_runtime.rs must implement CDP zero-reload freeze/unfreeze with safe HeapProfiler.collectGarbage"
+    );
 
+    // 3. Frozen background tabs leave keep_hot (SW_HIDE releases GPU Viz surfaces even in Normal mode)
+    assert!(
+        state_src.contains("FreezeTab {")
+            && state_src.contains("PurgeUiMemory")
+            && state_src.contains("pub(super) frozen_tabs: HashSet<u64>")
+            && state_src.contains("&& !self.frozen_tabs.contains(&tid)"),
+        "windows_state.rs must track frozen_tabs, expose FreezeTab/PurgeUiMemory IPC, and hide frozen tabs from keep_hot"
+    );
+
+    // 4. windows_loop.rs handles FreezeTab, PurgeUiMemory, instant unfreeze on ActivateTab, and cleanup on CloseTab/UnloadTab
+    assert!(
+        loop_src.contains("UiIpcCmd::FreezeTab { tab_id } =>")
+            && loop_src.contains("UiIpcCmd::PurgeUiMemory =>")
+            && loop_src.contains("cef_runtime::freeze_tab_via_cdp(")
+            && loop_src.contains("cef_runtime::unfreeze_tab_via_cdp(")
+            && loop_src.contains("cef_runtime::forget_frozen_tab_target(")
+            && loop_src.contains("cef_runtime::purge_ui_shell_memory_via_cdp("),
+        "windows_loop.rs must wire FreezeTab, PurgeUiMemory, ActivateTab unfreeze, and CloseTab/UnloadTab cleanup"
+    );
+
+    // 5. Vault watchdog uses lock-free fast-path when locked or before deadline (0 idle mutex wakeups)
+    assert!(
+        mod_src.contains("guard_cfg.vault_autolock_deadline_unix()")
+            && mod_src.contains("!guard_cfg.is_vault_unlocked_hint()")
+            && mod_src.contains("if unix_now() < deadline"),
+        "server/mod.rs vault watchdog must skip locking shared_shell when vault is locked or before deadline"
+    );
+}
