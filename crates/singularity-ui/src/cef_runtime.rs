@@ -2620,32 +2620,45 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
   try {{ document.addEventListener('readystatechange', () => repatch(true), true); }} catch (_) {{}}
   try {{ document.addEventListener('DOMContentLoaded', () => repatch(true), true); }} catch (_) {{}}
 
-  // Auto-resize observer for extension popups (uBlock Origin, Proton Pass, etc.)
+  // Auto-resize observer for extension popups (uBlock Origin, Proton Pass, Bitwarden, etc.)
   let lastW = 0;
   let lastH = 0;
   let timer = 0;
+  const parsePx = (val) => {{
+    if (!val || typeof val !== 'string') return 0;
+    const m = /^(\d+(?:\.\d+)?)px$/i.exec(val.trim());
+    if (!m) return 0;
+    const n = Number(m[1]);
+    return isFinite(n) && n > 0 ? Math.ceil(n) : 0;
+  }};
+  const measureEl = (el) => {{
+    if (!el || typeof el.getBoundingClientRect !== 'function') return {{ w: 0, h: 0 }};
+    const r = el.getBoundingClientRect();
+    let cssW = 0;
+    let cssH = 0;
+    try {{
+      const cs = getComputedStyle(el);
+      cssW = Math.max(parsePx(cs.minWidth), parsePx(cs.width));
+      cssH = Math.max(parsePx(cs.minHeight), parsePx(cs.height));
+    }} catch (_) {{}}
+    const w = Math.max(el.scrollWidth || 0, Math.ceil(r.width || 0), cssW);
+    const h = Math.max(el.scrollHeight || 0, Math.ceil(r.height || 0), cssH);
+    return {{ w, h }};
+  }};
   const measureAndEmit = () => {{
     timer = 0;
     const docEl = document.documentElement;
     const body = document.body;
     if (!docEl && !body) return;
-    const rDoc = docEl ? docEl.getBoundingClientRect() : {{ width: 0, height: 0 }};
-    const rBody = body ? body.getBoundingClientRect() : {{ width: 0, height: 0 }};
-    const wRaw = Math.max(
-      docEl ? docEl.scrollWidth : 0,
-      body ? body.scrollWidth : 0,
-      Math.ceil(rBody.width || 0),
-      Math.ceil(rDoc.width || 0)
-    );
-    const hRaw = Math.max(
-      docEl ? docEl.scrollHeight : 0,
-      body ? body.scrollHeight : 0,
-      Math.ceil(rBody.height || 0),
-      Math.ceil(rDoc.height || 0)
-    );
+    const mDoc = measureEl(docEl);
+    const mBody = measureEl(body);
+    const rootChild = body && body.firstElementChild ? body.firstElementChild : null;
+    const mRoot = measureEl(rootChild);
+    const wRaw = Math.max(mDoc.w, mBody.w, mRoot.w);
+    const hRaw = Math.max(mDoc.h, mBody.h, mRoot.h);
     if (wRaw < 80 || hRaw < 60) return;
-    const width = Math.max(220, Math.min(800, Math.ceil(wRaw)));
-    const height = Math.max(120, Math.min(680, Math.ceil(hRaw)));
+    const width = Math.max(420, Math.min(800, Math.ceil(wRaw)));
+    const height = Math.max(320, Math.min(680, Math.ceil(hRaw)));
     if (Math.abs(width - lastW) >= 2 || Math.abs(height - lastH) >= 2) {{
       lastW = width;
       lastH = height;
@@ -2660,10 +2673,15 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
       if (typeof ResizeObserver === 'function') {{
         const ro = new ResizeObserver(scheduleMeasure);
         if (document.documentElement) ro.observe(document.documentElement);
-        if (document.body) ro.observe(document.body);
+        if (document.body) {{
+          ro.observe(document.body);
+          if (document.body.firstElementChild) ro.observe(document.body.firstElementChild);
+        }}
       }}
     }} catch (_) {{}}
     scheduleMeasure();
+    try {{ setTimeout(measureAndEmit, 180); }} catch (_) {{}}
+    try {{ setTimeout(measureAndEmit, 520); }} catch (_) {{}}
   }};
   if (document.readyState === 'loading') {{
     document.addEventListener('DOMContentLoaded', attachObservers, {{ once: true }});
@@ -3613,6 +3631,7 @@ wrap_app! {
         on_pump: Option<CefPumpCallback>,
         on_relaunch: Option<CefRelaunchCallback>,
         enable_widevine_drm: bool,
+        disable_component_update: bool,
     }
 
     impl App {
@@ -3647,7 +3666,7 @@ wrap_app! {
             for sw in switches {
                 cmd.append_switch(Some(&CefString::from(sw)));
             }
-            if !self.enable_widevine_drm {
+            if !self.enable_widevine_drm || self.disable_component_update {
                 cmd.append_switch(Some(&CefString::from("disable-component-update")));
             }
 
@@ -3874,6 +3893,7 @@ pub fn maybe_run_cef_subprocess() -> Option<i32> {
         None,
         None,
         enable_widevine_drm,
+        !enable_widevine_drm,
     );
     let disable_sandbox = is_unsafe_no_sandbox_opt_out();
     let sandbox_info = ScopedCefSandboxInfo::new(disable_sandbox);
@@ -3923,9 +3943,12 @@ impl CefRuntimeGuard {
             && std::env::var("SINGULARITY_DISABLE_WIDEVINE")
                 .map(|v| v.trim() != "1")
                 .unwrap_or(true);
-        if effective_widevine_drm {
+        let widevine_seeded_locally = if effective_widevine_drm {
             let _ = crate::drm_webview::ensure_cef_widevine_ready(profile_dir);
-        }
+            crate::drm_webview::inspect_widevine_status(profile_dir).cef_widevine_ready
+        } else {
+            false
+        };
 
         // Create private in-process Win32 anonymous pipes BEFORE `cef::initialize` so
         // `on_before_command_line_processing` attaches `--remote-debugging-io-pipes`.
@@ -3939,6 +3962,7 @@ impl CefRuntimeGuard {
             Some(on_pump),
             Some(on_relaunch),
             effective_widevine_drm,
+            !effective_widevine_drm || widevine_seeded_locally,
         );
 
         let profile_str = profile_dir.to_string_lossy().into_owned();
@@ -4973,8 +4997,8 @@ wrap_life_span_handler! {
                     host.set_auto_resize_enabled(
                         1,
                         Some(&Size {
-                            width: 240,
-                            height: 120,
+                            width: 420,
+                            height: 320,
                         }),
                         Some(&Size {
                             width: 800,
@@ -5507,8 +5531,8 @@ wrap_display_handler! {
                 return 0;
             }
             if let Some(sz) = new_size {
-                let width = sz.width.clamp(220, 800) as u32;
-                let height = sz.height.clamp(120, 680) as u32;
+                let width = sz.width.clamp(420, 800) as u32;
+                let height = sz.height.clamp(320, 680) as u32;
                 (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized { width, height });
                 return 1;
             }
@@ -6609,6 +6633,45 @@ fn is_dangerous_download_mime(mime: &str) -> bool {
 thread_local! {
     static ACTIVE_DOWNLOAD_CALLBACKS: RefCell<HashMap<(i32, u32), DownloadItemCallback>> =
         RefCell::new(HashMap::new());
+    /// CEF download IDs explicitly canceled by the user so any subsequent `on_download_updated`
+    /// callback (even after a prior `pause()` consumed an older callback handle or before the
+    /// first progress tick) immediately invokes `callback.cancel()` and terminates the stream.
+    static USER_CANCELED_DOWNLOADS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    /// Recently user-canceled download URLs (15s cooldown) used to block runaway website scripts
+    /// from infinitely re-triggering the exact same download without a fresh user gesture.
+    static RECENT_CANCELED_DOWNLOAD_URLS: RefCell<HashMap<String, std::time::Instant>> =
+        RefCell::new(HashMap::new());
+}
+
+fn record_recently_canceled_download_url(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    RECENT_CANCELED_DOWNLOAD_URLS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(15));
+            if map.len() >= 64 {
+                map.clear();
+            }
+            map.insert(trimmed.to_string(), now);
+        }
+    });
+}
+
+fn is_recently_canceled_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    RECENT_CANCELED_DOWNLOAD_URLS.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|map| map.get(trimmed).copied())
+            .is_some_and(|ts| now.saturating_duration_since(ts) < std::time::Duration::from_secs(15))
+    })
 }
 
 fn dispatch_download_callback_action(cb: DownloadItemCallback, action: &str) -> bool {
@@ -6631,6 +6694,45 @@ fn dispatch_download_callback_action(cb: DownloadItemCallback, action: &str) -> 
 /// (`"pause"`, `"resume"`, `"cancel"`), falling back to `cef_id` lookup if `browser_id == 0`.
 #[allow(dead_code)]
 pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &str) -> bool {
+    let act = action.trim();
+    if act.eq_ignore_ascii_case("cancel") {
+        USER_CANCELED_DOWNLOADS.with(|cell| {
+            if let Ok(mut set) = cell.try_borrow_mut() {
+                if set.len() >= 256 {
+                    set.clear();
+                }
+                set.insert(cef_id);
+            }
+        });
+        // Collect and remove ALL matching callbacks outside any RefCell borrow before invoking
+        // `cb.cancel()` so CEF re-entrancy into `on_download_updated` can never hit a live borrow.
+        let matching_cbs: Vec<DownloadItemCallback> = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                let keys: Vec<(i32, u32)> = map
+                    .keys()
+                    .copied()
+                    .filter(|&(bid, dl_id)| {
+                        dl_id == cef_id && (browser_id == 0 || bid == browser_id)
+                    })
+                    .collect();
+                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            } else {
+                Vec::new()
+            }
+        });
+        let had_cb = !matching_cbs.is_empty();
+        for cb in matching_cbs {
+            cb.cancel();
+        }
+        return had_cb;
+    }
+    if act.eq_ignore_ascii_case("resume") {
+        USER_CANCELED_DOWNLOADS.with(|cell| {
+            if let Ok(mut set) = cell.try_borrow_mut() {
+                set.remove(&cef_id);
+            }
+        });
+    }
     let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
         cell.try_borrow().ok().and_then(|map| {
             if browser_id != 0 {
@@ -6645,7 +6747,7 @@ pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &s
     let Some(cb) = cb_opt else {
         return false;
     };
-    dispatch_download_callback_action(cb, action)
+    dispatch_download_callback_action(cb, act)
 }
 
 /// Controls a live in-progress CEF download on the CEF UI thread (`"pause"`, `"resume"`, `"cancel"`).
@@ -6796,7 +6898,9 @@ wrap_download_handler! {
             if let Some(u) = url.map(CefString::to_string) {
                 if !u.is_empty()
                     && (is_blocked_local_ipc_url(&u, self.cfg.bind_port)
-                        || self.cfg.is_blocked_by_kill_switch(&u))
+                        || self.cfg.is_blocked_by_kill_switch(&u)
+                        || (is_recently_canceled_download_url(&u)
+                            && !self.cfg.has_verified_user_gesture(&u, &u)))
                 {
                     return 0;
                 }
@@ -6919,17 +7023,40 @@ wrap_download_handler! {
             let cb_key = (browser_id, dl_id);
             let is_in_progress = item.is_in_progress() != 0;
             let is_complete = item.is_complete() != 0;
-            let is_canceled = item.is_canceled() != 0;
-            let is_paused = item.is_paused() != 0;
+            let raw_is_canceled = item.is_canceled() != 0;
+            let raw_is_paused = item.is_paused() != 0;
 
-            if is_complete || is_canceled || !is_in_progress {
+            let user_requested_cancel = USER_CANCELED_DOWNLOADS
+                .with(|cell| cell.try_borrow().ok().is_some_and(|set| set.contains(&dl_id)));
+
+            // If the user explicitly canceled this download, immediately cancel the fresh CEF
+            // callback handle (even if an earlier handle was consumed by `pause()` or missed!).
+            if user_requested_cancel && !raw_is_canceled && !is_complete {
+                if let Some(ref cb) = callback {
+                    cb.cancel();
+                }
+            }
+
+            let is_canceled = raw_is_canceled || (user_requested_cancel && !is_complete);
+            let is_paused = raw_is_paused && !is_canceled && !is_complete;
+
+            if is_complete || is_canceled {
                 let removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
                         .and_then(|mut map| map.remove(&cb_key))
                 });
                 drop(removed);
+                if raw_is_canceled || is_complete {
+                    USER_CANCELED_DOWNLOADS.with(|cell| {
+                        if let Ok(mut set) = cell.try_borrow_mut() {
+                            set.remove(&dl_id);
+                        }
+                    });
+                }
             } else if let Some(cb) = callback {
+                // Keep callback live for both in-progress AND paused/interrupted items until
+                // terminal completion/cancellation so Cancel always terminates the CEF stream.
                 let cloned_cb = cb.clone();
                 let replaced = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
                     cell.try_borrow_mut()
@@ -6956,6 +7083,9 @@ wrap_download_handler! {
                     cef_str_userfree(item.original_url())
                 }
             };
+            if is_canceled && !item_url.is_empty() {
+                record_recently_canceled_download_url(&item_url);
+            }
             let item_full_path = cef_str_userfree(item.full_path());
             let item_suggested = cef_str_userfree(item.suggested_file_name());
             let now_ms = monotonic_millis();
@@ -7093,7 +7223,7 @@ wrap_download_handler! {
                     current_speed: measured_speed,
                     percent,
                     is_paused,
-                    is_in_progress,
+                    is_in_progress: is_in_progress && !is_canceled,
                     is_complete,
                     is_canceled,
                 });
@@ -8099,6 +8229,16 @@ fn drain_cef_thread_local_callbacks() {
         }
     });
     drop(pending_downloads);
+    USER_CANCELED_DOWNLOADS.with(|cell| {
+        if let Ok(mut set) = cell.try_borrow_mut() {
+            set.clear();
+        }
+    });
+    RECENT_CANCELED_DOWNLOAD_URLS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.clear();
+        }
+    });
 
     let pending_popups: Vec<Browser> = STANDALONE_POPUP_BROWSERS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
@@ -8273,8 +8413,8 @@ wrap_client! {
                             .and_then(|v| v.as_f64())
                             .filter(|h| h.is_finite() && *h > 0.0);
                         if let (Some(w), Some(h)) = (w_opt, h_opt) {
-                            let width = (w.round() as i64).clamp(220, 800) as u32;
-                            let height = (h.round() as i64).clamp(120, 680) as u32;
+                            let width = (w.round() as i64).clamp(420, 800) as u32;
+                            let height = (h.round() as i64).clamp(320, 680) as u32;
                             (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized {
                                 width,
                                 height,
@@ -9173,8 +9313,8 @@ fn spawn_cef_child_browser_inner(
             host.set_auto_resize_enabled(
                 1,
                 Some(&Size {
-                    width: 240,
-                    height: 120,
+                    width: 420,
+                    height: 320,
                 }),
                 Some(&Size {
                     width: 800,

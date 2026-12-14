@@ -364,6 +364,8 @@ pub(super) enum UiIpcCmd {
         #[serde(default)]
         align: Option<String>,
         #[serde(default)]
+        force_reopen: Option<bool>,
+        #[serde(default)]
         payload: serde_json::Value,
     },
     CloseFloatingPopover,
@@ -558,6 +560,8 @@ pub(super) struct ExtPopupState {
     pub(super) window_id: WindowId,
     pub(super) auto_dismiss: bool,
     pub(super) anchor_x: Option<f64>,
+    pub(super) anchor_bottom: Option<f64>,
+    pub(super) viewport_w: Option<f64>,
     pub(super) opened_at: std::time::Instant,
     // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
     pub(super) browser: CefBrowserHandle,
@@ -1240,6 +1244,7 @@ pub(super) struct BrowserWindowState {
     pub(super) ui_recovery_attempts: u8,
     pub(super) was_minimized: bool,
     pub(super) last_ext_popup_closed: Option<(String, std::time::Instant)>,
+    pub(super) last_floating_popover_closed: Option<(String, std::time::Instant)>,
     pub(super) last_nav_at: Option<std::time::Instant>,
     pub(super) top_bar_extra_logical_px: u32,
     pub(super) left_sidebar_logical_px: u32,
@@ -1391,10 +1396,14 @@ impl BrowserWindowState {
     }
 
     pub(super) fn hide_floating_popover(&mut self) {
+        let mut closed_kind: Option<String> = None;
         if let Some(ref mut fp) = self.floating_popover {
             let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
             let os_visible = !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 };
             if fp.visible || os_visible || fp.pending_uncloak_deadline.is_some() {
+                if !fp.current_kind.is_empty() {
+                    closed_kind = Some(fp.current_kind.clone());
+                }
                 fp.visible = false;
                 fp.pending_open = None;
                 fp.pending_uncloak_deadline = None;
@@ -1406,6 +1415,9 @@ impl BrowserWindowState {
                 fp.window.set_visible(false);
                 hide_floating_popover_win32(hwnd);
             }
+        }
+        if let Some(kind) = closed_kind {
+            self.last_floating_popover_closed = Some((kind, std::time::Instant::now()));
         }
     }
 
@@ -2787,6 +2799,7 @@ pub(super) fn create_browser_window(
         floating_popover: None,
         toast_overlay: None,
         last_ext_popup_closed: None,
+        last_floating_popover_closed: None,
         last_nav_at: None,
         top_bar_extra_logical_px: 0,
         left_sidebar_logical_px: 0,

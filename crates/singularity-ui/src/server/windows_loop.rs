@@ -2566,6 +2566,7 @@ pub(super) fn run_windows_frameless_browser(
                 }
                 WinEvent::DownloadControl { cef_id, action } => {
                     let _ = cef_runtime::cef_control_download(cef_id, &action);
+                    cef_runtime::pump_cef_message_loop();
                 }
                 WinEvent::ClearCefBrowsingData {
                     clear_cookies,
@@ -3105,64 +3106,105 @@ pub(super) fn run_windows_frameless_browser(
                     CefCallbackEvent::ExtensionPopupResized { width, height } => {
                         if let Some(st) = windows.get_mut(&wid) {
                             let scale = sanitize_scale_factor(st.window.scale_factor());
-                            let win_pos = st
-                                .window
-                                .outer_position()
-                                .unwrap_or(TaoPhysicalPosition::new(80, 80));
-                            let win_size = st.window.inner_size();
-                            let win_w = win_size.width.min(i32::MAX as u32) as i32;
-                            let mon = st
-                                .window
-                                .current_monitor()
-                                .or_else(|| st.window.primary_monitor());
+                            let main_hwnd = st.window.hwnd() as *mut core::ffi::c_void;
+                            let (client_x, client_y, win_w, _win_h) =
+                                get_win32_client_screen_rect(main_hwnd).unwrap_or_else(|| {
+                                    let wp = st
+                                        .window
+                                        .inner_position()
+                                        .or_else(|_| st.window.outer_position())
+                                        .unwrap_or(TaoPhysicalPosition::new(80, 80));
+                                    let ws = st.window.inner_size();
+                                    (
+                                        wp.x,
+                                        wp.y,
+                                        ws.width.min(i32::MAX as u32) as i32,
+                                        ws.height.min(i32::MAX as u32) as i32,
+                                    )
+                                });
                             if let Some(ref p) = st.ext_popup {
                                 if p.auto_dismiss {
-                                    let pop_w = (width.clamp(240, 800)) as f64;
-                                    let pop_h = (height.clamp(120, 680)) as f64;
-                                    let pop_phys_w = (pop_w * scale).round() as i32;
-                                    let pop_phys_h = (pop_h * scale).round() as i32;
+                                    let css_to_phys = p
+                                        .viewport_w
+                                        .filter(|vw| vw.is_finite() && *vw >= 200.0)
+                                        .map(|vw| (win_w as f64) / vw)
+                                        .map(sanitize_scale_factor)
+                                        .unwrap_or(scale);
+                                    let pop_w = (width.clamp(420, 800)) as f64;
+                                    let pop_h = (height.clamp(320, 680)) as f64;
+                                    let mut pop_phys_w = (pop_w * css_to_phys).round() as i32;
+                                    let mut pop_phys_h = (pop_h * css_to_phys).round() as i32;
                                     let bar_phys_h = (st.effective_top_chrome_logical_height()
-                                        * scale)
+                                        * css_to_phys)
                                         .round() as i32;
-                                    let margin = (8.0 * scale).round() as i32;
+                                    let margin = (8.0 * css_to_phys).round() as i32;
                                     let anchor_phys_x = p
                                         .anchor_x
                                         .filter(|ax| ax.is_finite())
-                                        .map(|ax| (ax.clamp(-8192.0, 16384.0) * scale).round() as i32)
+                                        .map(|ax| {
+                                            (ax.clamp(-8192.0, 16384.0) * css_to_phys).round()
+                                                as i32
+                                        })
                                         .unwrap_or(
-                                            win_w.saturating_sub((16.0 * scale).round() as i32),
+                                            win_w
+                                                .saturating_sub((16.0 * css_to_phys).round() as i32),
                                         );
-                                    let raw_x = win_pos
-                                        .x
+                                    let raw_x = client_x
                                         .saturating_add(anchor_phys_x)
                                         .saturating_sub(pop_phys_w);
-                                    let min_x = win_pos.x.saturating_add(margin);
-                                    let max_x = win_pos
-                                        .x
+                                    let min_x = client_x.saturating_add(margin);
+                                    let max_x = client_x
                                         .saturating_add(win_w)
                                         .saturating_sub(pop_phys_w)
                                         .saturating_sub(margin)
                                         .max(min_x);
                                     let mut px = raw_x.clamp(min_x, max_x);
-                                    let mut py = win_pos
-                                        .y
-                                        .saturating_add(bar_phys_h)
-                                        .saturating_add((4.0 * scale).round() as i32);
-                                    if let Some(m) = mon {
-                                        let mpos = m.position();
-                                        let msize = m.size();
-                                        let mon_w = msize.width.min(i32::MAX as u32) as i32;
-                                        let mon_h = msize.height.min(i32::MAX as u32) as i32;
-                                        let mon_min_x = mpos.x.saturating_add(margin);
-                                        let mon_min_y = mpos.y.saturating_add(margin);
-                                        let mon_max_x = mpos
-                                            .x
+                                    let anchor_y_off = p
+                                        .anchor_bottom
+                                        .filter(|ab| ab.is_finite() && *ab > 0.0)
+                                        .map(|ab| ((ab + 4.0) * css_to_phys).round() as i32)
+                                        .map(|y| y.max(bar_phys_h))
+                                        .unwrap_or_else(|| {
+                                            bar_phys_h.saturating_add(
+                                                (4.0 * css_to_phys).round() as i32,
+                                            )
+                                        });
+                                    let mut py = client_y.saturating_add(anchor_y_off);
+                                    if let Some((mx, my, mon_w, mon_h)) =
+                                        get_win32_monitor_work_area(main_hwnd).or_else(|| {
+                                            st.window
+                                                .current_monitor()
+                                                .or_else(|| st.window.primary_monitor())
+                                                .map(|m| {
+                                                    let mpos = m.position();
+                                                    let msize = m.size();
+                                                    (
+                                                        mpos.x,
+                                                        mpos.y,
+                                                        msize.width.min(i32::MAX as u32) as i32,
+                                                        msize.height.min(i32::MAX as u32) as i32,
+                                                    )
+                                                })
+                                        })
+                                    {
+                                        let avail_w = mon_w.saturating_sub(margin.saturating_mul(2));
+                                        let avail_h = mon_h.saturating_sub(margin.saturating_mul(2));
+                                        if avail_w > 0 {
+                                            pop_phys_w =
+                                                pop_phys_w.min(avail_w).max(240.min(avail_w));
+                                        }
+                                        if avail_h > 0 {
+                                            pop_phys_h =
+                                                pop_phys_h.min(avail_h).max(160.min(avail_h));
+                                        }
+                                        let mon_min_x = mx.saturating_add(margin);
+                                        let mon_min_y = my.saturating_add(margin);
+                                        let mon_max_x = mx
                                             .saturating_add(mon_w)
                                             .saturating_sub(pop_phys_w)
                                             .saturating_sub(margin)
                                             .max(mon_min_x);
-                                        let mon_max_y = mpos
-                                            .y
+                                        let mon_max_y = my
                                             .saturating_add(mon_h)
                                             .saturating_sub(pop_phys_h)
                                             .saturating_sub(margin)
@@ -3170,18 +3212,15 @@ pub(super) fn run_windows_frameless_browser(
                                         px = px.clamp(mon_min_x, mon_max_x);
                                         py = py.clamp(mon_min_y, mon_max_y);
                                     }
-                                    p.window.set_inner_size(Size::Physical(
-                                        tao::dpi::PhysicalSize::new(
-                                            pop_phys_w.max(1) as u32,
-                                            pop_phys_h.max(1) as u32,
-                                        ),
-                                    ));
-                                    if p.auto_dismiss {
-                                        enforce_floating_popover_style_win32(
-                                            p.window.hwnd() as *mut core::ffi::c_void,
-                                        );
-                                    }
-                                    p.window.set_outer_position(TaoPhysicalPosition::new(px, py));
+                                    let pop_hwnd = p.window.hwnd() as *mut core::ffi::c_void;
+                                    enforce_floating_popover_style_win32(pop_hwnd);
+                                    set_floating_popover_bounds_win32(
+                                        pop_hwnd,
+                                        px,
+                                        py,
+                                        pop_phys_w.max(1) as u32,
+                                        pop_phys_h.max(1) as u32,
+                                    );
                                     let _ = p.browser.set_bounds(
                                         0,
                                         0,
@@ -4578,10 +4617,12 @@ pub(super) fn run_windows_frameless_browser(
                         current_speed,
                         percent,
                         is_paused,
-                        is_in_progress: _,
+                        is_in_progress,
                         is_complete,
                         is_canceled,
                     } => {
+                        let effective_canceled =
+                            is_canceled || (!is_in_progress && !is_complete && !is_paused);
                         let now_ts = unix_now();
                         let (
                             rec_id,
@@ -4616,9 +4657,9 @@ pub(super) fn run_windows_frameless_browser(
                                 total_bytes,
                                 current_speed,
                                 percent,
-                                is_paused,
+                                is_paused && !effective_canceled,
                                 is_complete,
-                                is_canceled,
+                                effective_canceled,
                                 now_ts,
                             );
                             if shell.private_browsing_active {
@@ -4638,7 +4679,7 @@ pub(super) fn run_windows_frameless_browser(
                                 prev_info.as_ref().map(|(s, _)| s) != cur_state.as_ref();
                             if !shell.private_browsing_active
                                 && !rec_ephemeral
-                                && (state_changed || is_complete || is_canceled)
+                                && (state_changed || is_complete || effective_canceled)
                             {
                                 let persistent = shell.core.download_manager.persistent_records();
                                 shell
@@ -4703,9 +4744,9 @@ pub(super) fn run_windows_frameless_browser(
                                     "total_bytes": rec_total_bytes,
                                     "speed_bps": rec_speed_bps,
                                     "percent": rec_percent,
-                                    "is_paused": is_paused,
+                                    "is_paused": is_paused && !effective_canceled,
                                     "is_complete": is_complete,
-                                    "is_canceled": is_canceled
+                                    "is_canceled": effective_canceled
                                 }
                             });
                             emit_ui_sync(&st.ui_browser, &payload);
@@ -6314,7 +6355,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                                 if !open_options {
                                     if let Some((ref prev_id, at)) = st.last_ext_popup_closed {
-                                        if prev_id == &ext_id && at.elapsed() < Duration::from_millis(350)
+                                        if prev_id == &ext_id && at.elapsed() < Duration::from_millis(450)
                                         {
                                             st.last_ext_popup_closed = None;
                                             return;
@@ -6340,7 +6381,7 @@ pub(super) fn run_windows_frameless_browser(
                                 let (pop_w, pop_h) = if open_options {
                                     (740.0_f64, 580.0_f64)
                                 } else {
-                                    (400.0_f64, 540.0_f64)
+                                    (440.0_f64, 600.0_f64)
                                 };
                                 let scale = sanitize_scale_factor(st.window.scale_factor());
                                 let main_hwnd = st.window.hwnd() as *mut core::ffi::c_void;
@@ -6364,8 +6405,8 @@ pub(super) fn run_windows_frameless_browser(
                                     .map(|vw| (win_w as f64) / vw)
                                     .map(sanitize_scale_factor)
                                     .unwrap_or(scale);
-                                let pop_phys_w = (pop_w * css_to_phys).round() as i32;
-                                let pop_phys_h = (pop_h * css_to_phys).round() as i32;
+                                let mut pop_phys_w = (pop_w * css_to_phys).round() as i32;
+                                let mut pop_phys_h = (pop_h * css_to_phys).round() as i32;
                                 let bar_phys_h = (st.effective_top_chrome_logical_height() * css_to_phys)
                                     .round() as i32;
                                 let margin = (8.0 * css_to_phys).round() as i32;
@@ -6414,6 +6455,14 @@ pub(super) fn run_windows_frameless_browser(
                                             })
                                     })
                                 {
+                                    let avail_w = mon_w.saturating_sub(margin.saturating_mul(2));
+                                    let avail_h = mon_h.saturating_sub(margin.saturating_mul(2));
+                                    if avail_w > 0 {
+                                        pop_phys_w = pop_phys_w.min(avail_w).max(240.min(avail_w));
+                                    }
+                                    if avail_h > 0 {
+                                        pop_phys_h = pop_phys_h.min(avail_h).max(160.min(avail_h));
+                                    }
                                     let mon_min_x = mx.saturating_add(margin);
                                     let mon_min_y = my.saturating_add(margin);
                                     let mon_max_x = mx
@@ -6542,6 +6591,8 @@ pub(super) fn run_windows_frameless_browser(
                                         window_id: pid,
                                         auto_dismiss: !open_options,
                                         anchor_x,
+                                        anchor_bottom,
+                                        viewport_w,
                                         opened_at: std::time::Instant::now(),
                                         browser: popup_b,
                                         window: popup_win,
@@ -7631,10 +7682,43 @@ pub(super) fn run_windows_frameless_browser(
                                 anchor_bottom,
                                 viewport_w,
                                 align,
+                                force_reopen,
                                 payload,
                             } => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.close_ext_popup();
+                                    let allow_toggle_close = !force_reopen.unwrap_or(false)
+                                        && !matches!(
+                                            kind.as_str(),
+                                            "page_context_menu"
+                                                | "tab_context_menu"
+                                                | "ext_context_menu"
+                                                | "permission_prompt"
+                                                | "external_protocol_prompt"
+                                                | "update_prompt"
+                                        );
+                                    if allow_toggle_close {
+                                        let is_same_visible = st
+                                            .floating_popover
+                                            .as_ref()
+                                            .is_some_and(|fp| fp.visible && fp.current_kind == kind);
+                                        if is_same_visible {
+                                            st.hide_floating_popover();
+                                            st.last_floating_popover_closed = None;
+                                            return;
+                                        }
+                                        if let Some((ref prev_kind, closed_at)) =
+                                            st.last_floating_popover_closed
+                                        {
+                                            if prev_kind == &kind
+                                                && closed_at.elapsed() < Duration::from_millis(450)
+                                            {
+                                                st.last_floating_popover_closed = None;
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    st.last_floating_popover_closed = None;
                                     let scale = sanitize_scale_factor(st.window.scale_factor());
                                     let main_hwnd = st.window.hwnd() as *mut core::ffi::c_void;
                                     let (client_x, client_y, client_w, client_h) =
@@ -7930,6 +8014,7 @@ pub(super) fn run_windows_frameless_browser(
                             UiIpcCmd::CloseFloatingPopover => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.hide_floating_popover();
+                                    st.last_floating_popover_closed = None;
                                 }
                             }
                             UiIpcCmd::PopoverPainted { seq } => {

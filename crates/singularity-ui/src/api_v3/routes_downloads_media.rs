@@ -357,19 +357,32 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     if id == 0 {
                         return Some(err_json("400 Bad Request", "Missing or invalid download id."));
                     }
-                    let ok = {
+                    let (ok, cancel_cef_id) = {
                         let mut shell = ctx.lock_shell();
-                        let is_ephemeral = shell
+                        let (is_ephemeral, cancel_cef_id) = shell
                             .core
                             .download_manager
                             .get(id)
-                            .is_some_and(|r| r.ephemeral_private);
+                            .map(|r| {
+                                let live = matches!(
+                                    r.state,
+                                    DownloadState::InProgress
+                                        | DownloadState::Queued
+                                        | DownloadState::Paused
+                                );
+                                (r.ephemeral_private, if live { r.cef_download_id } else { None })
+                            })
+                            .unwrap_or((false, None));
                         let removed = shell.core.download_manager.remove_record(id);
                         if removed && !is_ephemeral {
                             schedule_downloads_if_persistent(&mut shell);
                         }
-                        removed
+                        (removed, cancel_cef_id)
                     };
+                    if let (Some(cid), Some(hook)) = (cancel_cef_id, CEF_DOWNLOAD_CONTROL_HOOK.get())
+                    {
+                        hook(cid, "cancel");
+                    }
                     ok_flag(ok)
                 }
                 "clear_completed" => {

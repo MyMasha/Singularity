@@ -158,7 +158,7 @@ impl SingularityBrowserShell {
             mut core,
             saved_toml,
             policy,
-            persisted_downloads,
+            mut persisted_downloads,
             flags,
             translate_engine,
             mut history_store,
@@ -387,6 +387,12 @@ impl SingularityBrowserShell {
             }
         }
         if !persisted_downloads.is_empty() {
+            // CEF download IDs are strictly per-process integers starting from 1: clear any stale
+            // persisted `cef_download_id` on cold startup so old entries never collide with live
+            // CEF downloads or target the wrong callback on pause/resume/cancel.
+            for rec in &mut persisted_downloads {
+                rec.cef_download_id = None;
+            }
             core.download_manager.import_records(persisted_downloads);
         }
 

@@ -10096,4 +10096,55 @@ fn test_v3037_omnibar_preserves_direct_file_urls() {
     );
 }
 
+#[test]
+fn test_v3038_popover_force_reopen_and_download_cancel_sync() {
+    let js = app_js();
+    assert!(
+        js.contains("case \"download_action\":")
+            && js.contains("activeDownloadsMap.delete(String(p.id))")
+            && js.contains("sendPopoverAction(\"download_action\", { id: d.id, cef_download_id: d.cef_download_id, action: \"cancel\", keep_open: true }, false)"),
+        "app.js must sync canceled downloads immediately back to activeDownloadsMap and toolbar ring"
+    );
+
+    let open_fn = slice_between(
+        &js,
+        "function openFloatingPopover(anchorEl, kind, width, height, payload, opts) {",
+        "window.__sgOpenFloatingPopover = openFloatingPopover;",
+    );
+    let script = format!(
+        r#"
+const assert = require("assert");
+const sent = [];
+const currentLang = "fr";
+const activeSurfaceMode = "oled";
+const activeThemeId = "void";
+function hasNativeIpc() {{ return true; }}
+function sendNativeIpc(msg) {{ sent.push(msg); }}
+global.window = {{ innerWidth: 1600, innerHeight: 80 }};
+
+{open_fn}
+
+const btn = {{ getBoundingClientRect: () => ({{ left: 1400, right: 1432, top: 44, bottom: 72, width: 32, height: 28 }}) }};
+openFloatingPopover(btn, "downloads", 410, 490, {{}});
+assert.strictEqual(sent.length, 1);
+assert.strictEqual(sent[0].force_reopen, undefined);
+
+openFloatingPopover(btn, "main_menu", 368, 744, {{}}, {{ forceReopen: true }});
+assert.strictEqual(sent.length, 2);
+assert.strictEqual(sent[1].force_reopen, true);
+
+console.log("POPOVER_TOGGLE_IPC_OK");
+"#
+    );
+    let out = run_node_script(&script).expect("node execution for v3.0.38 popover toggle IPC test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("POPOVER_TOGGLE_IPC_OK"),
+        "v3.0.38 popover toggle IPC test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+
 

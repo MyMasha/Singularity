@@ -17570,6 +17570,7 @@
             align: alignMode
           } : {}),
           ...(vw > 0 ? { viewport_w: vw } : {}),
+          ...(options.forceReopen ? { force_reopen: true } : {}),
           payload: enrichedPayload
         });
         return;
@@ -18572,7 +18573,10 @@
                 async () => {
                   const { httpOk, data } = await postDlAction({ id: d.id, action: "cancel" });
                   if (!httpOk || data.ok === false) notifyDlToast(data.error || L("Unable to cancel download.", "Impossible d'annuler le téléchargement."));
-                  else if (mySeq === popoverRenderSeq) renderPopoverContent(root, "downloads", p);
+                  else {
+                    sendPopoverAction("download_action", { id: d.id, cef_download_id: d.cef_download_id, action: "cancel", keep_open: true }, false);
+                    if (mySeq === popoverRenderSeq) renderPopoverContent(root, "downloads", p);
+                  }
                 },
                 "danger"
               ));
@@ -20210,6 +20214,13 @@
         case "open_history_page":
           if (window.__v3 && window.__v3.openInternalPage) {
             window.__v3.openInternalPage(action === "open_downloads_page" ? "downloads" : "history");
+          }
+          break;
+        case "download_action":
+          if (p && p.action === "cancel") {
+            if (p.id != null) activeDownloadsMap.delete(String(p.id));
+            if (p.cef_download_id != null) activeDownloadsMap.delete(String(p.cef_download_id));
+            syncDownloadsRing();
           }
           break;
         case "set_sidebar_mode": {

@@ -2209,4 +2209,62 @@ fn test_v3037_local_html_navigation_subresources_drag_and_restore_invariants() {
     );
 }
 
+#[test]
+fn test_v3038_download_cancel_popover_toggle_and_ext_popup_sizing_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let dl_routes_src = read_crate_file("src/api_v3/routes_downloads_media.rs");
+    let shell_src = read_crate_file("src/shell.rs");
+
+    // 1. Download anti-loop, guaranteed CEF cancellation on cancel/remove, interrupted-download handling,
+    //    and component-updater suppression when Widevine is already seeded locally
+    assert!(
+        cef_src.contains("USER_CANCELED_DOWNLOADS")
+            && cef_src.contains("RECENT_CANCELED_DOWNLOAD_URLS")
+            && cef_src.contains("is_recently_canceled_download_url(&u)")
+            && cef_src.contains("disable_component_update: bool")
+            && cef_src.contains("widevine_seeded_locally"),
+        "cef_runtime.rs must track canceled downloads/URLs to prevent infinite loops and suppress component-updater Wi-Fi drain when Widevine is seeded"
+    );
+    assert!(
+        loop_src.contains("let effective_canceled =")
+            && loop_src.contains("cef_runtime::cef_control_download(cef_id, &action);")
+            && dl_routes_src.contains("let (ok, cancel_cef_id) =")
+            && shell_src.contains("rec.cef_download_id = None;"),
+        "windows_loop.rs, routes_downloads_media.rs, and shell.rs must handle interrupted downloads, cancel live CEF streams on remove, and clear stale cef_download_id on startup"
+    );
+
+    // 2. Toolbar popover click-to-toggle close + Win32 focus-loss debounce
+    assert!(
+        state_src.contains("force_reopen: Option<bool>")
+            && state_src.contains("last_floating_popover_closed: Option<(String, std::time::Instant)>")
+            && loop_src.contains("let allow_toggle_close = !force_reopen.unwrap_or(false)")
+            && loop_src.contains("if is_same_visible {")
+            && loop_src.contains("if let Some((ref prev_kind, closed_at)) ="),
+        "windows_state.rs and windows_loop.rs must toggle floating popovers closed when re-clicking the same toolbar button (including across Win32 focus-loss auto-dismiss)"
+    );
+
+    // 3. Extension popups (e.g. Proton Pass) must open spacious (440x600), never crush below 420x320,
+    //    and preserve exact DPI css_to_phys + anchor_bottom on ExtensionPopupResized
+    assert!(
+        cef_src.contains("width: 420,")
+            && cef_src.contains("height: 320,")
+            && cef_src.contains("sz.width.clamp(420, 800)")
+            && cef_src.contains("sz.height.clamp(320, 680)")
+            && cef_src.contains("Math.max(420, Math.min(800, Math.ceil(wRaw)))")
+            && cef_src.contains("Math.max(320, Math.min(680, Math.ceil(hRaw)))"),
+        "cef_runtime.rs must enforce 420x320 minimum extension popup bounds across auto-resize and JS ResizeObserver"
+    );
+    assert!(
+        state_src.contains("pub(super) anchor_bottom: Option<f64>")
+            && state_src.contains("pub(super) viewport_w: Option<f64>")
+            && loop_src.contains("(440.0_f64, 600.0_f64)")
+            && loop_src.contains("let pop_w = (width.clamp(420, 800)) as f64;")
+            && loop_src.contains("let pop_h = (height.clamp(320, 680)) as f64;"),
+        "windows_state.rs and windows_loop.rs must default extension popups to 440x600 and preserve 420x320 min bounds + DPI anchoring in ExtensionPopupResized"
+    );
+}
+
+
 

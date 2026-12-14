@@ -1780,6 +1780,17 @@ impl DownloadManager {
 
         if let Some(pos) = existing_pos {
             let rec = &mut self.records[pos];
+            // Never let an in-flight/delayed non-terminal CEF progress tick resurrect a download
+            // that the user already canceled or that already completed.
+            if !is_complete
+                && !is_canceled
+                && matches!(
+                    rec.state,
+                    DownloadState::Canceled | DownloadState::Completed
+                )
+            {
+                return rec.id;
+            }
             let mut identity_changed = false;
 
             if !url_trimmed.is_empty() && rec.url != url {
@@ -3575,5 +3586,78 @@ mod tests {
         assert!(constant_time_eq(b"abcdef012345", b"abcdef012345"));
         assert!(!constant_time_eq(b"abcdef012345", b"abcdef012346"));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn test_v3038_upsert_cef_download_never_resurrects_canceled_or_completed() {
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl", 4);
+        let id = mgr.upsert_cef_download(
+            99,
+            "https://cdn.example.org/download",
+            "download",
+            "/tmp/singularity-dl/download",
+            0,
+            Some(12_582_912),
+            0,
+            0,
+            true,
+            false,
+            false,
+            1_700_000_000,
+        );
+        assert_eq!(mgr.get(id).unwrap().state, DownloadState::Paused);
+        assert!(mgr.cancel(id, 1_700_000_005));
+        assert_eq!(mgr.get(id).unwrap().state, DownloadState::Canceled);
+
+        // Late in-flight CEF progress tick for the same cef_id/url MUST NOT resurrect Canceled -> InProgress/Paused
+        let same_id = mgr.upsert_cef_download(
+            99,
+            "https://cdn.example.org/download",
+            "download",
+            "/tmp/singularity-dl/download",
+            65_536,
+            Some(12_582_912),
+            32_768,
+            1,
+            false,
+            false,
+            false,
+            1_700_000_006,
+        );
+        assert_eq!(same_id, id);
+        assert_eq!(mgr.get(id).unwrap().state, DownloadState::Canceled);
+
+        // Completed download likewise must not revert to InProgress on a delayed tick
+        let done_id = mgr.upsert_cef_download(
+            100,
+            "https://cdn.example.org/done.zip",
+            "done.zip",
+            "/tmp/singularity-dl/done.zip",
+            1_024,
+            Some(1_024),
+            0,
+            100,
+            false,
+            true,
+            false,
+            1_700_000_010,
+        );
+        assert_eq!(mgr.get(done_id).unwrap().state, DownloadState::Completed);
+        let same_done = mgr.upsert_cef_download(
+            100,
+            "https://cdn.example.org/done.zip",
+            "done.zip",
+            "/tmp/singularity-dl/done.zip",
+            512,
+            Some(1_024),
+            128,
+            50,
+            false,
+            false,
+            false,
+            1_700_000_011,
+        );
+        assert_eq!(same_done, done_id);
+        assert_eq!(mgr.get(done_id).unwrap().state, DownloadState::Completed);
     }
 }
