@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish assets for (required when publishing, e.g. v3.0.37)"
+        description: "Release tag to build and publish assets for (required when publishing, e.g. v3.0.38)"
         required: false
         default: ""
       publish:
