@@ -1429,11 +1429,29 @@ impl Win32ShutdownSentinel {
             lp: isize,
         ) -> isize {
             match msg {
-                WM_QUERYENDSESSION => 1, // Ready to shut down; never block Windows shutdown
+                WM_QUERYENDSESSION => {
+                    // Mark planned restart immediately on WM_QUERYENDSESSION because Windows 10/11
+                    // Fast Startup / forced shutdown can terminate processes before WM_ENDSESSION.
+                    if let Some(root) = SHUTDOWN_SENTINEL_ROOT.get() {
+                        mark_planned_restart(root);
+                    }
+                    1 // Ready to shut down; never block Windows shutdown
+                }
                 WM_ENDSESSION => {
-                    if wp != 0 {
-                        if let Some(root) = SHUTDOWN_SENTINEL_ROOT.get() {
+                    if let Some(root) = SHUTDOWN_SENTINEL_ROOT.get() {
+                        if wp != 0 {
                             mark_planned_restart(root);
+                        } else {
+                            // User/OS canceled shutdown: clear planned_restart.flag and restore running.lock
+                            let _ = std::fs::remove_file(planned_restart_flag_path(root));
+                            let lock = RunningLockFile {
+                                pid: std::process::id(),
+                                started_unix: unix_now_secs(),
+                                version: env!("CARGO_PKG_VERSION").to_string(),
+                            };
+                            if let Ok(bytes) = serde_json::to_vec(&lock) {
+                                let _ = std::fs::write(running_lock_path(root), bytes);
+                            }
                         }
                     }
                     0

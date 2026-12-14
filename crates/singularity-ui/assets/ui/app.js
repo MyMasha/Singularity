@@ -6281,7 +6281,7 @@
       installExtensionFromLocalUI();
       return;
     }
-    if (msg.crash_report) {
+    if (msg.crash_report && msg.crash_report.kind !== "unclean_shutdown") {
       openCrashReportModal(msg.crash_report);
     }
     if (typeof msg.maximized === "boolean") {

@@ -913,6 +913,7 @@ pub(super) fn run_windows_frameless_browser(
                 &root_dir,
                 &prev_cef_log_tail,
             )
+            .filter(|rep| rep.kind != "unclean_shutdown")
         } else if smoke_opt.is_some() {
             // Also arm `running.lock` inside the isolated smoke profile so CI verifies clean removal!
             let _ = crate::crash_guard::detect_previous_crash_and_mark_running(&cef_profile_dir);
@@ -1646,12 +1647,12 @@ pub(super) fn run_windows_frameless_browser(
                     st.close_ext_popup();
                     let others_alive = !windows.is_empty();
                     persist_window_on_close(&st, others_alive, &cfg_clone, &shared_shell);
+                    if !others_alive && track_global_process_lifecycle {
+                        crate::crash_guard::mark_clean_shutdown(&root_dir);
+                    }
                     st.close_cleanly();
                     if windows.is_empty() {
                         flush_dirty_stores(&shared_shell, &mut history_dirty, &mut bookmarks_dirty);
-                        if track_global_process_lifecycle {
-                            crate::crash_guard::mark_clean_shutdown(&root_dir);
-                        }
                         cef_runtime::run_cookie_hygiene_cef(&shared_shell, true, true, None);
                         for _ in 0..8 {
                             cef_runtime::pump_cef_message_loop();
@@ -5281,6 +5282,9 @@ pub(super) fn run_windows_frameless_browser(
                                         &cfg_clone,
                                         &shared_shell,
                                     );
+                                    if !others_alive && track_global_process_lifecycle {
+                                        crate::crash_guard::mark_clean_shutdown(&root_dir);
+                                    }
                                     st.close_cleanly();
                                     if windows.is_empty() {
                                         flush_dirty_stores(
@@ -5288,9 +5292,6 @@ pub(super) fn run_windows_frameless_browser(
                                             &mut history_dirty,
                                             &mut bookmarks_dirty,
                                         );
-                                        if track_global_process_lifecycle {
-                                            crate::crash_guard::mark_clean_shutdown(&root_dir);
-                                        }
                                         cef_runtime::run_cookie_hygiene_cef(
                                             &shared_shell,
                                             true,
@@ -7101,6 +7102,9 @@ pub(super) fn run_windows_frameless_browser(
                                                     .roaming
                                                     .delete_window_session_for(&st.session_id);
                                             }
+                                            if windows.is_empty() && track_global_process_lifecycle {
+                                                crate::crash_guard::mark_clean_shutdown(&root_dir);
+                                            }
                                             st.close_cleanly();
                                         }
                                         if windows.is_empty() {
@@ -7116,7 +7120,6 @@ pub(super) fn run_windows_frameless_browser(
                                                 if let Ok(shell) = shared_shell.lock() {
                                                     shell.roaming.unregister_live_window();
                                                 }
-                                                crate::crash_guard::mark_clean_shutdown(&root_dir);
                                             }
                                             let _ = cef_runtime::drain_browsers_before_shutdown(
                                                 Duration::from_millis(1200),

@@ -10146,5 +10146,15 @@ console.log("POPOVER_TOGGLE_IPC_OK");
     );
 }
 
+#[test]
+fn test_v3039_suppresses_unclean_shutdown_crash_modal() {
+    let js = app_js();
+    assert!(
+        js.contains("if (msg.crash_report && msg.crash_report.kind !== \"unclean_shutdown\")"),
+        "app.js must not auto-open the crash report modal on startup for unclean_shutdown reports"
+    );
+}
+
+
 
 

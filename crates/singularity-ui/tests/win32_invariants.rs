@@ -2266,5 +2266,47 @@ fn test_v3038_download_cancel_popover_toggle_and_ext_popup_sizing_invariants() {
     );
 }
 
+#[test]
+fn test_v3039_no_unclean_shutdown_startup_modal_and_early_clean_shutdown() {
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let crash_src = read_crate_file("src/crash_guard.rs");
+
+    // 1. Startup pending_crash_report must suppress blocking modal for unclean_shutdown
+    assert!(
+        loop_src.contains(".filter(|rep| rep.kind != \"unclean_shutdown\")"),
+        "windows_loop.rs must filter out unclean_shutdown from startup pending_crash_report modal"
+    );
+
+    // 2. WM_QUERYENDSESSION must immediately mark_planned_restart before OS teardown
+    let qes_pos = crash_src
+        .find("WM_QUERYENDSESSION =>")
+        .expect("WM_QUERYENDSESSION arm must exist");
+    let end_pos = crash_src[qes_pos..]
+        .find("WM_ENDSESSION =>")
+        .map(|off| qes_pos + off)
+        .expect("WM_ENDSESSION arm must follow WM_QUERYENDSESSION");
+    assert!(
+        crash_src[qes_pos..end_pos].contains("mark_planned_restart(root)"),
+        "Win32ShutdownSentinel must mark_planned_restart on WM_QUERYENDSESSION"
+    );
+
+    // 3. Normal close paths must clear running.lock BEFORE st.close_cleanly()
+    for marker in ["event: WindowEvent::CloseRequested,", "UiIpcCmd::Close => {"] {
+        let start = loop_src.find(marker).expect(marker);
+        let slice = &loop_src[start..(start + 1500).min(loop_src.len())];
+        let mark_pos = slice
+            .find("mark_clean_shutdown(&root_dir)")
+            .expect("mark_clean_shutdown in close handler");
+        let close_pos = slice
+            .find("st.close_cleanly()")
+            .expect("st.close_cleanly in close handler");
+        assert!(
+            mark_pos < close_pos,
+            "{marker} must call mark_clean_shutdown(&root_dir) BEFORE st.close_cleanly()"
+        );
+    }
+}
+
+
 
 
