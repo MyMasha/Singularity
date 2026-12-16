@@ -2276,24 +2276,25 @@ fn test_v3038_download_cancel_popover_toggle_and_ext_popup_sizing_invariants() {
         "windows_state.rs and windows_loop.rs must toggle floating popovers closed when re-clicking the same toolbar button (including across Win32 focus-loss auto-dismiss)"
     );
 
-    // 3. Extension popups (e.g. Proton Pass) must open spacious (440x600), never crush below 420x320,
-    //    and preserve exact DPI css_to_phys + anchor_bottom on ExtensionPopupResized
+    // 3. Extension popups (e.g. Proton Pass) must open spacious (440x600), allow compact intrinsic
+    //    popups (Shazam, uBOL) down to 240x180 without dead borders, and preserve exact DPI
+    //    css_to_phys + anchor_bottom on ExtensionPopupResized
     assert!(
-        cef_src.contains("width: 420,")
-            && cef_src.contains("height: 320,")
-            && cef_src.contains("sz.width.clamp(420, 800)")
-            && cef_src.contains("sz.height.clamp(320, 680)")
-            && cef_src.contains("Math.max(420, Math.min(800, Math.ceil(wRaw)))")
-            && cef_src.contains("Math.max(320, Math.min(680, Math.ceil(hRaw)))"),
-        "cef_runtime.rs must enforce 420x320 minimum extension popup bounds across auto-resize and JS ResizeObserver"
+        cef_src.contains("width: 240,")
+            && cef_src.contains("height: 180,")
+            && cef_src.contains("sz.width.clamp(240, 800)")
+            && cef_src.contains("sz.height.clamp(180, 680)")
+            && cef_src.contains("Math.max(240, Math.min(800, Math.ceil(wRaw)))")
+            && cef_src.contains("Math.max(180, Math.min(680, Math.ceil(hRaw)))"),
+        "cef_runtime.rs must enforce 240x180..800x680 extension popup bounds across auto-resize and JS ResizeObserver"
     );
     assert!(
         state_src.contains("pub(super) anchor_bottom: Option<f64>")
             && state_src.contains("pub(super) viewport_w: Option<f64>")
             && loop_src.contains("(440.0_f64, 600.0_f64)")
-            && loop_src.contains("let pop_w = (width.clamp(420, 800)) as f64;")
-            && loop_src.contains("let pop_h = (height.clamp(320, 680)) as f64;"),
-        "windows_state.rs and windows_loop.rs must default extension popups to 440x600 and preserve 420x320 min bounds + DPI anchoring in ExtensionPopupResized"
+            && loop_src.contains("let pop_w = (width.clamp(240, 800)) as f64;")
+            && loop_src.contains("let pop_h = (height.clamp(180, 680)) as f64;"),
+        "windows_state.rs and windows_loop.rs must default extension popups to 440x600 and preserve 240x180 min bounds + DPI anchoring in ExtensionPopupResized"
     );
 }
 
@@ -2447,6 +2448,105 @@ fn test_v3041_render_document_and_view_transition_unpause_invariants() {
         cmd_fn.contains("\"disable-blink-features\"")
             && cmd_fn.contains("\"AutomationControlled,ViewTransitionDelayUnpauseOnTeardown\""),
         "cef_runtime.rs must also disable ViewTransitionDelayUnpauseOnTeardown via --disable-blink-features"
+    );
+}
+
+#[test]
+fn test_v3042_fullscreen_cws_oneclick_shazam_tabcapture_and_icons_invariants() {
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let ext_src = read_crate_file("src/extensions.rs");
+    let routes_src = read_crate_file("src/server/routes.rs");
+    let wasapi_src = read_crate_file("src/wasapi_loopback.rs");
+
+    // 1. Win32 true pixel-exact borderless fullscreen (eliminates taskbar/bottom strip)
+    assert!(
+        win32_src.contains("pub(super) fn get_win32_monitor_full_rect(")
+            && win32_src.contains("pub(super) fn mark_win32_taskbar_fullscreen(")
+            && win32_src.contains("pub(super) fn enforce_fullscreen_enter_win32(")
+            && win32_src.contains("pub(super) fn restore_fullscreen_exit_win32(")
+            && win32_src.contains("rcMonitor")
+            && win32_src.contains("SWP_FRAMECHANGED | SWP_SHOWWINDOW"),
+        "win32_native.rs must implement full-monitor rcMonitor borderless fullscreen + ITaskbarList2::MarkFullscreenWindow"
+    );
+    let enter_fn = slice_between(
+        &win32_src,
+        "pub(super) fn enforce_fullscreen_enter_win32(",
+        "pub(super) fn restore_fullscreen_exit_win32(",
+    );
+    let swp_pos = enter_fn
+        .find("SetWindowPos(")
+        .expect("enforce_fullscreen_enter_win32 must call SetWindowPos");
+    let mark_pos = enter_fn
+        .find("mark_win32_taskbar_fullscreen(hwnd, true)")
+        .expect("enforce_fullscreen_enter_win32 must call mark_win32_taskbar_fullscreen(hwnd, true)");
+    assert!(
+        swp_pos < mark_pos,
+        "enforce_fullscreen_enter_win32 must call mark_win32_taskbar_fullscreen(hwnd, true) AFTER SetWindowPos"
+    );
+    let clip_guard_block = slice_between(
+        &state_src,
+        "if !in_fs {",
+        "let mut phys = self.window.inner_size();",
+    );
+    assert!(
+        state_src.contains("pub(super) pre_fs_normal_rect: Option<(i32, i32, i32, i32)>")
+            && state_src.contains("enforce_fullscreen_enter_win32(hwnd)")
+            && state_src.contains("restore_fullscreen_exit_win32(hwnd, self.pre_fs_normal_rect.take())")
+            && clip_guard_block.contains("ensure_win32_clip_children(hwnd);")
+            && tabs_src.contains("st.effective_top_chrome_logical_height()"),
+        "windows_state.rs and windows_tabs.rs must enforce Win32 borderless fullscreen, skip ensure_win32_clip_children during fullscreen, and preserve pre-fullscreen rect"
+    );
+
+    // 2. Chrome Web Store 1-click classic button bridge + Chromium 150 prodversion
+    assert!(
+        ext_src.contains("const CHROME_WEB_STORE_PROD_VERSION: &str = \"150.0.0.0\";")
+            && cef_src.contains("const CWS_BRIDGE_MESSAGE_NAME: &str = \"sg_cws_bridge\";")
+            && cef_src.contains("const CHROME_WEB_STORE_BRIDGE_JS: &str =")
+            && cef_src.contains("webstorePrivate")
+            && cef_src.contains("beginInstallWithManifest3")
+            && cef_src.contains("completeInstall")
+            && cef_src.contains("crate::common::is_chrome_web_store_url")
+            && loop_src.contains("CefCallbackEvent::ChromeWebStoreRequest {")
+            && loop_src.contains("CefCallbackEvent::ChromeWebStoreInstallFinished {")
+            && loop_src.contains("sg-cws-install"),
+        "Chrome Web Store 1-click bridge must be origin-locked, expose webstorePrivate/management, use prodversion 150.0.0.0, and install live via background thread"
+    );
+
+    // 3. Shazam & audio extensions: WASAPI loopback + chrome.tabCapture shim + extension permissions + audible + sender.tab guard
+    assert!(
+        wasapi_src.contains("AUDCLNT_STREAMFLAGS_LOOPBACK")
+            && wasapi_src.contains("convert_wasapi_frames_to_i16_stereo")
+            && cef_src.contains("const TAB_CAPTURE_MEDIA_SHIM_JS: &str =")
+            && cef_src.contains("getMediaStreamId")
+            && cef_src.contains("createMediaStreamDestination")
+            && cef_src.contains("fn is_installed_chrome_extension_origin(")
+            && cef_src.contains("CefCallbackEvent::ExtensionTabCapturePcm {")
+            && loop_src.contains("CefCallbackEvent::ExtensionTabCapturePcm {")
+            && loop_src.contains("fn collect_extension_tabs_snapshot("),
+        "Shazam tabCapture pipeline must include WASAPI loopback, TAB_CAPTURE_MEDIA_SHIM_JS, installed extension permission allowance, and real audible/tab snapshots"
+    );
+    let sender_tab_fn = slice_between(
+        &cef_src,
+        "const wrapEventSenderTab = (evObj) => {{",
+        "const installNs = (ns) => {{",
+    );
+    assert!(
+        sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(sender.url)"),
+        "wrapEventSenderTab must only synthesize sender.tab for content-script web origins (never chrome-extension:// popups or offscreen docs)"
+    );
+
+    // 4. Broken extension icons fix: inline data URL + magic-byte sniffing + scoped SVG CSP + singularity_sid cookie protection
+    assert!(
+        ext_src.contains("pub icon_data_url: Option<String>,")
+            && ext_src.contains("fn collect_manifest_icon_rel_paths(")
+            && ext_src.contains("fn detect_icon_mime(")
+            && routes_src.contains("if mime == \"image/svg+xml\"")
+            && cef_src.contains("is_singularity_loopback_session_cookie_cef("),
+        "Extension icons must provide inline data URLs, magic-byte MIME sniffing, SVG-only sandbox CSP, and preserve loopback singularity_sid"
     );
 }
 

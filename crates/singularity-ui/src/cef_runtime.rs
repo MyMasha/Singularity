@@ -47,6 +47,9 @@ const MEDIA_PROGRESS_MESSAGE_NAME: &str = "sg_media_progress";
 const LINK_INTENT_MESSAGE_NAME: &str = "sg_link_intent";
 const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = "sg_page_html_snapshot";
 const PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME: &str = "sg_req_page_html_snapshot";
+const CWS_BRIDGE_MESSAGE_NAME: &str = "sg_cws_bridge";
+const CWS_REPLY_MESSAGE_NAME: &str = "sg_cws_reply";
+const TAB_CAPTURE_PCM_MESSAGE_NAME: &str = "sg_tab_capture_pcm";
 const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// OLED Pure Black (`#000000`) base canvas strictly for Singularity's own UI chrome & DevTools.
 const CEF_UI_BACKGROUND_COLOR: u32 = 0xFF00_0000;
@@ -144,13 +147,26 @@ fn is_ctrl_or_mbutton_down_cef() -> bool {
     }
 }
 
+/// Snapshot of an open Singularity web tab exposed to Chrome Extensions (`chrome.tabs.query`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ExtensionTabSnapshot {
+    pub tab_id: u64,
+    pub url: String,
+    pub title: String,
+    pub active: bool,
+    pub audible: bool,
+    pub pinned: bool,
+}
+
 /// Active web tab metadata passed to extension popups so `chrome.tabs.query` / `chrome.tabs.get`
-/// resolve the real active site (fixes uBlock Origin "not a website" and Proton Pass context).
+/// resolve the real active site (fixes uBlock Origin "not a website", Proton Pass, and Shazam).
 #[derive(Debug, Clone, Default)]
 pub struct ActiveTabMeta {
     pub tab_id: u64,
     pub url: String,
     pub title: String,
+    pub audible: bool,
+    pub all_tabs: Vec<ExtensionTabSnapshot>,
 }
 
 /// Callback events emitted from CEF browser/client handlers into `server.rs`'s `tao` event loop.
@@ -351,6 +367,25 @@ pub enum CefCallbackEvent {
         url: String,
         scheme: String,
         origin: String,
+    },
+    ChromeWebStoreRequest {
+        tab_id: u64,
+        req_id: String,
+        op: String,
+        ext_id: String,
+        enabled: bool,
+    },
+    ChromeWebStoreInstallFinished {
+        tab_id: u64,
+        req_id: String,
+        ext_id: String,
+        result: Result<crate::extensions::ChromeExtensionInfo, String>,
+    },
+    ExtensionTabCapturePcm {
+        session_id: String,
+        sample_rate: u32,
+        channels: u16,
+        pcm_b64: String,
     },
 }
 
@@ -647,6 +682,44 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("origin", origin)
                 .field("url_len", &url.len())
                 .finish(),
+            Self::ChromeWebStoreRequest {
+                tab_id,
+                req_id,
+                op,
+                ext_id,
+                enabled,
+            } => f
+                .debug_struct("ChromeWebStoreRequest")
+                .field("tab_id", tab_id)
+                .field("req_id", req_id)
+                .field("op", op)
+                .field("ext_id", ext_id)
+                .field("enabled", enabled)
+                .finish(),
+            Self::ChromeWebStoreInstallFinished {
+                tab_id,
+                req_id,
+                ext_id,
+                result,
+            } => f
+                .debug_struct("ChromeWebStoreInstallFinished")
+                .field("tab_id", tab_id)
+                .field("req_id", req_id)
+                .field("ext_id", ext_id)
+                .field("ok", &result.is_ok())
+                .finish(),
+            Self::ExtensionTabCapturePcm {
+                session_id,
+                sample_rate,
+                channels,
+                pcm_b64,
+            } => f
+                .debug_struct("ExtensionTabCapturePcm")
+                .field("session_id", session_id)
+                .field("sample_rate", sample_rate)
+                .field("channels", channels)
+                .field("pcm_b64_len", &pcm_b64.len())
+                .finish(),
         }
     }
 }
@@ -666,6 +739,8 @@ struct RendererBrowserConfig {
     active_tab_id: u64,
     active_tab_url: String,
     active_tab_title: String,
+    active_tab_audible: bool,
+    all_tabs_json: String,
     init_script: String,
     resume_script: String,
 }
@@ -673,6 +748,107 @@ struct RendererBrowserConfig {
 thread_local! {
     static RENDERER_CONFIGS: RefCell<HashMap<i32, Arc<RendererBrowserConfig>>> =
         RefCell::new(HashMap::new());
+}
+
+/// Returns `true` for Singularity's own loopback UI session cookie (`singularity_sid` on
+/// `127.0.0.1`, `localhost`, or `::1`), which authenticates internal shell endpoints such as
+/// `/api/extensions/icon` and `/api/favicon` and must survive web cookie clears/hygiene sweeps.
+#[inline]
+fn is_singularity_loopback_session_cookie_cef(domain: &str, cookie_name: &str) -> bool {
+    crate::roaming_store::is_singularity_loopback_session_cookie(domain, cookie_name)
+}
+
+#[inline]
+fn is_valid_tab_capture_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+static BROWSER_TAB_CAPTURE_SESSIONS: OnceLock<Mutex<HashMap<i32, HashSet<String>>>> =
+    OnceLock::new();
+static CDP_TAB_CAPTURE_SESSIONS: OnceLock<Mutex<HashMap<String, HashSet<String>>>> =
+    OnceLock::new();
+
+fn register_browser_tab_capture_session(browser_id: i32, session_id: &str) {
+    let map = BROWSER_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard
+            .entry(browser_id)
+            .or_default()
+            .insert(session_id.to_string());
+    }
+}
+
+fn unregister_browser_tab_capture_session(session_id: &str) {
+    if let Some(map) = BROWSER_TAB_CAPTURE_SESSIONS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.retain(|_, set| {
+                set.remove(session_id);
+                !set.is_empty()
+            });
+        }
+    }
+}
+
+fn stop_browser_tab_capture_sessions(browser_id: i32) {
+    let sessions: Vec<String> = BROWSER_TAB_CAPTURE_SESSIONS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.remove(&browser_id))
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
+    for sid in sessions {
+        crate::wasapi_loopback::stop_wasapi_loopback_capture(&sid);
+    }
+}
+
+fn register_cdp_tab_capture_session(cdp_sid: &str, session_id: &str) {
+    let map = CDP_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard
+            .entry(cdp_sid.to_string())
+            .or_default()
+            .insert(session_id.to_string());
+    }
+}
+
+fn unregister_cdp_tab_capture_session(session_id: &str) {
+    if let Some(map) = CDP_TAB_CAPTURE_SESSIONS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.retain(|_, set| {
+                set.remove(session_id);
+                !set.is_empty()
+            });
+        }
+    }
+}
+
+fn stop_cdp_tab_capture_sessions(cdp_sid: &str) {
+    let sessions: Vec<String> = CDP_TAB_CAPTURE_SESSIONS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut g| g.remove(cdp_sid))
+        .map(|s| s.into_iter().collect())
+        .unwrap_or_default();
+    for sid in sessions {
+        crate::wasapi_loopback::stop_wasapi_loopback_capture(&sid);
+    }
+}
+
+fn stop_all_tab_capture_sessions() {
+    if let Some(map) = BROWSER_TAB_CAPTURE_SESSIONS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.clear();
+        }
+    }
+    if let Some(map) = CDP_TAB_CAPTURE_SESSIONS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.clear();
+        }
+    }
+    crate::wasapi_loopback::stop_all_wasapi_loopback_captures();
 }
 
 fn cef_str_userfree(s: CefStringUserfree) -> String {
@@ -1840,9 +2016,8 @@ wrap_v8_handler! {
                                             let bid = b.identifier();
                                             RENDERER_CONFIGS.with(|cell| {
                                                 cell.try_borrow().ok().is_some_and(|map| {
-                                                    map.get(&bid).is_some_and(|cfg| {
-                                                        cfg.is_ext_popup && !cfg.is_ui
-                                                    })
+                                                    map.get(&bid)
+                                                        .is_some_and(|cfg| !cfg.is_ui)
                                                 })
                                             })
                                         })
@@ -1850,6 +2025,72 @@ wrap_v8_handler! {
                             if authorized {
                                 if let Some(mut msg) = process_message_create(Some(
                                     &CefString::from(EXT_BRIDGE_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(payload.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct SingularityCwsBridgeV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_cws_post" {
+                return 0;
+            }
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if !payload.is_empty() && payload.len() <= 16_384 {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = crate::common::is_chrome_web_store_url(&frame_url)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        let bid = b.identifier();
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui && !cfg.is_ext_popup
+                                                })
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(CWS_BRIDGE_MESSAGE_NAME),
                                 )) {
                                     if let Some(args) = msg.argument_list() {
                                         let _ = args.set_string(
@@ -2286,12 +2527,906 @@ wrap_v8_handler! {
     }
 }
 
-fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
-    let tab_id_json = cfg.active_tab_id;
-    let tab_url_json = serde_json::to_string(&cfg.active_tab_url).unwrap_or_else(|_| "\"\"".into());
-    let tab_title_json =
-        serde_json::to_string(&cfg.active_tab_title).unwrap_or_else(|_| "\"\"".into());
-    format!(
+/// Shared DOM-context `chrome.tabCapture` + `getUserMedia` + feedback-proof Web Audio echo
+/// suppression shim for all `chrome-extension://` documents (popups, extension tabs, and MV3
+/// offscreen documents). Feeds real-time WASAPI loopback PCM into the returned `MediaStream`.
+const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgTabCaptureMediaInstalled) return;
+  try {
+    const href = String((globalThis.location && globalThis.location.href) || '');
+    if (href && href !== 'about:blank' && !href.toLowerCase().startsWith('chrome-extension://')) return;
+  } catch (_) {}
+  try { Object.defineProperty(globalThis, '__sgTabCaptureMediaInstalled', { value: true, configurable: false }); } catch (_) {}
+
+  const BRIDGE_SYM = Symbol.for('singularity.ext_bridge_send');
+  const API_SYM = Symbol.for('singularity.tab_capture_api');
+  const activeCaptures = new Map();
+  const TAB_CAPTURE_STREAMS = new WeakSet();
+  const TAB_CAPTURE_TRACKS = new WeakSet();
+  const TAINTED_NODES = new WeakSet();
+  const SILENT_SINKS = new WeakMap();
+
+  const isTabCaptureMediaStream = (ms) => {
+    if (!ms) return false;
+    if (TAB_CAPTURE_STREAMS.has(ms)) return true;
+    try {
+      const tracks = typeof ms.getAudioTracks === 'function' ? ms.getAudioTracks() : [];
+      for (let i = 0; i < tracks.length; i++) {
+        if (TAB_CAPTURE_TRACKS.has(tracks[i])) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  const genStreamId = () => 'sg_tab_capture_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+
+  const sanitizeSessionId = (raw) => {
+    if (typeof raw === 'string') {
+      const t = raw.trim();
+      if (/^[A-Za-z0-9_-]{1,96}$/.test(t)) return t;
+    }
+    return genStreamId();
+  };
+
+  const sendTabCaptureOp = (obj) => {
+    try {
+      const raw = JSON.stringify(obj);
+      const cefPost = globalThis[BRIDGE_SYM];
+      if (typeof cefPost === 'function') {
+        cefPost(raw);
+        return;
+      }
+      if (typeof globalThis.__sgSwBridge === 'function') {
+        globalThis.__sgSwBridge(raw);
+        return;
+      }
+      if (!Array.isArray(globalThis.__sgPendingBridgeOps)) {
+        globalThis.__sgPendingBridgeOps = [];
+      }
+      if (globalThis.__sgPendingBridgeOps.length < 32) {
+        globalThis.__sgPendingBridgeOps.push(raw);
+      }
+    } catch (_) {}
+  };
+
+  const settle = (value, cb) => {
+    if (typeof cb === 'function') {
+      try { queueMicrotask(() => { try { cb(value); } catch (_) {} }); } catch (_) { setTimeout(() => { try { cb(value); } catch (_) {} }, 0); }
+      return undefined;
+    }
+    return Promise.resolve(value);
+  };
+
+  // Feedback-proof echo suppression: WASAPI loopback captures system/tab audio WITHOUT muting
+  // the tab, so any AudioNode fed from a tab-capture MediaStream that connects to ctx.destination
+  // is transparently routed into a per-context 0-gain silent sink (keeps AudioWorkletNode /
+  // ScriptProcessorNode / AnalyserNode pulling every render quantum with ZERO echo feedback!).
+  try {
+    const wrapAudioCtxProto = (ctor) => {
+      const proto = ctor && ctor.prototype;
+      if (!proto || typeof proto.createMediaStreamSource !== 'function' || proto.__sgTabCaptureWrapped) return;
+      const origCreateMSS = proto.createMediaStreamSource;
+      proto.createMediaStreamSource = function(mediaStream) {
+        const node = origCreateMSS.call(this, mediaStream);
+        try {
+          if (isTabCaptureMediaStream(mediaStream) && node) {
+            TAINTED_NODES.add(node);
+          }
+        } catch (_) {}
+        return node;
+      };
+      try { Object.defineProperty(proto, '__sgTabCaptureWrapped', { value: true, configurable: false }); } catch (_) {}
+    };
+    if (typeof AudioContext === 'function') wrapAudioCtxProto(AudioContext);
+    if (typeof webkitAudioContext === 'function' && webkitAudioContext !== globalThis.AudioContext) {
+      wrapAudioCtxProto(webkitAudioContext);
+    }
+    if (typeof AudioNode === 'function' && AudioNode.prototype && !AudioNode.prototype.__sgTabCaptureConnectWrapped) {
+      const origConnect = AudioNode.prototype.connect;
+      const origDisconnect = AudioNode.prototype.disconnect;
+      const getSilentSink = (audioCtx) => {
+        let g = SILENT_SINKS.get(audioCtx);
+        if (!g) {
+          g = audioCtx.createGain();
+          try { g.gain.value = 0; } catch (_) {}
+          origConnect.call(g, audioCtx.destination);
+          SILENT_SINKS.set(audioCtx, g);
+        }
+        return g;
+      };
+      AudioNode.prototype.connect = function(dest) {
+        try {
+          if (TAINTED_NODES.has(this) && dest) {
+            if (this.context && dest === this.context.destination) {
+              const sink = getSilentSink(this.context);
+              const args = Array.prototype.slice.call(arguments);
+              args[0] = sink;
+              origConnect.apply(this, args);
+              return dest;
+            }
+            if (dest instanceof AudioNode) {
+              TAINTED_NODES.add(dest);
+            }
+          }
+        } catch (_) {}
+        return origConnect.apply(this, arguments);
+      };
+      if (typeof origDisconnect === 'function') {
+        AudioNode.prototype.disconnect = function(dest) {
+          try {
+            if (TAINTED_NODES.has(this) && dest && this.context && dest === this.context.destination) {
+              const sink = SILENT_SINKS.get(this.context);
+              if (sink) {
+                const args = Array.prototype.slice.call(arguments);
+                args[0] = sink;
+                return origDisconnect.apply(this, args);
+              }
+            }
+          } catch (_) {}
+          return origDisconnect.apply(this, arguments);
+        };
+      }
+      try { Object.defineProperty(AudioNode.prototype, '__sgTabCaptureConnectWrapped', { value: true, configurable: false }); } catch (_) {}
+    }
+  } catch (_) {}
+
+  const stopSession = (sessionId) => {
+    const sess = activeCaptures.get(sessionId);
+    if (!sess || sess.stopped) return;
+    sess.stopped = true;
+    activeCaptures.delete(sessionId);
+    sendTabCaptureOp({ op: 'tab_capture_stop', sessionId });
+    try {
+      if (sess.ctx && sess.ctx.state !== 'closed' && typeof sess.ctx.close === 'function') {
+        sess.ctx.close().catch(() => {});
+      }
+    } catch (_) {}
+  };
+
+  const stopAllSessions = () => {
+    for (const sid of Array.from(activeCaptures.keys())) {
+      stopSession(sid);
+    }
+  };
+
+  try { globalThis.addEventListener('pagehide', stopAllSessions); } catch (_) {}
+  try { globalThis.addEventListener('beforeunload', stopAllSessions); } catch (_) {}
+
+  const makeTabCaptureStream = (requestedId) => {
+    const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (typeof AudioCtx !== 'function') {
+      throw new Error('AudioContext is not available');
+    }
+    const sessionId = sanitizeSessionId(requestedId);
+    if (activeCaptures.has(sessionId)) {
+      stopSession(sessionId);
+    }
+    const ctx = new AudioCtx();
+    const dest = ctx.createMediaStreamDestination();
+    try {
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        ctx.resume().catch(() => {});
+      }
+    } catch (_) {}
+    const stream = dest.stream;
+    TAB_CAPTURE_STREAMS.add(stream);
+    const sess = { ctx, dest, nextTime: 0, stopped: false };
+    activeCaptures.set(sessionId, sess);
+
+    try {
+      const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
+      for (let i = 0; i < tracks.length; i++) {
+        const track = tracks[i];
+        if (!track) continue;
+        TAB_CAPTURE_TRACKS.add(track);
+        if (typeof track.stop !== 'function') continue;
+        const origStop = track.stop.bind(track);
+        track.stop = function() {
+          stopSession(sessionId);
+          return origStop();
+        };
+      }
+    } catch (_) {}
+
+    sendTabCaptureOp({ op: 'tab_capture_start', sessionId });
+    return stream;
+  };
+
+  const extractTabCaptureRequest = (constraints) => {
+    if (!constraints || typeof constraints !== 'object') return null;
+    const audio = constraints.audio;
+    if (!audio || typeof audio !== 'object') return null;
+    const mandatory = audio.mandatory && typeof audio.mandatory === 'object' ? audio.mandatory : null;
+    if (mandatory) {
+      const src = String(mandatory.chromeMediaSource || '').toLowerCase();
+      const mid = typeof mandatory.chromeMediaSourceId === 'string' ? mandatory.chromeMediaSourceId : '';
+      if (src === 'tab' || mid.startsWith('sg_tab_capture_')) {
+        return { id: mid };
+      }
+    }
+    const directSrc = String(audio.chromeMediaSource || '').toLowerCase();
+    const directId = typeof audio.chromeMediaSourceId === 'string' ? audio.chromeMediaSourceId : '';
+    if (directSrc === 'tab' || directId.startsWith('sg_tab_capture_')) {
+      return { id: directId };
+    }
+    if (typeof audio.deviceId === 'string' && audio.deviceId.startsWith('sg_tab_capture_')) {
+      return { id: audio.deviceId };
+    }
+    if (audio.deviceId && typeof audio.deviceId === 'object') {
+      const dev = String(audio.deviceId.exact || audio.deviceId.ideal || '');
+      if (dev.startsWith('sg_tab_capture_')) return { id: dev };
+    }
+    return null;
+  };
+
+  try {
+    const md = globalThis.navigator && globalThis.navigator.mediaDevices;
+    if (md && typeof md.getUserMedia === 'function' && !md.__sgTabCaptureGumWrapped) {
+      const origGum = md.getUserMedia.bind(md);
+      md.getUserMedia = function(constraints) {
+        const req = extractTabCaptureRequest(constraints);
+        if (req) {
+          try {
+            return Promise.resolve(makeTabCaptureStream(req.id));
+          } catch (err) {
+            return Promise.reject(err);
+          }
+        }
+        return origGum(constraints);
+      };
+      try { Object.defineProperty(md, '__sgTabCaptureGumWrapped', { value: true, configurable: false }); } catch (_) {}
+    }
+    if (globalThis.navigator && typeof globalThis.navigator.webkitGetUserMedia === 'function' && !globalThis.navigator.__sgTabCaptureWebkitGumWrapped) {
+      const origWebkitGum = globalThis.navigator.webkitGetUserMedia.bind(globalThis.navigator);
+      globalThis.navigator.webkitGetUserMedia = function(constraints, onSuccess, onError) {
+        const req = extractTabCaptureRequest(constraints);
+        if (req) {
+          try {
+            const stream = makeTabCaptureStream(req.id);
+            if (typeof onSuccess === 'function') onSuccess(stream);
+          } catch (err) {
+            if (typeof onError === 'function') onError(err);
+          }
+          return;
+        }
+        return origWebkitGum(constraints, onSuccess, onError);
+      };
+      try { Object.defineProperty(globalThis.navigator, '__sgTabCaptureWebkitGumWrapped', { value: true, configurable: false }); } catch (_) {}
+    }
+  } catch (_) {}
+
+  globalThis.__sgTabCaptureOnPcm = function(rawOrObj) {
+    try {
+      const msg = typeof rawOrObj === 'string' ? JSON.parse(rawOrObj) : rawOrObj;
+      if (!msg || typeof msg !== 'object') return;
+      const sid = msg.sessionId || msg.session_id || '';
+      const session = activeCaptures.get(sid);
+      if (!session || session.stopped) return;
+      const b64 = msg.pcm || msg.pcm_b64 || '';
+      if (!b64) return;
+      const sampleRate = Number(msg.sampleRate || msg.sample_rate) || 48000;
+      const channels = Math.max(1, Math.min(2, Number(msg.channels) || 2));
+      const ctx = session.ctx;
+      if (!ctx || ctx.state === 'closed') return;
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try { ctx.resume().catch(() => {}); } catch (_) {}
+      }
+      const bin = atob(b64);
+      const bytesPerFrame = channels * 2;
+      const frames = Math.floor(bin.length / bytesPerFrame);
+      if (frames <= 0) return;
+      const bytes = new Uint8Array(frames * bytesPerFrame);
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const view = new DataView(bytes.buffer);
+      const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
+      if (channels === 2) {
+        const chL = audioBuf.getChannelData(0);
+        const chR = audioBuf.getChannelData(1);
+        for (let f = 0; f < frames; f++) {
+          const off = f * 4;
+          chL[f] = view.getInt16(off, true) / 32768;
+          chR[f] = view.getInt16(off + 2, true) / 32768;
+        }
+      } else {
+        const ch0 = audioBuf.getChannelData(0);
+        for (let f = 0; f < frames; f++) {
+          ch0[f] = view.getInt16(f * 2, true) / 32768;
+        }
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(session.dest);
+      const now = ctx.currentTime;
+      if (!session.nextTime || session.nextTime < now - 0.35 || session.nextTime > now + 0.35) {
+        session.nextTime = now + 0.015;
+      }
+      const startAt = Math.max(now + 0.005, session.nextTime);
+      src.start(startAt);
+      session.nextTime = startAt + audioBuf.duration;
+    } catch (_) {}
+  };
+
+  const tabCaptureApi = {
+    getMediaStreamId: function(optionsOrCb, maybeCb) {
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+      return settle(genStreamId(), cb);
+    },
+    capture: function(optionsOrCb, maybeCb) {
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+      try {
+        const stream = makeTabCaptureStream(null);
+        return settle(stream, cb);
+      } catch (_) {
+        return settle(null, cb);
+      }
+    },
+    getCapturedTabs: function(cb) {
+      const activeId = (globalThis.__sgActiveTab && globalThis.__sgActiveTab.id) || 1;
+      const list = activeCaptures.size > 0
+        ? [{ tabId: activeId, status: 'active', fullscreen: false }]
+        : [];
+      return settle(list, cb);
+    },
+  };
+  try { Object.defineProperty(globalThis, API_SYM, { value: tabCaptureApi, enumerable: false, configurable: true }); } catch (_) { globalThis[API_SYM] = tabCaptureApi; }
+
+  const patchTabCaptureNs = (ns) => {
+    if (!ns || typeof ns !== 'object') return;
+    let target = null;
+    try { target = ns.tabCapture; } catch (_) { target = null; }
+    if (!target || typeof target !== 'object') {
+      target = {};
+      try { Object.defineProperty(ns, 'tabCapture', { value: target, writable: true, configurable: true, enumerable: true }); }
+      catch (_) { try { ns.tabCapture = target; } catch (__) { return; } }
+    }
+    for (const k of Object.keys(tabCaptureApi)) {
+      try { Object.defineProperty(target, k, { value: tabCaptureApi[k], writable: true, configurable: true, enumerable: true }); }
+      catch (_) { try { target[k] = tabCaptureApi[k]; } catch (__) {} }
+    }
+  };
+  try {
+    if (typeof globalThis.chrome === 'object' && globalThis.chrome) patchTabCaptureNs(globalThis.chrome);
+    if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) patchTabCaptureNs(globalThis.browser);
+  } catch (_) {}
+})();"#;
+
+/// Native 1-Click Chrome Web Store bridge injected strictly on `https://chromewebstore.google.com/*`
+/// and `https://chrome.google.com/webstore/*` main frames. Wires `chrome.webstorePrivate`,
+/// `chrome.management`, and a resilient classic Store CTA button hook directly to Singularity's
+/// live zero-restart CRX3 extension installer.
+const CHROME_WEB_STORE_BRIDGE_JS: &str = r#"(function(){
+  'use strict';
+  if (globalThis.__sgCwsBridgeInstalled) return;
+  try { Object.defineProperty(globalThis, '__sgCwsBridgeInstalled', { value: true, configurable: false }); } catch (_) {}
+
+  const postCws = globalThis.__sg_cws_post;
+  try { delete globalThis.__sg_cws_post; } catch (_) {}
+  if (typeof postCws !== 'function') return;
+
+  let reqSeq = 1;
+  const pendingMap = new Map();
+  const statusCache = new Map();
+  const extInfoCache = new Map();
+  const inFlightByExt = new Set();
+  let lastNativeActionTs = 0;
+
+  const makeEventBus = () => {
+    const listeners = new Set();
+    return {
+      addListener(fn) { if (typeof fn === 'function') listeners.add(fn); },
+      removeListener(fn) { listeners.delete(fn); },
+      hasListener(fn) { return listeners.has(fn); },
+      hasListeners() { return listeners.size > 0; },
+      _fire() {
+        const args = arguments;
+        for (const fn of Array.from(listeners)) {
+          try { fn.apply(null, args); } catch (_) {}
+        }
+      },
+    };
+  };
+
+  const onInstalled = makeEventBus();
+  const onUninstalled = makeEventBus();
+  const onEnabled = makeEventBus();
+  const onDisabled = makeEventBus();
+
+  const extractStoreIdFromUrl = (rawUrl) => {
+    try {
+      const p = typeof rawUrl === 'string' ? rawUrl : String((location && location.pathname) || '');
+      const m1 = /\/detail(?:\/[^/?#]+)?\/([a-p]{32})(?:\/|$|[?#])/i.exec(p);
+      if (m1 && m1[1]) return m1[1].toLowerCase();
+      if (/\/webstore\//i.test(p)) {
+        const m2 = /\/([a-p]{32})(?:\/|$|[?#])/i.exec(p);
+        if (m2 && m2[1]) return m2[1].toLowerCase();
+      }
+    } catch (_) {}
+    return '';
+  };
+
+  const normalizeStoreId = (raw) => {
+    if (typeof raw === 'string') {
+      const t = raw.trim().toLowerCase();
+      if (/^[a-p]{32}$/.test(t)) return t;
+    }
+    return extractStoreIdFromUrl();
+  };
+
+  const sendReq = (op, id, enabled, timeoutMs) => new Promise((resolve) => {
+    const req_id = 'cws_' + (reqSeq++) + '_' + Date.now().toString(36);
+    const timer = setTimeout(() => {
+      pendingMap.delete(req_id);
+      resolve({ req_id, ok: false, error: 'timeout' });
+    }, timeoutMs || 12000);
+    pendingMap.set(req_id, {
+      resolve(msg) {
+        clearTimeout(timer);
+        resolve(msg);
+      },
+    });
+    try {
+      const payload = { op, req_id };
+      if (id) payload.id = id;
+      if (typeof enabled === 'boolean') payload.enabled = enabled;
+      postCws(JSON.stringify(payload));
+    } catch (_) {
+      clearTimeout(timer);
+      pendingMap.delete(req_id);
+      resolve({ req_id, ok: false, error: 'post_failed' });
+    }
+  });
+
+  const settlePromise = (promise, cb, isVoid) => {
+    if (typeof cb === 'function') {
+      promise.then(
+        (val) => { try { if (isVoid) cb(); else cb(val); } catch (_) {} },
+        () => { try { if (isVoid) cb(); else cb(undefined); } catch (_) {} }
+      );
+      return undefined;
+    }
+    return promise;
+  };
+
+  let scheduleFallbackSync = () => {};
+
+  const handleReply = (rawJson) => {
+    let msg = null;
+    try {
+      msg = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+    } catch (_) {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (Array.isArray(msg.extensions)) {
+      for (const ext of msg.extensions) {
+        if (ext && typeof ext.id === 'string') {
+          const lid = ext.id.toLowerCase();
+          extInfoCache.set(lid, ext);
+          statusCache.set(lid, ext.enabled ? 'enabled' : 'disabled');
+        }
+      }
+    }
+    if (msg.extension && typeof msg.extension === 'object' && typeof msg.extension.id === 'string') {
+      const lid = msg.extension.id.toLowerCase();
+      extInfoCache.set(lid, msg.extension);
+      statusCache.set(lid, msg.extension.enabled === false ? 'disabled' : 'enabled');
+      onInstalled._fire(msg.extension);
+    }
+    if (typeof msg.uninstalled_id === 'string' && msg.uninstalled_id) {
+      const lid = msg.uninstalled_id.toLowerCase();
+      extInfoCache.delete(lid);
+      statusCache.set(lid, 'installable');
+      onUninstalled._fire(lid);
+    }
+    if (typeof msg.enabled_id === 'string' && msg.enabled_id) {
+      const lid = msg.enabled_id.toLowerCase();
+      statusCache.set(lid, 'enabled');
+      const info = Object.assign({ id: lid, enabled: true, type: 'extension' }, extInfoCache.get(lid) || {}, { enabled: true });
+      extInfoCache.set(lid, info);
+      onEnabled._fire(info);
+    }
+    if (typeof msg.disabled_id === 'string' && msg.disabled_id) {
+      const lid = msg.disabled_id.toLowerCase();
+      statusCache.set(lid, 'disabled');
+      const info = Object.assign({ id: lid, enabled: false, type: 'extension' }, extInfoCache.get(lid) || {}, { enabled: false });
+      extInfoCache.set(lid, info);
+      onDisabled._fire(info);
+    }
+
+    const reqId = typeof msg.req_id === 'string' ? msg.req_id : '';
+    if (reqId && pendingMap.has(reqId)) {
+      const entry = pendingMap.get(reqId);
+      pendingMap.delete(reqId);
+      try { entry.resolve(msg); } catch (_) {}
+    }
+
+    try { scheduleFallbackSync(); } catch (_) {}
+  };
+
+  try {
+    Object.defineProperty(globalThis, '__sgCwsOnReply', {
+      value: handleReply,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch (_) {
+    globalThis.__sgCwsOnReply = handleReply;
+  }
+
+  const webstorePrivateApi = {
+    Result: {
+      SUCCESS: '',
+      USER_CANCELLED: 'user_cancelled',
+      INSTALL_ERROR: 'install_error',
+      UNKNOWN_ERROR: 'unknown_error',
+      ALREADY_INSTALLED: 'already_installed',
+      INVALID_ID: 'invalid_id',
+    },
+    ExtensionInstallStatus: {
+      INSTALLABLE: 'installable',
+      ENABLED: 'enabled',
+      DISABLED: 'disabled',
+    },
+    getExtensionStatus(id, manifestOrCb, maybeCb) {
+      const cb = typeof manifestOrCb === 'function' ? manifestOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+      const extId = normalizeStoreId(id);
+      if (!extId) return settlePromise(Promise.resolve('installable'), cb, false);
+      const p = sendReq('status', extId, undefined, 10000).then((res) => {
+        const st = (res && typeof res.status === 'string' && res.status) ? res.status : 'installable';
+        statusCache.set(extId, st);
+        return st;
+      });
+      return settlePromise(p, cb, false);
+    },
+    beginInstallWithManifest3(extInfo, cb) {
+      lastNativeActionTs = Date.now();
+      const rawId = extInfo && typeof extInfo === 'object' ? extInfo.id : extInfo;
+      const extId = normalizeStoreId(rawId);
+      if (!extId) return settlePromise(Promise.resolve('invalid_id'), cb, false);
+      inFlightByExt.add(extId);
+      const p = sendReq('install', extId, undefined, 45000).then((res) => {
+        inFlightByExt.delete(extId);
+        if (res && res.ok) {
+          statusCache.set(extId, 'enabled');
+          return '';
+        }
+        return 'install_error';
+      });
+      return settlePromise(p, cb, false);
+    },
+    completeInstall(_id, cb) {
+      return settlePromise(Promise.resolve(undefined), cb, true);
+    },
+    isInIncognitoMode(cb) {
+      return settlePromise(Promise.resolve(false), cb, false);
+    },
+    getReferrerChain(cb) {
+      return settlePromise(Promise.resolve('EgIIAA=='), cb, false);
+    },
+    getBrowserLogin(cb) {
+      return settlePromise(Promise.resolve(''), cb, false);
+    },
+    getStoreLogin(cb) {
+      return settlePromise(Promise.resolve(''), cb, false);
+    },
+    setStoreLogin(_login, cb) {
+      return settlePromise(Promise.resolve(undefined), cb, true);
+    },
+    getIsLauncherEnabled(cb) {
+      return settlePromise(Promise.resolve(false), cb, false);
+    },
+    getMV2DeprecationStatus(cb) {
+      return settlePromise(Promise.resolve('inactive'), cb, false);
+    },
+  };
+
+  const managementApi = {
+    getAll(cb) {
+      const p = sendReq('get_all', '', undefined, 10000).then((res) =>
+        (res && Array.isArray(res.extensions)) ? res.extensions : []
+      );
+      return settlePromise(p, cb, false);
+    },
+    get(id, cb) {
+      const extId = normalizeStoreId(id);
+      const p = sendReq('get_all', '', undefined, 10000).then((res) => {
+        const list = (res && Array.isArray(res.extensions)) ? res.extensions : [];
+        return list.find((e) => e && typeof e.id === 'string' && e.id.toLowerCase() === extId) || null;
+      });
+      return settlePromise(p, cb, false);
+    },
+    setEnabled(id, enabled, cb) {
+      lastNativeActionTs = Date.now();
+      const extId = normalizeStoreId(id);
+      if (!extId) return settlePromise(Promise.resolve(undefined), cb, true);
+      const p = sendReq('set_enabled', extId, !!enabled, 15000).then(() => undefined);
+      return settlePromise(p, cb, true);
+    },
+    uninstall(id, optionsOrCb, maybeCb) {
+      lastNativeActionTs = Date.now();
+      const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+      const extId = normalizeStoreId(id);
+      if (!extId) return settlePromise(Promise.resolve(undefined), cb, true);
+      inFlightByExt.add(extId);
+      const p = sendReq('uninstall', extId, undefined, 15000).then(() => {
+        inFlightByExt.delete(extId);
+        return undefined;
+      });
+      return settlePromise(p, cb, true);
+    },
+    onInstalled,
+    onUninstalled,
+    onEnabled,
+    onDisabled,
+  };
+
+  const installChromeApis = () => {
+    try {
+      let chromeObj = globalThis.chrome;
+      if (!chromeObj || typeof chromeObj !== 'object') {
+        chromeObj = {};
+        Object.defineProperty(globalThis, 'chrome', {
+          value: chromeObj,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      }
+      try {
+        Object.defineProperty(chromeObj, 'webstorePrivate', {
+          value: webstorePrivateApi,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch (_) {
+        chromeObj.webstorePrivate = webstorePrivateApi;
+      }
+      try {
+        Object.defineProperty(chromeObj, 'management', {
+          value: managementApi,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch (_) {
+        chromeObj.management = managementApi;
+      }
+    } catch (_) {}
+  };
+  installChromeApis();
+
+  // Resilient Classic Store Button Hook (strictly uses the Store's own CTA button — zero banners)
+  const ADD_RE = /(add to chrome|ajouter\s+[àa]\s+chrome|zu chrome hinzuf[üu]gen|a[ñn]adir a chrome|aggiungi a chrome|adicionar ao chrome|available on chrome|disponible sur chrome|install(?:er)?)/i;
+  const REMOVE_RE = /(remove from chrome|supprimer de chrome|aus chrome entfernen|desinstalar de chrome|rimuovi da chrome|remover do chrome)/i;
+
+  const isFrenchPage = () => {
+    try {
+      const lang = String((document.documentElement && document.documentElement.lang) || navigator.language || '').toLowerCase();
+      return lang.startsWith('fr');
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const getButtonLabelEl = (btn) => {
+    if (!btn) return null;
+    return btn.querySelector('span.UywwFc-vQzf8d') || btn.querySelector('span') || btn;
+  };
+
+  const setButtonLabel = (btn, text) => {
+    const target = getButtonLabelEl(btn);
+    if (target && target.textContent !== text) {
+      target.textContent = text;
+    }
+  };
+
+  const findPrimaryStoreButton = () => {
+    if (typeof document === 'undefined' || !document.body) return null;
+    const buttons = document.querySelectorAll('button');
+    let fallbackMatch = null;
+    for (let i = 0; i < buttons.length; i++) {
+      const btn = buttons[i];
+      if (!btn || btn.offsetParent === null) continue;
+      if (btn.closest('header, nav, [role="banner"]')) continue;
+      const txt = String(btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 64) continue;
+      const isStoreLabel = ADD_RE.test(txt) || REMOVE_RE.test(txt);
+      if (!isStoreLabel) continue;
+      if (btn.querySelector('span.UywwFc-vQzf8d')) return btn;
+      if (!fallbackMatch && btn.closest('main, section')) fallbackMatch = btn;
+    }
+    return fallbackMatch;
+  };
+
+  let lastQueriedExtId = '';
+  let syncTimer = 0;
+
+  const updateButtonVisualForStatus = (btn, extId, status) => {
+    if (!btn || !extId) return;
+    const fr = isFrenchPage();
+    if (inFlightByExt.has(extId)) return;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+      btn.disabled = false;
+      btn.removeAttribute('disabled');
+      btn.removeAttribute('aria-disabled');
+      btn.style.pointerEvents = 'auto';
+      btn.style.cursor = 'pointer';
+      btn.style.opacity = '';
+    }
+    const curText = String(btn.innerText || btn.textContent || '').trim();
+    const looksDisabledPromo = /(available on chrome|disponible sur chrome)/i.test(curText);
+    if (status === 'enabled' || status === 'disabled') {
+      if (!REMOVE_RE.test(curText) && (looksDisabledPromo || btn.dataset.sgCwsManaged === '1')) {
+        setButtonLabel(btn, fr ? 'Supprimer de Chrome' : 'Remove from Chrome');
+      }
+    } else if (status === 'installable') {
+      if (looksDisabledPromo || (REMOVE_RE.test(curText) && btn.dataset.sgCwsManaged === '1')) {
+        setButtonLabel(btn, fr ? 'Ajouter à Chrome' : 'Add to Chrome');
+      }
+    }
+  };
+
+  const bindClassicButton = (btn, extId) => {
+    if (!btn) return;
+    btn.dataset.sgCwsExtId = extId;
+    if (btn.dataset.sgCwsHooked === '1') return;
+    btn.dataset.sgCwsHooked = '1';
+    btn.addEventListener('click', () => {
+      const curId = extractStoreIdFromUrl() || btn.dataset.sgCwsExtId || '';
+      if (!curId) return;
+      const clickedTs = Date.now();
+      const curText = String(btn.innerText || btn.textContent || '').trim();
+      const cachedStatus = statusCache.get(curId);
+      const shouldRemove = cachedStatus === 'enabled' || cachedStatus === 'disabled' || REMOVE_RE.test(curText);
+      setTimeout(() => {
+        if (Date.now() - lastNativeActionTs <= 350) return;
+        if (clickedTs <= lastNativeActionTs) return;
+        if (inFlightByExt.has(curId)) return;
+        inFlightByExt.add(curId);
+        btn.dataset.sgCwsManaged = '1';
+        const fr = isFrenchPage();
+        if (shouldRemove) {
+          setButtonLabel(btn, fr ? 'Suppression...' : 'Removing...');
+          sendReq('uninstall', curId, undefined, 15000).then((res) => {
+            inFlightByExt.delete(curId);
+            if (res && res.ok) {
+              statusCache.set(curId, 'installable');
+              setButtonLabel(btn, fr ? 'Ajouter à Chrome' : 'Add to Chrome');
+            } else {
+              setButtonLabel(btn, fr ? 'Supprimer de Chrome' : 'Remove from Chrome');
+            }
+          });
+        } else {
+          setButtonLabel(btn, fr ? 'Installation...' : 'Installing...');
+          sendReq('install', curId, undefined, 45000).then((res) => {
+            inFlightByExt.delete(curId);
+            if (res && res.ok) {
+              statusCache.set(curId, 'enabled');
+              setButtonLabel(btn, fr ? 'Supprimer de Chrome' : 'Remove from Chrome');
+            } else {
+              setButtonLabel(btn, fr ? 'Ajouter à Chrome' : 'Add to Chrome');
+            }
+          });
+        }
+      }, 160);
+    }, false);
+  };
+
+  const syncClassicButtonNow = () => {
+    syncTimer = 0;
+    installChromeApis();
+    const extId = extractStoreIdFromUrl();
+    if (!extId) {
+      lastQueriedExtId = '';
+      return;
+    }
+    const extChanged = lastQueriedExtId !== extId;
+    const btn = findPrimaryStoreButton();
+    if (btn) {
+      if (extChanged && btn.dataset.sgCwsExtId && btn.dataset.sgCwsExtId !== extId) {
+        delete btn.dataset.sgCwsManaged;
+      }
+      bindClassicButton(btn, extId);
+      const known = statusCache.get(extId);
+      if (known) {
+        updateButtonVisualForStatus(btn, extId, known);
+      } else if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+        btn.disabled = false;
+        btn.removeAttribute('disabled');
+        btn.removeAttribute('aria-disabled');
+        btn.style.pointerEvents = 'auto';
+        btn.style.cursor = 'pointer';
+      }
+    }
+    if (extChanged) {
+      lastQueriedExtId = extId;
+      sendReq('status', extId, undefined, 10000).then((res) => {
+        if (res && typeof res.status === 'string') {
+          statusCache.set(extId, res.status);
+          const curBtn = findPrimaryStoreButton();
+          if (curBtn && extractStoreIdFromUrl() === extId) {
+            bindClassicButton(curBtn, extId);
+            updateButtonVisualForStatus(curBtn, extId, res.status);
+          }
+        }
+      });
+    }
+  };
+
+  scheduleFallbackSync = () => {
+    if (!syncTimer) syncTimer = setTimeout(syncClassicButtonNow, 120);
+  };
+
+  const hookSpaNavigation = () => {
+    try {
+      const origPush = history.pushState;
+      const origReplace = history.replaceState;
+      if (typeof origPush === 'function') {
+        history.pushState = function() {
+          const r = origPush.apply(this, arguments);
+          scheduleFallbackSync();
+          return r;
+        };
+      }
+      if (typeof origReplace === 'function') {
+        history.replaceState = function() {
+          const r = origReplace.apply(this, arguments);
+          scheduleFallbackSync();
+          return r;
+        };
+      }
+      window.addEventListener('popstate', scheduleFallbackSync);
+    } catch (_) {}
+  };
+
+  const startObserver = () => {
+    hookSpaNavigation();
+    try {
+      if (typeof MutationObserver === 'function' && document.documentElement) {
+        const mo = new MutationObserver(scheduleFallbackSync);
+        mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled'] });
+      }
+    } catch (_) {}
+    scheduleFallbackSync();
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+  } else {
+    startObserver();
+  }
+  window.addEventListener('load', scheduleFallbackSync, { once: true });
+})();"#;
+
+fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String {
+    let tab_id_json = cfg.map(|c| c.active_tab_id).unwrap_or(1);
+    let tab_url_json = cfg
+        .map(|c| serde_json::to_string(&c.active_tab_url).unwrap_or_else(|_| "\"\"".into()))
+        .unwrap_or_else(|| "\"\"".into());
+    let tab_title_json = cfg
+        .map(|c| serde_json::to_string(&c.active_tab_title).unwrap_or_else(|_| "\"\"".into()))
+        .unwrap_or_else(|| "\"\"".into());
+    let tab_audible_json = if cfg.is_some_and(|c| c.active_tab_audible) {
+        "true"
+    } else {
+        "false"
+    };
+    let all_tabs_json = cfg
+        .map(|c| c.all_tabs_json.trim())
+        .filter(|s| s.starts_with('[') && serde_json::from_str::<serde_json::Value>(s).is_ok())
+        .unwrap_or("[]");
+    let enable_auto_resize_json = if cfg.is_some_and(|c| c.is_ext_popup) {
+        "true"
+    } else {
+        "false"
+    };
+    let popup_shim = format!(
         r#"(function(){{
   'use strict';
   if (globalThis.__sgExtPopupShimInstalled) return;
@@ -2300,34 +3435,143 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     if (href && href !== 'about:blank' && !href.toLowerCase().startsWith('chrome-extension://')) return;
   }} catch (_) {{}}
   try {{ Object.defineProperty(globalThis, '__sgExtPopupShimInstalled', {{ value: true, configurable: false }}); }} catch (_) {{}}
+
+  const BRIDGE_SYM = Symbol.for('singularity.ext_bridge_send');
+  const TAB_CAP_API_SYM = Symbol.for('singularity.tab_capture_api');
+  const ENABLE_AUTO_RESIZE = {enable_auto_resize_json};
+
   const postBridge = globalThis.__sg_ext_bridge_post;
   try {{ delete globalThis.__sg_ext_bridge_post; }} catch (_) {{}}
-  if (typeof postBridge !== 'function') return;
+  if (typeof postBridge === 'function') {{
+    try {{ Object.defineProperty(globalThis, BRIDGE_SYM, {{ value: postBridge, enumerable: false, configurable: true }}); }} catch (_) {{ globalThis[BRIDGE_SYM] = postBridge; }}
+    try {{ Object.defineProperty(globalThis, '__sgHasCefExtBridge', {{ value: true, enumerable: false, configurable: false }}); }} catch (_) {{ globalThis.__sgHasCefExtBridge = true; }}
+  }}
 
-  const ACTIVE_TAB = {{
-    id: {tab_id_json} || 1,
-    url: {tab_url_json},
-    title: {tab_title_json},
+  const initialUrl = {tab_url_json};
+  const initialTitle = {tab_title_json};
+  const initialTabId = {tab_id_json} || 1;
+  const initialAudible = {tab_audible_json};
+  const initialAllTabs = {all_tabs_json};
+
+  if (initialUrl && !globalThis.__sgActiveTab) {{
+    globalThis.__sgActiveTab = {{
+      id: initialTabId,
+      index: 0,
+      windowId: 1,
+      active: true,
+      highlighted: true,
+      pinned: false,
+      incognito: false,
+      selected: true,
+      status: 'complete',
+      url: initialUrl,
+      pendingUrl: initialUrl,
+      title: initialTitle || initialUrl,
+      audible: !!initialAudible,
+      discarded: false,
+      autoDiscardable: true,
+      mutedInfo: {{ muted: false }},
+    }};
+  }}
+  if (Array.isArray(initialAllTabs) && initialAllTabs.length > 0 && !Array.isArray(globalThis.__sgAllTabs)) {{
+    globalThis.__sgAllTabs = initialAllTabs.map((t, idx) => ({{
+      id: (t && t.tab_id) || (idx + 1),
+      index: idx,
+      windowId: 1,
+      active: !!(t && t.active),
+      highlighted: !!(t && t.active),
+      pinned: !!(t && t.pinned),
+      incognito: false,
+      selected: !!(t && t.active),
+      status: 'complete',
+      url: (t && t.url) || '',
+      pendingUrl: (t && t.url) || '',
+      title: (t && t.title) || (t && t.url) || '',
+      audible: !!(t && t.audible),
+      discarded: false,
+      autoDiscardable: true,
+      mutedInfo: {{ muted: false }},
+    }}));
+  }}
+
+  const makeActiveTab = () => {{
+    const cur = globalThis.__sgActiveTab;
+    if (cur && typeof cur === 'object') return Object.assign({{}}, cur);
+    return {{
+      id: initialTabId,
+      index: 0,
+      windowId: 1,
+      active: true,
+      highlighted: true,
+      pinned: false,
+      incognito: false,
+      selected: true,
+      status: 'complete',
+      url: initialUrl || '',
+      pendingUrl: initialUrl || '',
+      title: initialTitle || '',
+      audible: !!initialAudible,
+      discarded: false,
+      autoDiscardable: true,
+      mutedInfo: {{ muted: false }},
+    }};
   }};
 
-  const makeActiveTab = () => ({{
-    id: ACTIVE_TAB.id || 1,
-    index: 0,
-    windowId: 1,
-    active: true,
-    highlighted: true,
-    pinned: false,
-    incognito: false,
-    selected: true,
-    status: 'complete',
-    url: ACTIVE_TAB.url || '',
-    pendingUrl: ACTIVE_TAB.url || '',
-    title: ACTIVE_TAB.title || '',
-    audible: false,
-    discarded: false,
-    autoDiscardable: true,
-    mutedInfo: {{ muted: false }},
-  }});
+  const getAllTabs = () => {{
+    const list = Array.isArray(globalThis.__sgAllTabs) ? globalThis.__sgAllTabs : [];
+    if (list.length > 0) {{
+      return list.map((t, idx) => Object.assign({{
+        index: idx,
+        windowId: 1,
+        highlighted: !!(t && t.active),
+        selected: !!(t && t.active),
+        incognito: false,
+        status: 'complete',
+        pendingUrl: '',
+        discarded: false,
+        autoDiscardable: true,
+        mutedInfo: {{ muted: false }},
+      }}, t));
+    }}
+    const act = globalThis.__sgActiveTab;
+    if (act && typeof act.url === 'string' && act.url.length > 0) return [Object.assign({{}}, act)];
+    return [];
+  }};
+
+  const matchesUrlPattern = (url, pattern) => {{
+    if (!url || !pattern) return true;
+    if (pattern === '<all_urls>' || pattern === '*://*/*' || pattern === 'http://*/*' || pattern === 'https://*/*') {{
+      return /^https?:\/\//i.test(url);
+    }}
+    if (Array.isArray(pattern)) return pattern.some((p) => matchesUrlPattern(url, p));
+    if (typeof pattern !== 'string') return true;
+    try {{
+      const escaped = pattern.replace(/[.+?^${{}}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      return new RegExp('^' + escaped + '$', 'i').test(url);
+    }} catch (_) {{
+      return true;
+    }}
+  }};
+
+  const wantsExtSchemeQuery = (pattern) => {{
+    if (typeof pattern === 'string') return /^chrome-extension:/i.test(pattern);
+    if (Array.isArray(pattern)) return pattern.some((p) => typeof p === 'string' && /^chrome-extension:/i.test(p));
+    return false;
+  }};
+
+  const filterTabs = (q) => {{
+    const tabs = getAllTabs();
+    return tabs.filter((t) => {{
+      if (q.active === true && !t.active) return false;
+      if (q.active === false && t.active) return false;
+      if (q.audible === true && !t.audible) return false;
+      if (q.audible === false && t.audible) return false;
+      if (q.pinned === true && !t.pinned) return false;
+      if (q.pinned === false && t.pinned) return false;
+      if (q.url && !matchesUrlPattern(t.url, q.url)) return false;
+      return true;
+    }});
+  }};
 
   const resolveUrl = (raw) => {{
     if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -2335,7 +3579,23 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
   }};
 
   const sendOp = (obj) => {{
-    try {{ postBridge(JSON.stringify(obj)); }} catch (_) {{}}
+    try {{
+      const raw = JSON.stringify(obj);
+      if (typeof postBridge === 'function') {{
+        postBridge(raw);
+        return;
+      }}
+      if (typeof globalThis.__sgSwBridge === 'function') {{
+        globalThis.__sgSwBridge(raw);
+        return;
+      }}
+      if (!Array.isArray(globalThis.__sgPendingBridgeOps)) {{
+        globalThis.__sgPendingBridgeOps = [];
+      }}
+      if (globalThis.__sgPendingBridgeOps.length < 32) {{
+        globalThis.__sgPendingBridgeOps.push(raw);
+      }}
+    }} catch (_) {{}}
   }};
 
   const settle = (value, cb) => {{
@@ -2416,6 +3676,10 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     if (!ns || typeof ns !== 'object') return;
     let rawTabs = null;
     try {{ rawTabs = ns.tabs; }} catch (_) {{}}
+    const tabCapApi = globalThis[TAB_CAP_API_SYM];
+    if (tabCapApi) {{
+      patchObject(ns, 'tabCapture', tabCapApi, true);
+    }}
     if (rawTabs && rawTabs[SHIM_MARK] === true && ns.windows && ns.windows[SHIM_MARK] === true) return;
     const origQuery = (rawTabs && typeof rawTabs.query === 'function') ? rawTabs.query.bind(rawTabs) : null;
     const origGet = (rawTabs && typeof rawTabs.get === 'function') ? rawTabs.get.bind(rawTabs) : null;
@@ -2423,49 +3687,54 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     patchObject(ns, 'tabs', {{
       query: function(queryInfo, cb) {{
         const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
-        const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
-        const wantsActive = q.active === true || q.currentWindow === true || q.lastFocusedWindow === true || Object.keys(q).length === 0;
-        if (hasRealTab && wantsActive) {{
-          return settle([makeActiveTab()], cb);
+        const all = getAllTabs();
+        if (all.length > 0 && !wantsExtSchemeQuery(q.url)) {{
+          return settle(filterTabs(q), cb);
         }}
         if (origQuery) {{
           try {{
             if (typeof cb === 'function') {{
               return origQuery(q, (tabs) => {{
                 const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
-                cb(valid ? tabs : (hasRealTab ? [makeActiveTab()] : (Array.isArray(tabs) ? tabs : [])));
+                cb(valid ? tabs : (all.length > 0 ? filterTabs(q) : (Array.isArray(tabs) ? tabs : [])));
               }});
             }}
             const res = origQuery(q);
             if (res && typeof res.then === 'function') {{
               return res.then((tabs) => {{
                 const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
-                return valid ? tabs : (hasRealTab ? [makeActiveTab()] : (Array.isArray(tabs) ? tabs : []));
-              }}).catch(() => (hasRealTab ? [makeActiveTab()] : []));
+                return valid ? tabs : (all.length > 0 ? filterTabs(q) : (Array.isArray(tabs) ? tabs : []));
+              }}).catch(() => (all.length > 0 ? filterTabs(q) : []));
             }}
           }} catch (_) {{}}
         }}
-        return settle(hasRealTab ? [makeActiveTab()] : [], cb);
+        return settle(all.length > 0 ? filterTabs(q) : [], cb);
       }},
 
       get: function(tabId, cb) {{
-        const hasRealTab = typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0;
-        if (hasRealTab && (!origGet || tabId === ACTIVE_TAB.id || tabId === 1)) {{
-          return settle(makeActiveTab(), cb);
+        const all = getAllTabs();
+        const exact = all.find((t) => Number(t.id) === Number(tabId));
+        if (exact) {{
+          return settle(exact, cb);
+        }}
+        const act = makeActiveTab();
+        const hasRealTab = typeof act.url === 'string' && act.url.length > 0;
+        if (hasRealTab && (!origGet || tabId === act.id || tabId === 1)) {{
+          return settle(act, cb);
         }}
         if (origGet) {{
           try {{
             if (typeof cb === 'function') {{
-              return origGet(tabId, (tab) => cb(tab || (hasRealTab ? makeActiveTab() : undefined)));
+              return origGet(tabId, (tab) => cb(tab || (hasRealTab ? act : undefined)));
             }}
             const res = origGet(tabId);
             if (res && typeof res.then === 'function') {{
-              return res.then((tab) => tab || (hasRealTab ? makeActiveTab() : undefined))
-                        .catch(() => (hasRealTab ? makeActiveTab() : undefined));
+              return res.then((tab) => tab || (hasRealTab ? act : undefined))
+                        .catch(() => (hasRealTab ? act : undefined));
             }}
           }} catch (_) {{}}
         }}
-        return settle(hasRealTab ? makeActiveTab() : undefined, cb);
+        return settle(hasRealTab ? act : undefined, cb);
       }},
 
       create: function(createProps, cb) {{
@@ -2475,8 +3744,9 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         if (url) {{
           sendOp({{ op: 'tabs_create', url, active }});
         }}
+        const cur = makeActiveTab();
         const stub = {{
-          id: (ACTIVE_TAB.id || 1) + 1,
+          id: (cur.id || 1) + 1,
           index: 1,
           windowId: 1,
           active,
@@ -2540,7 +3810,7 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
       alwaysOnTop: false,
       type: 'normal',
       state: state || 'normal',
-      tabs: (typeof ACTIVE_TAB.url === 'string' && ACTIVE_TAB.url.length > 0) ? [makeActiveTab()] : [],
+      tabs: getAllTabs(),
     }});
 
     patchObject(ns, 'windows', {{
@@ -2553,6 +3823,7 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
         if (url) {{
           sendOp({{ op: 'windows_create', url }});
         }}
+        const cur = makeActiveTab();
         const win = {{
           id: 1,
           focused: true,
@@ -2560,7 +3831,7 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
           alwaysOnTop: false,
           type: data.type || 'normal',
           state: 'normal',
-          tabs: url ? [{{ id: (ACTIVE_TAB.id || 1) + 1, windowId: 1, active: true, url }}] : [],
+          tabs: url ? [{{ id: (cur.id || 1) + 1, windowId: 1, active: true, url }}] : [],
         }};
         return settle(win, cb);
       }},
@@ -2626,7 +3897,9 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
   try {{ document.addEventListener('readystatechange', () => repatch(true), true); }} catch (_) {{}}
   try {{ document.addEventListener('DOMContentLoaded', () => repatch(true), true); }} catch (_) {{}}
 
-  // Auto-resize observer for extension popups (uBlock Origin, Proton Pass, Bitwarden, etc.)
+  if (!ENABLE_AUTO_RESIZE) return;
+
+  // Compact intrinsic auto-resize observer for extension popups (Shazam, uBlock Origin, Proton Pass, Bitwarden)
   let lastW = 0;
   let lastH = 0;
   let timer = 0;
@@ -2637,34 +3910,94 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     const n = Number(m[1]);
     return isFinite(n) && n > 0 ? Math.ceil(n) : 0;
   }};
-  const measureEl = (el) => {{
-    if (!el || typeof el.getBoundingClientRect !== 'function') return {{ w: 0, h: 0 }};
-    const r = el.getBoundingClientRect();
-    let cssW = 0;
-    let cssH = 0;
+  const isVisibleContentEl = (el) => {{
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return false;
     try {{
       const cs = getComputedStyle(el);
-      cssW = Math.max(parsePx(cs.minWidth), parsePx(cs.width));
-      cssH = Math.max(parsePx(cs.minHeight), parsePx(cs.height));
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
     }} catch (_) {{}}
-    const w = Math.max(el.scrollWidth || 0, Math.ceil(r.width || 0), cssW);
-    const h = Math.max(el.scrollHeight || 0, Math.ceil(r.height || 0), cssH);
-    return {{ w, h }};
+    return true;
   }};
   const measureAndEmit = () => {{
     timer = 0;
-    const docEl = document.documentElement;
     const body = document.body;
-    if (!docEl && !body) return;
-    const mDoc = measureEl(docEl);
-    const mBody = measureEl(body);
-    const rootChild = body && body.firstElementChild ? body.firstElementChild : null;
-    const mRoot = measureEl(rootChild);
-    const wRaw = Math.max(mDoc.w, mBody.w, mRoot.w);
-    const hRaw = Math.max(mDoc.h, mBody.h, mRoot.h);
-    if (wRaw < 80 || hRaw < 60) return;
-    const width = Math.max(420, Math.min(800, Math.ceil(wRaw)));
-    const height = Math.max(320, Math.min(680, Math.ceil(hRaw)));
+    if (!body) return;
+    const vw = Math.ceil(window.innerWidth || 0);
+    const vh = Math.ceil(window.innerHeight || 0);
+    let bodyCs = null;
+    try {{ bodyCs = getComputedStyle(body); }} catch (_) {{}}
+    const padX = bodyCs ? (parsePx(bodyCs.paddingLeft) + parsePx(bodyCs.paddingRight) + parsePx(bodyCs.marginLeft) + parsePx(bodyCs.marginRight)) : 0;
+    const padY = bodyCs ? (parsePx(bodyCs.paddingTop) + parsePx(bodyCs.paddingBottom) + parsePx(bodyCs.marginTop) + parsePx(bodyCs.marginBottom)) : 0;
+    const bodyMinW = bodyCs ? parsePx(bodyCs.minWidth) : 0;
+    const bodyMinH = bodyCs ? parsePx(bodyCs.minHeight) : 0;
+    const bodyCssW = bodyCs ? parsePx(bodyCs.width) : 0;
+    const bodyCssH = bodyCs ? parsePx(bodyCs.height) : 0;
+    const bodyOffW = body.offsetWidth || 0;
+    const bodyOffH = body.offsetHeight || 0;
+    const bodyScrollW = body.scrollWidth || 0;
+    const bodyScrollH = body.scrollHeight || 0;
+
+    let childUnionW = 0;
+    let childUnionH = 0;
+    let childMinW = 0;
+    let childMinH = 0;
+    let visibleCount = 0;
+    const children = body.children || [];
+    for (let i = 0; i < children.length; i++) {{
+      const el = children[i];
+      if (!isVisibleContentEl(el)) continue;
+      visibleCount++;
+      const r = el.getBoundingClientRect();
+      let cMinW = 0;
+      let cMinH = 0;
+      try {{
+        const cs = getComputedStyle(el);
+        cMinW = parsePx(cs.minWidth);
+        cMinH = parsePx(cs.minHeight);
+      }} catch (_) {{}}
+      childMinW = Math.max(childMinW, cMinW);
+      childMinH = Math.max(childMinH, cMinH);
+      const rightEdge = Math.ceil(Math.max(r.right || 0, (r.left || 0) + (el.scrollWidth || 0), r.width || 0));
+      const bottomEdge = Math.ceil(Math.max(r.bottom || 0, (r.top || 0) + (el.scrollHeight || 0), r.height || 0));
+      childUnionW = Math.max(childUnionW, rightEdge);
+      childUnionH = Math.max(childUnionH, bottomEdge);
+    }}
+
+    const bodyStretchesViewportW = vw > 0 && Math.abs(bodyOffW - vw) <= 2 && bodyMinW === 0;
+    let wRaw = 0;
+    if (bodyStretchesViewportW && visibleCount > 0 && childUnionW > 0 && childUnionW < vw - 4) {{
+      wRaw = Math.max(childUnionW + padX, childMinW + padX);
+    }} else {{
+      wRaw = Math.max(
+        bodyMinW,
+        bodyCssW > 0 && (!bodyStretchesViewportW || bodyCssW !== vw) ? bodyCssW : 0,
+        bodyOffW > 0 && !bodyStretchesViewportW ? bodyOffW : 0,
+        bodyScrollW > vw ? bodyScrollW : 0,
+        childUnionW > 0 ? childUnionW : bodyOffW,
+        childMinW
+      );
+    }}
+
+    const bodyStretchesViewportH = vh > 0 && Math.abs(bodyOffH - vh) <= 2 && bodyMinH === 0;
+    let hRaw = 0;
+    if (bodyStretchesViewportH && visibleCount > 0 && childUnionH > 0 && childUnionH < vh - 4) {{
+      hRaw = Math.max(childUnionH + padY, childMinH + padY);
+    }} else {{
+      hRaw = Math.max(
+        bodyMinH,
+        bodyCssH > 0 && (!bodyStretchesViewportH || bodyCssH !== vh) ? bodyCssH : 0,
+        bodyOffH > 0 && !bodyStretchesViewportH ? bodyOffH : 0,
+        bodyScrollH > vh ? bodyScrollH : 0,
+        childUnionH > 0 ? childUnionH : bodyOffH,
+        childMinH
+      );
+    }}
+
+    if (wRaw < 160 || hRaw < 100) return;
+    const width = Math.max(240, Math.min(800, Math.ceil(wRaw)));
+    const height = Math.max(180, Math.min(680, Math.ceil(hRaw)));
     if (Math.abs(width - lastW) >= 2 || Math.abs(height - lastH) >= 2) {{
       lastW = width;
       lastH = height;
@@ -2678,11 +4011,14 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
     try {{
       if (typeof ResizeObserver === 'function') {{
         const ro = new ResizeObserver(scheduleMeasure);
-        if (document.documentElement) ro.observe(document.documentElement);
         if (document.body) {{
           ro.observe(document.body);
           if (document.body.firstElementChild) ro.observe(document.body.firstElementChild);
         }}
+      }}
+      if (typeof MutationObserver === 'function' && document.body) {{
+        const mo = new MutationObserver(scheduleMeasure);
+        mo.observe(document.body, {{ childList: true, subtree: false }});
       }}
     }} catch (_) {{}}
     scheduleMeasure();
@@ -2696,6 +4032,13 @@ fn build_extension_popup_shim_js(cfg: &RendererBrowserConfig) -> String {
   }}
   window.addEventListener('load', scheduleMeasure, {{ once: true }});
 }})();"#,
+    );
+    // Run popup bridge setup FIRST (captures `__sg_ext_bridge_post` into `BRIDGE_SYM`),
+    // then install the shared `tabCapture` + `getUserMedia` + echo-suppression DOM shim,
+    // then immediately trigger `__sgRepatchExtApi()` so `chrome.tabCapture` is wired onto `chrome`.
+    format!(
+        "{}\n{}\ntry{{if(typeof globalThis.__sgRepatchExtApi==='function')globalThis.__sgRepatchExtApi();}}catch(_){{}}",
+        popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS
     )
 }
 
@@ -3293,6 +4636,14 @@ wrap_render_process_handler! {
                 if info.has_key(Some(&k_tab_title)) != 0 {
                     cfg.active_tab_title = cef_str_userfree(info.string(Some(&k_tab_title)));
                 }
+                let k_tab_audible = CefString::from("sg_active_tab_audible");
+                if info.has_key(Some(&k_tab_audible)) != 0 {
+                    cfg.active_tab_audible = info.bool(Some(&k_tab_audible)) != 0;
+                }
+                let k_all_tabs = CefString::from("sg_all_tabs_json");
+                if info.has_key(Some(&k_all_tabs)) != 0 {
+                    cfg.all_tabs_json = cef_str_userfree(info.string(Some(&k_all_tabs)));
+                }
                 let k_init = CefString::from("init_script");
                 if info.has_key(Some(&k_init)) != 0 {
                     cfg.init_script = cef_str_userfree(info.string(Some(&k_init)));
@@ -3342,6 +4693,37 @@ wrap_render_process_handler! {
                     .ok()
                     .and_then(|map| map.get(&bid).cloned())
             });
+            let is_ui = cfg_opt.as_ref().is_some_and(|c| c.is_ui);
+
+            // Extension document bridge (`sg_ext_bridge` + `tabCapture`/`getUserMedia` shim):
+            // Runs on ANY non-UI main frame at `chrome-extension://` — including popups, extension
+            // tabs, and Chromium-created MV3 offscreen documents (`cfg_opt == None`). ZERO `window.ipc` exposure!
+            if !is_ui && is_main {
+                let frame_url = cef_str_userfree(frame.url());
+                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                    if let Some(global) = context.global() {
+                        if cfg_opt.is_some() {
+                            let mut handler = SingularityExtBridgeV8Handler::new();
+                            let fn_name = CefString::from("__sg_ext_bridge_post");
+                            if let Some(mut post_fn) =
+                                v8_value_create_function(Some(&fn_name), Some(&mut handler))
+                            {
+                                let _ = global.set_value_bykey(
+                                    Some(&fn_name),
+                                    Some(&mut post_fn),
+                                    V8Propertyattribute::default(),
+                                );
+                            }
+                        }
+                        let shim_js = build_extension_popup_shim_js(cfg_opt.as_deref());
+                        let code = CefString::from(shim_js.as_str());
+                        let src_url = CefString::from("singularity://init/ext_popup_bridge.js");
+                        frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                    }
+                    return;
+                }
+            }
+
             let Some(cfg) = cfg_opt else {
                 return;
             };
@@ -3374,32 +4756,6 @@ wrap_render_process_handler! {
                         }
                     }
                 }
-            }
-
-            // Extension popup bridge (`sg_ext_bridge`): STRICTLY for `is_ext_popup && !is_ui && is_main`
-            // on `chrome-extension://` documents. ZERO `window.ipc` exposure!
-            if cfg.is_ext_popup && !cfg.is_ui && is_main {
-                let frame_url = cef_str_userfree(frame.url());
-                if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
-                    if let Some(global) = context.global() {
-                        let mut handler = SingularityExtBridgeV8Handler::new();
-                        let fn_name = CefString::from("__sg_ext_bridge_post");
-                        if let Some(mut post_fn) =
-                            v8_value_create_function(Some(&fn_name), Some(&mut handler))
-                        {
-                            let _ = global.set_value_bykey(
-                                Some(&fn_name),
-                                Some(&mut post_fn),
-                                V8Propertyattribute::default(),
-                            );
-                            let shim_js = build_extension_popup_shim_js(&cfg);
-                            let code = CefString::from(shim_js.as_str());
-                            let src_url = CefString::from("singularity://init/ext_popup_bridge.js");
-                            frame.execute_java_script(Some(&code), Some(&src_url), 0);
-                        }
-                    }
-                }
-                return;
             }
 
             // Document-start injection BEFORE page scripts execute (zero autoplay blip!).
@@ -3488,6 +4844,30 @@ wrap_render_process_handler! {
                             let ps_src_url =
                                 CefString::from("singularity://init/power_saver_media.js");
                             frame.execute_java_script(Some(&ps_code), Some(&ps_src_url), 0);
+
+                            // Native 1-Click Chrome Web Store bridge strictly on official Store main frames.
+                            if crate::common::is_chrome_web_store_url(&frame_url) {
+                                let mut cws_handler = SingularityCwsBridgeV8Handler::new();
+                                let cws_fn_name = CefString::from("__sg_cws_post");
+                                if let Some(mut cws_fn) = v8_value_create_function(
+                                    Some(&cws_fn_name),
+                                    Some(&mut cws_handler),
+                                ) {
+                                    let _ = global.set_value_bykey(
+                                        Some(&cws_fn_name),
+                                        Some(&mut cws_fn),
+                                        V8Propertyattribute::default(),
+                                    );
+                                    let cws_code = CefString::from(CHROME_WEB_STORE_BRIDGE_JS);
+                                    let cws_src_url =
+                                        CefString::from("singularity://init/cws_bridge.js");
+                                    frame.execute_java_script(
+                                        Some(&cws_code),
+                                        Some(&cws_src_url),
+                                        0,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -3508,6 +4888,62 @@ wrap_render_process_handler! {
                 return 0;
             };
             let msg_name = cef_str_userfree(msg.name());
+
+            if msg_name == CWS_REPLY_MESSAGE_NAME {
+                if f.is_valid() == 0 || f.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(f.url());
+                if !crate::common::is_chrome_web_store_url(&frame_url) {
+                    return 1;
+                }
+                let payload = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if !payload.is_empty() && payload.len() <= 262_144 {
+                    if let Ok(json_lit) = serde_json::to_string(&payload) {
+                        let js = format!(
+                            "if (typeof globalThis.__sgCwsOnReply === 'function') globalThis.__sgCwsOnReply({});",
+                            json_lit
+                        );
+                        let code = CefString::from(js.as_str());
+                        let src_url = CefString::from("singularity://internal/cws_reply.js");
+                        f.execute_java_script(Some(&code), Some(&src_url), 0);
+                    }
+                }
+                return 1;
+            }
+
+            if msg_name == TAB_CAPTURE_PCM_MESSAGE_NAME {
+                if f.is_valid() == 0 || f.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(f.url());
+                if !starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                    return 1;
+                }
+                let payload = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if !payload.is_empty() && payload.len() <= 524_288 {
+                    if let Ok(json_lit) = serde_json::to_string(&payload) {
+                        let js = format!(
+                            "if (typeof globalThis.__sgTabCaptureOnPcm === 'function') globalThis.__sgTabCaptureOnPcm({});",
+                            json_lit
+                        );
+                        let code = CefString::from(js.as_str());
+                        let src_url =
+                            CefString::from("singularity://internal/tab_capture_pcm.js");
+                        f.execute_java_script(Some(&code), Some(&src_url), 0);
+                    }
+                }
+                return 1;
+            }
+
             if msg_name != PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME {
                 return 0;
             }
@@ -5022,8 +6458,8 @@ wrap_life_span_handler! {
                     host.set_auto_resize_enabled(
                         1,
                         Some(&Size {
-                            width: 420,
-                            height: 320,
+                            width: 240,
+                            height: 180,
                         }),
                         Some(&Size {
                             width: 800,
@@ -5058,6 +6494,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(bid) = browser.as_ref().map(|b| b.identifier()) {
+                stop_browser_tab_capture_sessions(bid);
                 let removed = STANDALONE_POPUP_BROWSERS.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
@@ -5556,8 +6993,8 @@ wrap_display_handler! {
                 return 0;
             }
             if let Some(sz) = new_size {
-                let width = sz.width.clamp(420, 800) as u32;
-                let height = sz.height.clamp(320, 680) as u32;
+                let width = sz.width.clamp(240, 800) as u32;
+                let height = sz.height.clamp(180, 680) as u32;
                 (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized { width, height });
                 return 1;
             }
@@ -5596,20 +7033,22 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if self.cfg.is_ext_popup {
-                if let Some(frame) = frame {
-                    if frame.is_main() != 0 {
-                        let u = cef_str_userfree(frame.url());
+            if !self.cfg.is_ui {
+                if let Some(ref f) = frame {
+                    if f.is_main() != 0 {
+                        let u = cef_str_userfree(f.url());
                         if starts_with_ignore_ascii_case(&u, "chrome-extension://") {
                             let re_js = CefString::from(
                                 "if (typeof globalThis.__sgRepatchExtApi === 'function') globalThis.__sgRepatchExtApi();",
                             );
                             let src = CefString::from("singularity://init/ext_popup_repatch.js");
-                            frame.execute_java_script(Some(&re_js), Some(&src), 0);
+                            f.execute_java_script(Some(&re_js), Some(&src), 0);
                         }
                     }
                 }
-                return;
+                if self.cfg.is_ext_popup {
+                    return;
+                }
             }
             if !self.cfg.is_ui && self.cfg.tab_id == 0 {
                 return;
@@ -7951,6 +9390,35 @@ pub fn cef_cancel_tab_permission_prompts(tab_id: u64) {
     dismiss_permission_prompts_unlocked(to_dismiss);
 }
 
+/// Returns `true` only when `raw_origin` is a `chrome-extension://<id>` origin belonging to an
+/// installed and currently enabled Singularity extension (checked by directory ID or runtime ID).
+fn is_installed_chrome_extension_origin(raw_origin: &str, roaming_root: &Path) -> bool {
+    let trimmed = raw_origin.trim();
+    let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "chrome-extension://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !crate::extensions::is_chrome_store_id(host) {
+        return false;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    if crate::extensions::enabled_extensions_dir(roaming_root)
+        .join(&host_lower)
+        .is_dir()
+    {
+        return true;
+    }
+    crate::extensions::list_extensions(roaming_root, &[])
+        .iter()
+        .any(|e| {
+            e.enabled
+                && (e.id.eq_ignore_ascii_case(host)
+                    || e.runtime_id
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(host)))
+        })
+}
+
 wrap_permission_handler! {
     struct SingularityPermissionHandler {
         cfg: ClientConfig,
@@ -7965,10 +9433,7 @@ wrap_permission_handler! {
             requested_permissions: u32,
             callback: Option<&mut MediaAccessCallback>,
         ) -> ::std::os::raw::c_int {
-            if self.cfg.is_ui
-                || self.cfg.is_ext_popup
-                || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup)
-            {
+            if self.cfg.is_ui {
                 if let Some(cb) = callback {
                     cb.cancel();
                 }
@@ -7980,6 +9445,14 @@ wrap_permission_handler! {
             let raw_origin = requesting_origin
                 .map(CefString::to_string)
                 .unwrap_or_default();
+            if is_installed_chrome_extension_origin(&raw_origin, &self.cfg.roaming_root) {
+                cb.cont(requested_permissions);
+                return 1;
+            }
+            if self.cfg.is_ext_popup || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup) {
+                cb.cancel();
+                return 1;
+            }
             let origin = crate::api_v3::normalize_permission_origin(&raw_origin);
             let kinds = crate::api_v3::map_cef_media_permissions_mask(requested_permissions);
             if origin.is_empty()
@@ -8040,10 +9513,7 @@ wrap_permission_handler! {
             requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
         ) -> ::std::os::raw::c_int {
-            if self.cfg.is_ui
-                || self.cfg.is_ext_popup
-                || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup)
-            {
+            if self.cfg.is_ui {
                 if let Some(cb) = callback {
                     cb.cont(PermissionRequestResult::DENY);
                 }
@@ -8055,6 +9525,14 @@ wrap_permission_handler! {
             let raw_origin = requesting_origin
                 .map(CefString::to_string)
                 .unwrap_or_default();
+            if is_installed_chrome_extension_origin(&raw_origin, &self.cfg.roaming_root) {
+                cb.cont(PermissionRequestResult::ACCEPT);
+                return 1;
+            }
+            if self.cfg.is_ext_popup || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup) {
+                cb.cont(PermissionRequestResult::DENY);
+                return 1;
+            }
             let origin = crate::api_v3::normalize_permission_origin(&raw_origin);
             let kinds = crate::api_v3::map_cef_prompt_permissions_mask(requested_permissions);
             if kinds.is_empty() {
@@ -8193,7 +9671,7 @@ wrap_jsdialog_handler! {
                     }
                 })
                 .unwrap_or(false);
-            if self.cfg.is_ui || self.cfg.is_ext_popup || flood {
+            if self.cfg.is_ui || flood {
                 if let Some(sup) = suppress_message {
                     *sup = 1;
                 }
@@ -8237,6 +9715,7 @@ wrap_jsdialog_handler! {
 /// zero CEF refcounted objects survive across `cef::shutdown()` (preventing shutdown assertions
 /// and thread-exit UAF crashes).
 fn drain_cef_thread_local_callbacks() {
+    stop_all_tab_capture_sessions();
     let pending_prompts: Vec<PendingCefPermissionPrompt> = PENDING_PERMISSION_PROMPTS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             map.drain().map(|(_, entry)| entry).collect()
@@ -8321,7 +9800,7 @@ wrap_client! {
         }
 
         fn permission_handler(&self) -> Option<PermissionHandler> {
-            if self.cfg.is_ui || self.cfg.is_ext_popup {
+            if self.cfg.is_ui {
                 None
             } else {
                 Some(SingularityPermissionHandler::new(self.cfg.clone()))
@@ -8346,7 +9825,7 @@ wrap_client! {
 
         fn on_process_message_received(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
@@ -8356,13 +9835,10 @@ wrap_client! {
             };
             let msg_name = cef_str_userfree(msg.name());
 
-            // 1. Dedicated Chrome Extension Popup Bridge (`sg_ext_bridge`):
-            //    STRICTLY limited to `is_ext_popup && !is_ui` main frames on `chrome-extension://`.
+            // 1. Dedicated Chrome Extension Bridge (`sg_ext_bridge`):
+            //    STRICTLY limited to `!is_ui` main frames on `chrome-extension://` (popups & ext tabs).
             if msg_name == EXT_BRIDGE_MESSAGE_NAME {
-                if !self.cfg.is_ext_popup
-                    || self.cfg.is_ui
-                    || source_process != ProcessId::RENDERER
-                {
+                if self.cfg.is_ui || source_process != ProcessId::RENDERER {
                     return 1;
                 }
                 let Some(frame) = frame else {
@@ -8429,25 +9905,134 @@ wrap_client! {
                         (self.cfg.sink)(CefCallbackEvent::ReloadActiveTab { bypass_cache });
                     }
                     "sg_ext_resize" => {
-                        let w_opt = val
-                            .get("width")
-                            .and_then(|v| v.as_f64())
-                            .filter(|w| w.is_finite() && *w > 0.0);
-                        let h_opt = val
-                            .get("height")
-                            .and_then(|v| v.as_f64())
-                            .filter(|h| h.is_finite() && *h > 0.0);
-                        if let (Some(w), Some(h)) = (w_opt, h_opt) {
-                            let width = (w.round() as i64).clamp(420, 800) as u32;
-                            let height = (h.round() as i64).clamp(320, 680) as u32;
-                            (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized {
-                                width,
-                                height,
-                            });
+                        if self.cfg.is_ext_popup {
+                            let w_opt = val
+                                .get("width")
+                                .and_then(|v| v.as_f64())
+                                .filter(|w| w.is_finite() && *w > 0.0);
+                            let h_opt = val
+                                .get("height")
+                                .and_then(|v| v.as_f64())
+                                .filter(|h| h.is_finite() && *h > 0.0);
+                            if let (Some(w), Some(h)) = (w_opt, h_opt) {
+                                let width = (w.round() as i64).clamp(240, 800) as u32;
+                                let height = (h.round() as i64).clamp(180, 680) as u32;
+                                (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized {
+                                    width,
+                                    height,
+                                });
+                            }
+                        }
+                    }
+                    "tab_capture_start" => {
+                        let session_id = val
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if is_valid_tab_capture_session_id(session_id) {
+                            let bid = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+                            register_browser_tab_capture_session(bid, session_id);
+                            let sink = Arc::clone(&self.cfg.sink);
+                            let sid_cb = session_id.to_string();
+                            let _ = crate::wasapi_loopback::start_wasapi_loopback_capture(
+                                session_id.to_string(),
+                                Arc::new(move |sample_rate, channels, pcm_b64| {
+                                    (sink)(CefCallbackEvent::ExtensionTabCapturePcm {
+                                        session_id: sid_cb.clone(),
+                                        sample_rate,
+                                        channels,
+                                        pcm_b64,
+                                    });
+                                    true
+                                }),
+                            );
+                        }
+                    }
+                    "tab_capture_stop" => {
+                        let session_id = val
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if is_valid_tab_capture_session_id(session_id) {
+                            unregister_browser_tab_capture_session(session_id);
+                            crate::wasapi_loopback::stop_wasapi_loopback_capture(session_id);
                         }
                     }
                     _ => {}
                 }
+                return 1;
+            }
+
+            // 1b. Native 1-Click Chrome Web Store Bridge (`sg_cws_bridge`):
+            //     STRICTLY limited to normal web tabs on official Chrome Web Store main frames.
+            if msg_name == CWS_BRIDGE_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame else {
+                    return 1;
+                };
+                if frame.is_valid() == 0 || frame.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(frame.url());
+                if !crate::common::is_chrome_web_store_url(&frame_url) {
+                    return 1;
+                }
+                let body = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if body.is_empty() || body.len() > 16_384 {
+                    return 1;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    return 1;
+                };
+                let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(
+                    op,
+                    "get_all" | "status" | "install" | "uninstall" | "set_enabled"
+                ) {
+                    return 1;
+                }
+                let req_id = val.get("req_id").and_then(|v| v.as_str()).unwrap_or("");
+                if req_id.is_empty()
+                    || req_id.len() > 64
+                    || !req_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return 1;
+                }
+                let ext_id = val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if op != "get_all" && !crate::extensions::is_chrome_store_id(&ext_id) {
+                    return 1;
+                }
+                let enabled = val
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                (self.cfg.sink)(CefCallbackEvent::ChromeWebStoreRequest {
+                    tab_id: self.cfg.tab_id,
+                    req_id: req_id.to_string(),
+                    op: op.to_string(),
+                    ext_id,
+                    enabled,
+                });
                 return 1;
             }
 
@@ -9079,6 +10664,44 @@ impl CefBrowserHandle {
         }
     }
 
+    /// Delivers a Chrome Web Store bridge JSON reply to a `chromewebstore.google.com` main frame.
+    pub fn send_cws_reply(&self, json_payload: &str) {
+        if json_payload.is_empty() || json_payload.len() > 262_144 {
+            return;
+        }
+        if let Some(frame) = self.browser.main_frame() {
+            if frame.is_valid() != 0 {
+                if let Some(mut msg) =
+                    process_message_create(Some(&CefString::from(CWS_REPLY_MESSAGE_NAME)))
+                {
+                    if let Some(args) = msg.argument_list() {
+                        let _ = args.set_string(0, Some(&CefString::from(json_payload)));
+                    }
+                    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                }
+            }
+        }
+    }
+
+    /// Delivers a real-time WASAPI loopback PCM chunk JSON payload to a `chrome-extension://` main frame.
+    pub fn send_tab_capture_pcm(&self, json_payload: &str) {
+        if json_payload.is_empty() || json_payload.len() > 524_288 {
+            return;
+        }
+        if let Some(frame) = self.browser.main_frame() {
+            if frame.is_valid() != 0 {
+                if let Some(mut msg) =
+                    process_message_create(Some(&CefString::from(TAB_CAPTURE_PCM_MESSAGE_NAME)))
+                {
+                    if let Some(args) = msg.argument_list() {
+                        let _ = args.set_string(0, Some(&CefString::from(json_payload)));
+                    }
+                    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                }
+            }
+        }
+    }
+
     pub fn show_dev_tools(
         &self,
         parent_hwnd_isize: Option<isize>,
@@ -9317,6 +10940,18 @@ fn spawn_cef_child_browser_inner(
                 Some(&CefString::from("sg_active_tab_title")),
                 Some(&CefString::from(meta.title.as_str())),
             );
+            let _ = dict.set_bool(
+                Some(&CefString::from("sg_active_tab_audible")),
+                if meta.audible { 1 } else { 0 },
+            );
+            if !meta.all_tabs.is_empty() {
+                if let Ok(all_json) = serde_json::to_string(&meta.all_tabs) {
+                    let _ = dict.set_string(
+                        Some(&CefString::from("sg_all_tabs_json")),
+                        Some(&CefString::from(all_json.as_str())),
+                    );
+                }
+            }
         }
         if let Some(script) = init_script {
             let _ = dict.set_string(
@@ -9347,8 +10982,8 @@ fn spawn_cef_child_browser_inner(
             host.set_auto_resize_enabled(
                 1,
                 Some(&Size {
-                    width: 420,
-                    height: 320,
+                    width: 240,
+                    height: 180,
                 }),
                 Some(&Size {
                     width: 800,
@@ -9524,7 +11159,13 @@ wrap_cookie_visitor! {
                 let mut deleted = false;
                 let is_ext_scheme = starts_with_ignore_ascii_case(domain.trim(), "chrome-extension");
                 let is_google_accounts = is_google_accounts_domain(&domain);
-                if self.purge_trackers && !is_ext_scheme && !is_google_accounts {
+                let is_loopback_session =
+                    is_singularity_loopback_session_cookie_cef(&domain, &name);
+                if self.purge_trackers
+                    && !is_ext_scheme
+                    && !is_google_accounts
+                    && !is_loopback_session
+                {
                     let mut threat = classify_tracker_or_malicious_cookie(&domain, &name, &value);
                     let is_ext_host = !domain.is_empty()
                         && crate::extensions::host_matches_extension_domains(
@@ -10758,12 +12399,21 @@ pub fn purge_provider_cookies_cef(target: &str) {
     let _ = mgr.visit_all_cookies(Some(&mut visitor));
 }
 
-/// Clears all cookies from Chromium's global store (called ONLY on explicit full logout/reset).
+/// Clears all web cookies from Chromium's global store while preserving Singularity's own
+/// loopback UI session cookie (`singularity_sid` on `127.0.0.1`/`localhost`/`::1`) so shell
+/// endpoints such as `/api/extensions/icon` and `/api/favicon` stay authenticated.
 pub fn clear_all_cookies_cef() {
-    if let Some(mgr) = cookie_manager_get_global_manager(None) {
-        let _ = mgr.delete_cookies(None, None, None);
-        let _ = mgr.flush_store(None);
-    }
+    let Some(mgr) = cookie_manager_get_global_manager(None) else {
+        return;
+    };
+    let deleted = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let fin = Arc::new(CookieDeleteVisitorFinalize {
+        done,
+        flush_manager: Some(mgr.clone()),
+    });
+    let mut visitor = SingularityTimeRangeCookieDeleteVisitor::new(i64::MIN, deleted, fin);
+    let _ = mgr.visit_all_cookies(Some(&mut visitor));
 }
 
 struct CookieListFinalize {
@@ -10870,10 +12520,14 @@ wrap_delete_cookies_callback! {
 
 struct CookieDeleteVisitorFinalize {
     done: Arc<(Mutex<bool>, Condvar)>,
+    flush_manager: Option<CookieManager>,
 }
 
 impl Drop for CookieDeleteVisitorFinalize {
     fn drop(&mut self) {
+        if let Some(ref mgr) = self.flush_manager {
+            let _ = mgr.flush_store(None);
+        }
         let (lock, cvar) = &*self.done;
         if let Ok(mut finished) = lock.lock() {
             *finished = true;
@@ -11092,6 +12746,7 @@ pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Dura
         let vis_done = Arc::new((Mutex::new(false), Condvar::new()));
         let fin = Arc::new(CookieDeleteVisitorFinalize {
             done: Arc::clone(&vis_done),
+            flush_manager: None,
         });
         let mut visitor = SingularityDomainDeleteVisitor::new(
             clean_dom,
@@ -11148,6 +12803,7 @@ pub fn delete_single_cookie_cef_sync(
             let vis_done = Arc::new((Mutex::new(false), Condvar::new()));
             let fin = Arc::new(CookieDeleteVisitorFinalize {
                 done: Arc::clone(&vis_done),
+                flush_manager: None,
             });
             let mut visitor = SingularitySingleCookieDeleteVisitor::new(
                 clean_dom,
@@ -11186,9 +12842,15 @@ wrap_cookie_visitor! {
             delete_cookie: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             if let Some(c) = cookie {
+                let domain = c.domain.to_string();
+                let name = c.name.to_string();
+                if is_singularity_loopback_session_cookie_cef(&domain, &name) {
+                    return 1;
+                }
                 let created = cef_basetime_to_unix_secs(c.creation.clone());
                 let last_access = cef_basetime_to_unix_secs(c.last_access.clone());
-                if created >= self.cutoff_unix_secs
+                if self.cutoff_unix_secs == i64::MIN
+                    || created >= self.cutoff_unix_secs
                     || (created <= 0 && last_access >= self.cutoff_unix_secs)
                 {
                     if let Some(del) = delete_cookie {
@@ -11202,12 +12864,10 @@ wrap_cookie_visitor! {
     }
 }
 
-/// Clears Chromium cookies created at or after `cutoff_unix_secs` (or ALL cookies when `None`).
+/// Clears Chromium cookies created at or after `cutoff_unix_secs` (or ALL web cookies when `None`),
+/// always preserving Singularity's own loopback `singularity_sid` session cookie.
 pub fn clear_cookies_since_cef(cutoff_unix_secs: Option<i64>) -> usize {
-    let Some(cutoff) = cutoff_unix_secs else {
-        clear_all_cookies_cef();
-        return 0;
-    };
+    let cutoff = cutoff_unix_secs.unwrap_or(i64::MIN);
     let Some(mgr) = cookie_manager_get_global_manager(None) else {
         return 0;
     };
@@ -11215,6 +12875,7 @@ pub fn clear_cookies_since_cef(cutoff_unix_secs: Option<i64>) -> usize {
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let fin = Arc::new(CookieDeleteVisitorFinalize {
         done: Arc::clone(&done),
+        flush_manager: None,
     });
     let mut visitor =
         SingularityTimeRangeCookieDeleteVisitor::new(cutoff, Arc::clone(&deleted), fin);
@@ -11503,13 +13164,88 @@ pub fn register_ext_worker_sink_cef(
     }
 }
 
-fn handle_ext_worker_binding_payload(raw_payload: &str) {
+fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
     if raw_payload.is_empty() || raw_payload.len() > 65_536 {
         return;
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_payload) else {
         return;
     };
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    if op == "tab_capture_start" {
+        let session_id = val
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !cdp_sid.is_empty() && is_valid_tab_capture_session_id(session_id) {
+            register_cdp_tab_capture_session(cdp_sid, session_id);
+            let target_cdp_sid = cdp_sid.to_string();
+            let sid_cb = session_id.to_string();
+            let consecutive_errors = Arc::new(AtomicUsize::new(0));
+            let _ = crate::wasapi_loopback::start_wasapi_loopback_capture(
+                session_id.to_string(),
+                Arc::new(move |sample_rate, channels, pcm_b64| {
+                    let still_attached = ext_worker_sessions_set()
+                        .lock()
+                        .map(|reg| reg.contains(&target_cdp_sid))
+                        .unwrap_or(false);
+                    if !still_attached {
+                        return false;
+                    }
+                    let Ok(payload_str) = serde_json::to_string(&serde_json::json!({
+                        "sessionId": sid_cb,
+                        "sampleRate": sample_rate,
+                        "channels": channels,
+                        "pcm": pcm_b64,
+                    })) else {
+                        return true;
+                    };
+                    let Ok(json_lit) = serde_json::to_string(&payload_str) else {
+                        return true;
+                    };
+                    let expr = format!(
+                        "try{{globalThis.__sgTabCaptureOnPcm&&globalThis.__sgTabCaptureOnPcm({})}}catch(_){{}}",
+                        json_lit
+                    );
+                    match cdp_call_session(
+                        Some(&target_cdp_sid),
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": expr,
+                            "silent": true,
+                            "returnByValue": false
+                        }),
+                        std::time::Duration::from_millis(500),
+                        false,
+                    ) {
+                        Ok(_) => {
+                            consecutive_errors.store(0, Ordering::Relaxed);
+                            true
+                        }
+                        Err(_) => {
+                            let errs = consecutive_errors.fetch_add(1, Ordering::AcqRel) + 1;
+                            errs < 3
+                        }
+                    }
+                }),
+            );
+        }
+        return;
+    }
+    if op == "tab_capture_stop" {
+        let session_id = val
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if is_valid_tab_capture_session_id(session_id) {
+            unregister_cdp_tab_capture_session(session_id);
+            crate::wasapi_loopback::stop_wasapi_loopback_capture(session_id);
+        }
+        return;
+    }
+
     let (bind_port, sink, kill_switch) = {
         let Some(lock) = EXT_WORKER_SINK.get() else {
             return;
@@ -11523,7 +13259,6 @@ fn handle_ext_worker_binding_payload(raw_payload: &str) {
         (cfg.bind_port, Arc::clone(&cfg.sink), Arc::clone(&cfg.kill_switch))
     };
 
-    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
         "tabs_create" | "tabs_update" | "windows_create" | "open_options" => {
             let raw_url = val
@@ -11608,7 +13343,7 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                     if let Some(params) = val.get("params") {
                         if params.get("name").and_then(|v| v.as_str()) == Some("__sgSwBridge") {
                             if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
-                                handle_ext_worker_binding_payload(payload);
+                                handle_ext_worker_binding_payload(sid, payload);
                             }
                         }
                     }
@@ -11657,7 +13392,9 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                     let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
                     if (kind == "service_worker"
                         || kind == "background_page"
-                        || kind == "worker")
+                        || kind == "worker"
+                        || kind == "page"
+                        || kind == "other")
                         && starts_with_ignore_ascii_case(url, "chrome-extension://")
                     {
                         nudge_ext_worker_sync_cef(true);
@@ -11674,6 +13411,7 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                     if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                         reg.remove(sid);
                     }
+                    stop_cdp_tab_capture_sessions(sid);
                 }
             }
             _ => {}
@@ -12715,6 +14453,8 @@ struct ExtWorkerActiveTabState {
     tab_id: u64,
     url: String,
     title: String,
+    audible: bool,
+    all_tabs: Vec<ExtensionTabSnapshot>,
     seq: u64,
     urgent: bool,
     attached_events: VecDeque<CdpAttachedEvent>,
@@ -12735,10 +14475,18 @@ fn enqueue_cdp_attached_target(ev: CdpAttachedEvent) {
     }
 }
 
-fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String {
+fn build_extension_worker_shim_js(
+    tab_id: u64,
+    url: &str,
+    title: &str,
+    audible: bool,
+    all_tabs: &[ExtensionTabSnapshot],
+) -> String {
     let tid = if tab_id == 0 { 1 } else { tab_id.min(i32::MAX as u64) };
     let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
     let title_json = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
+    let audible_json = if audible { "true" } else { "false" };
+    let all_tabs_json = serde_json::to_string(all_tabs).unwrap_or_else(|_| "[]".to_string());
     format!(
         r#"(function(){{
   'use strict';
@@ -12746,6 +14494,8 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
     const activeUrl = {url_json};
     const activeTitle = {title_json};
     const activeTabId = {tid};
+    const activeAudible = {audible_json};
+    const rawAllTabs = {all_tabs_json};
     globalThis.__sgActiveTab = activeUrl ? {{
       id: activeTabId,
       windowId: 1,
@@ -12758,14 +14508,51 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
       url: activeUrl,
       pendingUrl: '',
       title: activeTitle || activeUrl,
-      audible: false,
+      audible: !!activeAudible,
       pinned: false,
       discarded: false,
+      mutedInfo: {{ muted: false }},
       width: 1280,
       height: 800
     }} : null;
 
-    if (globalThis.__sgSwShimInstalled) return;
+    globalThis.__sgAllTabs = Array.isArray(rawAllTabs) && rawAllTabs.length > 0
+      ? rawAllTabs.map((t, idx) => ({{
+          id: (t && t.tab_id) || (idx + 1),
+          windowId: 1,
+          index: idx,
+          active: !!(t && t.active),
+          highlighted: !!(t && t.active),
+          selected: !!(t && t.active),
+          incognito: false,
+          status: 'complete',
+          url: (t && t.url) || '',
+          pendingUrl: '',
+          title: (t && t.title) || (t && t.url) || '',
+          audible: !!(t && t.audible),
+          pinned: !!(t && t.pinned),
+          discarded: false,
+          mutedInfo: {{ muted: false }},
+          width: 1280,
+          height: 800
+        }}))
+      : (globalThis.__sgActiveTab ? [Object.assign({{}}, globalThis.__sgActiveTab)] : []);
+
+    // Flush any queued offscreen-document bridge ops now that CDP `__sgSwBridge` is attached
+    // (strictly skipped on CEF-managed popups/tabs that already use `__sg_ext_bridge_post`).
+    if (
+      !globalThis.__sgHasCefExtBridge &&
+      typeof globalThis.__sgSwBridge === 'function' &&
+      Array.isArray(globalThis.__sgPendingBridgeOps) &&
+      globalThis.__sgPendingBridgeOps.length > 0
+    ) {{
+      const queued = globalThis.__sgPendingBridgeOps.splice(0, globalThis.__sgPendingBridgeOps.length);
+      for (let i = 0; i < queued.length; i++) {{
+        try {{ globalThis.__sgSwBridge(queued[i]); }} catch (_) {{}}
+      }}
+    }}
+
+    if (globalThis.__sgSwShimInstalled || globalThis.__sgExtPopupShimInstalled) return;
     globalThis.__sgSwShimInstalled = true;
 
     const sendSwBridge = (payload) => {{
@@ -12786,6 +14573,13 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
 
     const cloneActiveTab = () => globalThis.__sgActiveTab ? Object.assign({{}}, globalThis.__sgActiveTab) : null;
 
+    const getAllTabs = () => {{
+      const list = Array.isArray(globalThis.__sgAllTabs) ? globalThis.__sgAllTabs : [];
+      if (list.length > 0) return list.map((t) => Object.assign({{}}, t));
+      const act = cloneActiveTab();
+      return act ? [act] : [];
+    }};
+
     const matchesUrlPattern = (url, pattern) => {{
       if (!url || !pattern) return true;
       if (pattern === '<all_urls>' || pattern === '*://*/*' || pattern === 'http://*/*' || pattern === 'https://*/*') {{
@@ -12801,6 +14595,26 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
       }}
     }};
 
+    const wantsExtSchemeQuery = (pattern) => {{
+      if (typeof pattern === 'string') return /^chrome-extension:/i.test(pattern);
+      if (Array.isArray(pattern)) return pattern.some((p) => typeof p === 'string' && /^chrome-extension:/i.test(p));
+      return false;
+    }};
+
+    const filterTabs = (q) => {{
+      const tabs = getAllTabs();
+      return tabs.filter((t) => {{
+        if (q.active === true && !t.active) return false;
+        if (q.active === false && t.active) return false;
+        if (q.audible === true && !t.audible) return false;
+        if (q.audible === false && t.audible) return false;
+        if (q.pinned === true && !t.pinned) return false;
+        if (q.pinned === false && t.pinned) return false;
+        if (q.url && !matchesUrlPattern(t.url, q.url)) return false;
+        return true;
+      }});
+    }};
+
     const finishApi = (cb, value) => {{
       if (typeof cb === 'function') {{
         try {{ cb(value); }} catch (_) {{}}
@@ -12809,9 +14623,18 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
       return Promise.resolve(value);
     }};
 
-    const patchObject = (ns, propName, patch) => {{
-      const orig = ns && ns[propName];
-      if (!orig) return;
+    const patchObject = (ns, propName, patch, createIfMissing) => {{
+      let orig = null;
+      try {{ orig = ns && ns[propName]; }} catch (_) {{ orig = null; }}
+      if (!orig || typeof orig !== 'object') {{
+        if (!createIfMissing || !ns) return;
+        orig = {{}};
+        try {{
+          Object.defineProperty(ns, propName, {{ value: orig, writable: true, configurable: true, enumerable: true }});
+        }} catch (_) {{
+          try {{ ns[propName] = orig; }} catch (__) {{ return; }}
+        }}
+      }}
       let allWritten = true;
       for (const [k, v] of Object.entries(patch)) {{
         let written = false;
@@ -12853,6 +14676,9 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
       }}
     }};
 
+    // CRITICAL: ONLY synthesize `sender.tab` for web/file content scripts (`http(s)://` or `file://`).
+    // NEVER fabricate `sender.tab` for `chrome-extension://` senders (popups, offscreen docs, options
+    // pages MUST keep `sender.tab === undefined`, matching Google Chrome!).
     const wrapEventSenderTab = (evObj) => {{
       if (!evObj || typeof evObj.addListener !== 'function') return;
       const origAdd = evObj.addListener.bind(evObj);
@@ -12867,8 +14693,15 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
             wrapped = function(message, sender, sendResponse) {{
               let effSender = sender;
               try {{
-                if (sender && typeof sender === 'object' && (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0)) {{
-                  const baseTab = cloneActiveTab() || {{
+                if (
+                  sender &&
+                  typeof sender === 'object' &&
+                  (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0) &&
+                  typeof sender.url === 'string' &&
+                  /^(https?|file):\/\//i.test(sender.url)
+                ) {{
+                  const tabs = getAllTabs();
+                  const matched = tabs.find((t) => t && t.url === sender.url) || cloneActiveTab() || {{
                     id: 1,
                     windowId: 1,
                     index: 0,
@@ -12877,11 +14710,10 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
                     incognito: false,
                     status: 'complete',
                     url: '',
-                    title: ''
+                    title: '',
+                    audible: false
                   }};
-                  if (typeof sender.url === 'string' && sender.url) {{
-                    baseTab.url = sender.url;
-                  }}
+                  const baseTab = Object.assign({{}}, matched, {{ url: sender.url }});
                   effSender = Object.assign({{}}, sender, {{ tab: baseTab }});
                 }}
               }} catch (_) {{}}
@@ -12920,13 +14752,11 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
         const tabsPatch = {{
           query(queryInfo, cb) {{
             const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
-            const fallback = () => {{
-              const t = cloneActiveTab();
-              if (!t) return [];
-              if (q.url && !matchesUrlPattern(t.url, q.url)) return [];
-              if (q.active === false) return [];
-              return [t];
-            }};
+            const all = getAllTabs();
+            if (all.length > 0 && !wantsExtSchemeQuery(q.url)) {{
+              return finishApi(cb, filterTabs(q));
+            }}
+            const fallback = () => filterTabs(q);
             if (typeof cb === 'function') {{
               if (!origQuery) {{ try {{ cb(fallback()); }} catch (_) {{}} return; }}
               try {{
@@ -12954,8 +14784,10 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
             }}
           }},
           get(tabId, cb) {{
-            const t = cloneActiveTab();
-            const fallback = t && (tabId == null || Number(tabId) === t.id) ? t : t;
+            const all = getAllTabs();
+            const exact = all.find((t) => Number(t.id) === Number(tabId));
+            if (exact) return finishApi(cb, exact);
+            const fallback = cloneActiveTab();
             if (typeof cb === 'function') {{
               if (!origGet) {{ try {{ cb(fallback); }} catch (_) {{}} return; }}
               try {{
@@ -13042,13 +14874,12 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
             return finishApi(realCb, undefined);
           }}
         }};
-        patchObject(ns, 'tabs', tabsPatch);
+        patchObject(ns, 'tabs', tabsPatch, false);
       }}
 
       if (ns.windows) {{
         const fakeWin = () => {{
-          const t = cloneActiveTab();
-          return {{ id: 1, focused: true, alwaysOnTop: false, incognito: false, type: 'normal', state: 'normal', tabs: t ? [t] : [] }};
+          return {{ id: 1, focused: true, alwaysOnTop: false, incognito: false, type: 'normal', state: 'normal', tabs: getAllTabs() }};
         }};
         const winPatch = {{
           create(props, cb) {{
@@ -13072,8 +14903,24 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
             return finishApi(realCb, fakeWin());
           }}
         }};
-        patchObject(ns, 'windows', winPatch);
+        patchObject(ns, 'windows', winPatch, false);
       }}
+
+      const tabCapturePatch = {{
+        getMediaStreamId(optionsOrCb, maybeCb) {{
+          const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+          const streamId = 'sg_tab_capture_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+          return finishApi(cb, streamId);
+        }},
+        getCapturedTabs(cb) {{
+          const activeId = (globalThis.__sgActiveTab && globalThis.__sgActiveTab.id) || 1;
+          const list = globalThis.__sgTabCaptureActive
+            ? [{{ tabId: activeId, status: 'active', fullscreen: false }}]
+            : [];
+          return finishApi(cb, list);
+        }}
+      }};
+      patchObject(ns, 'tabCapture', tabCapturePatch, true);
 
       if (ns.runtime) {{
         if (ns.runtime.onMessageExternal) wrapEventSenderTab(ns.runtime.onMessageExternal);
@@ -13087,7 +14934,9 @@ fn build_extension_worker_shim_js(tab_id: u64, url: &str, title: &str) -> String
 }})();"#,
         url_json = url_json,
         title_json = title_json,
-        tid = tid
+        tid = tid,
+        audible_json = audible_json,
+        all_tabs_json = all_tabs_json
     )
 }
 
@@ -13098,6 +14947,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 tab_id: 1,
                 url: String::new(),
                 title: String::new(),
+                audible: false,
+                all_tabs: Vec::new(),
                 seq: 0,
                 urgent: false,
                 attached_events: VecDeque::new(),
@@ -13113,7 +14964,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 let mut last_seq = 0u64;
                 loop {
                     let mut pending_attached: Vec<CdpAttachedEvent> = Vec::new();
-                    let snapshot_opt: Option<(u64, String, String)> = {
+                    let snapshot_opt: Option<(u64, String, String, bool, Vec<ExtensionTabSnapshot>)> = {
                         let Ok(mut guard) = worker_shared.state.lock() else {
                             return;
                         };
@@ -13126,11 +14977,13 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     guard.tab_id,
                                     guard.url.clone(),
                                     guard.title.clone(),
+                                    guard.audible,
+                                    guard.all_tabs.clone(),
                                 ));
                             }
                             if guard.seq != last_seq {
                                 // Coalesce rapid tab-switch bursts (120ms debounce) unless marked
-                                // urgent (extension popup open / startup / new worker created).
+                                // urgent (extension popup open / audio state change / new worker or offscreen doc).
                                 if !guard.urgent {
                                     let seen_seq = guard.seq;
                                     match worker_shared.cvar.wait_timeout(
@@ -13147,6 +15000,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                                     guard.tab_id,
                                                     guard.url.clone(),
                                                     guard.title.clone(),
+                                                    guard.audible,
+                                                    guard.all_tabs.clone(),
                                                 ));
                                             }
                                             if guard.seq != seen_seq && !guard.urgent {
@@ -13162,6 +15017,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     guard.tab_id,
                                     guard.url.clone(),
                                     guard.title.clone(),
+                                    guard.audible,
+                                    guard.all_tabs.clone(),
                                 ));
                             }
                             match worker_shared.cvar.wait(guard) {
@@ -13171,7 +15028,9 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         }
                     };
 
-                    let Some((snap_tab_id, snap_url, snap_title)) = snapshot_opt else {
+                    let Some((snap_tab_id, snap_url, snap_title, snap_audible, snap_all_tabs)) =
+                        snapshot_opt
+                    else {
                         continue;
                     };
 
@@ -13183,13 +15042,19 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             snap_tab_id,
                             &snap_url,
                             &snap_title,
+                            snap_audible,
+                            &snap_all_tabs,
                         );
+                        let dom_js = format!("{}\n{}", js, TAB_CAPTURE_MEDIA_SHIM_JS);
                         for ev in pending_attached {
                             let is_ext_worker = (ev.target_type == "service_worker"
-                                || ev.target_type == "background_page"
                                 || ev.target_type == "worker")
                                 && starts_with_ignore_ascii_case(&ev.url, "chrome-extension://");
-                            if is_ext_worker {
+                            let is_ext_dom = (ev.target_type == "background_page"
+                                || ev.target_type == "page"
+                                || ev.target_type == "other")
+                                && starts_with_ignore_ascii_case(&ev.url, "chrome-extension://");
+                            if is_ext_worker || is_ext_dom {
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.insert(ev.session_id.clone());
                                 }
@@ -13203,11 +15068,16 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     std::time::Duration::from_millis(1000),
                                     false,
                                 );
+                                let eval_expr = if is_ext_dom {
+                                    dom_js.as_str()
+                                } else {
+                                    js.as_str()
+                                };
                                 if cdp_call_session(
                                     Some(&ev.session_id),
                                     "Runtime.evaluate",
                                     serde_json::json!({
-                                        "expression": js,
+                                        "expression": eval_expr,
                                         "silent": true,
                                         "returnByValue": false
                                     }),
@@ -13252,8 +15122,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     if !is_dynamic_extensions_active() {
                         continue;
                     }
-                    // CRITICAL: Always pass an explicit `filter` including `service_worker`!
-                    // Chromium's default `Target.getTargets({})` omits `service_worker` targets.
+                    // CRITICAL: Always pass an explicit `filter` including `service_worker`, `page`,
+                    // and `other` so both extension Service Workers AND MV3 offscreen documents are discovered!
                     let Ok(targets_val) = cdp_call_session(
                         None,
                         "Target.getTargets",
@@ -13268,13 +15138,12 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         continue;
                     };
 
-                    let mut live_ext_targets: Vec<String> = Vec::new();
+                    let mut live_ext_targets: Vec<(String, bool)> = Vec::new();
                     for info in infos {
                         let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if kind != "service_worker"
-                            && kind != "background_page"
-                            && kind != "worker"
-                        {
+                        let is_dom =
+                            kind == "background_page" || kind == "page" || kind == "other";
+                        if kind != "service_worker" && kind != "worker" && !is_dom {
                             continue;
                         }
                         let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -13283,14 +15152,16 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         }
                         if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
                             if !tid.is_empty() {
-                                live_ext_targets.push(tid.to_string());
+                                live_ext_targets.push((tid.to_string(), is_dom));
                             }
                         }
                     }
 
                     {
-                        let live_set: HashSet<&str> =
-                            live_ext_targets.iter().map(String::as_str).collect();
+                        let live_set: HashSet<&str> = live_ext_targets
+                            .iter()
+                            .map(|(tid, _)| tid.as_str())
+                            .collect();
                         sessions.retain(|tid, sid| {
                             let keep = live_set.contains(tid.as_str());
                             if !keep {
@@ -13298,6 +15169,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.remove(sid.as_str());
                                 }
+                                stop_cdp_tab_capture_sessions(sid.as_str());
                             }
                             keep
                         });
@@ -13311,9 +15183,12 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         snap_tab_id,
                         &snap_url,
                         &snap_title,
+                        snap_audible,
+                        &snap_all_tabs,
                     );
+                    let dom_js = format!("{}\n{}", js, TAB_CAPTURE_MEDIA_SHIM_JS);
 
-                    for tid in live_ext_targets {
+                    for (tid, is_dom) in live_ext_targets {
                         let sid = if let Some(existing) = sessions.get(&tid) {
                             existing.clone()
                         } else {
@@ -13354,11 +15229,12 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             );
                         }
 
+                        let eval_expr = if is_dom { dom_js.as_str() } else { js.as_str() };
                         match cdp_call_session(
                             Some(&sid),
                             "Runtime.evaluate",
                             serde_json::json!({
-                                "expression": js,
+                                "expression": eval_expr,
                                 "silent": true,
                                 "returnByValue": false
                             }),
@@ -13374,6 +15250,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.remove(&sid);
                                 }
+                                stop_cdp_tab_capture_sessions(&sid);
                             }
                         }
                     }
@@ -13403,6 +15280,43 @@ fn sync_extension_workers_active_tab_inner(tab_id: u64, url: &str, title: &str, 
         guard.url.push_str(url);
         guard.title.clear();
         guard.title.push_str(title);
+        if let Some(existing) = guard.all_tabs.iter_mut().find(|t| t.tab_id == tab_id) {
+            existing.url.clear();
+            existing.url.push_str(url);
+            existing.title.clear();
+            existing.title.push_str(title);
+            guard.audible = existing.audible;
+        }
+        for t in &mut guard.all_tabs {
+            t.active = t.tab_id == tab_id;
+        }
+        if urgent {
+            guard.urgent = true;
+        }
+        guard.seq = guard.seq.wrapping_add(1);
+        shared.cvar.notify_one();
+    }
+}
+
+/// Non-blockingly updates every running `chrome-extension://` Service Worker, Background Page, and
+/// extension document with the full open-tab snapshot including real per-tab `audible` state.
+pub fn sync_extension_workers_tabs_cef(
+    tab_id: u64,
+    url: &str,
+    title: &str,
+    audible: bool,
+    tabs: Vec<ExtensionTabSnapshot>,
+    urgent: bool,
+) {
+    let shared = ensure_ext_worker_sync_thread();
+    if let Ok(mut guard) = shared.state.lock() {
+        guard.tab_id = tab_id;
+        guard.url.clear();
+        guard.url.push_str(url);
+        guard.title.clear();
+        guard.title.push_str(title);
+        guard.audible = audible;
+        guard.all_tabs = tabs;
         if urgent {
             guard.urgent = true;
         }
@@ -13413,12 +15327,14 @@ fn sync_extension_workers_active_tab_inner(tab_id: u64, url: &str, title: &str, 
 
 /// Non-blockingly updates every running `chrome-extension://` Service Worker and Background Page
 /// with the active Alloy tab metadata (120ms debounced so rapid tab switching generates zero CDP churn).
+#[allow(dead_code)]
 pub fn sync_extension_workers_active_tab_cef(tab_id: u64, url: &str, title: &str) {
     sync_extension_workers_active_tab_inner(tab_id, url, title, false);
 }
 
 /// Immediately (zero-debounce) pushes active tab metadata to extension Service Workers right
 /// before opening an extension popup.
+#[allow(dead_code)]
 pub fn sync_extension_workers_active_tab_cef_urgent(tab_id: u64, url: &str, title: &str) {
     sync_extension_workers_active_tab_inner(tab_id, url, title, true);
 }

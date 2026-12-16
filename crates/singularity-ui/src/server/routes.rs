@@ -1370,12 +1370,14 @@ fn dispatch_static_routes(
                 shell.roaming.root_dir().to_path_buf()
             };
             if let Some((bytes, mime)) = extensions::read_extension_icon(&root, ext_id) {
+                let csp = if mime == "image/svg+xml" {
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+                } else {
+                    "default-src 'none'"
+                };
                 return HttpResponse::new("200 OK", mime, bytes)
                     .with_header("Cache-Control", "private, max-age=86400")
-                    .with_header(
-                        "Content-Security-Policy",
-                        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
-                    );
+                    .with_header("Content-Security-Policy", csp);
             }
             HttpResponse::text("404 Not Found", "Extension icon not found")
         }

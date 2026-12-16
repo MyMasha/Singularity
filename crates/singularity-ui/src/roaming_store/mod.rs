@@ -29,7 +29,8 @@ mod tests;
 
 pub use cookies::{
     classify_auth_cookie, classify_tracker_or_malicious_cookie, is_google_accounts_domain,
-    is_protected_session_or_functional_cookie, is_transient_google_login_cookie, CookieThreatKind,
+    is_protected_session_or_functional_cookie, is_singularity_loopback_session_cookie,
+    is_transient_google_login_cookie, CookieThreatKind,
 };
 use cookies::to_ascii_lowercase_cow;
 pub use crypto::derive_hybrid_dynamic_master_key;

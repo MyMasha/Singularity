@@ -337,7 +337,19 @@ pub enum CookieThreatKind {
     Malicious,
 }
 
+/// Returns `true` for Singularity's own loopback UI session cookie (`singularity_sid` on
+/// `127.0.0.1`, `localhost`, or `::1`), which authenticates internal shell endpoints such as
+/// `/api/extensions/icon` and `/api/favicon` and must never be scrubbed or classified as a tracker.
+pub fn is_singularity_loopback_session_cookie(domain: &str, cookie_name: &str) -> bool {
+    let d = normalize_domain_cow(domain);
+    matches!(d.as_ref(), "127.0.0.1" | "localhost" | "::1")
+        && cookie_name.trim() == "singularity_sid"
+}
+
 pub(super) fn is_protected_session_or_functional_cookie_norm(d: &str, n: &str) -> bool {
+    if is_singularity_loopback_session_cookie(d, n) {
+        return true;
+    }
     if classify_auth_cookie_norm(d, n).is_some()
         || n.starts_with("__host-")
         || n.starts_with("__secure-")
@@ -464,6 +476,9 @@ pub fn classify_tracker_or_malicious_cookie(
     cookie_name: &str,
     cookie_value: &str,
 ) -> Option<CookieThreatKind> {
+    if is_singularity_loopback_session_cookie(domain, cookie_name) {
+        return None;
+    }
     // 1. Malicious / XSS-injected / CRLF-smuggled / cookie-bombing payloads (checked even before
     //    name allowlist — an oversized >8 KiB, CR/LF/NUL, or `<script>` payload is never valid).
     const INJECTION_NEEDLES: &[&[u8]] = &[
@@ -864,6 +879,34 @@ mod cookie_edge_tests {
         );
         // Empty suffix guard
         assert!(!matches_domain_or_sub("example.com", ""));
+    }
+
+    #[test]
+    fn test_singularity_loopback_session_cookie_protected() {
+        for dom in ["127.0.0.1", "localhost", "LOCALHOST", ".localhost.", "::1"] {
+            assert!(
+                is_singularity_loopback_session_cookie(dom, "singularity_sid"),
+                "expected loopback session cookie match for {dom}"
+            );
+            assert!(
+                is_protected_session_or_functional_cookie(dom, "singularity_sid"),
+                "expected singularity_sid protected on {dom}"
+            );
+            assert_eq!(
+                classify_tracker_or_malicious_cookie(dom, "singularity_sid", "0123456789abcdef"),
+                None,
+                "singularity_sid on {dom} must never be classified as a tracker or malicious"
+            );
+        }
+
+        // Must NOT match external domains or unrelated cookies on loopback
+        assert!(!is_singularity_loopback_session_cookie("example.com", "singularity_sid"));
+        assert!(!is_singularity_loopback_session_cookie("127.0.0.1.evil.test", "singularity_sid"));
+        assert!(!is_singularity_loopback_session_cookie("127.0.0.1", "_ga"));
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("127.0.0.1", "_ga", "GA1.1.12345"),
+            Some(CookieThreatKind::Tracker)
+        );
     }
 }
 

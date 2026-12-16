@@ -14,6 +14,7 @@ pub mod server;
 pub mod shell;
 pub mod ui_app;
 pub mod updater;
+pub(crate) mod wasapi_loopback;
 #[cfg(target_os = "windows")]
 pub mod cef_runtime;
 pub mod winhttp_client;

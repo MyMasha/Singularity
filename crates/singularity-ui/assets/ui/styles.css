@@ -700,6 +700,16 @@
     /* Dedicated full-width Row 1 holds 30+ tabs comfortably; Row 2 omnibar stays calmly anchored */
     --tabs-expanded: 1;
   }
+  html.is-fullscreen {
+    --bar-height: 0px;
+  }
+  html.is-fullscreen .apple-bar {
+    display: none !important;
+  }
+  html.is-fullscreen .rz {
+    display: none !important;
+    pointer-events: none !important;
+  }
 
   /* Row 1: Frameless Titlebar + Full-Width Tab Strip (Draggable on empty space) */
   .tab-strip-row {

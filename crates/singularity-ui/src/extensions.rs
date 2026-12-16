@@ -589,6 +589,7 @@ pub struct ChromeExtensionInfo {
     pub enabled: bool,
     pub pinned: bool,
     pub has_icon: bool,
+    pub icon_data_url: Option<String>,
     pub manifest_version: u64,
     pub popup_path: Option<String>,
     pub options_path: Option<String>,
@@ -1245,14 +1246,7 @@ impl<'a> ExtensionI18nResolver<'a> {
         }
     }
 
-    fn resolve(&mut self, raw: &str) -> String {
-        let trimmed = raw.trim();
-        if !(trimmed.starts_with("__MSG_") && trimmed.ends_with("__") && trimmed.len() > 8) {
-            return trimmed.to_string();
-        }
-        let key = &trimmed[6..trimmed.len() - 2];
-        self.ensure_loaded();
-
+    fn lookup_key(&self, key: &str) -> Option<&str> {
         for obj in &self.locale_maps {
             if let Some(msg) = obj
                 .get(key)
@@ -1261,20 +1255,55 @@ impl<'a> ExtensionI18nResolver<'a> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                return msg.to_string();
+                return Some(msg);
             }
             for (k, v) in obj {
                 if k.eq_ignore_ascii_case(key) {
                     if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
                         let mt = msg.trim();
                         if !mt.is_empty() {
-                            return mt.to_string();
+                            return Some(mt);
                         }
                     }
                 }
             }
         }
-        trimmed.to_string()
+        None
+    }
+
+    fn resolve(&mut self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if !trimmed.contains("__MSG_") {
+            return trimmed.to_string();
+        }
+        self.ensure_loaded();
+
+        let mut out = String::with_capacity(trimmed.len());
+        let mut rest = trimmed;
+        while let Some(start) = rest.find("__MSG_") {
+            out.push_str(&rest[..start]);
+            let after_prefix = &rest[start + 6..];
+            if let Some(end_rel) = after_prefix.find("__") {
+                let key = &after_prefix[..end_rel];
+                let valid_key = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@' || b == b'-');
+                if valid_key {
+                    if let Some(val) = self.lookup_key(key) {
+                        out.push_str(val);
+                    } else {
+                        out.push_str(&rest[start..start + 6 + end_rel + 2]);
+                    }
+                    rest = &after_prefix[end_rel + 2..];
+                    continue;
+                }
+            }
+            out.push_str("__MSG_");
+            rest = after_prefix;
+        }
+        out.push_str(rest);
+        out
     }
 }
 
@@ -1285,40 +1314,56 @@ fn resolve_i18n_string(
     default_locale: Option<&str>,
 ) -> String {
     let trimmed = raw.trim();
-    if !(trimmed.starts_with("__MSG_") && trimmed.ends_with("__") && trimmed.len() > 8) {
+    if !trimmed.contains("__MSG_") {
         return trimmed.to_string();
     }
     let mut resolver = ExtensionI18nResolver::new(ext_dir, preferred_lang, default_locale);
     resolver.resolve(trimmed)
 }
 
-fn pick_manifest_icon_rel_path(manifest: &serde_json::Value) -> Option<String> {
-    let pick_from_map = |val: &serde_json::Value| -> Option<String> {
-        if let Some(s) = val.as_str() {
-            return Some(s.to_string());
+fn collect_manifest_icon_rel_paths(manifest: &serde_json::Value) -> Vec<String> {
+    const PREFERRED_SIZES: &[&str] = &["128", "96", "64", "48", "32", "24", "16"];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_candidate = |raw: &str| {
+        let normalized = raw.trim().replace('\\', "/");
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            out.push(normalized);
         }
-        let obj = val.as_object()?;
-        for size in ["128", "96", "64", "48", "32", "24", "16"] {
-            if let Some(p) = obj.get(size).and_then(|v| v.as_str()) {
-                return Some(p.to_string());
+    };
+    let mut collect_from_val = |val: &serde_json::Value| {
+        if let Some(s) = val.as_str() {
+            push_candidate(s);
+            return;
+        }
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        for size in PREFERRED_SIZES {
+            if let Some(p) = obj.get(*size).and_then(|v| v.as_str()) {
+                push_candidate(p);
             }
         }
-        obj.values().find_map(|v| v.as_str().map(|s| s.to_string()))
+        let mut rest: Vec<(&str, &str)> = obj
+            .iter()
+            .filter(|(k, _)| !PREFERRED_SIZES.contains(&k.as_str()))
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.as_str(), s)))
+            .collect();
+        rest.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        for (_, p) in rest {
+            push_candidate(p);
+        }
     };
 
     if let Some(icons) = manifest.get("icons") {
-        if let Some(p) = pick_from_map(icons) {
-            return Some(p);
-        }
+        collect_from_val(icons);
     }
     for action_key in ["action", "browser_action", "page_action"] {
         if let Some(di) = manifest.get(action_key).and_then(|a| a.get("default_icon")) {
-            if let Some(p) = pick_from_map(di) {
-                return Some(p);
-            }
+            collect_from_val(di);
         }
     }
-    None
+    out
 }
 
 fn parse_extension_dir(
@@ -1426,11 +1471,11 @@ fn parse_extension_dir_with_meta_and_lang(
     if let Some(cmd_obj) = manifest.get("commands").and_then(|v| v.as_object()) {
         commands.reserve(cmd_obj.len());
         for (cmd_name, cmd_val) in cmd_obj {
-            let desc = cmd_val
+            let raw_desc = cmd_val
                 .get("description")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            let desc = i18n.resolve(raw_desc);
             let suggested = cmd_val.get("suggested_key").and_then(|sk| {
                 sk.get("default")
                     .or_else(|| sk.get("windows"))
@@ -1518,9 +1563,15 @@ fn parse_extension_dir_with_meta_and_lang(
         }
     }
 
-    let has_icon = pick_manifest_icon_rel_path(&manifest)
-        .and_then(|rel| resolve_safe_child_path(ext_dir, &rel))
-        .is_some_and(|p| p.is_file());
+    let icon_opt = read_extension_icon_from_dir(ext_dir, &manifest);
+    let has_icon = icon_opt.is_some();
+    let icon_data_url = icon_opt.and_then(|(bytes, mime)| {
+        if bytes.len() <= 96 * 1024 {
+            Some(format!("data:{};base64,{}", mime, BASE64.encode(&bytes)))
+        } else {
+            None
+        }
+    });
 
     let error_count = meta.errors.len();
     let mut action_state = meta.action_state;
@@ -1540,6 +1591,7 @@ fn parse_extension_dir_with_meta_and_lang(
         enabled,
         pinned: pinned_ids.iter().any(|p| p == id),
         has_icon,
+        icon_data_url,
         manifest_version,
         popup_path,
         options_path,
@@ -2042,7 +2094,7 @@ fn contains_dangerous_css_or_uri(raw: &str) -> bool {
             && inner.len() > 1
             && inner[1..]
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
         if !is_safe_local_ref {
             return true;
         }
@@ -2079,7 +2131,7 @@ pub fn is_safe_svg_icon(bytes: &[u8]) -> bool {
         "stop", "clippath", "mask", "pattern", "filter", "fegaussianblur", "feoffset", "feblend",
         "fecolormatrix", "fecomponenttransfer", "fefunca", "fefuncr", "fefuncg", "fefuncb",
         "fecomposite", "feflood", "femerge", "femergenode", "fedropshadow", "text", "tspan",
-        "style",
+        "style", "switch", "marker", "view",
     ];
 
     let b = txt.as_bytes();
@@ -2307,6 +2359,116 @@ pub fn is_safe_svg_icon(bytes: &[u8]) -> bool {
     saw_svg_root && !in_style
 }
 
+fn detect_icon_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // 1. Magic-byte sniffing for reliable raster image formats
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])
+    {
+        return Some("image/x-icon");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif"
+            || &bytes[8..12] == b"avis"
+            || bytes
+                .get(12..bytes.len().min(32))
+                .is_some_and(|rest| rest.windows(4).any(|w| w == b"avif" || w == b"avis")))
+    {
+        return Some("image/avif");
+    }
+
+    // 2. Strict allowlist SVG validation (blocks scripts, SMIL, foreignObject, on*, DOCTYPE/ENTITY/CDATA, external URLs)
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let trimmed_bytes = {
+        let mut s = bytes;
+        if let Some(stripped) = s.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            s = stripped;
+        }
+        while let Some((&first, rest)) = s.split_first() {
+            if first.is_ascii_whitespace() {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        s
+    };
+    let looks_like_svg = ext.eq_ignore_ascii_case("svg")
+        || (trimmed_bytes.len() >= 4 && trimmed_bytes[..4].eq_ignore_ascii_case(b"<svg"))
+        || (trimmed_bytes.len() >= 5 && trimmed_bytes[..5].eq_ignore_ascii_case(b"<?xml"));
+    if looks_like_svg {
+        return if is_safe_svg_icon(bytes) {
+            Some("image/svg+xml")
+        } else {
+            None
+        };
+    }
+
+    // 3. Fallback by file extension when magic bytes were not recognized
+    if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("ico") {
+        Some("image/x-icon")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else if ext.eq_ignore_ascii_case("avif") {
+        Some("image/avif")
+    } else if ext.eq_ignore_ascii_case("bmp") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+fn read_extension_icon_from_dir(
+    ext_dir: &Path,
+    manifest: &serde_json::Value,
+) -> Option<(Vec<u8>, &'static str)> {
+    for rel in collect_manifest_icon_rel_paths(manifest) {
+        let normalized = rel.trim().replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        let Some(icon_path) = resolve_safe_child_path(ext_dir, trimmed) else {
+            continue;
+        };
+        let Ok(bytes) = read_file_bounded(
+            &icon_path,
+            2 * 1024 * 1024,
+            "Extension icon exceeds 2 MiB limit",
+        ) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let Some(mime) = detect_icon_mime(&icon_path, &bytes) else {
+            continue;
+        };
+        return Some((bytes, mime));
+    }
+    None
+}
+
 /// Reads the real icon image bytes and MIME type for an installed Chrome extension.
 pub fn read_extension_icon(roaming_root: &Path, id: &str) -> Option<(Vec<u8>, &'static str)> {
     if !is_valid_extension_dir_id(id) {
@@ -2320,39 +2482,9 @@ pub fn read_extension_icon(roaming_root: &Path, id: &str) -> Option<(Vec<u8>, &'
         let Some(manifest) = read_manifest_json(&ext_dir) else {
             continue;
         };
-        let Some(rel) = pick_manifest_icon_rel_path(&manifest) else {
-            continue;
-        };
-        let Some(icon_path) = resolve_safe_child_path(&ext_dir, &rel) else {
-            continue;
-        };
-        let Ok(bytes) = read_file_bounded(
-            &icon_path,
-            2 * 1024 * 1024,
-            "Extension icon exceeds 2 MiB limit",
-        ) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
+        if let Some(icon) = read_extension_icon_from_dir(&ext_dir, &manifest) {
+            return Some(icon);
         }
-        let ext = icon_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let mime = if ext.eq_ignore_ascii_case("svg") {
-            // Strict allowlist SVG validation (blocks scripts, SMIL, foreignObject, on*, javascript:/data:)
-            if !is_safe_svg_icon(&bytes) {
-                continue;
-            }
-            "image/svg+xml"
-        } else if ext.eq_ignore_ascii_case("webp") {
-            "image/webp"
-        } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
-            "image/jpeg"
-        } else if ext.eq_ignore_ascii_case("ico") {
-            "image/x-icon"
-        } else {
-            "image/png"
-        };
-        return Some((bytes, mime));
     }
     None
 }
@@ -3123,9 +3255,15 @@ pub fn resolve_extension_runtime_url(
 
     let info = parse_extension_dir(roaming_root, &ext_dir, dir_id, true, &[])?;
     let rel_raw = if open_options {
-        info.options_path.as_deref().or(info.popup_path.as_deref())
+        info.options_path
+            .as_deref()
+            .or(info.popup_path.as_deref())
+            .or(info.side_panel_path.as_deref())
     } else {
-        info.popup_path.as_deref().or(info.options_path.as_deref())
+        info.popup_path
+            .as_deref()
+            .or(info.side_panel_path.as_deref())
+            .or(info.options_path.as_deref())
     }?;
     let rel_clean = rel_raw.trim().trim_start_matches('/');
     if rel_clean.is_empty()
@@ -3172,6 +3310,15 @@ fn random_hex_nonce() -> String {
     hex::encode(b)
 }
 
+const CHROME_WEB_STORE_PROD_VERSION: &str = "150.0.0.0";
+
+fn chrome_web_store_crx_download_url(ext_id: &str) -> String {
+    format!(
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion={}&acceptformat=crx3&x=id%3D{}%26uc",
+        CHROME_WEB_STORE_PROD_VERSION, ext_id
+    )
+}
+
 /// Downloads, cryptographically verifies (CRX2/CRX3 signature + strict ID <-> public key binding),
 /// and installs a Chrome extension directly from the Chrome Web Store by ID or URL.
 pub fn install_from_chrome_web_store(
@@ -3183,10 +3330,7 @@ pub fn install_from_chrome_web_store(
         "Invalid Chrome Web Store ID or URL (32 characters a-p expected).".to_string()
     })?;
 
-    let crx_url = format!(
-        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.0.0&acceptformat=crx3&x=id%3D{}%26uc",
-        ext_id
-    );
+    let crx_url = chrome_web_store_crx_download_url(&ext_id);
 
     let staging_root = roaming_root.join(".ext-staging");
     let _ = std::fs::create_dir_all(&staging_root);
@@ -3198,7 +3342,7 @@ pub fn install_from_chrome_web_store(
         let dl = crate::winhttp_client::winhttp_download_https_to_file(
             &crx_url,
             &tmp_crx,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
             &[],
             10_000,
             25_000,
@@ -3228,7 +3372,7 @@ pub fn install_from_chrome_web_store(
                 "--max-time",
                 "25",
                 "-A",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
                 "-o",
                 &tmp_crx.to_string_lossy(),
                 "--",
@@ -5778,6 +5922,113 @@ mod tests {
             read_extension_meta(&tmp, "badge_ext").action_state.badge_bg_color,
             "#7C3AED"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extension_icon_fallback_mime_sniffing_side_panel_i18n_and_cws_prodversion() {
+        // 1. Chrome Web Store CRX3 download URL uses Chromium 150 prodversion
+        let dl_url = chrome_web_store_crx_download_url("ddkjiahejlhfcafbddmgiahcphecmpfh");
+        assert!(
+            dl_url.contains("prodversion=150.0.0.0"),
+            "expected prodversion=150.0.0.0 in CWS URL, got: {dl_url}"
+        );
+        assert!(!dl_url.contains("prodversion=131."));
+
+        // 2. Magic-byte MIME sniffing across raster & SVG formats
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00";
+        let webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 ";
+        let ico_bytes = [0x00, 0x00, 0x01, 0x00, 0x01, 0x00];
+        let bmp_bytes = b"BM\x36\x00\x00\x00";
+        let avif_bytes = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1";
+        let safe_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="grad.1"/><marker id="m1"/></defs><switch><view id="v1"/><rect width="24" height="24" fill="url(#grad.1)" marker-end="url(#m1)"/></switch></svg>"##;
+        let unsafe_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), png_bytes), Some("image/png"));
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), &jpeg_bytes), Some("image/jpeg"));
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), gif_bytes), Some("image/gif"));
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), webp_bytes), Some("image/webp"));
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), &ico_bytes), Some("image/x-icon"));
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), bmp_bytes), Some("image/bmp"));
+        assert_eq!(detect_icon_mime(Path::new("icon.bin"), avif_bytes), Some("image/avif"));
+        assert_eq!(detect_icon_mime(Path::new("icon.svg"), safe_svg), Some("image/svg+xml"));
+        assert_eq!(detect_icon_mime(Path::new("icon.svg"), unsafe_svg), None);
+        assert_eq!(detect_icon_mime(Path::new("disguised.png"), unsafe_svg), None);
+
+        // 3. Multi-size icon fallback: missing 128 + unsafe SVG 96 -> falls back cleanly to 48 PNG (with backslash normalization)
+        let tmp = std::env::temp_dir().join(format!(
+            "singularity-ext-icons-sidepanel-{}-{}",
+            std::process::id(),
+            random_hex_nonce()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ext_dir = tmp.join("extensions").join(ext_id);
+        std::fs::create_dir_all(ext_dir.join("icons")).unwrap();
+        std::fs::create_dir_all(ext_dir.join("_locales/en")).unwrap();
+        std::fs::write(ext_dir.join("icons/bad96.svg"), unsafe_svg).unwrap();
+        std::fs::write(ext_dir.join("icons/icon48.png"), png_bytes).unwrap();
+        std::fs::write(ext_dir.join("panel.html"), b"<html><body>Side Panel</body></html>")
+            .unwrap();
+        std::fs::write(
+            ext_dir.join("_locales/en/messages.json"),
+            r#"{
+                "brand": {"message": "Singularity"},
+                "tool": {"message": "Helper"},
+                "toggleCmd": {"message": "Toggle Panel"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{
+                "manifest_version": 3,
+                "name": "__MSG_brand__ - __MSG_tool__",
+                "default_locale": "en",
+                "version": "1.2.3",
+                "icons": {
+                    "128": "icons/missing128.png",
+                    "96": "icons/bad96.svg",
+                    "48": "icons\\icon48.png"
+                },
+                "side_panel": {
+                    "default_path": "panel.html"
+                },
+                "commands": {
+                    "toggle_panel": {
+                        "description": "Action: __MSG_toggleCmd__"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let info = parse_extension_dir(&tmp, &ext_dir, ext_id, true, &[]).expect("parse ext");
+        assert!(info.has_icon, "expected fallback to 48px PNG icon");
+        let expected_data_url = format!("data:image/png;base64,{}", BASE64.encode(png_bytes));
+        assert_eq!(info.icon_data_url.as_deref(), Some(expected_data_url.as_str()));
+
+        let (raw_bytes, mime) = read_extension_icon(&tmp, ext_id).expect("read_extension_icon");
+        assert_eq!(mime, "image/png");
+        assert_eq!(raw_bytes, png_bytes);
+
+        // 4. Embedded __MSG_key__ resolution on name & commands[].description
+        assert_eq!(info.name, "Singularity - Helper");
+        assert_eq!(info.commands.len(), 1);
+        assert_eq!(info.commands[0].description, "Action: Toggle Panel");
+
+        // 5. side_panel_path fallback in resolve_extension_runtime_url (both popup and options modes)
+        let (popup_url, popup_name) =
+            resolve_extension_runtime_url(&tmp, ext_id, false).expect("side panel popup fallback");
+        assert_eq!(popup_url, format!("chrome-extension://{ext_id}/panel.html"));
+        assert_eq!(popup_name, "Singularity - Helper");
+
+        let (opts_url, _) =
+            resolve_extension_runtime_url(&tmp, ext_id, true).expect("side panel options fallback");
+        assert_eq!(opts_url, format!("chrome-extension://{ext_id}/panel.html"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

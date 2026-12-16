@@ -160,6 +160,52 @@ pub(crate) fn host_matches_domain_ci(host: &str, domain: &str) -> bool {
     }
 }
 
+/// Strictly validates whether `url` is an HTTPS Chrome Web Store URL:
+/// - Scheme MUST be `https://` (ASCII case-insensitive) with NO control characters (`< 0x20` or
+///   `0x7F`), NO whitespace, and NO `@` or `\` in the authority component.
+/// - Host MUST be exact `chromewebstore.google.com` (any path, default port 443 or `:443`), OR
+///   exact `chrome.google.com` (default port 443 or `:443`) with path `/webstore` or starting
+///   with `/webstore/` (and no `..` traversal or backslash segments).
+#[allow(dead_code)]
+pub(crate) fn is_chrome_web_store_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = strip_prefix_ignore_ascii_case(url, "https://") else {
+        return false;
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let remainder = &rest[auth_end..];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    if host.eq_ignore_ascii_case("chromewebstore.google.com") {
+        return true;
+    }
+    if host.eq_ignore_ascii_case("chrome.google.com") {
+        let path_end = remainder.find(['?', '#']).unwrap_or(remainder.len());
+        let path = &remainder[..path_end];
+        if path.contains('\\') || path.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        return path == "/webstore" || path.starts_with("/webstore/");
+    }
+    false
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim().trim_matches('.');
@@ -912,5 +958,66 @@ mod tests {
         assert!(!should_skip_child_process_eco_qos(
             r#""singularity.exe" --type=utility --utility-sub-type=network.mojom.NetworkService"#
         ));
+    }
+
+    #[test]
+    fn test_is_chrome_web_store_url() {
+        for valid in [
+            "https://chromewebstore.google.com",
+            "https://chromewebstore.google.com/",
+            "https://chromewebstore.google.com:443/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh",
+            "HTTPS://ChromeWebStore.Google.COM/category/extensions?hl=en",
+            "https://chromewebstore.google.com?hl=fr",
+            "https://chromewebstore.google.com#featured",
+            "https://chrome.google.com/webstore",
+            "https://chrome.google.com/webstore/",
+            "https://chrome.google.com/webstore?hl=en",
+            "https://chrome.google.com/webstore#top",
+            "https://chrome.google.com:443/webstore/detail/ublock/ddkjiahejlhfcafbddmgiahcphecmpfh",
+            "HTTPS://CHROME.GOOGLE.COM:443/webstore/category/extensions",
+        ] {
+            assert!(
+                is_chrome_web_store_url(valid),
+                "expected valid Chrome Web Store URL: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "http://chromewebstore.google.com/",
+            "http://chrome.google.com/webstore",
+            "https://chromewebstore.google.com:8443/",
+            "https://chromewebstore.google.com:/",
+            "https://chromewebstore.google.com:443:443/",
+            "https://chrome.google.com:80/webstore",
+            "https://chromewebstore.google.com.evil.com/",
+            "https://evilchromewebstore.google.com/",
+            "https://sub.chromewebstore.google.com/",
+            "https://chromewebstore.google.com./",
+            "https://chrome.google.com",
+            "https://chrome.google.com/",
+            "https://chrome.google.com/other",
+            "https://chrome.google.com/webstoreevil",
+            "https://chrome.google.com/webstore/../other",
+            "https://chrome.google.com/webstore\\evil",
+            "https://chromewebstore.google.com@evil.com/",
+            "https://user@chromewebstore.google.com/",
+            "https://chromewebstore.google.com\\@evil.com/",
+            "https://chromewebstore.google.com\\evil.com/",
+            " https://chromewebstore.google.com/",
+            "https://chromewebstore.google.com/ ",
+            "https://chromewebstore.google.com/detail/a b",
+            "https://chromewebstore.google.com/\n",
+            "https://chromewebstore.google.com/\r",
+            "https://chromewebstore.google.com/\t",
+            "https://chromewebstore.google.com/\x00",
+            "https://chromewebstore.google.com/\x7f",
+            "chrome-extension://ddkjiahejlhfcafbddmgiahcphecmpfh/popup.html",
+        ] {
+            assert!(
+                !is_chrome_web_store_url(invalid),
+                "expected rejection of non-CWS or malformed URL: {invalid:?}"
+            );
+        }
     }
 }

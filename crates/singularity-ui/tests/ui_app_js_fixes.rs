@@ -471,7 +471,8 @@ fn test_v3_0_10_extension_shims_for_ublock_and_proton_pass() {
     );
     assert!(
         loop_src.contains("cef_runtime::register_ext_worker_sink_cef(")
-            && loop_src.contains("cef_runtime::sync_extension_workers_active_tab_cef("),
+            && (loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef(")
+                || loop_src.contains("cef_runtime::sync_extension_workers_active_tab_cef(")),
         "windows_loop.rs must register the worker sink and sync active tabs to extension workers"
     );
 }
@@ -558,7 +559,8 @@ fn test_v3_0_11_self_healing_ext_shims_cdp_auto_attach_and_zero_churn_tab_switch
         "cef_runtime.rs must pass explicit service_worker filter and handle Target.attachedToTarget + Runtime.runIfWaitingForDebugger"
     );
     assert!(
-        loop_src.contains("sync_extension_workers_active_tab_cef_urgent("),
+        loop_src.contains("sync_extension_workers_active_tab_cef_urgent(")
+            || loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef("),
         "ToggleExtensionPopup must trigger urgent zero-debounce worker sync"
     );
 
@@ -10211,6 +10213,129 @@ console.log("V3040_FREEZE_EXEMPTIONS_OK");
         out.status.success()
             && String::from_utf8_lossy(&out.stdout).contains("V3040_FREEZE_EXEMPTIONS_OK"),
         "v3.0.40 freeze exemption test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_v3042_extension_icon_data_url_onerror_fallback_and_cws_sync() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+
+    // 1. Fullscreen CSS must collapse top chrome and resize handles cleanly
+    assert!(
+        css.contains("html.is-fullscreen {")
+            && css.contains("html.is-fullscreen .apple-bar {")
+            && css.contains("html.is-fullscreen .rz {"),
+        "styles.css must define html.is-fullscreen rules collapsing .apple-bar, .rz, and --bar-height"
+    );
+
+    // 2. __singularitySyncWeb must handle live CWS install/uninstall/toggle events and toasts
+    assert!(
+        js.contains("if (msg.extensions_changed || msg.cws_extension_event)")
+            && js.contains("msg.cws_toast"),
+        "app.js __singularitySyncWeb must refresh extensions and display CWS toasts on live CWS changes"
+    );
+
+    // 3. All 3 extension surfaces must use buildExtensionIconNode
+    let icon_helpers = slice_between(
+        &js,
+        "function getExtensionIconSrc(ext) {",
+        "function openExtensionPopupUI(ext, anchorEl, openOptions) {",
+    );
+    assert!(
+        js.matches("buildExtensionIconNode(").count() >= 4,
+        "app.js must define and use buildExtensionIconNode across popover, pinned toolbar, and settings surfaces"
+    );
+
+    // 4. Node behavioral test of getExtensionIconSrc & buildExtensionIconNode (data URL, fallback URL, onerror replacement)
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+function makeNode(tag) {{
+  const listeners = {{}};
+  const node = {{
+    tagName: tag.toUpperCase(),
+    attrs: {{}},
+    style: {{ cssText: "" }},
+    className: "",
+    textContent: "",
+    children: [],
+    parentNode: null,
+    setAttribute(k, v) {{ this.attrs[k] = v; }},
+    appendChild(ch) {{ ch.parentNode = this; this.children.push(ch); return ch; }},
+    addEventListener(evt, fn) {{ (listeners[evt] = listeners[evt] || []).push(fn); }},
+    dispatchEvent(evt) {{ for (const fn of (listeners[evt] || [])) fn(); }},
+    replaceWith(rep) {{
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) {{
+        rep.parentNode = this.parentNode;
+        this.parentNode.children[idx] = rep;
+        this.parentNode = null;
+      }}
+    }}
+  }};
+  return node;
+}}
+
+global.document = {{
+  createElement: (tag) => makeNode(tag),
+  createElementNS: (_ns, tag) => makeNode(tag),
+  createTextNode: (txt) => ({{ nodeType: 3, textContent: txt, parentNode: null }}),
+}};
+
+{icon_helpers}
+
+// A. Inline icon_data_url takes priority over /api/extensions/icon
+const extInline = {{ id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Shazam", version: "2.4", has_icon: true, icon_data_url: "data:image/png;base64,iVBORw0KGgo=" }};
+assert.strictEqual(getExtensionIconSrc(extInline), "data:image/png;base64,iVBORw0KGgo=");
+
+// B. Fallback URL includes cache-busting version when icon_data_url is absent
+const extUrl = {{ id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Dark Reader", version: "4.9.1", has_icon: true }};
+assert.strictEqual(getExtensionIconSrc(extUrl), "/api/extensions/icon?id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&v=4.9.1");
+
+// C. Missing icon returns clean puzzle fallback (never broken <img>)
+const extNone = {{ id: "cccccccccccccccccccccccccccccccc", name: "NoIcon", has_icon: false }};
+const noneNode = buildExtensionIconNode(extNone, 18, "puzzle");
+assert.strictEqual(noneNode.tagName, "SPAN");
+
+// D. Popover img error replaces broken <img> with puzzle SVG span
+const popContainer = makeNode("div");
+const popImg = buildExtensionIconNode(extUrl, 18, "puzzle");
+popContainer.appendChild(popImg);
+assert.strictEqual(popImg.tagName, "IMG");
+popImg.dispatchEvent("error");
+assert.strictEqual(popContainer.children.length, 1);
+assert.strictEqual(popContainer.children[0].tagName, "SPAN");
+
+// E. Toolbar img error replaces broken <img> with letter fallback span
+const barContainer = makeNode("button");
+const barImg = buildExtensionIconNode(extUrl, 16, "toolbar");
+barContainer.appendChild(barImg);
+barImg.dispatchEvent("error");
+assert.strictEqual(barContainer.children[0].className, "ext-pin-fallback");
+assert.strictEqual(barContainer.children[0].textContent, "D");
+
+// F. Settings img error sets parent fallback initial text cleanly
+const setContainer = makeNode("div");
+const setImg = buildExtensionIconNode(extUrl, 24, "settings");
+setContainer.appendChild(setImg);
+setImg.dispatchEvent("error");
+assert.strictEqual(setContainer.textContent, "D");
+
+console.log("V3042_EXTENSION_ICONS_OK");
+"#
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.42 extension icon test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3042_EXTENSION_ICONS_OK"),
+        "v3.0.42 extension icon Node test failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

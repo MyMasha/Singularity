@@ -1239,6 +1239,7 @@ pub(super) struct BrowserWindowState {
     pub(super) html_fullscreen: bool,
     pub(super) user_f11_fullscreen: bool,
     pub(super) was_maximized_before_fs: bool,
+    pub(super) pre_fs_normal_rect: Option<(i32, i32, i32, i32)>,
     pub(super) last_maximized: Option<bool>,
     pub(super) ui_ready_received: bool,
     pub(super) ui_recovery_attempts: u8,
@@ -1526,14 +1527,32 @@ impl BrowserWindowState {
             self.hide_all_browsers_for_minimize();
             return;
         }
-        // Re-enforce WS_CLIPCHILDREN on tao's parent HWND (tao's WindowFlags::apply_diff
-        // strips it on set_visible / set_maximized / set_fullscreen, causing WM_ERASEBKGND
-        // to paint solid black directly over child Chromium HWNDs!).
-        ensure_win32_clip_children(self.window.hwnd() as *mut core::ffi::c_void);
+        let hwnd = self.window.hwnd() as *mut core::ffi::c_void;
+        let in_fs = self.is_fullscreen();
+        if !in_fs {
+            // Re-enforce WS_CLIPCHILDREN on tao's parent HWND (tao's WindowFlags::apply_diff
+            // strips it on set_visible / set_maximized / set_fullscreen, causing WM_ERASEBKGND
+            // to paint solid black directly over child Chromium HWNDs!). In fullscreen,
+            // `enforce_fullscreen_enter_win32` already sets `WS_CLIPCHILDREN | WS_CLIPSIBLINGS`
+            // before `ITaskbarList2::MarkFullscreenWindow`, so we avoid firing a second
+            // `SWP_FRAMECHANGED` that could resurface the taskbar strip.
+            ensure_win32_clip_children(hwnd);
+        }
 
-        let phys = self.window.inner_size();
+        let mut phys = self.window.inner_size();
         if phys.width == 0 || phys.height == 0 {
             return;
+        }
+        if in_fs {
+            if let Some((_, _, mw, mh)) = get_win32_monitor_full_rect(hwnd) {
+                if (phys.width, phys.height) != (mw as u32, mh as u32) {
+                    let _ = enforce_fullscreen_enter_win32(hwnd);
+                    phys = self.window.inner_size();
+                    if phys.width == 0 || phys.height == 0 {
+                        return;
+                    }
+                }
+            }
         }
         let w = phys.width;
         let h = phys.height;
@@ -1550,7 +1569,6 @@ impl BrowserWindowState {
         let content_y = bar_h.min(i32::MAX as u32) as i32;
         let content_w = w.saturating_sub(left_w.saturating_add(right_w)).max(1);
         let content_h = h.saturating_sub(bar_h.saturating_add(bottom_h)).max(1);
-        let in_fs = self.is_fullscreen();
         // Multi-pane Split View support via `singularity_core::SplitLayoutTree`
         let split_rects: Option<Vec<(u64, (i32, i32, u32, u32))>> =
             if !self.overlay_open && !in_fs {
@@ -1799,17 +1817,45 @@ impl BrowserWindowState {
     }
 
     pub(super) fn apply_fullscreen(&mut self, prev_fs: bool, next_fs: bool) {
+        let hwnd = self.window.hwnd() as *mut core::ffi::c_void;
         if !prev_fs && next_fs {
             self.was_maximized_before_fs = self.window.is_maximized();
+            if !self.was_maximized_before_fs {
+                let mut rc = WinRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if !hwnd.is_null() && unsafe { GetWindowRect(hwnd, &mut rc) != 0 } {
+                    let rw = rc.right.saturating_sub(rc.left);
+                    let rh = rc.bottom.saturating_sub(rc.top);
+                    self.pre_fs_normal_rect =
+                        (rw > 0 && rh > 0).then_some((rc.left, rc.top, rw, rh));
+                } else {
+                    self.pre_fs_normal_rect = None;
+                }
+            } else {
+                self.pre_fs_normal_rect = None;
+                // Clear tao's WindowFlags::MAXIMIZED before set_fullscreen so tao 0.37.2's
+                // apply_diff does not leave WS_MAXIMIZE / WS_EX_WINDOWEDGE set in fullscreen.
+                self.window.set_maximized(false);
+            }
             self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            let _ = enforce_fullscreen_enter_win32(hwnd);
         } else if prev_fs && !next_fs {
+            mark_win32_taskbar_fullscreen(hwnd, false);
             self.window.set_fullscreen(None);
             if self.was_maximized_before_fs {
+                restore_fullscreen_exit_win32(hwnd, None);
                 self.window.set_maximized(true);
+            } else {
+                restore_fullscreen_exit_win32(hwnd, self.pre_fs_normal_rect.take());
             }
+            ensure_win32_clip_children(hwnd);
         }
-        ensure_win32_clip_children(self.window.hwnd() as *mut core::ffi::c_void);
         self.layout_cache.invalidate_ui();
+        self.layout_cache.invalidate_tab(None);
         self.sync_layout();
         self.sync_maximized(false);
         emit_ui_sync(&self.ui_browser, &UiFullscreenSync { fullscreen: next_fs });
@@ -2791,6 +2837,7 @@ pub(super) fn create_browser_window(
         html_fullscreen: false,
         user_f11_fullscreen: false,
         was_maximized_before_fs: false,
+        pre_fs_normal_rect: None,
         last_maximized: None,
         ui_ready_received: false,
         ui_recovery_attempts: 0,

@@ -679,6 +679,355 @@ pub(super) fn enable_win32_immersive_dark_window(hwnd: *mut core::ffi::c_void) {
     }
 }
 
+/// Returns `(monitor_x, monitor_y, monitor_w, monitor_h)` for the FULL monitor bounds
+/// (`rcMonitor`, including the taskbar region — NOT `rcWork`) containing `hwnd`.
+pub(super) fn get_win32_monitor_full_rect(
+    hwnd: *mut core::ffi::c_void,
+) -> Option<(i32, i32, i32, i32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        _rc_work: WinRect,
+        _dw_flags: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(
+            hwnd: *mut core::ffi::c_void,
+            dw_flags: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let mut mi = MonitorInfo {
+        cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+        rc_monitor: WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        _rc_work: WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        _dw_flags: 0,
+    };
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() || GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+    }
+    let w = mi.rc_monitor.right.saturating_sub(mi.rc_monitor.left);
+    let h = mi.rc_monitor.bottom.saturating_sub(mi.rc_monitor.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((mi.rc_monitor.left, mi.rc_monitor.top, w, h))
+}
+
+/// Notifies Windows Explorer via COM `ITaskbarList2::MarkFullscreenWindow` so `Shell_TrayWnd`
+/// (and any auto-hide taskbar strip at the bottom) is demoted beneath true borderless fullscreen
+/// windows and restored cleanly on exit.
+pub(super) fn mark_win32_taskbar_fullscreen(hwnd: *mut core::ffi::c_void, fullscreen: bool) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[repr(C)]
+    struct ComGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    #[repr(C)]
+    struct ITaskbarList2Vtbl {
+        // IUnknown (0..=2)
+        _query_interface: unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            riid: *const ComGuid,
+            ppv: *mut *mut core::ffi::c_void,
+        ) -> i32,
+        _add_ref: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32,
+        release: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32,
+        // ITaskbarList (3..=7)
+        hr_init: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> i32,
+        _add_tab: unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            hwnd: *mut core::ffi::c_void,
+        ) -> i32,
+        _delete_tab: unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            hwnd: *mut core::ffi::c_void,
+        ) -> i32,
+        _activate_tab: unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            hwnd: *mut core::ffi::c_void,
+        ) -> i32,
+        _set_active_alt: unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            hwnd: *mut core::ffi::c_void,
+        ) -> i32,
+        // ITaskbarList2 (8)
+        mark_fullscreen_window: unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            hwnd: *mut core::ffi::c_void,
+            f_fullscreen: i32,
+        ) -> i32,
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoCreateInstance(
+            rclsid: *const ComGuid,
+            p_unk_outer: *mut core::ffi::c_void,
+            dw_cls_context: u32,
+            riid: *const ComGuid,
+            ppv: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    // CLSID_TaskbarList = {56FDF344-FD6D-11d0-958A-006097C9A090}
+    const CLSID_TASKBAR_LIST: ComGuid = ComGuid {
+        data1: 0x56FD_F344,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    // IID_ITaskbarList2 = {602D4995-B13A-429B-A66E-1935E44F4317}
+    const IID_ITASKBAR_LIST2: ComGuid = ComGuid {
+        data1: 0x602D_4995,
+        data2: 0xB13A,
+        data3: 0x429B,
+        data4: [0xA6, 0x6E, 0x19, 0x35, 0xE4, 0x4F, 0x43, 0x17],
+    };
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+
+    unsafe {
+        // COM is already initialized (STA) on the main tao thread; if CoCreateInstance
+        // returns an error (including CO_E_NOTINITIALIZED), skip gracefully.
+        let mut raw_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TASKBAR_LIST,
+            core::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITASKBAR_LIST2,
+            &mut raw_ptr,
+        );
+        if hr < 0 || raw_ptr.is_null() {
+            return;
+        }
+        let vtbl_ptr = *(raw_ptr as *const *const ITaskbarList2Vtbl);
+        if !vtbl_ptr.is_null() {
+            let vtbl = &*vtbl_ptr;
+            if (vtbl.hr_init)(raw_ptr) >= 0 {
+                let _ = (vtbl.mark_fullscreen_window)(
+                    raw_ptr,
+                    hwnd,
+                    if fullscreen { 1 } else { 0 },
+                );
+            }
+            let _ = (vtbl.release)(raw_ptr);
+        }
+    }
+}
+
+/// Enforces true edge-to-edge borderless fullscreen on Win32 after `tao::Window::set_fullscreen`:
+/// clears any residual `WS_MAXIMIZE` / frame / edge styles while setting `WS_CLIPCHILDREN |
+/// WS_CLIPSIBLINGS`, disables Windows 11 corner rounding, brings the window to foreground,
+/// synchronously positions it over the full `rcMonitor` bounds with `SWP_FRAMECHANGED`, and
+/// finally marks it fullscreen via `ITaskbarList2::MarkFullscreenWindow(hwnd, TRUE)`.
+pub(super) fn enforce_fullscreen_enter_win32(hwnd: *mut core::ffi::c_void) -> Option<(u32, u32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: *mut core::ffi::c_void, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(
+            hwnd: *mut core::ffi::c_void,
+            n_index: i32,
+            dw_new_long: isize,
+        ) -> isize;
+        fn IsZoomed(hwnd: *mut core::ffi::c_void) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_MINIMIZE: isize = 0x2000_0000;
+    const WS_VISIBLE: isize = 0x1000_0000;
+    const WS_CLIPSIBLINGS: isize = 0x0400_0000;
+    const WS_CLIPCHILDREN: isize = 0x0200_0000;
+    const WS_MAXIMIZE: isize = 0x0100_0000;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_BORDER: isize = 0x0080_0000;
+    const WS_DLGFRAME: isize = 0x0040_0000;
+    const WS_SYSMENU: isize = 0x0008_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_MINIMIZEBOX: isize = 0x0002_0000;
+    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+    const WS_EX_DLGMODALFRAME: isize = 0x0000_0001;
+    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
+    const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
+    const WS_EX_STATICEDGE: isize = 0x0002_0000;
+    const SW_RESTORE: i32 = 9;
+    const HWND_TOP: isize = 0;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    unsafe {
+        let mon_rect = get_win32_monitor_full_rect(hwnd);
+        if IsZoomed(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let new_style = (style
+            & !(WS_CAPTION
+                | WS_THICKFRAME
+                | WS_BORDER
+                | WS_DLGFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_MAXIMIZE
+                | WS_MINIMIZE))
+            | WS_VISIBLE
+            | WS_CLIPCHILDREN
+            | WS_CLIPSIBLINGS;
+        if new_style != style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = ex_style
+            & !(WS_EX_DLGMODALFRAME
+                | WS_EX_WINDOWEDGE
+                | WS_EX_CLIENTEDGE
+                | WS_EX_STATICEDGE);
+        if new_ex != ex_style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        }
+        let corner_pref: u32 = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+
+        let _ = SetForegroundWindow(hwnd);
+
+        let Some((mx, my, mw, mh)) = mon_rect.or_else(|| get_win32_monitor_full_rect(hwnd)) else {
+            mark_win32_taskbar_fullscreen(hwnd, true);
+            return None;
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP as *mut core::ffi::c_void,
+            mx,
+            my,
+            mw,
+            mh,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        mark_win32_taskbar_fullscreen(hwnd, true);
+        Some((mw as u32, mh as u32))
+    }
+}
+
+/// Restores taskbar fullscreen state, default DWM corner rounding, and (for non-maximized
+/// windows) the exact pre-fullscreen window rect after exiting borderless fullscreen.
+pub(super) fn restore_fullscreen_exit_win32(
+    hwnd: *mut core::ffi::c_void,
+    saved_normal_rect: Option<(i32, i32, i32, i32)>,
+) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DEFAULT: u32 = 0;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    mark_win32_taskbar_fullscreen(hwnd, false);
+    unsafe {
+        let corner_pref: u32 = DWMWCP_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const u32 as *const core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+        if let Some((x, y, w, h)) = saved_normal_rect {
+            if w > 0 && h > 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    core::ptr::null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn resolve_user_downloads_dir() -> std::path::PathBuf {
     resolve_downloads_dir()
 }

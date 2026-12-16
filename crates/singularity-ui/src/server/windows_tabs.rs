@@ -40,8 +40,10 @@ pub(super) fn spawn_content_tab(
 ) {
     let phys = st.window.inner_size();
     let scale = sanitize_scale_factor(st.window.scale_factor());
-    let bar_h = (((APPLE_BAR_LOGICAL_HEIGHT + st.top_bar_extra_logical_px as f64) * scale)
-        .round() as u32)
+    // Uses `effective_top_chrome_logical_height()` (`0.0` in fullscreen, otherwise
+    // `APPLE_BAR_LOGICAL_HEIGHT + st.top_bar_extra_logical_px as f64`) so tabs spawned
+    // while fullscreen start at y = 0 with full monitor height.
+    let bar_h = ((st.effective_top_chrome_logical_height() * scale).round() as u32)
         .min(phys.height.max(1))
         .min(i32::MAX as u32);
     let exact_resume_ms = st

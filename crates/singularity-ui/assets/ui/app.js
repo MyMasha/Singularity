@@ -6509,6 +6509,20 @@
       }
       if (IS_POPOVER_MODE) return;
     }
+    if (msg.extensions_changed || msg.cws_extension_event) {
+      if (typeof window.__sgOnExtensionsChanged === "function") {
+        window.__sgOnExtensionsChanged();
+      }
+      if (!IS_POPOVER_MODE) {
+        loadExtensionsPanel();
+        if (typeof msg.cws_toast === "string" && msg.cws_toast.trim()) {
+          showToast(msg.cws_toast.trim());
+        }
+      }
+      if (IS_POPOVER_MODE) return;
+    } else if (!IS_POPOVER_MODE && typeof msg.cws_toast === "string" && msg.cws_toast.trim()) {
+      showToast(msg.cws_toast.trim());
+    }
     if (msg.adblock_tab_stats) {
       if (typeof window.__sgOnAdblockTabStats === "function") {
         window.__sgOnAdblockTabStats(msg.adblock_tab_stats);
@@ -7278,13 +7292,86 @@
   /* ============================================================================
    * CHROME EXTENSIONS TOOLBAR & MANAGER UI
    * ============================================================================ */
+  function getExtensionIconSrc(ext) {
+    if (!ext) return "";
+    if (typeof ext.icon_data_url === "string" && ext.icon_data_url.startsWith("data:image/")) {
+      return ext.icon_data_url;
+    }
+    if (ext.has_icon && ext.id) {
+      return "/api/extensions/icon?id=" + encodeURIComponent(ext.id) + "&v=" + encodeURIComponent(ext.version || "0");
+    }
+    return "";
+  }
+
+  function makeExtensionPuzzleFallback(sizePx) {
+    const sz = sizePx || 18;
+    const ph = document.createElement("span");
+    ph.style.cssText = `width:${sz}px;height:${sz}px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-secondary);flex-shrink:0;`;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    const svgSz = Math.max(12, sz - 4);
+    svg.style.cssText = `width:${svgSz}px;height:${svgSz}px;display:block;`;
+    for (const d of [
+      "M14 3h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
+      "M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"
+    ]) {
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    }
+    ph.appendChild(svg);
+    return ph;
+  }
+
+  function buildExtensionIconNode(ext, sizePx, fallbackKind) {
+    const fallbackLetter = ((ext && ext.name) || "E").slice(0, 1).toUpperCase();
+    const makeFallback = () => {
+      if (fallbackKind === "puzzle") {
+        return makeExtensionPuzzleFallback(sizePx || 18);
+      }
+      if (fallbackKind === "toolbar") {
+        const fb = document.createElement("span");
+        fb.className = "ext-pin-fallback";
+        fb.textContent = fallbackLetter;
+        return fb;
+      }
+      return document.createTextNode(fallbackLetter);
+    };
+
+    const src = getExtensionIconSrc(ext);
+    if (!src) return makeFallback();
+
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    img.decoding = "async";
+    if (sizePx) {
+      img.style.cssText = `width:${sizePx}px;height:${sizePx}px;border-radius:4px;object-fit:contain;flex-shrink:0;`;
+    }
+    img.addEventListener("error", () => {
+      if (fallbackKind === "settings") {
+        const parent = img.parentNode;
+        if (parent) parent.textContent = fallbackLetter;
+      } else if (img.parentNode) {
+        img.replaceWith(makeFallback());
+      }
+    }, { once: true });
+    return img;
+  }
+
   function openExtensionPopupUI(ext, anchorEl, openOptions) {
     if (!ext || !ext.id) return;
     if (!hasNativeIpc()) {
       openSheet("extensions");
       return;
     }
-    if (!ext.popup_path && !ext.options_path) {
+    if (!ext.popup_path && !ext.side_panel_path && !ext.options_path) {
       showToast(L(
         `${ext.name || ext.id} runs in the background (no dedicated popup menu)`,
         `${ext.name || ext.id} fonctionne en arrière-plan (sans menu popup dédié)`
@@ -7366,7 +7453,7 @@
           sendNativeIpc({
             cmd: "show_extension_context_menu",
             ext_id: ext.id,
-            has_popup: !!ext.popup_path,
+            has_popup: !!(ext.popup_path || ext.side_panel_path),
             has_options: !!ext.options_path,
             lang: currentLang,
             anchor_x: rect ? Math.round(Math.max(8, rect.right - 240)) : Math.round(e.clientX || 0),
@@ -7380,7 +7467,7 @@
 
     const pinnedActive = activeExts.filter(e => e.pinned);
     const sig = currentLang + "|" + pinnedActive
-      .map(e => `${e.id}:${e.name}:${e.version}:${e.has_icon ? 1 : 0}:${e.popup_path ? 1 : 0}:${e.options_path ? 1 : 0}`)
+      .map(e => `${e.id}:${e.name}:${e.version}:${e.has_icon ? 1 : 0}:${e.icon_data_url ? 1 : 0}:${e.popup_path ? 1 : 0}:${e.side_panel_path ? 1 : 0}:${e.options_path ? 1 : 0}`)
       .join(",");
     if (sig === lastExtToolbarSig) return;
     lastExtToolbarSig = sig;
@@ -7391,7 +7478,7 @@
       btn.type = "button";
       btn.className = "ext-pin-btn";
       btn.dataset.extId = ext.id;
-      const hasMenu = !!(ext.popup_path || ext.options_path);
+      const hasMenu = !!(ext.popup_path || ext.side_panel_path || ext.options_path);
       btn.title = hasMenu
         ? L(
             `${ext.name} v${ext.version} — Left-click: menu · Right-click: options`,
@@ -7401,17 +7488,7 @@
             `${ext.name} v${ext.version} (Active in background — Right-click: options)`,
             `${ext.name} v${ext.version} (Active en arrière-plan — Clic droit : options)`
           );
-      if (ext.has_icon) {
-        const img = document.createElement("img");
-        img.src = "/api/extensions/icon?id=" + encodeURIComponent(ext.id);
-        img.alt = ext.name;
-        btn.appendChild(img);
-      } else {
-        const fb = document.createElement("span");
-        fb.className = "ext-pin-fallback";
-        fb.textContent = (ext.name || "E").slice(0, 1).toUpperCase();
-        btn.appendChild(fb);
-      }
+      btn.appendChild(buildExtensionIconNode(ext, 0, "toolbar"));
       frag.appendChild(btn);
     }
     strip.replaceChildren(frag);
@@ -7482,14 +7559,7 @@
 
           const ico = document.createElement("div");
           ico.className = "ext-icon-lg";
-          if (ext.has_icon) {
-            const img = document.createElement("img");
-            img.src = "/api/extensions/icon?id=" + encodeURIComponent(ext.id);
-            img.alt = ext.name;
-            ico.appendChild(img);
-          } else {
-            ico.textContent = (ext.name || "E").slice(0, 1).toUpperCase();
-          }
+          ico.appendChild(buildExtensionIconNode(ext, 0, "settings"));
           left.appendChild(ico);
 
           const meta = mkExtMeta(
@@ -7509,10 +7579,11 @@
 
           const acts = document.createElement("div");
           acts.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
-          if (ext.enabled && (ext.popup_path || ext.options_path)) {
-            acts.appendChild(mkExtBtn("btn-subtle", ext.popup_path ? "Menu" : "Options", (b) => openExtensionPopupUI(ext, b, !ext.popup_path), "height:26px;"));
+          const hasPrimaryMenu = !!(ext.popup_path || ext.side_panel_path);
+          if (ext.enabled && (hasPrimaryMenu || ext.options_path)) {
+            acts.appendChild(mkExtBtn("btn-subtle", hasPrimaryMenu ? "Menu" : "Options", (b) => openExtensionPopupUI(ext, b, !hasPrimaryMenu), "height:26px;"));
           }
-          if (ext.enabled && ext.popup_path && ext.options_path) {
+          if (ext.enabled && hasPrimaryMenu && ext.options_path) {
             acts.appendChild(mkExtBtn("btn-subtle", "Options", (b) => openExtensionPopupUI(ext, b, true), "height:26px;"));
           }
           acts.appendChild(mkExtBtn(
@@ -17431,6 +17502,20 @@
       }
     };
 
+    window.__sgOnExtensionsChanged = () => {
+      if (IS_POPOVER_MODE && currentPopoverKind === "extensions") {
+        const root = byId("floating-popover-root");
+        if (root) renderPopoverContent(root, "extensions", currentPopoverPayload || {});
+        return;
+      }
+      if (!hasNativeIpc()) {
+        const pop = byId("v3-popover-panel");
+        if (pop && pop.classList.contains("open") && pop.dataset.kind === "extensions") {
+          renderPopoverContent(pop, "extensions", currentPopoverPayload || {});
+        }
+      }
+    };
+
     // ------------------------------------------------------------------------
     // 3. POWER SAVER TOGGLE, POLICY & LIVE ENERGY TELEMETRY
     // ------------------------------------------------------------------------
@@ -18398,22 +18483,7 @@
             row.style.cssText = "flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;min-width:0;overflow:hidden;";
             const left = mkBtn("sg-pop-item", "", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true), { style: "padding:2px 4px;flex:1;width:auto;min-width:0;overflow:hidden;" });
             const ic = el("span", "sg-pop-item-left");
-            if (ext.has_icon) {
-              const im = el("img");
-              im.src = "/api/extensions/icon?id=" + encodeURIComponent(ext.id);
-              im.style.cssText = "width:18px;height:18px;border-radius:4px;object-fit:contain;flex-shrink:0;";
-              ic.appendChild(im);
-            } else {
-              const ph = el("span", "");
-              ph.style.cssText = "width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-secondary);flex-shrink:0;";
-              const puzSvg = mkSvgPaths([
-                "M14 3h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z",
-                "M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"
-              ], "1.75");
-              puzSvg.style.cssText = "width:14px;height:14px;display:block;";
-              ph.appendChild(puzSvg);
-              ic.appendChild(ph);
-            }
+            ic.appendChild(buildExtensionIconNode(ext, 18, "puzzle"));
             ic.appendChild(el("span", "sg-pop-item-label", ext.name || ext.id));
             left.appendChild(ic);
 

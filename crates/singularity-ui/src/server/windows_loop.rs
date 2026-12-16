@@ -81,6 +81,141 @@ fn compute_cef_pump_ceiling_ms(
     }
 }
 
+fn extension_info_to_cws_management_json(
+    ext: &extensions::ChromeExtensionInfo,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": ext.id,
+        "name": ext.name,
+        "shortName": ext.name,
+        "description": ext.description,
+        "version": ext.version,
+        "enabled": ext.enabled,
+        "mayDisable": true,
+        "type": "extension",
+        "installType": "normal",
+        "permissions": ext.permissions,
+        "hostPermissions": ext.host_permissions,
+    })
+}
+
+fn send_cws_reply_to_tab(st: &BrowserWindowState, tab_id: u64, payload: &serde_json::Value) {
+    if let Some(TabBrowser::Cef(browser)) = st.tab_browsers.get(&tab_id) {
+        if let Ok(raw) = serde_json::to_string(payload) {
+            browser.send_cws_reply(&raw);
+        }
+    }
+}
+
+fn collect_extension_tabs_snapshot(
+    st: &BrowserWindowState,
+    audible_tabs: &HashSet<(tao::window::WindowId, u64)>,
+    wid: tao::window::WindowId,
+    bind_port: u16,
+) -> (bool, Vec<cef_runtime::ExtensionTabSnapshot>) {
+    let is_safe_ext_url = |u: &str| -> bool {
+        let trimmed = u.trim();
+        is_nonempty_http_url_prefix(trimmed)
+            && !cef_runtime::is_blocked_local_ipc_url(trimmed, bind_port)
+    };
+    let mut tab_ids: Vec<u64> = st
+        .tab_browsers
+        .keys()
+        .copied()
+        .chain(st.tab_last_urls.keys().copied())
+        .filter(|&tid| tid != 0 && tid != FLOATING_POPOVER_TAB_ID)
+        .collect();
+    tab_ids.sort_unstable();
+    tab_ids.dedup();
+
+    let mut snapshots = Vec::with_capacity(tab_ids.len());
+    let mut active_audible = false;
+
+    for tid in tab_ids {
+        let url = st
+            .tab_browsers
+            .get(&tid)
+            .and_then(read_live_http_url)
+            .filter(|u| is_safe_ext_url(u))
+            .or_else(|| {
+                st.tab_last_urls
+                    .get(&tid)
+                    .filter(|u| is_safe_ext_url(u))
+                    .cloned()
+            })
+            .unwrap_or_default();
+        if url.is_empty() {
+            continue;
+        }
+        let title = st.tab_last_titles.get(&tid).cloned().unwrap_or_default();
+        let is_active = st.web_visible && tid == st.active_tab_id;
+        let is_muted = st
+            .tab_browsers
+            .get(&tid)
+            .map(|b| b.is_audio_muted())
+            .unwrap_or(false);
+        let is_audible = audible_tabs.contains(&(wid, tid)) && !is_muted;
+        if tid == st.active_tab_id {
+            active_audible = is_audible;
+        }
+        snapshots.push(cef_runtime::ExtensionTabSnapshot {
+            tab_id: tid,
+            url,
+            title,
+            active: is_active,
+            audible: is_audible,
+            pinned: false,
+        });
+    }
+    (active_audible, snapshots)
+}
+
+fn sync_extension_workers_for_window(
+    st: &BrowserWindowState,
+    audible_tabs: &HashSet<(tao::window::WindowId, u64)>,
+    wid: tao::window::WindowId,
+    bind_port: u16,
+    urgent: bool,
+) {
+    let (active_audible, all_tabs) = collect_extension_tabs_snapshot(st, audible_tabs, wid, bind_port);
+    let (eff_url, eff_title) = if st.web_visible {
+        let u = st
+            .tab_browsers
+            .get(&st.active_tab_id)
+            .and_then(read_live_http_url)
+            .filter(|u| {
+                is_nonempty_http_url_prefix(u.trim())
+                    && !cef_runtime::is_blocked_local_ipc_url(u.trim(), bind_port)
+            })
+            .or_else(|| {
+                st.tab_last_urls
+                    .get(&st.active_tab_id)
+                    .filter(|u| {
+                        is_nonempty_http_url_prefix(u.trim())
+                            && !cef_runtime::is_blocked_local_ipc_url(u.trim(), bind_port)
+                    })
+                    .cloned()
+            })
+            .unwrap_or_default();
+        let t = st
+            .tab_last_titles
+            .get(&st.active_tab_id)
+            .cloned()
+            .unwrap_or_default();
+        (u, t)
+    } else {
+        (String::new(), String::new())
+    };
+    cef_runtime::sync_extension_workers_tabs_cef(
+        st.active_tab_id,
+        &eff_url,
+        &eff_title,
+        active_audible,
+        all_tabs,
+        urgent,
+    );
+}
+
 static NEXT_EXTERNAL_PROTOCOL_PROMPT_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -3211,8 +3346,8 @@ pub(super) fn run_windows_frameless_browser(
                                         .map(|vw| (win_w as f64) / vw)
                                         .map(sanitize_scale_factor)
                                         .unwrap_or(scale);
-                                    let pop_w = (width.clamp(420, 800)) as f64;
-                                    let pop_h = (height.clamp(320, 680)) as f64;
+                                    let pop_w = (width.clamp(240, 800)) as f64;
+                                    let pop_h = (height.clamp(180, 680)) as f64;
                                     let mut pop_phys_w = (pop_w * css_to_phys).round() as i32;
                                     let mut pop_phys_h = (pop_h * css_to_phys).round() as i32;
                                     let bar_phys_h = (st.effective_top_chrome_logical_height()
@@ -3533,6 +3668,435 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
+                    CefCallbackEvent::ChromeWebStoreRequest {
+                        tab_id,
+                        req_id,
+                        op,
+                        ext_id,
+                        enabled,
+                    } => {
+                        let (root, pinned, is_fr) = {
+                            let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+                            (
+                                shell.roaming.root_dir().to_path_buf(),
+                                shell.roaming.profile.pinned_extensions.clone(),
+                                shell.roaming.profile.language == "fr",
+                            )
+                        };
+                        match op.as_str() {
+                            "get_all" => {
+                                let list: Vec<serde_json::Value> =
+                                    extensions::list_extensions(&root, &pinned)
+                                        .iter()
+                                        .map(extension_info_to_cws_management_json)
+                                        .collect();
+                                if let Some(st) = windows.get(&wid) {
+                                    send_cws_reply_to_tab(
+                                        st,
+                                        tab_id,
+                                        &serde_json::json!({
+                                            "req_id": req_id,
+                                            "ok": true,
+                                            "extensions": list,
+                                        }),
+                                    );
+                                }
+                            }
+                            "status" => {
+                                let all = extensions::list_extensions(&root, &pinned);
+                                let found = all.iter().find(|e| {
+                                    e.id.eq_ignore_ascii_case(&ext_id)
+                                        || e.runtime_id
+                                            .as_deref()
+                                            .is_some_and(|r| r.eq_ignore_ascii_case(&ext_id))
+                                });
+                                let status = match found {
+                                    Some(e) if e.enabled => "enabled",
+                                    Some(_) => "disabled",
+                                    None => "installable",
+                                };
+                                if let Some(st) = windows.get(&wid) {
+                                    send_cws_reply_to_tab(
+                                        st,
+                                        tab_id,
+                                        &serde_json::json!({
+                                            "req_id": req_id,
+                                            "ok": true,
+                                            "status": status,
+                                        }),
+                                    );
+                                }
+                            }
+                            "install" => {
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    if st
+                                        .ext_popup
+                                        .as_ref()
+                                        .is_some_and(|p| p.ext_id.eq_ignore_ascii_case(&ext_id))
+                                    {
+                                        st.close_ext_popup();
+                                    }
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({
+                                            "cws_toast": if is_fr {
+                                                "Installation de l'extension..."
+                                            } else {
+                                                "Installing extension..."
+                                            }
+                                        }),
+                                    );
+                                }
+                                if cef_runtime::is_dynamic_extensions_active() {
+                                    let enabled_path =
+                                        extensions::enabled_extensions_dir(&root).join(&ext_id);
+                                    if enabled_path.is_dir() {
+                                        let _ = cef_runtime::dynamic_unload_extension_cef(
+                                            &root,
+                                            &ext_id,
+                                            &enabled_path,
+                                            true,
+                                        );
+                                    }
+                                }
+                                let tx_proxy = proxy.clone();
+                                let bg_root = root.clone();
+                                let bg_pinned = pinned.clone();
+                                let bg_ext_id = ext_id.clone();
+                                let bg_req_id = req_id.clone();
+                                if let Err(err) = std::thread::Builder::new()
+                                    .name("sg-cws-install".to_string())
+                                    .spawn(move || {
+                                        let result = extensions::install_from_chrome_web_store(
+                                            &bg_root,
+                                            &bg_ext_id,
+                                            &bg_pinned,
+                                        );
+                                        let _ = tx_proxy.send_event(WinEvent::CefCallback(
+                                            wid,
+                                            CefCallbackEvent::ChromeWebStoreInstallFinished {
+                                                tab_id,
+                                                req_id: bg_req_id,
+                                                ext_id: bg_ext_id,
+                                                result,
+                                            },
+                                        ));
+                                    })
+                                {
+                                    if let Some(st) = windows.get(&wid) {
+                                        send_cws_reply_to_tab(
+                                            st,
+                                            tab_id,
+                                            &serde_json::json!({
+                                                "req_id": req_id,
+                                                "ok": false,
+                                                "error": format!("Failed to spawn installer thread: {}", err),
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                            "uninstall" => {
+                                let ext_name = extensions::list_extensions(&root, &pinned)
+                                    .into_iter()
+                                    .find(|e| e.id.eq_ignore_ascii_case(&ext_id))
+                                    .map(|e| e.name)
+                                    .unwrap_or_else(|| ext_id.clone());
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    if st
+                                        .ext_popup
+                                        .as_ref()
+                                        .is_some_and(|p| p.ext_id.eq_ignore_ascii_case(&ext_id))
+                                    {
+                                        st.close_ext_popup();
+                                    }
+                                }
+                                if cef_runtime::is_dynamic_extensions_active() {
+                                    let enabled_path =
+                                        extensions::enabled_extensions_dir(&root).join(&ext_id);
+                                    if enabled_path.is_dir() {
+                                        let _ = cef_runtime::dynamic_unload_extension_cef(
+                                            &root,
+                                            &ext_id,
+                                            &enabled_path,
+                                            true,
+                                        );
+                                    }
+                                }
+                                match extensions::remove_extension(&root, &ext_id) {
+                                    Ok(()) => {
+                                        {
+                                            let mut shell = shared_shell
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            shell
+                                                .roaming
+                                                .profile
+                                                .pinned_extensions
+                                                .retain(|p| !p.eq_ignore_ascii_case(&ext_id));
+                                            let _ = shell.roaming.save_profile();
+                                        }
+                                        extensions::invalidate_extensions_cache();
+                                        bump_state_revision();
+                                        let toast_msg = if is_fr {
+                                            format!("Extension « {} » supprimée", ext_name)
+                                        } else {
+                                            format!("Extension \"{}\" removed", ext_name)
+                                        };
+                                        for (&w_id, wst) in &windows {
+                                            if w_id == wid {
+                                                emit_ui_sync(
+                                                    &wst.ui_browser,
+                                                    &serde_json::json!({
+                                                        "extensions_changed": true,
+                                                        "cws_toast": toast_msg,
+                                                    }),
+                                                );
+                                                send_cws_reply_to_tab(
+                                                    wst,
+                                                    tab_id,
+                                                    &serde_json::json!({
+                                                        "req_id": req_id,
+                                                        "ok": true,
+                                                        "status": "installable",
+                                                        "uninstalled_id": ext_id,
+                                                    }),
+                                                );
+                                            } else {
+                                                emit_ui_sync(
+                                                    &wst.ui_browser,
+                                                    &serde_json::json!({
+                                                        "extensions_changed": true,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Some(st) = windows.get(&wid) {
+                                            send_cws_reply_to_tab(
+                                                st,
+                                                tab_id,
+                                                &serde_json::json!({
+                                                    "req_id": req_id,
+                                                    "ok": false,
+                                                    "error": err,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            "set_enabled" => {
+                                if !enabled {
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        if st
+                                            .ext_popup
+                                            .as_ref()
+                                            .is_some_and(|p| p.ext_id.eq_ignore_ascii_case(&ext_id))
+                                        {
+                                            st.close_ext_popup();
+                                        }
+                                    }
+                                    if cef_runtime::is_dynamic_extensions_active() {
+                                        let enabled_path =
+                                            extensions::enabled_extensions_dir(&root).join(&ext_id);
+                                        if enabled_path.is_dir() {
+                                            let _ = cef_runtime::dynamic_unload_extension_cef(
+                                                &root,
+                                                &ext_id,
+                                                &enabled_path,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                                match extensions::set_extension_enabled(&root, &ext_id, enabled) {
+                                    Ok(()) => {
+                                        if enabled && cef_runtime::is_dynamic_extensions_active() {
+                                            let enabled_path =
+                                                extensions::enabled_extensions_dir(&root)
+                                                    .join(&ext_id);
+                                            let _ = cef_runtime::dynamic_load_extension_cef(
+                                                &root,
+                                                &ext_id,
+                                                &enabled_path,
+                                                true,
+                                            );
+                                        }
+                                        extensions::invalidate_extensions_cache();
+                                        bump_state_revision();
+                                        let reply = if enabled {
+                                            serde_json::json!({
+                                                "req_id": req_id,
+                                                "ok": true,
+                                                "status": "enabled",
+                                                "enabled_id": ext_id,
+                                            })
+                                        } else {
+                                            serde_json::json!({
+                                                "req_id": req_id,
+                                                "ok": true,
+                                                "status": "disabled",
+                                                "disabled_id": ext_id,
+                                            })
+                                        };
+                                        for (&w_id, wst) in &windows {
+                                            emit_ui_sync(
+                                                &wst.ui_browser,
+                                                &serde_json::json!({ "extensions_changed": true }),
+                                            );
+                                            if w_id == wid {
+                                                send_cws_reply_to_tab(wst, tab_id, &reply);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Some(st) = windows.get(&wid) {
+                                            send_cws_reply_to_tab(
+                                                st,
+                                                tab_id,
+                                                &serde_json::json!({
+                                                    "req_id": req_id,
+                                                    "ok": false,
+                                                    "error": err,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    CefCallbackEvent::ChromeWebStoreInstallFinished {
+                        tab_id,
+                        req_id,
+                        ext_id: _,
+                        result,
+                    } => {
+                        let (root, is_fr) = {
+                            let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+                            (
+                                shell.roaming.root_dir().to_path_buf(),
+                                shell.roaming.profile.language == "fr",
+                            )
+                        };
+                        match result {
+                            Ok(mut info) => {
+                                if cef_runtime::is_dynamic_extensions_active() {
+                                    if let Ok(rt_id) = cef_runtime::dynamic_load_extension_cef(
+                                        &root,
+                                        &info.id,
+                                        std::path::Path::new(&info.install_path),
+                                        true,
+                                    ) {
+                                        info.runtime_id = Some(rt_id);
+                                    }
+                                }
+                                {
+                                    let mut shell =
+                                        shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !shell
+                                        .roaming
+                                        .profile
+                                        .pinned_extensions
+                                        .iter()
+                                        .any(|p| p.eq_ignore_ascii_case(&info.id))
+                                    {
+                                        shell
+                                            .roaming
+                                            .profile
+                                            .pinned_extensions
+                                            .push(info.id.clone());
+                                        let _ = shell.roaming.save_profile();
+                                    }
+                                }
+                                info.pinned = true;
+                                extensions::invalidate_extensions_cache();
+                                bump_state_revision();
+                                let toast_msg = if is_fr {
+                                    format!("Extension « {} » installée", info.name)
+                                } else {
+                                    format!("Extension \"{}\" installed", info.name)
+                                };
+                                let reply = serde_json::json!({
+                                    "req_id": req_id,
+                                    "ok": true,
+                                    "status": "enabled",
+                                    "extension": extension_info_to_cws_management_json(&info),
+                                });
+                                for (&w_id, wst) in &windows {
+                                    if w_id == wid {
+                                        emit_ui_sync(
+                                            &wst.ui_browser,
+                                            &serde_json::json!({
+                                                "extensions_changed": true,
+                                                "cws_toast": toast_msg,
+                                            }),
+                                        );
+                                        send_cws_reply_to_tab(wst, tab_id, &reply);
+                                    } else {
+                                        emit_ui_sync(
+                                            &wst.ui_browser,
+                                            &serde_json::json!({ "extensions_changed": true }),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let err_toast = if is_fr {
+                                    format!("Échec de l'installation : {}", err)
+                                } else {
+                                    format!("Extension install failed: {}", err)
+                                };
+                                if let Some(st) = windows.get(&wid) {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({ "cws_toast": err_toast }),
+                                    );
+                                    send_cws_reply_to_tab(
+                                        st,
+                                        tab_id,
+                                        &serde_json::json!({
+                                            "req_id": req_id,
+                                            "ok": false,
+                                            "error": err,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    CefCallbackEvent::ExtensionTabCapturePcm {
+                        session_id,
+                        sample_rate,
+                        channels,
+                        pcm_b64,
+                    } => {
+                        if let Some(st) = windows.get(&wid) {
+                            if let Ok(payload) = serde_json::to_string(&serde_json::json!({
+                                "sessionId": session_id,
+                                "sampleRate": sample_rate,
+                                "channels": channels,
+                                "pcm": pcm_b64,
+                            })) {
+                                if let Some(ref p) = st.ext_popup {
+                                    p.browser.send_tab_capture_pcm(&payload);
+                                }
+                                for b in st.tab_browsers.values() {
+                                    if let TabBrowser::Cef(cb) = b {
+                                        if cb.url().is_some_and(|u| {
+                                            u.to_ascii_lowercase()
+                                                .starts_with("chrome-extension://")
+                                        }) {
+                                            cb.send_tab_capture_pcm(&payload);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     CefCallbackEvent::NavigationStateChanged {
                         tab_id,
                         can_go_back,
@@ -3636,6 +4200,13 @@ pub(super) fn run_windows_frameless_browser(
                             emit_ui_sync(
                                 &st.ui_browser,
                                 &UiAudioPlayingSync { tab_id, audible },
+                            );
+                            sync_extension_workers_for_window(
+                                st,
+                                &audible_tabs,
+                                wid,
+                                bind_port,
+                                true,
                             );
                         }
                     }
@@ -4150,13 +4721,12 @@ pub(super) fn run_windows_frameless_browser(
                                 if tab_id == st.active_tab_id {
                                     emit_tab_nav_state(st, tab_id);
                                     if !cef_runtime::is_blocked_local_ipc_url(&url, bind_port) {
-                                        let title = st
-                                            .tab_last_titles
-                                            .get(&tab_id)
-                                            .map(String::as_str)
-                                            .unwrap_or("");
-                                        cef_runtime::sync_extension_workers_active_tab_cef(
-                                            tab_id, &url, title,
+                                        sync_extension_workers_for_window(
+                                            st,
+                                            &audible_tabs,
+                                            wid,
+                                            bind_port,
+                                            false,
                                         );
                                     }
                                 }
@@ -4379,10 +4949,12 @@ pub(super) fn run_windows_frameless_browser(
                                 if tab_id == st.active_tab_id
                                     && !cef_runtime::is_blocked_local_ipc_url(u, bind_port)
                                 {
-                                    cef_runtime::sync_extension_workers_active_tab_cef(
-                                        tab_id,
-                                        u,
-                                        &effective_title,
+                                    sync_extension_workers_for_window(
+                                        st,
+                                        &audible_tabs,
+                                        wid,
+                                        bind_port,
+                                        false,
                                     );
                                 }
                                 if !is_placeholder {
@@ -5603,15 +6175,12 @@ pub(super) fn run_windows_frameless_browser(
                                         &scrubbed_url,
                                         bind_port,
                                     ) {
-                                        let title = st
-                                            .tab_last_titles
-                                            .get(&tid)
-                                            .map(String::as_str)
-                                            .unwrap_or("");
-                                        cef_runtime::sync_extension_workers_active_tab_cef(
-                                            tid,
-                                            &scrubbed_url,
-                                            title,
+                                        sync_extension_workers_for_window(
+                                            st,
+                                            &audible_tabs,
+                                            wid,
+                                            bind_port,
+                                            false,
                                         );
                                     }
                                     if st.web_visible && !st.overlay_open {
@@ -5914,32 +6483,13 @@ pub(super) fn run_windows_frameless_browser(
                                     if next_cef_pump > soon {
                                         next_cef_pump = soon;
                                     }
-                                    {
-                                        let eff_url = if st.web_visible {
-                                            st.tab_last_urls
-                                                .get(&tab_id)
-                                                .map(String::as_str)
-                                                .filter(|u| {
-                                                    !cef_runtime::is_blocked_local_ipc_url(
-                                                        u, bind_port,
-                                                    )
-                                                })
-                                                .unwrap_or("")
-                                        } else {
-                                            ""
-                                        };
-                                        let eff_title = if st.web_visible {
-                                            st.tab_last_titles
-                                                .get(&tab_id)
-                                                .map(String::as_str)
-                                                .unwrap_or("")
-                                        } else {
-                                            ""
-                                        };
-                                        cef_runtime::sync_extension_workers_active_tab_cef(
-                                            tab_id, eff_url, eff_title,
-                                        );
-                                    }
+                                    sync_extension_workers_for_window(
+                                        st,
+                                        &audible_tabs,
+                                        wid,
+                                        bind_port,
+                                        false,
+                                    );
                                     if !emitted_nav_state {
                                         emit_tab_nav_state(st, tab_id);
                                     }
@@ -6688,33 +7238,50 @@ pub(super) fn run_windows_frameless_browser(
                                                 trimmed, bind_port,
                                             )
                                     };
-                                    let active_url = st
-                                        .tab_browsers
-                                        .get(&st.active_tab_id)
-                                        .and_then(read_live_http_url)
-                                        .filter(|u| is_safe_ext_active_url(u))
-                                        .or_else(|| {
-                                            st.tab_last_urls
-                                                .get(&st.active_tab_id)
-                                                .filter(|u| is_safe_ext_active_url(u))
-                                                .cloned()
-                                        })
-                                        .unwrap_or_default();
-                                    let active_title = st
-                                        .tab_last_titles
-                                        .get(&st.active_tab_id)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    if !active_url.is_empty() {
-                                        cef_runtime::sync_extension_workers_active_tab_cef_urgent(
+                                    let active_url = if st.web_visible {
+                                        st.tab_browsers
+                                            .get(&st.active_tab_id)
+                                            .and_then(read_live_http_url)
+                                            .filter(|u| is_safe_ext_active_url(u))
+                                            .or_else(|| {
+                                                st.tab_last_urls
+                                                    .get(&st.active_tab_id)
+                                                    .filter(|u| is_safe_ext_active_url(u))
+                                                    .cloned()
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let active_title = if st.web_visible {
+                                        st.tab_last_titles
+                                            .get(&st.active_tab_id)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    let (active_audible, all_tabs) = collect_extension_tabs_snapshot(
+                                        st,
+                                        &audible_tabs,
+                                        wid,
+                                        bind_port,
+                                    );
+                                    if !active_url.is_empty() || !all_tabs.is_empty() {
+                                        cef_runtime::sync_extension_workers_tabs_cef(
                                             st.active_tab_id,
                                             &active_url,
                                             &active_title,
+                                            active_audible,
+                                            all_tabs.clone(),
+                                            true,
                                         );
                                         Some(ActiveTabMeta {
                                             tab_id: st.active_tab_id,
                                             url: active_url,
                                             title: active_title,
+                                            audible: active_audible,
+                                            all_tabs,
                                         })
                                     } else {
                                         None
