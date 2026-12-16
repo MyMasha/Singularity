@@ -1321,7 +1321,7 @@ fn test_cef_oauth_and_google_gsi_subresources_not_blocked() {
     // CEF Alloy lacks Chrome's FedCM UI (cef#4373), so FedCm must be disabled in `disable_feats`
     // for Google Identity Services ("Continue with Google") to fall back to the OAuth popup flow.
     assert!(
-        cef_src.contains("BackForwardCache,RenderDocument,FedCm,"),
+        cef_src.contains("BackForwardCache,FedCm,"),
         "CEF Alloy must disable FedCm in disable_feats so Google GSI falls back to classic OAuth popup flow"
     );
     assert!(
@@ -2395,6 +2395,58 @@ fn test_v3040_cef_alloy_rendering_and_audio_renderer_error_invariants() {
             && loop_src.contains("has_media_progress")
             && tabs_src.contains("if st.frozen_tabs.remove(&tid)"),
         "windows_loop.rs and windows_tabs.rs must protect media/active tabs from freezing, suppress EcoQoS during audio, and unfreeze on all navigation/split/reload/history paths"
+    );
+}
+
+#[test]
+fn test_v3041_render_document_and_view_transition_unpause_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let cmd_fn = slice_between(
+        &cef_src,
+        "fn on_before_command_line_processing(",
+        "if let Some(io_pipes) = cdp_pipe_io_arg()",
+    );
+    let disable_line = cmd_fn
+        .lines()
+        .find(|l| l.contains("let mut disable_feats ="))
+        .expect("disable_feats line must exist");
+    let enable_line = cmd_fn
+        .lines()
+        .find(|l| l.contains("let mut enable_feats ="))
+        .expect("enable_feats line must exist");
+
+    // 1. Chromium 150 ships `kRenderDocument` enabled by default at `kAllFrames`.
+    //    Never disable `RenderDocument`: reusing a RenderFrameHost / cc::LayerTreeHost across
+    //    same-origin navigations triggers permanent compositor `BeginMainFrame` freezes (`raf`
+    //    timeout, zero paints, solid body background such as `#1b193b` on loaded.com).
+    assert!(
+        !disable_line.contains("RenderDocument"),
+        "cef_runtime.rs must NOT disable RenderDocument in Chromium 150 (causes permanent compositor pause on same-origin @view-transition navigations)"
+    );
+
+    // 2. Disable Chromium 150's `ViewTransitionDelayUnpauseOnTeardown` killswitch in BOTH
+    //    `--disable-features` and `--disable-blink-features` (crbug/537790296: Chromium 150 lacks
+    //    post-M150 timeout `crrev.com/c/8158600` when `cc::ProxyImpl::SetPauseRendering` waits
+    //    indefinitely for a visibility change).
+    for required in [
+        "BackForwardCache",
+        "FedCm",
+        "CalculateNativeWinOcclusion",
+        "ViewTransitionDelayUnpauseOnTeardown",
+    ] {
+        assert!(
+            disable_line.contains(required),
+            "cef_runtime.rs disable_feats must contain `{required}`"
+        );
+    }
+    assert!(
+        !enable_line.contains("ViewTransitionDelayUnpauseOnTeardown"),
+        "cef_runtime.rs enable_feats must NOT enable ViewTransitionDelayUnpauseOnTeardown"
+    );
+    assert!(
+        cmd_fn.contains("\"disable-blink-features\"")
+            && cmd_fn.contains("\"AutomationControlled,ViewTransitionDelayUnpauseOnTeardown\""),
+        "cef_runtime.rs must also disable ViewTransitionDelayUnpauseOnTeardown via --disable-blink-features"
     );
 }
 

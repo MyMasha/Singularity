@@ -3687,10 +3687,20 @@ wrap_app! {
             // Explicitly disable `CalculateNativeWinOcclusion` in CEF Alloy (cef#3638):
             // Chromium's Win32 native occlusion tracker misclassifies Alloy child HWNDs created
             // hidden or stacked with sibling `keep_hot` HWNDs / overlays as occluded, halting DOM
-            // layer compositing so sites render as a solid background-color blank viewport
-            // (e.g. `#1b193b` on loaded.com). Minimize hiding is already handled natively by
-            // `hide_all_browsers_for_minimize()`.
-            let mut disable_feats = "BackForwardCache,RenderDocument,FedCm,CalculateNativeWinOcclusion,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
+            // layer compositing so sites render as a solid background-color blank viewport.
+            // Minimize hiding is already handled natively by `hide_all_browsers_for_minimize()`.
+            //
+            // CRITICAL (Chromium 150 / crbug/537790296):
+            // 1. NEVER disable `RenderDocument` here: in Chromium 150 (`kRenderDocument` is
+            //    `FEATURE_ENABLED_BY_DEFAULT` at `kAllFrames`), disabling it forces same-origin
+            //    navigations (and reloads) to reuse the same `RenderFrameHost` and `cc::LayerTreeHost`.
+            // 2. Explicitly disable `ViewTransitionDelayUnpauseOnTeardown` (in both `--disable-features`
+            //    and `--disable-blink-features`): Chromium 150's `ViewTransition::SkipTransition()`
+            //    sets `delay_until_visibility_change_` on `cc::ProxyImpl::SetPauseRendering` without
+            //    the post-M150 timeout (`crrev.com/c/8158600`), which can leave `cc::Scheduler`
+            //    `pause_rendering_ = true` forever (`raf` timeout, zero paints, solid body background
+            //    such as `#1b193b` on `loaded.com`) on sites using `@view-transition { navigation: auto; }`.
+            let mut disable_feats = "BackForwardCache,FedCm,CalculateNativeWinOcclusion,ViewTransitionDelayUnpauseOnTeardown,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
             // CEF Alloy does not receive Chrome Finch trials, so explicitly enable safe, proven
             // Windows laptop battery-, video-, and PDF-critical Chromium features:
             // - DirectComposition Multi-Plane Video Overlays + D3D11/HEVC HW video decode
@@ -3754,7 +3764,10 @@ wrap_app! {
             let kv_switches = [
                 ("disable-features", disable_feats.as_str()),
                 ("enable-features", enable_feats.as_str()),
-                ("disable-blink-features", "AutomationControlled"),
+                (
+                    "disable-blink-features",
+                    "AutomationControlled,ViewTransitionDelayUnpauseOnTeardown",
+                ),
                 ("autoplay-policy", "no-user-gesture-required"),
                 ("js-flags", "--max-semi-space-size=32"),
                 ("disk-cache-size", "536870912"),

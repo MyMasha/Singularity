@@ -1965,10 +1965,11 @@ fn test_windows_updater_and_cef_renderer_stability_invariants() {
     assert!(build_src.contains("/STACK:0x800000"));
     assert!(build_src.contains("/DEPENDENTLOADFLAG:0x800"));
 
-    // 2. CEF Alloy runtime must disable RenderDocument alongside BackForwardCache (cef#4348)
-    //    and guard frame validity before accessing frame URLs or executing JS in renderer.
+    // 2. CEF Alloy runtime must disable BackForwardCache & ViewTransitionDelayUnpauseOnTeardown
+    //    while keeping Chromium 150's native RenderDocument enabled (crbug/537790296), and guard
+    //    frame validity before accessing frame URLs or executing JS in renderer.
     let cef = cef_src();
-    assert!(cef.contains("BackForwardCache,RenderDocument,"));
+    assert!(cef.contains("BackForwardCache,FedCm,CalculateNativeWinOcclusion,ViewTransitionDelayUnpauseOnTeardown,"));
     assert!(cef.contains("if frame.is_valid() == 0"));
 
     // 3. Web tabs and extension popups must not inject dead JS scripts referencing removed window.ipc,
@@ -2345,7 +2346,7 @@ fn test_v3014_brave_downloads_ui_zero_native_win32_menus_and_fast_cef_pipeline()
     assert!(cef.contains("crate::adblock_cache::evaluate_request"));
     assert!(cef.contains("EXT_DOMAINS_TTL_MS: u64 = 300_000"));
     assert!(cef.contains("(\"disk-cache-size\", \"536870912\")"));
-    assert!(cef.contains("BackForwardCache,RenderDocument,"));
+    assert!(cef.contains("BackForwardCache,FedCm,CalculateNativeWinOcclusion,ViewTransitionDelayUnpauseOnTeardown,"));
     assert!(server.contains("LOADING_CEF_PUMP_MS"));
     assert!(server.contains("scheduled_cef_pump"));
     assert!(server.contains("st.loading_tabs"));
