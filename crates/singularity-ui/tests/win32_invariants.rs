@@ -1955,22 +1955,40 @@ fn test_laptop_battery_youtube_power_optimizations_invariants() {
     let tabs_src = read_crate_file("src/server/windows_tabs.rs");
     let loop_src = read_crate_file("src/server/windows_loop.rs");
 
-    // 1. CEF Alloy explicitly enables Windows HW video overlays, D3D11 video decoder,
-    //    background EcoQoS, native Win32 occlusion tracking, and intensive timer throttling.
+    // 1. CEF Alloy explicitly enables safe Windows HW video overlays, D3D11 video decoder,
+    //    background EcoQoS, and intensive timer throttling — while explicitly DISABLING
+    //    `CalculateNativeWinOcclusion` (cef#3638: causes solid-background blank pages in Alloy).
+    let cmd_fn = slice_between(
+        &cef_src,
+        "fn on_before_command_line_processing(",
+        "let mut extra_flag_switches: Vec<String> = Vec::new();",
+    );
+    let enable_line = cmd_fn
+        .lines()
+        .find(|l| l.contains("let mut enable_feats ="))
+        .expect("enable_feats line must exist");
+    let disable_line = cmd_fn
+        .lines()
+        .find(|l| l.contains("let mut disable_feats ="))
+        .expect("disable_feats line must exist");
     for feat in [
         "PlatformHEVCDecoderSupport",
         "DirectCompositionVideoOverlays",
         "D3D11VideoDecoder",
         "UseEcoQoSForBackgroundProcess",
-        "CalculateNativeWinOcclusion",
         "IntensiveWakeUpThrottling",
         "QuickIntensiveTimerThrottlingAfterLoading",
     ] {
         assert!(
-            cef_src.contains(feat),
+            enable_line.contains(feat),
             "cef_runtime.rs must enable Chromium battery/video feature `{feat}`"
         );
     }
+    assert!(
+        disable_line.contains("CalculateNativeWinOcclusion")
+            && !enable_line.contains("CalculateNativeWinOcclusion"),
+        "cef_runtime.rs must disable CalculateNativeWinOcclusion in CEF Alloy (cef#3638 blank solid-background fix)"
+    );
 
     // 2. Power Saver media optimizer & throttled passive media observer in cef_runtime.rs
     assert!(
@@ -1990,8 +2008,9 @@ fn test_laptop_battery_youtube_power_optimizations_invariants() {
     );
 
     // 4. windows_loop.rs: coalesced CefPump deadlines (only stretching when minimized+Power Saver),
-    //    zero XButton polling on CefPump wakeups, minimized-only process-tree EcoQoS (never throttling
-    //    foreground work onto E-cores), live tab Power Saver sync, and throttled MediaProgressChanged.
+    //    zero XButton polling on CefPump wakeups, minimized+silent-only process-tree EcoQoS (never
+    //    throttling foreground work or active WASAPI audio playback), live tab Power Saver sync,
+    //    and throttled MediaProgressChanged.
     assert!(
         loop_src.contains("cef_pump_scheduled_deadline_ms")
             && loop_src.contains("power_saver_atomic")
@@ -1999,13 +2018,14 @@ fn test_laptop_battery_youtube_power_optimizations_invariants() {
             && loop_src.contains("let eco_minimized =")
             && loop_src.contains("pump_deadline_cb.compare_exchange_weak")
             && loop_src.contains("woke_for_os_event = false;")
-            && loop_src.contains("let want_tree_eco_qos = power_saver_mode && all_minimized;")
+            && loop_src
+                .contains("let want_tree_eco_qos = power_saver_mode && all_minimized && !any_audio_playing;")
             && loop_src.contains("eco_qos_currently_applied")
             && loop_src.contains("POWER_SAVER_TAB_ENABLE_JS")
             && loop_src.contains("POWER_SAVER_TAB_DISABLE_JS")
             && loop_src.contains("let should_sync_ui = reset")
             && loop_src.contains("Duration::from_secs(60)"),
-        "windows_loop.rs must coalesce CefPump without throttling foreground, scope process-tree EcoQoS to minimized Power Saver, sync live tabs, and throttle media UI/SSD flushes"
+        "windows_loop.rs must coalesce CefPump without throttling foreground, scope process-tree EcoQoS to minimized silent Power Saver, sync live tabs, and throttle media UI/SSD flushes"
     );
 }
 
@@ -2063,29 +2083,40 @@ fn test_zero_reload_cdp_freeze_and_brave_grade_perf_invariants() {
     let loop_src = read_crate_file("src/server/windows_loop.rs");
     let mod_src = read_crate_file("src/server/mod.rs");
 
-    // 1. Brave-grade Chromium memory & CPU features + zero-copy rasterization
+    // 1. Regression guard: driver-unsafe `--enable-zero-copy` and site/audio-breaking feature flags
+    //    MUST NOT be forced unconditionally on Windows CEF Alloy defaults.
+    let cmd_fn = slice_between(
+        &cef_src,
+        "fn on_before_command_line_processing(",
+        "let mut extra_flag_switches: Vec<String> = Vec::new();",
+    );
+    let enable_line = cmd_fn
+        .lines()
+        .find(|l| l.contains("let mut enable_feats ="))
+        .expect("enable_feats line must exist");
     assert!(
-        cef_src.contains("\"enable-zero-copy\"")
-            && cef_src.contains("ProcessPerSiteUpToMainFrameThreshold")
-            && cef_src.contains("MemoryPurgeInBackground")
-            && cef_src.contains("ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes")
-            && cef_src.contains("FreezeFramesOnVisibility"),
-        "cef_runtime.rs must enable zero-copy and Brave-grade Chromium memory/CPU saving features"
+        !cmd_fn.contains("\"enable-zero-copy\"")
+            && !enable_line.contains("ProcessPerSiteUpToMainFrameThreshold")
+            && !enable_line.contains("MemoryPurgeInBackground")
+            && !enable_line.contains("ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes")
+            && !enable_line.contains("FreezeFramesOnVisibility"),
+        "cef_runtime.rs must NOT force driver/audio-unsafe enable-zero-copy, ProcessPerSiteUpToMainFrameThreshold, MemoryPurgeInBackground, or hidden-iframe freezing by default"
     );
 
-    // 2. Zero-reload native Chromium CDP tab freezing + safe GC + race-free instant unfreeze
+    // 2. Zero-reload native Chromium CDP tab freezing + safe GC + serialized race-free instant unfreeze
     //    (must use HeapProfiler.collectGarbage, NEVER destructive Memory.forciblyPurgeJavaScriptMemory!)
     assert!(
         cef_src.contains("pub fn freeze_tab_via_cdp(")
             && cef_src.contains("pub fn unfreeze_tab_via_cdp(")
             && cef_src.contains("pub fn forget_frozen_tab_target(")
             && cef_src.contains("pub fn purge_ui_shell_memory_via_cdp(")
+            && cef_src.contains("fn frozen_tab_op_lock(")
             && cef_src.contains("\"HeapProfiler.collectGarbage\"")
             && !cef_src.contains("\"Memory.forciblyPurgeJavaScriptMemory\"")
             && cef_src.contains("\"Page.setWebLifecycleState\"")
             && cef_src.contains("\"state\": \"frozen\"")
             && cef_src.contains("\"state\": \"active\""),
-        "cef_runtime.rs must implement CDP zero-reload freeze/unfreeze with safe HeapProfiler.collectGarbage"
+        "cef_runtime.rs must implement serialized CDP zero-reload freeze/unfreeze with safe HeapProfiler.collectGarbage"
     );
 
     // 3. Frozen background tabs leave keep_hot (SW_HIDE releases GPU Viz surfaces even in Normal mode)
@@ -2306,6 +2337,67 @@ fn test_v3039_no_unclean_shutdown_startup_modal_and_early_clean_shutdown() {
         );
     }
 }
+
+#[test]
+fn test_v3040_cef_alloy_rendering_and_audio_renderer_error_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let win32_src = read_crate_file("src/server/win32_native.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+
+    // 1. CEF Alloy child HWND reveal invalidates nested Chromium child windows via non-blocking RedrawWindow
+    let set_vis = slice_between(&cef_src, "pub fn set_visible(&self, visible: bool) -> bool {", "pub fn focus(&self) {");
+    assert!(
+        set_vis.contains("RedrawWindow(")
+            && set_vis.contains("RDW_INVALIDATE | RDW_ALLCHILDREN")
+            && !set_vis.contains("RDW_UPDATENOW")
+            && !set_vis.contains("UpdateWindow"),
+        "cef_runtime::set_visible must invalidate nested Chromium HWNDs with non-blocking RedrawWindow"
+    );
+
+    // 2. PASSIVE_AUDIO_STATE_OBSERVER_JS preserves native AudioContext constructor as newTarget
+    assert!(
+        cef_src.contains("Reflect.construct(target, args, newTarget === Wrapped ? target : newTarget)"),
+        "PASSIVE_AUDIO_STATE_OBSERVER_JS must pass native AudioContext constructor as newTarget"
+    );
+
+    // 3. CDP freeze/unfreeze serializes per-tab ops, exempts media URLs, excludes active/visible URLs,
+    //    rejects ambiguous duplicate targets, and retries active wake with 2000ms timeout
+    assert!(
+        cef_src.contains("fn frozen_tab_op_locks(")
+            && cef_src.contains("fn url_matches_any_excluded(")
+            && cef_src.contains("reject_ambiguous_duplicates: bool")
+            && cef_src.contains("crate::common::is_media_freeze_exempt_url(trimmed)")
+            && cef_src.contains("std::time::Duration::from_millis(2000)"),
+        "cef_runtime.rs must serialize CDP freeze/unfreeze per tab, exempt media URLs, exclude active URLs, and reject ambiguous duplicate targets"
+    );
+
+    // 4. Win32 process-tree EcoQoS queries child command line (aligned buffer) and fails closed on AudioService & gpu-process
+    assert!(
+        win32_src.contains("fn query_win32_process_cmdline(")
+            && win32_src.contains("NtQueryInformationProcess")
+            && win32_src.contains("PROCESS_QUERY_LIMITED_INFORMATION")
+            && win32_src.contains("let mut words = vec![0usize; 256];")
+            && win32_src.contains("query_win32_process_cmdline(h_child).map_or(true, |cmd|")
+            && win32_src.contains("crate::common::should_skip_child_process_eco_qos(&cmd)"),
+        "win32_native.rs must use usize-aligned NtQueryInformationProcess and fail closed on AudioService/gpu-process EcoQoS"
+    );
+
+    // 5. windows_loop.rs tracks per-window (WindowId, u64) audible_tabs to suppress EcoQoS during audio,
+    //    guards FreezeTab against media/duplicate-URL tabs, and unfreezes on NavigateWeb, Reload, SplitView, DRM toggle, and audio start
+    assert!(
+        loop_src.contains("let mut audible_tabs: HashSet<(WindowId, u64)> = HashSet::new();")
+            && loop_src.contains("fn unfreeze_tab_if_frozen(")
+            && loop_src.contains("fn collect_visible_tab_urls<K>(")
+            && loop_src.contains("crate::common::is_media_freeze_exempt_url(&url)")
+            && loop_src.contains("duplicates_visible_tab")
+            && loop_src.contains("has_media_session")
+            && loop_src.contains("has_media_progress")
+            && tabs_src.contains("if st.frozen_tabs.remove(&tid)"),
+        "windows_loop.rs and windows_tabs.rs must protect media/active tabs from freezing, suppress EcoQoS during audio, and unfreeze on all navigation/split/reload/history paths"
+    );
+}
+
 
 
 

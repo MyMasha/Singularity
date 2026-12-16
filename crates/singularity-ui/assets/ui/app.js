@@ -5402,19 +5402,73 @@
     }
   }
 
+  function isMediaFreezeExemptUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
+      if (!host) return false;
+      const exemptDomains = [
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "spotify.com",
+        "soundcloud.com",
+        "vimeo.com",
+        "dailymotion.com",
+        "netflix.com",
+        "disneyplus.com",
+        "primevideo.com",
+        "max.com",
+        "crunchyroll.com",
+        "kick.com",
+        "deezer.com",
+        "music.apple.com",
+        "tidal.com",
+        "pandora.com",
+        "bandcamp.com",
+        "discord.com",
+        "meet.google.com",
+        "teams.microsoft.com",
+        "zoom.us",
+        "webex.com",
+      ];
+      for (let i = 0; i < exemptDomains.length; i++) {
+        const d = exemptDomains[i];
+        if (host === d || host.endsWith("." + d)) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function freezeInactiveTabsZeroReload(suppressRender) {
     const eco = typeof powerSaverMode !== "undefined" && !!powerSaverMode;
     const freezeAfterMs = eco ? 20000 : 45000;
     const now = Date.now();
     const protectPinned = isPinnedFreezeExceptionEnabled();
     const protectAudible = isAudibleFreezeExceptionEnabled();
+    const visibleTabIds = new Set([activeTabId]);
+    if (typeof splitActive !== "undefined" && splitActive) {
+      if (typeof splitLeftTabId !== "undefined" && splitLeftTabId != null) visibleTabIds.add(splitLeftTabId);
+      if (typeof splitRightTabId !== "undefined" && splitRightTabId != null) visibleTabIds.add(splitRightTabId);
+    }
+    const visibleUrls = new Set();
+    for (const vt of tabs) {
+      if (vt && visibleTabIds.has(vt.id) && typeof vt.url === "string" && vt.url.trim()) {
+        visibleUrls.add(vt.url.trim());
+      }
+    }
     let frozenNow = 0;
     for (const t of tabs) {
-      if (!t || t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded || t.frozen || t.isLoading) {
+      if (!t || visibleTabIds.has(t.id) || !t.url || isInternalUiUrl(t.url) || t.unloaded || t.frozen || t.isLoading) {
         continue;
       }
       if (protectPinned && t.pinned) continue;
       if (protectAudible && t.audible) continue;
+      // Never CDP-freeze streaming/video/audio/meeting tabs or tabs with paused media progress
+      // (freezing tears down Chromium's Windows WASAPI audio pipeline -> YouTube AUDIO_RENDERER_ERROR).
+      if (isMediaFreezeExemptUrl(t.url) || Number(t.mediaTimeSec || 0) > 0) continue;
+      // Never freeze a background tab whose URL duplicates any visible foreground/split pane tab.
+      if (visibleUrls.has(String(t.url).trim())) continue;
       if (now - (t.lastActiveAt || now) >= freezeAfterMs) {
         t.frozen = true;
         sendNativeIpc({ cmd: "freeze_tab", tab_id: t.id });

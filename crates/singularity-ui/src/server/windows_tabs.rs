@@ -429,6 +429,20 @@ fn perform_tab_history_step(
     };
 
     if st.web_visible {
+        if st.frozen_tabs.remove(&tid) {
+            if let Some(b) = st.tab_browsers.get(&tid) {
+                if !b.is_drm() {
+                    let wake_url = read_live_http_url(b)
+                        .or_else(|| st.tab_last_urls.get(&tid).cloned())
+                        .unwrap_or_default();
+                    cef_runtime::unfreeze_tab_via_cdp(tid, wake_url, bind_port);
+                }
+            }
+            emit_ui_sync(
+                &st.ui_browser,
+                &serde_json::json!({ "tab_id": tid, "frozen": false }),
+            );
+        }
         if let Some(b) = st.tab_browsers.get(&tid) {
             let stepped = if forward { b.go_forward() } else { b.go_back() };
             if stepped {
@@ -469,6 +483,8 @@ fn perform_tab_history_step(
                 if let Some(nav) = st.tab_nav_history.get_mut(&tid) {
                     advance_nav(nav);
                 }
+                st.frozen_tabs.remove(&tid);
+                cef_runtime::forget_frozen_tab_target(tid);
                 cef_runtime::cef_cancel_tab_permission_prompts(tid);
                 // Smoothly step back to the New Tab page while preserving forward history!
                 if let Some(old) = st.tab_browsers.remove(&tid) {
@@ -533,6 +549,8 @@ fn perform_tab_history_step(
                 .map(|existing| existing.is_drm() != want_drm)
                 .unwrap_or(false);
             if needs_swap {
+                st.frozen_tabs.remove(&tid);
+                cef_runtime::forget_frozen_tab_target(tid);
                 if let Some(old) = st.tab_browsers.remove(&tid) {
                     if old.is_drm() {
                         old.close_force();
@@ -540,6 +558,19 @@ fn perform_tab_history_step(
                     drop(old);
                 }
                 st.layout_cache.invalidate_tab(Some(tid));
+            } else if st.frozen_tabs.remove(&tid) {
+                if let Some(existing) = st.tab_browsers.get(&tid) {
+                    if !existing.is_drm() {
+                        let wake_url = read_live_http_url(existing)
+                            .or_else(|| st.tab_last_urls.get(&tid).cloned())
+                            .unwrap_or_else(|| scrubbed_target.clone());
+                        cef_runtime::unfreeze_tab_via_cdp(tid, wake_url, bind_port);
+                    }
+                }
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &serde_json::json!({ "tab_id": tid, "frozen": false }),
+                );
             }
             if let Some(existing) = st.tab_browsers.get(&tid) {
                 existing.load_url(&scrubbed_target);

@@ -373,6 +373,75 @@ pub(crate) fn is_exempt_oauth_or_gsi_subresource(
     false
 }
 
+/// Extracts the normalized hostname from an HTTP(S) URL for lightweight policy checks.
+#[cfg(any(target_os = "windows", test))]
+fn extract_http_host(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let rest = strip_prefix_ignore_ascii_case(trimmed, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        return host_port.split(']').next().map(|s| s.trim_start_matches('['));
+    }
+    let host = host_port.split(':').next().unwrap_or("").trim().trim_matches('.');
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Returns `true` for streaming media, audio player, and real-time voice/video meeting origins
+/// whose tabs must NEVER be placed into CDP `Page.setWebLifecycleState("frozen")`.
+/// Freezing a tab with an active or paused `HTMLMediaElement` / `AudioRendererImpl` / WebRTC
+/// pipeline tears down or stalls Chromium's Windows WASAPI audio stream and triggers YouTube's
+/// fatal `AUDIO_RENDERER_ERROR` ("Erreur de moteur de rendu audio") on resume.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_media_freeze_exempt_url(url: &str) -> bool {
+    const MEDIA_FREEZE_EXEMPT_DOMAINS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "spotify.com",
+        "soundcloud.com",
+        "vimeo.com",
+        "dailymotion.com",
+        "netflix.com",
+        "disneyplus.com",
+        "primevideo.com",
+        "max.com",
+        "crunchyroll.com",
+        "kick.com",
+        "deezer.com",
+        "music.apple.com",
+        "tidal.com",
+        "pandora.com",
+        "bandcamp.com",
+        "discord.com",
+        "meet.google.com",
+        "teams.microsoft.com",
+        "zoom.us",
+        "webex.com",
+    ];
+    let Some(host) = extract_http_host(url) else {
+        return false;
+    };
+    host_in_list(host, MEDIA_FREEZE_EXEMPT_DOMAINS)
+}
+
+/// Returns `true` when a Chromium child process command line identifies a latency-critical
+/// real-time audio or GPU compositor subprocess that must NEVER be throttled by Windows EcoQoS
+/// (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`).
+/// Throttling `audio.mojom.AudioService` starves WASAPI callbacks and triggers `AUDIO_RENDERER_ERROR`;
+/// throttling `gpu-process` stalls Viz/D3D11 frame presentation on tab switch and window restore.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_skip_child_process_eco_qos(cmdline: &str) -> bool {
+    let lower = cmdline.to_ascii_lowercase();
+    lower.contains("audio.mojom.audioservice")
+        || lower.contains("--type=gpu-process")
+        || lower.contains("--utility-sub-type=audio.")
+}
+
 // ============================================================================
 // 3. ATOMIC FILE WRITES, UNIQUE TEMP PATHS & WINDOWS RENAME RETRY
 // ============================================================================
@@ -785,6 +854,63 @@ mod tests {
             "accounts.google.com.evil.test",
             None,
             None,
+        ));
+    }
+
+    #[test]
+    fn test_media_freeze_exempt_url_and_eco_qos_subprocess_exclusions() {
+        // Streaming, audio, and meeting origins must NEVER be CDP-frozen (prevents AUDIO_RENDERER_ERROR)
+        for exempt in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=abc",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://www.twitch.tv/directory",
+            "https://open.spotify.com/track/123",
+            "https://discord.com/channels/@me",
+            "https://meet.google.com/abc-defg-hij",
+            "https://app.zoom.us/wc/join",
+            "HTTPS://SOUNDCLOUD.COM/artist/track",
+        ] {
+            assert!(
+                is_media_freeze_exempt_url(exempt),
+                "expected media-freeze exemption for {exempt}"
+            );
+        }
+
+        // Standard web apps, docs, and spoofed suffixes stay freezable
+        for freezable in [
+            "https://github.com/MyMasha/Singularity",
+            "https://docs.rs/tokio/latest/tokio/",
+            "https://www.loaded.com/fr_fr/customer/account/login/",
+            "https://evilyoutube.com/watch?v=1",
+            "https://youtube.com.evil.test/watch?v=1",
+            "about:blank",
+            "file:///C:/test.html",
+            "",
+        ] {
+            assert!(
+                !is_media_freeze_exempt_url(freezable),
+                "did not expect media-freeze exemption for {freezable}"
+            );
+        }
+
+        // Chromium AudioService and GPU subprocesses must NEVER be throttled by Windows EcoQoS
+        assert!(should_skip_child_process_eco_qos(
+            r#""C:\Program Files\Singularity\singularity.exe" --type=utility --utility-sub-type=audio.mojom.AudioService --lang=fr"#
+        ));
+        assert!(should_skip_child_process_eco_qos(
+            r#""singularity.exe" --type=gpu-process --gpu-preferences=ABC"#
+        ));
+        assert!(should_skip_child_process_eco_qos(
+            r#""singularity.exe" --type=utility --utility-sub-type=audio.AudioDecoder"#
+        ));
+
+        // Standard background renderers and network utility remain eligible for minimized EcoQoS
+        assert!(!should_skip_child_process_eco_qos(
+            r#""singularity.exe" --type=renderer --lang=fr --js-flags=--max-semi-space-size=32"#
+        ));
+        assert!(!should_skip_child_process_eco_qos(
+            r#""singularity.exe" --type=utility --utility-sub-type=network.mojom.NetworkService"#
         ));
     }
 }

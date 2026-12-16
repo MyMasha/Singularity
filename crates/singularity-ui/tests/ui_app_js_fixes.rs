@@ -10155,6 +10155,68 @@ fn test_v3039_suppresses_unclean_shutdown_crash_modal() {
     );
 }
 
+#[test]
+fn test_v3040_media_and_duplicate_active_url_tabs_never_freeze() {
+    let js = app_js();
+    let sweep_fn = slice_between(
+        &js,
+        "function maxActiveBackgroundTabsForMode()",
+        "function unloadInactiveTabsNow()",
+    );
+    let script = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+let tabUnloadMode = "medium";
+let tabUnloadEffectiveSeconds = 900;
+let powerSaverMode = true;
+let activeTabId = 1;
+let visualRegistryState = {{
+  "performance.tabs.freeze_exceptions_pinned": true,
+  "performance.tabs.freeze_exceptions_audible": true,
+}};
+const ipcLog = [];
+function isInternalUiUrl(u) {{ return !u || u.startsWith("singularity://"); }}
+function sendNativeIpc(msg) {{ ipcLog.push(msg); }}
+function renderTabs() {{}}
+
+{sweep_fn}
+
+const now = Date.now();
+var tabs = [
+  {{ id: 1, url: "https://www.loaded.com/fr_fr/customer/account/login/", lastActiveAt: now, unloaded: false, frozen: false }},
+  {{ id: 2, url: "https://www.youtube.com/watch?v=paused123", lastActiveAt: now - 120000, audible: false, unloaded: false, frozen: false }},
+  {{ id: 3, url: "https://www.twitch.tv/stream", lastActiveAt: now - 120000, audible: false, unloaded: false, frozen: false }},
+  {{ id: 4, url: "https://open.spotify.com/playlist/1", lastActiveAt: now - 120000, audible: false, unloaded: false, frozen: false }},
+  {{ id: 5, url: "https://news.example.org/video-article", lastActiveAt: now - 120000, audible: false, mediaTimeSec: 42, unloaded: false, frozen: false }},
+  {{ id: 6, url: "https://www.loaded.com/fr_fr/customer/account/login/", lastActiveAt: now - 120000, audible: false, unloaded: false, frozen: false }},
+  {{ id: 7, url: "https://docs.rs/idle-article", lastActiveAt: now - 120000, audible: false, unloaded: false, frozen: false }},
+];
+
+const n = freezeInactiveTabsZeroReload(false);
+assert.strictEqual(n, 1, "Only the non-media, non-duplicate idle tab (id 7) may freeze");
+assert.strictEqual(tabs.find(t => t.id === 2).frozen, false, "Paused YouTube tab must NEVER freeze");
+assert.strictEqual(tabs.find(t => t.id === 3).frozen, false, "Twitch tab must NEVER freeze");
+assert.strictEqual(tabs.find(t => t.id === 4).frozen, false, "Spotify tab must NEVER freeze");
+assert.strictEqual(tabs.find(t => t.id === 5).frozen, false, "Tab with paused mediaTimeSec > 0 must NEVER freeze");
+assert.strictEqual(tabs.find(t => t.id === 6).frozen, false, "Background tab duplicating active URL must NEVER freeze");
+assert.strictEqual(tabs.find(t => t.id === 7).frozen, true, "Regular idle tab must still freeze cleanly");
+assert.deepStrictEqual(ipcLog, [{{ cmd: "freeze_tab", tab_id: 7 }}]);
+console.log("V3040_FREEZE_EXEMPTIONS_OK");
+"#
+    );
+    let out = run_node_script(&script).expect("node execution for v3.0.40 freeze exemption test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3040_FREEZE_EXEMPTIONS_OK"),
+        "v3.0.40 freeze exemption test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+
 
 
 

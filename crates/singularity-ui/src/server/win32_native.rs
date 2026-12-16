@@ -118,11 +118,118 @@ pub(super) fn enable_win32_dark_menus() {
     }
 }
 
+/// Queries a child process's command line via `ntdll!NtQueryInformationProcess`
+/// (`ProcessCommandLineInformation = 60`), requiring only `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn query_win32_process_cmdline(h_process: *mut core::ffi::c_void) -> Option<String> {
+    if h_process.is_null() {
+        return None;
+    }
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        _maximum_length: u16,
+        buffer: *const u16,
+    }
+    type NtQueryInformationProcessFn = unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *mut core::ffi::c_void,
+        u32,
+        *mut u32,
+    ) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut core::ffi::c_void,
+            lp_proc_name: *const u8,
+        ) -> *mut core::ffi::c_void;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const MAX_CMDLINE_BUF_BYTES: usize = 65_536;
+
+    static NT_QUERY_INFO_PROC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let fn_addr = *NT_QUERY_INFO_PROC.get_or_init(|| unsafe {
+        let mut dll: Vec<u16> = "ntdll.dll".encode_utf16().collect();
+        dll.push(0);
+        let h_ntdll = GetModuleHandleW(dll.as_ptr());
+        if h_ntdll.is_null() {
+            return 0;
+        }
+        let proc = GetProcAddress(h_ntdll, b"NtQueryInformationProcess\0".as_ptr());
+        proc as usize
+    });
+    if fn_addr == 0 {
+        return None;
+    }
+    let nt_query: NtQueryInformationProcessFn = unsafe { core::mem::transmute(fn_addr) };
+
+    let mut words = vec![0usize; 256];
+    let mut ret_len: u32 = 0;
+    let byte_cap = (words.len() * core::mem::size_of::<usize>()) as u32;
+    let mut status = unsafe {
+        nt_query(
+            h_process,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            words.as_mut_ptr().cast(),
+            byte_cap,
+            &mut ret_len,
+        )
+    };
+    if (status == STATUS_INFO_LENGTH_MISMATCH
+        || status == STATUS_BUFFER_TOO_SMALL
+        || status == STATUS_BUFFER_OVERFLOW)
+        && (ret_len as usize) > (byte_cap as usize)
+        && (ret_len as usize) <= MAX_CMDLINE_BUF_BYTES
+    {
+        let needed_words = (ret_len as usize).div_ceil(core::mem::size_of::<usize>());
+        words.resize(needed_words, 0);
+        let next_cap = (words.len() * core::mem::size_of::<usize>()) as u32;
+        status = unsafe {
+            nt_query(
+                h_process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                words.as_mut_ptr().cast(),
+                next_cap,
+                &mut ret_len,
+            )
+        };
+    }
+    let buf_bytes_len = words.len() * core::mem::size_of::<usize>();
+    if status < 0 || buf_bytes_len < core::mem::size_of::<UnicodeString>() {
+        return None;
+    }
+    let us = unsafe { core::ptr::read_unaligned(words.as_ptr().cast::<UnicodeString>()) };
+    if us.buffer.is_null() || us.length == 0 || (us.length as usize) % 2 != 0 {
+        return None;
+    }
+    let buf_start = words.as_ptr() as usize;
+    let buf_end = buf_start.saturating_add(buf_bytes_len);
+    let str_start = us.buffer as usize;
+    let str_end = str_start.checked_add(us.length as usize)?;
+    if str_start < buf_start.saturating_add(core::mem::size_of::<UnicodeString>())
+        || str_end > buf_end
+    {
+        return None;
+    }
+    let buf_bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), buf_bytes_len) };
+    let offset = str_start - buf_start;
+    let bytes = buf_bytes.get(offset..offset.checked_add(us.length as usize)?)?;
+    let utf16: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&utf16))
+}
+
 /// Engages or releases Windows 10/11 Process EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`)
-/// across the browser process AND its entire descendant process tree (CEF renderers, GPU,
-/// network/utility subprocesses, and hybrid DRM WebView2 child processes).
-/// When enabled, Windows schedules threads on efficiency cores (E-cores) and lower clock states,
-/// measurably reducing laptop battery draw; disabling restores OS default QoS.
+/// across the browser process AND its descendant process tree (CEF renderers, network/utility
+/// subprocesses, and hybrid DRM WebView2 child processes), while explicitly exempting Chromium's
+/// real-time `AudioService` and `gpu-process` subprocesses when enabling EcoQoS so WASAPI audio
+/// playback never hits `AUDIO_RENDERER_ERROR` and Viz frame presentation never stalls on restore.
 pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
     #[repr(C)]
     struct ProcessPowerThrottlingState {
@@ -175,6 +282,7 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     let mut state = ProcessPowerThrottlingState {
         version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -200,7 +308,8 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
     };
 
     // Enumerate all processes once and walk the descendant tree of `GetCurrentProcessId()` so
-    // CEF renderer/GPU/utility child processes receive EcoQoS alongside the browser host.
+    // background CEF renderer/utility child processes receive EcoQoS alongside the browser host,
+    // while real-time AudioService and GPU processes remain exempt when enabling EcoQoS.
     let root_pid = unsafe { GetCurrentProcessId() };
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
@@ -241,14 +350,28 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
                 if ppid == parent_pid && visited.insert(pid) {
                     queue.push_back(pid);
                     unsafe {
-                        let h_child = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+                        let desired_access = if enabled {
+                            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+                        } else {
+                            PROCESS_SET_INFORMATION
+                        };
+                        let h_child = OpenProcess(desired_access, 0, pid);
                         if !h_child.is_null() {
-                            let _ = SetProcessInformation(
-                                h_child,
-                                PROCESS_POWER_THROTTLING_CLASS,
-                                (&mut state as *mut ProcessPowerThrottlingState).cast(),
-                                state_size,
-                            );
+                            // Fail closed when enabling EcoQoS: if we cannot inspect a child's
+                            // command line, skip throttling it rather than risking AudioService/GPU.
+                            // Disabling (`enabled == false`) always clears EcoQoS unconditionally.
+                            let skip_child = enabled
+                                && query_win32_process_cmdline(h_child).map_or(true, |cmd| {
+                                    crate::common::should_skip_child_process_eco_qos(&cmd)
+                                });
+                            if !skip_child {
+                                let _ = SetProcessInformation(
+                                    h_child,
+                                    PROCESS_POWER_THROTTLING_CLASS,
+                                    (&mut state as *mut ProcessPowerThrottlingState).cast(),
+                                    state_size,
+                                );
+                            }
                             let _ = CloseHandle(h_child);
                         }
                     }

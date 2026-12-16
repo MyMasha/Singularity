@@ -90,6 +90,12 @@ extern "system" {
         lp_rect: *const core::ffi::c_void,
         b_erase: i32,
     ) -> i32;
+    fn RedrawWindow(
+        hwnd: *mut core::ffi::c_void,
+        lprc_update: *const core::ffi::c_void,
+        hrgn_update: *mut core::ffi::c_void,
+        flags: u32,
+    ) -> i32;
     fn GetFocus() -> *mut core::ffi::c_void;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GetAsyncKeyState(vkey: i32) -> i16;
@@ -3216,7 +3222,7 @@ const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str = r#"(function(){
       if (typeof Orig !== 'function') return;
       const Wrapped = new Proxy(Orig, {
         construct(target, args, newTarget) {
-          const ctx = Reflect.construct(target, args, newTarget);
+          const ctx = Reflect.construct(target, args, newTarget === Wrapped ? target : newTarget);
           trackAudioContext(ctx);
           return ctx;
         }
@@ -3648,11 +3654,14 @@ wrap_app! {
                 return;
             };
 
-            // Pure Chromium aggressive RAM-optimization & zero-bloat flags (0% Edge):
-            // - Uses native Chromium process-per-site-instance isolation so heavy SPAs (e.g. multiple
-            //   YouTube tabs) never share a single 4 GiB V8 Isolate / 16 MiB Scavenger semi-space
+            // Pure Chromium RAM-optimization & zero-bloat flags (0% Edge):
+            // - Preserves Chromium's native process-per-site-instance isolation so heavy SPAs
+            //   (e.g. multiple YouTube tabs) never share a single renderer / AudioRendererMixerManager
+            //   (avoiding shared-renderer AUDIO_RENDERER_ERROR #371871759 and DevTools breakage)
             // - Disables `BackForwardCache` (saves 30-50% per-tab RAM!) and unused background services
-            // - Caps disk cache (64 MiB) & media cache (64 MiB)
+            // - Does NOT force `--enable-zero-copy` on Windows ANGLE/D3D11 (keeps Chromium's
+            //   driver-safe GPU/one-copy raster path so Intel/AMD/NVIDIA hybrid GPUs never paint
+            //   blank tiles; still available as an opt-in switch in `singularity://flags`)
             let switches = [
                 "disable-sync",
                 "disable-domain-reliability",
@@ -3661,7 +3670,6 @@ wrap_app! {
                 "no-first-run",
                 "no-default-browser-check",
                 "force-dark-mode",
-                "enable-zero-copy",
             ];
             for sw in switches {
                 cmd.append_switch(Some(&CefString::from(sw)));
@@ -3675,22 +3683,26 @@ wrap_app! {
             // `navigator.credentials.get({ identity })` (and crash in newer CEF, cef#4373).
             // With `FedCm` disabled, Google Identity Services (`gsi/client` & `gsi/button`)
             // cleanly falls back to the standard OAuth popup + `window.opener.postMessage` flow.
-            let mut disable_feats = "BackForwardCache,RenderDocument,FedCm,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
-            // CEF Alloy does not receive Chrome Finch trials, so explicitly enable Windows laptop
-            // battery-, CPU-, and RAM-critical Chromium features:
-            // - Zero-copy DirectComposition Multi-Plane Video Overlays + D3D11 HW video decode
-            // - Windows 11 EcoQoS for background renderers + native Win32 occlusion tracking
-            // - Intensive 1-min background timer throttling + quick throttling after load
-            // - `ProcessPerSiteUpToMainFrameThreshold`: shares renderer processes across same-site
-            //   tabs up to Chromium's safe threshold (saves 300-600 MB on multi-tab YouTube/GitHub
-            //   without a single overloaded V8 isolate)
-            // - `MemoryPurgeInBackground`: triggers V8/Blink/PartitionAlloc purge when backgrounded
-            // - `ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes` & `FreezeFramesOnVisibility`:
-            //   throttles/freezes off-screen & hidden cross-origin iframes (ads/embeds/widgets) to ~0% CPU
+            //
+            // Explicitly disable `CalculateNativeWinOcclusion` in CEF Alloy (cef#3638):
+            // Chromium's Win32 native occlusion tracker misclassifies Alloy child HWNDs created
+            // hidden or stacked with sibling `keep_hot` HWNDs / overlays as occluded, halting DOM
+            // layer compositing so sites render as a solid background-color blank viewport
+            // (e.g. `#1b193b` on loaded.com). Minimize hiding is already handled natively by
+            // `hide_all_browsers_for_minimize()`.
+            let mut disable_feats = "BackForwardCache,RenderDocument,FedCm,CalculateNativeWinOcclusion,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,Translate,InterestFeedContentSuggestions,AutofillServerCommunication,HeavyAdIntervention,GlobalMediaControls,IPH_ExtensionsZeroStatePromo".to_string();
+            // CEF Alloy does not receive Chrome Finch trials, so explicitly enable safe, proven
+            // Windows laptop battery-, video-, and PDF-critical Chromium features:
+            // - DirectComposition Multi-Plane Video Overlays + D3D11/HEVC HW video decode
+            // - Windows 11 EcoQoS for background renderers + intensive background timer throttling
             // - Modern Chromium 150 PDF Viewer (`PdfOopif`, `PdfCr23`, `PdfSearchify`, `PdfUseSkiaRenderer`,
             //   `PdfUseShowSaveFilePicker`): isolated out-of-process PDFium iframe, refreshed CR23 dark UI,
             //   built-in OCR search, GPU Skia vector rendering, and native Save As picker.
-            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,ProcessPerSiteUpToMainFrameThreshold,MemoryPurgeInBackground,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes,FreezeFramesOnVisibility,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker".to_string();
+            // Note: `ProcessPerSiteUpToMainFrameThreshold`, `MemoryPurgeInBackground`,
+            // `ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes`, and `FreezeFramesOnVisibility`
+            // are intentionally NOT forced here because they trigger shared-renderer audio failures
+            // (`AUDIO_RENDERER_ERROR`), blank restored surfaces, and stalled hidden OAuth/Turnstile iframes.
+            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
             if let Some(roaming_dir) = self.extensions_dir.as_ref().and_then(|d| d.parent()) {
                 let flags_toml = roaming_dir.join("flags.toml");
@@ -8809,6 +8821,8 @@ impl CefBrowserHandle {
     pub fn set_visible(&self, visible: bool) -> bool {
         const SW_HIDE: i32 = 0;
         const SW_SHOWNOACTIVATE: i32 = 4;
+        const RDW_INVALIDATE: u32 = 0x0001;
+        const RDW_ALLCHILDREN: u32 = 0x0080;
         let hwnd = self.hwnd();
         if hwnd.is_null() {
             return false;
@@ -8816,9 +8830,16 @@ impl CefBrowserHandle {
         unsafe {
             let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             if visible {
-                // Non-blocking invalidate only — avoid synchronous GDI `UpdateWindow` stall
-                // on the UI thread while Chromium's GPU Viz compositor presents the frame.
+                // Non-blocking invalidate across both the Alloy host HWND and Chromium's inner
+                // `Chrome_RenderWidgetHostHWND` child so the UI thread never stalls synchronously
+                // waiting on GDI/Viz frame presentation.
                 let _ = InvalidateRect(hwnd, core::ptr::null(), 0);
+                let _ = RedrawWindow(
+                    hwnd,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
             }
         }
         true
@@ -12036,16 +12057,58 @@ fn frozen_tab_registry() -> &'static Mutex<HashMap<u64, FrozenTabEntry>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn frozen_tab_op_locks() -> &'static Mutex<HashMap<u64, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<u64, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn frozen_tab_op_lock(tab_id: u64) -> Arc<Mutex<()>> {
+    let mut locks = frozen_tab_op_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        locks
+            .entry(tab_id)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 static NEXT_FREEZE_GEN: AtomicU64 = AtomicU64::new(1);
 static LAST_UI_MEMORY_PURGE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn url_matches_any_excluded(url: &str, excluded_urls: &[String]) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || excluded_urls.is_empty() {
+        return false;
+    }
+    let canon = crate::roaming_store::canonical_tab_metadata_key(trimmed);
+    for ex in excluded_urls {
+        let ex_trimmed = ex.trim();
+        if ex_trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == ex_trimmed {
+            return true;
+        }
+        if !canon.is_empty() && crate::roaming_store::canonical_tab_metadata_key(ex_trimmed) == canon {
+            return true;
+        }
+    }
+    false
+}
 
 fn cdp_find_exact_tab_target_id(
     expected_url: &str,
     ui_port: u16,
     excluded_target_ids: &HashSet<String>,
+    excluded_urls: &[String],
+    reject_ambiguous_duplicates: bool,
 ) -> Option<String> {
     let expected = expected_url.trim();
-    if expected.is_empty() || is_blocked_local_ipc_url(expected, ui_port) {
+    if expected.is_empty()
+        || is_blocked_local_ipc_url(expected, ui_port)
+        || url_matches_any_excluded(expected, excluded_urls)
+    {
         return None;
     }
     let targets_val = cdp_call_session(
@@ -12058,7 +12121,8 @@ fn cdp_find_exact_tab_target_id(
     .ok()?;
     let infos = targets_val.get("targetInfos")?.as_array()?;
     let expected_canon = crate::roaming_store::canonical_tab_metadata_key(expected);
-    let mut canonical_match: Option<String> = None;
+    let mut exact_matches: Vec<String> = Vec::new();
+    let mut canonical_matches: Vec<String> = Vec::new();
 
     for info in infos {
         if info.get("type").and_then(|v| v.as_str()) != Some("page") {
@@ -12078,28 +12142,58 @@ fn cdp_find_exact_tab_target_id(
         if (!starts_with_ignore_ascii_case(url, "https://")
             && !starts_with_ignore_ascii_case(url, "http://"))
             || is_blocked_local_ipc_url(url, ui_port)
+            || url_matches_any_excluded(url, excluded_urls)
         {
             continue;
         }
         if url == expected {
-            return Some(tid.to_string());
-        }
-        if canonical_match.is_none()
-            && !expected_canon.is_empty()
+            exact_matches.push(tid.to_string());
+        } else if !expected_canon.is_empty()
             && crate::roaming_store::canonical_tab_metadata_key(url) == expected_canon
         {
-            canonical_match = Some(tid.to_string());
+            canonical_matches.push(tid.to_string());
         }
     }
-    canonical_match
+    if exact_matches.len() == 1 {
+        return exact_matches.into_iter().next();
+    }
+    if exact_matches.len() > 1 {
+        return if reject_ambiguous_duplicates {
+            None
+        } else {
+            exact_matches.into_iter().next()
+        };
+    }
+    if canonical_matches.len() == 1 {
+        return canonical_matches.into_iter().next();
+    }
+    if canonical_matches.len() > 1 && !reject_ambiguous_duplicates {
+        return canonical_matches.into_iter().next();
+    }
+    None
 }
 
 /// Zero-reload native Chromium tab freezing + V8/Blink/PartitionAlloc memory purge over the
 /// in-process CDP pipe. Drops hidden background tabs to 0% CPU and reclaims 40-65% RAM while
 /// keeping full DOM, scroll, form, and media state intact for <10ms instant wake (0% reload).
-pub fn freeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
+///
+/// Safety invariants:
+/// - Never freezes streaming/media/meeting origins (prevents Windows WASAPI `AUDIO_RENDERER_ERROR`).
+/// - Never freezes a target whose URL matches any visible foreground/split tab (`excluded_urls`)
+///   or when multiple duplicate-URL page targets are ambiguous.
+/// - Serialized per `tab_id` against `unfreeze_tab_via_cdp` so `"frozen"` can NEVER overtake `"active"`.
+pub fn freeze_tab_via_cdp(
+    tab_id: u64,
+    expected_url: String,
+    ui_port: u16,
+    excluded_urls: Vec<String>,
+) {
     let trimmed = expected_url.trim();
-    if trimmed.is_empty() || is_blocked_local_ipc_url(trimmed, ui_port) {
+    if trimmed.is_empty()
+        || is_blocked_local_ipc_url(trimmed, ui_port)
+        || crate::common::is_media_freeze_exempt_url(trimmed)
+        || url_matches_any_excluded(trimmed, &excluded_urls)
+    {
         return;
     }
     let gen_id = NEXT_FREEZE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -12126,6 +12220,7 @@ pub fn freeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
         );
         other_ids
     };
+    let tab_op_lock = frozen_tab_op_lock(tab_id);
 
     let _ = std::thread::Builder::new()
         .name("sg-cdp-freeze".into())
@@ -12145,8 +12240,17 @@ pub fn freeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
             if !still_current() {
                 return;
             }
-            let Some(target_id) = cdp_find_exact_tab_target_id(&expected_url, ui_port, &excluded)
-            else {
+            let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !still_current() {
+                return;
+            }
+            let Some(target_id) = cdp_find_exact_tab_target_id(
+                &expected_url,
+                ui_port,
+                &excluded,
+                &excluded_urls,
+                true,
+            ) else {
                 return;
             };
             if !still_current() {
@@ -12215,7 +12319,7 @@ pub fn freeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
                         Some(&session_id),
                         "Page.setWebLifecycleState",
                         serde_json::json!({ "state": "active" }),
-                        std::time::Duration::from_millis(800),
+                        std::time::Duration::from_millis(2000),
                         false,
                     );
                 }
@@ -12233,20 +12337,23 @@ pub fn freeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
 
 /// Instantly resumes a frozen background tab via `Page.setWebLifecycleState({ state: "active" })`
 /// with zero network reload (<15ms wake, DOM/scroll/video state preserved).
+/// Serialized per `tab_id` after any in-flight `freeze_tab_via_cdp` so `"active"` always wins.
 pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
     let saved_target_id = frozen_tab_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&tab_id)
         .and_then(|entry| entry.target_id);
+    let tab_op_lock = frozen_tab_op_lock(tab_id);
 
     let _ = std::thread::Builder::new()
         .name("sg-cdp-unfreeze".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
             let target_id = saved_target_id.or_else(|| {
                 let empty = HashSet::new();
-                cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty)
+                cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty, &[], false)
             });
             let Some(target_id) = target_id else {
                 return;
@@ -12258,7 +12365,7 @@ pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
                     "targetId": target_id,
                     "flatten": true
                 }),
-                std::time::Duration::from_millis(800),
+                std::time::Duration::from_millis(1000),
                 false,
             ) else {
                 return;
@@ -12271,13 +12378,23 @@ pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
             else {
                 return;
             };
-            let _ = cdp_call_session(
+            if cdp_call_session(
                 Some(&session_id),
                 "Page.setWebLifecycleState",
                 serde_json::json!({ "state": "active" }),
-                std::time::Duration::from_millis(800),
+                std::time::Duration::from_millis(2000),
                 false,
-            );
+            )
+            .is_err()
+            {
+                let _ = cdp_call_session(
+                    Some(&session_id),
+                    "Page.setWebLifecycleState",
+                    serde_json::json!({ "state": "active" }),
+                    std::time::Duration::from_millis(2000),
+                    false,
+                );
+            }
             let _ = cdp_call_session(
                 None,
                 "Target.detachFromTarget",
@@ -12291,6 +12408,10 @@ pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
 /// Drops any tracked CDP freeze state when a tab is closed or fully unloaded.
 pub fn forget_frozen_tab_target(tab_id: u64) {
     frozen_tab_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&tab_id);
+    frozen_tab_op_locks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&tab_id);

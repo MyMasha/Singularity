@@ -564,16 +564,74 @@ fn flush_dirty_stores(
     }
 }
 
+fn unfreeze_tab_if_frozen(
+    st: &mut BrowserWindowState,
+    tab_id: u64,
+    fallback_url: Option<&str>,
+    bind_port: u16,
+) -> bool {
+    if !st.frozen_tabs.remove(&tab_id) {
+        return false;
+    }
+    if let Some(b) = st.tab_browsers.get(&tab_id) {
+        if !b.is_drm() {
+            let wake_url = read_live_http_url(b)
+                .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
+                .or_else(|| fallback_url.map(str::to_string))
+                .unwrap_or_default();
+            cef_runtime::unfreeze_tab_via_cdp(tab_id, wake_url, bind_port);
+        }
+    }
+    emit_ui_sync(
+        &st.ui_browser,
+        &serde_json::json!({ "tab_id": tab_id, "frozen": false }),
+    );
+    true
+}
+
+fn collect_visible_tab_urls<K>(windows: &HashMap<K, BrowserWindowState>) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut push_tab_url = |st: &BrowserWindowState, tid: u64| {
+        let u = st
+            .tab_browsers
+            .get(&tid)
+            .and_then(read_live_http_url)
+            .or_else(|| st.tab_last_urls.get(&tid).cloned());
+        if let Some(u) = u {
+            if !u.trim().is_empty() && !urls.iter().any(|existing| existing == &u) {
+                urls.push(u);
+            }
+        }
+    };
+    for st in windows.values() {
+        if st.web_visible && st.active_tab_id != 0 {
+            push_tab_url(st, st.active_tab_id);
+        }
+        if let Some(ref tree) = st.split_layout {
+            for tid in tree.leaf_tab_ids() {
+                push_tab_url(st, tid);
+            }
+        }
+    }
+    urls
+}
+
 fn reload_active_tab_checked(
-    st: &BrowserWindowState,
+    st: &mut BrowserWindowState,
     shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    bind_port: u16,
     bypass_cache: bool,
 ) {
-    let Some(b) = st.tab_browsers.get(&st.active_tab_id) else {
+    let active_tid = st.active_tab_id;
+    let woke = unfreeze_tab_if_frozen(st, active_tid, None, bind_port);
+    if woke {
+        st.sync_layout();
+    }
+    let Some(b) = st.tab_browsers.get(&active_tid) else {
         return;
     };
     let cur_url =
-        read_live_http_url(b).or_else(|| st.tab_last_urls.get(&st.active_tab_id).cloned());
+        read_live_http_url(b).or_else(|| st.tab_last_urls.get(&active_tid).cloned());
     let policy_err = match cur_url {
         Some(ref u) => check_navigation_policy(u, shared_shell).err(),
         None => check_killswitch_global_block(shared_shell),
@@ -582,7 +640,7 @@ fn reload_active_tab_checked(
         emit_ui_sync(
             &st.ui_browser,
             &UiNavBlockedSync {
-                tab_id: Some(st.active_tab_id),
+                tab_id: Some(active_tid),
                 nav_blocked: true,
                 url: cur_url.as_deref(),
                 reason: &reason,
@@ -1283,6 +1341,7 @@ pub(super) fn run_windows_frameless_browser(
     // and we engage full process-tree EcoQoS only when all windows are minimized in Power Saver.
     let mut eco_qos_currently_applied = false;
     let mut last_eco_qos_refresh_at = std::time::Instant::now();
+    let mut audible_tabs: HashSet<(WindowId, u64)> = HashSet::new();
     if smoke_tracker.is_none() {
         let (init_mv_linked, init_mv_bypass, init_mv_root) = shared_shell
             .lock()
@@ -1345,7 +1404,15 @@ pub(super) fn run_windows_frameless_browser(
         let now_tick = std::time::Instant::now();
         let all_minimized = windows.values().all(|st| st.was_minimized);
         all_minimized_atomic.store(all_minimized, Ordering::Relaxed);
-        let want_tree_eco_qos = power_saver_mode && all_minimized;
+        if !audible_tabs.is_empty() {
+            audible_tabs.retain(|(w, tid)| {
+                windows
+                    .get(w)
+                    .is_some_and(|st| st.tab_browsers.contains_key(tid))
+            });
+        }
+        let any_audio_playing = !audible_tabs.is_empty();
+        let want_tree_eco_qos = power_saver_mode && all_minimized && !any_audio_playing;
         if want_tree_eco_qos != eco_qos_currently_applied {
             let _ = set_win32_process_eco_qos(want_tree_eco_qos);
             eco_qos_currently_applied = want_tree_eco_qos;
@@ -1464,7 +1531,13 @@ pub(super) fn run_windows_frameless_browser(
                                 power_saver_mode = auto_engaged;
                                 power_saver_atomic.store(auto_engaged, Ordering::Release);
                                 auto_toggled_to = Some(auto_engaged);
-                                let next_tree_eco = auto_engaged && all_minimized;
+                                let any_audio_playing = audible_tabs.iter().any(|(w, tid)| {
+                                    windows
+                                        .get(w)
+                                        .is_some_and(|st| st.tab_browsers.contains_key(tid))
+                                });
+                                let next_tree_eco =
+                                    auto_engaged && all_minimized && !any_audio_playing;
                                 if next_tree_eco != eco_qos_currently_applied {
                                     let _ = set_win32_process_eco_qos(next_tree_eco);
                                     eco_qos_currently_applied = next_tree_eco;
@@ -1490,10 +1563,17 @@ pub(super) fn run_windows_frameless_browser(
                             }
                         }
                     }
-                    // While minimized in Power Saver mode, periodically refresh EcoQoS so any
-                    // background CEF child process inherits Efficiency Mode without throttling foreground.
+                    // While minimized in Power Saver mode with no active audio playback,
+                    // periodically refresh EcoQoS so background CEF child processes inherit
+                    // Efficiency Mode without throttling foreground or AudioService/GPU processes.
+                    let any_audio_playing = audible_tabs.iter().any(|(w, tid)| {
+                        windows
+                            .get(w)
+                            .is_some_and(|st| st.tab_browsers.contains_key(tid))
+                    });
                     if power_saver_mode
                         && all_minimized
+                        && !any_audio_playing
                         && auto_toggled_to.is_none()
                         && now.saturating_duration_since(last_eco_qos_refresh_at)
                             >= Duration::from_secs(30)
@@ -3233,8 +3313,8 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     }
                     CefCallbackEvent::ReloadActiveTab { bypass_cache } => {
-                        if let Some(st) = windows.get(&wid) {
-                            reload_active_tab_checked(st, &shared_shell, bypass_cache);
+                        if let Some(st) = windows.get_mut(&wid) {
+                            reload_active_tab_checked(st, &shared_shell, bind_port, bypass_cache);
                         }
                     }
                     CefCallbackEvent::OpenExtensionUrl { url } => {
@@ -3496,7 +3576,20 @@ pub(super) fn run_windows_frameless_browser(
                         if tab_id == 0 || tab_id == FLOATING_POPOVER_TAB_ID {
                             return;
                         }
+                        if audible {
+                            audible_tabs.insert((wid, tab_id));
+                            if eco_qos_currently_applied {
+                                let _ = set_win32_process_eco_qos(false);
+                                eco_qos_currently_applied = false;
+                                last_eco_qos_refresh_at = std::time::Instant::now();
+                            }
+                        } else {
+                            audible_tabs.remove(&(wid, tab_id));
+                        }
                         if let Some(st) = windows.get_mut(&wid) {
+                            if audible {
+                                unfreeze_tab_if_frozen(st, tab_id, None, bind_port);
+                            }
                             let is_muted = st
                                 .tab_browsers
                                 .get(&tab_id)
@@ -5446,6 +5539,9 @@ pub(super) fn run_windows_frameless_browser(
                                         .map(|existing| existing.is_drm() != want_drm)
                                         .unwrap_or(false);
                                     if needs_swap {
+                                        audible_tabs.remove(&(wid, tid));
+                                        st.frozen_tabs.remove(&tid);
+                                        cef_runtime::forget_frozen_tab_target(tid);
                                         if let Some(old) = st.tab_browsers.remove(&tid) {
                                             if old.is_drm() {
                                                 old.close_force();
@@ -5453,6 +5549,13 @@ pub(super) fn run_windows_frameless_browser(
                                             drop(old);
                                         }
                                         st.layout_cache.invalidate_tab(Some(tid));
+                                    } else {
+                                        unfreeze_tab_if_frozen(
+                                            st,
+                                            tid,
+                                            Some(&scrubbed_url),
+                                            bind_port,
+                                        );
                                     }
                                     if let Some(existing) = st.tab_browsers.get(&tid) {
                                         existing.load_url(&scrubbed_url);
@@ -5869,6 +5972,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::CloseTab { tab_id } => {
+                                audible_tabs.remove(&(wid, tab_id));
                                 cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
                                 cef_runtime::forget_frozen_tab_target(tab_id);
                                 if let Some(st) = windows.get_mut(&wid) {
@@ -5938,6 +6042,7 @@ pub(super) fn run_windows_frameless_browser(
                                     {
                                         return;
                                     }
+                                    audible_tabs.remove(&(wid, tab_id));
                                     st.frozen_tabs.remove(&tab_id);
                                     cef_runtime::forget_frozen_tab_target(tab_id);
                                     cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
@@ -6067,11 +6172,20 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::FreezeTab { tab_id } => {
+                                let visible_urls = collect_visible_tab_urls(&windows);
+                                let has_media_session = shared_shell
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|s| s.media_sessions.get(tab_id).is_some());
                                 if let Some(st) = windows.get_mut(&wid) {
                                     if tab_id == st.active_tab_id
                                         && st.web_visible
                                         && !st.overlay_open
                                     {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &serde_json::json!({ "tab_id": tab_id, "frozen": false }),
+                                        );
                                         return;
                                     }
                                     if st
@@ -6079,6 +6193,10 @@ pub(super) fn run_windows_frameless_browser(
                                         .as_ref()
                                         .is_some_and(|tree| tree.leaf_tab_ids().contains(&tab_id))
                                     {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &serde_json::json!({ "tab_id": tab_id, "frozen": false }),
+                                        );
                                         return;
                                     }
                                     if st.loading_tabs.contains(&tab_id)
@@ -6088,6 +6206,10 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     let target_url = if let Some(b) = st.tab_browsers.get(&tab_id) {
                                         if b.is_drm() {
+                                            emit_ui_sync(
+                                                &st.ui_browser,
+                                                &serde_json::json!({ "tab_id": tab_id, "frozen": false }),
+                                            );
                                             return;
                                         }
                                         read_live_http_url(b)
@@ -6098,13 +6220,44 @@ pub(super) fn run_windows_frameless_browser(
                                     let Some(url) = target_url else {
                                         return;
                                     };
+                                    let has_media_progress = st
+                                        .tab_media_times_ms
+                                        .get(&tab_id)
+                                        .copied()
+                                        .unwrap_or(0)
+                                        >= 500
+                                        || st.tab_media_times.get(&tab_id).copied().unwrap_or(0)
+                                            >= 1;
+                                    let url_canon = canonical_tab_metadata_key(&url);
+                                    let duplicates_visible_tab = visible_urls.iter().any(|vu| {
+                                        vu == &url
+                                            || (!url_canon.is_empty()
+                                                && canonical_tab_metadata_key(vu) == url_canon)
+                                    });
+                                    if audible_tabs.contains(&(wid, tab_id))
+                                        || has_media_session
+                                        || has_media_progress
+                                        || crate::common::is_media_freeze_exempt_url(&url)
+                                        || duplicates_visible_tab
+                                    {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &serde_json::json!({ "tab_id": tab_id, "frozen": false }),
+                                        );
+                                        return;
+                                    }
                                     // Transition the tab out of the Win32-visible `keep_hot` pool (`SW_HIDE`)
                                     // to release its GPU Viz surface/VRAM even in Normal mode, then purge
                                     // V8/Blink/PartitionAlloc memory and freeze its Page Lifecycle state via CDP
                                     // (0% background CPU, <10ms instant wake, 0% network reload!).
                                     st.frozen_tabs.insert(tab_id);
                                     st.sync_layout();
-                                    cef_runtime::freeze_tab_via_cdp(tab_id, url, bind_port);
+                                    cef_runtime::freeze_tab_via_cdp(
+                                        tab_id,
+                                        url,
+                                        bind_port,
+                                        visible_urls,
+                                    );
                                 }
                             }
                             UiIpcCmd::PurgeUiMemory => {
@@ -6163,6 +6316,9 @@ pub(super) fn run_windows_frameless_browser(
                                             st.apply_fullscreen(true, false);
                                         }
                                     }
+                                    audible_tabs.remove(&(wid, tid));
+                                    st.frozen_tabs.remove(&tid);
+                                    cef_runtime::forget_frozen_tab_target(tid);
                                     if let Some(old) = st.tab_browsers.remove(&tid) {
                                         if old.is_drm() {
                                             old.close_force();
@@ -6766,8 +6922,8 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::WebReload => {
-                                if let Some(st) = windows.get(&wid) {
-                                    reload_active_tab_checked(st, &shared_shell, false);
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    reload_active_tab_checked(st, &shared_shell, bind_port, false);
                                 }
                             }
                             UiIpcCmd::SyncTokens => {
@@ -7370,13 +7526,21 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     return;
                                 }
+                                if action == "reload" {
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        reload_active_tab_checked(
+                                            st,
+                                            &shared_shell,
+                                            bind_port,
+                                            false,
+                                        );
+                                    }
+                                    return;
+                                }
                                 let mut show_copy_img_toast = false;
                                 if let Some(st) = windows.get(&wid) {
                                     if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                         match action.as_str() {
-                                            "reload" => {
-                                                reload_active_tab_checked(st, &shared_shell, false);
-                                            }
                                             "print" => b.print(),
                                             "view_source" => b.view_source(),
                                             "inspect" => {
@@ -7456,8 +7620,8 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::HardReload => {
-                                if let Some(st) = windows.get(&wid) {
-                                    reload_active_tab_checked(st, &shared_shell, true);
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    reload_active_tab_checked(st, &shared_shell, bind_port, true);
                                 }
                             }
                             UiIpcCmd::StopLoad => {
@@ -7560,9 +7724,16 @@ pub(super) fn run_windows_frameless_browser(
                                                 ),
                                             };
                                         }
-                                        // Automatically spawn missing web panes so Split View never shows black!
+                                        // Automatically spawn missing web panes and wake any frozen panes
+                                        // so Split View never shows a black or frozen viewport!
                                         for &(pane_tid, pane_url_opt) in &unique_panes {
                                             if st.tab_browsers.contains_key(&pane_tid) {
+                                                unfreeze_tab_if_frozen(
+                                                    st,
+                                                    pane_tid,
+                                                    pane_url_opt,
+                                                    bind_port,
+                                                );
                                                 continue;
                                             }
                                             let candidate_url = pane_url_opt
@@ -8221,7 +8392,12 @@ pub(super) fn run_windows_frameless_browser(
                                 power_saver_mode = enabled;
                                 power_saver_atomic.store(enabled, Ordering::Release);
                                 manual_power_saver_override = Some(enabled);
-                                let next_tree_eco = enabled && all_minimized;
+                                let any_audio_playing = audible_tabs.iter().any(|(w, tid)| {
+                                    windows
+                                        .get(w)
+                                        .is_some_and(|st| st.tab_browsers.contains_key(tid))
+                                });
+                                let next_tree_eco = enabled && all_minimized && !any_audio_playing;
                                 if next_tree_eco != eco_qos_currently_applied {
                                     let _ = set_win32_process_eco_qos(next_tree_eco);
                                     eco_qos_currently_applied = next_tree_eco;
