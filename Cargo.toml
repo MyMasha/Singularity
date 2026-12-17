@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.45"
+version = "3.0.46"
 edition = "2021"
 authors = ["Singularity Browser Architecture Team"]
 license = "MPL-2.0"
