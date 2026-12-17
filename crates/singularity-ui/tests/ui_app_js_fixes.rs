@@ -10442,7 +10442,8 @@ fn test_v3044_ext_popup_measure_and_prism_ui_behavior() {
     let cef_src = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cef_runtime.rs"),
     )
-    .expect("read cef_runtime.rs");
+    .expect("read cef_runtime.rs")
+    .replace("\r\n", "\n");
 
     // 1. Native Prism UI wiring in body.html & app.js
     for needle in [
