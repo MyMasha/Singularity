@@ -2537,7 +2537,9 @@ fn test_v3042_fullscreen_cws_oneclick_shazam_tabcapture_and_icons_invariants() {
         "const installNs = (ns) => {{",
     );
     assert!(
-        sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(sender.url)"),
+        sender_tab_fn.contains("/^chrome-extension:\\/\\//i.test(sender.url)")
+            && (sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(tabUrl)")
+                || sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(sender.url)")),
         "wrapEventSenderTab/shouldAlignSenderTab must only synthesize/align sender.tab for content-script web origins (never chrome-extension:// popups or offscreen docs)"
     );
 
@@ -2909,4 +2911,151 @@ fn test_v3046_startup_download_and_rapid_tab_switch_invariants() {
         "app.js must activate clicked tabs immediately on pointerdown with deferred focus"
     );
 }
+
+#[test]
+fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
+    let wasapi_src = read_crate_file("src/wasapi_loopback.rs").replace("\r\n", "\n");
+    let drm_src = read_crate_file("src/drm_webview.rs").replace("\r\n", "\n");
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
+
+    // 1. WASAPI loopback: multi-endpoint peak selection, 48kHz AUTOCONVERTPCM fallback,
+    //    device-invalidation recovery, RAII Stop guard, and error logging.
+    assert!(
+        wasapi_src.contains("IID_IAUDIO_METER_INFORMATION")
+            && wasapi_src.contains("IMMDeviceCollectionVtbl")
+            && wasapi_src.contains("AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM")
+            && wasapi_src.contains("AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY")
+            && wasapi_src.contains("pick_active_render_device(")
+            && wasapi_src.contains("initialize_loopback_client(")
+            && wasapi_src.contains("AudioClientRunGuard")
+            && wasapi_src.contains("is_device_invalidated_hr(")
+            && wasapi_src.contains("pcm_i16_stereo_has_signal(")
+            && wasapi_src.contains("[singularity-wasapi] loopback capture"),
+        "wasapi_loopback.rs must implement multi-endpoint peak selection, 48kHz AUTOCONVERTPCM fallback, invalidation recovery, RAII Stop guard, and error logging"
+    );
+
+    // 2. CEF Preferences enables extensions.ui.developer_mode safely before cef::initialize
+    assert!(
+        drm_src.contains("pub(crate) fn ensure_cef_preferences_extension_compat(")
+            && drm_src.contains("\"developer_mode\""),
+        "drm_webview.rs must expose symlink-safe ensure_cef_preferences_extension_compat"
+    );
+    let init_fn = slice_between(&cef_src, "pub fn initialize(", "let effective_widevine_drm");
+    assert!(
+        init_fn.contains("ensure_cef_preferences_extension_compat(profile_dir)"),
+        "CefRuntimeGuard::initialize must enable extensions.ui.developer_mode before cef::initialize"
+    );
+
+    // 3. TAB_CAPTURE_MEDIA_SHIM_JS: direct same-context PCM feed, 48kHz AudioContext clamp,
+    //    muted <audio> puller, onended disconnect, suspended-context skip, reverse-wired echo suppression,
+    //    onStatusChanged, desktopCapture, audio-only getDisplayMedia, and MutationObserver-safe timing.
+    let tab_cap_shim = slice_between(
+        &cef_src,
+        "const TAB_CAPTURE_MEDIA_SHIM_JS: &str =",
+        "const CHROME_WEB_STORE_BRIDGE_JS: &str =",
+    );
+    assert!(
+        tab_cap_shim.contains("STREAM_TO_SESSION")
+            && tab_cap_shim.contains("directSinks")
+            && tab_cap_shim.contains("ClampedAudioContext")
+            && tab_cap_shim.contains("detectedHardwareSampleRate > 48000")
+            && tab_cap_shim.contains("pullAudio.muted = true")
+            && tab_cap_shim.contains("src.onended = () =>")
+            && tab_cap_shim.contains("rerouteNodeIfNeeded")
+            && tab_cap_shim.contains("DOWNSTREAM_EDGES")
+            && tab_cap_shim.contains("if (targetCtx.state === 'suspended') {")
+            && tab_cap_shim.contains("onStatusChanged:")
+            && tab_cap_shim.contains("DESKTOP_API_SYM")
+            && tab_cap_shim.contains("md.getDisplayMedia = function(constraints)")
+            && tab_cap_shim.contains("if (!globalThis.__sgExtPopupShimInstalled)"),
+        "TAB_CAPTURE_MEDIA_SHIM_JS must provide direct same-context PCM feed, 48kHz AudioContext clamp, muted puller, reverse-wired echo suppression, suspended-context skip, onStatusChanged, desktopCapture, audio-only getDisplayMedia, and MutationObserver-safe timing"
+    );
+
+    // 4. Popup shim: MutationObserver repatch AFTER NativeExtensionBindingsSystem (no synchronous
+    //    __sgRepatchExtApi or premature repatch(true) microtask at end of on_context_created),
+    //    manifest-validated chrome.permissions with async hydration, nativeTabsQuery closure,
+    //    native tabId resolution for sendMessage/connect/scripting, tabs_mute, offscreen/notifications/action.
+    let popup_shim_fn = slice_between(
+        &cef_src,
+        "fn build_extension_popup_shim_js(",
+        "const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str =",
+    );
+    assert!(
+        popup_shim_fn.contains("const bindMo = new MutationObserver(")
+            && popup_shim_fn.contains("queueMicrotask(() => repatch(false))")
+            && popup_shim_fn.contains("let nativeTabsQuery = null;")
+            && popup_shim_fn.contains("let permsHydrationPromise = null;")
+            && popup_shim_fn.contains("applySavedPermissions")
+            && popup_shim_fn.contains("readManifestPermissions")
+            && popup_shim_fn.contains("originPatternCovers")
+            && popup_shim_fn.contains("patchObject(ns, 'permissions', permsOverrides")
+            && popup_shim_fn.contains("resolveNativeTabIdAsync")
+            && popup_shim_fn.contains("op: 'tabs_mute'")
+            && popup_shim_fn.contains("patchObject(ns, 'desktopCapture', desktopCapApi")
+            && popup_shim_fn.contains("format!(\"{}\\n{}\", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)")
+            && !popup_shim_fn.contains("queueMicrotask(() => repatch(true))")
+            && !popup_shim_fn.contains("globalThis.__sgRepatchExtApi();}}catch"),
+        "build_extension_popup_shim_js must patch via non-premature microtask + MutationObserver after NativeExtensionBindingsSystem, provide manifest-validated chrome.permissions with async hydration, preserve nativeTabsQuery across repatches, resolve native tab IDs, forward tabs_mute, and omit synchronous __sgRepatchExtApi()"
+    );
+
+    // 5. Worker shim: records Chromium's real positive sender.tab.id (using top-level sender.tab.url)
+    //    into sgToNativeTabId BEFORE aligning sender.tab.id to Singularity's unified tab ID,
+    //    preserves nativeTabsQuery across repatches, resolves native tab IDs on sendMessage/connect/scripting,
+    //    provides manifest-validated permissions with async hydration/desktopCapture/tabs_mute,
+    //    and CDP offscreen dom_js executes TAB_CAPTURE_MEDIA_SHIM_JS before worker shim.
+    let worker_shim_fn = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread(",
+    );
+    assert!(
+        worker_shim_fn.contains("getSenderTabUrl")
+            && worker_shim_fn.contains("recordRealSenderTabId(sender, tabs)")
+            && worker_shim_fn.contains("shouldAlignSenderTab(sender, tabs)")
+            && worker_shim_fn.contains("sgToNativeTabId.set(")
+            && worker_shim_fn.contains("let nativeTabsQuery = null;")
+            && worker_shim_fn.contains("let permsHydrationPromise = null;")
+            && worker_shim_fn.contains("applySavedPermissions")
+            && worker_shim_fn.contains("patchObject(ns, 'permissions', permsPatch, true)")
+            && worker_shim_fn.contains("op: 'tabs_mute'")
+            && worker_shim_fn.contains("resolveNativeTabIdAsync")
+            && cef_src.contains("let dom_js = format!(\"{}\\n{}\", TAB_CAPTURE_MEDIA_SHIM_JS, js);"),
+        "build_extension_worker_shim_js must use top-level sender.tab.url when recording real Chromium sender.tab.id, preserve nativeTabsQuery, hydrate manifest-validated permissions/desktopCapture/tabs_mute, and run TAB_CAPTURE_MEDIA_SHIM_JS before worker shim on offscreen docs"
+    );
+
+    // 6. SingularityPermissionHandler fallback (main-frame guarded) & standalone popup PCM helper outside RefCell
+    let perm_handler = slice_between(
+        &cef_src,
+        "struct SingularityPermissionHandler {",
+        "fn drain_cef_thread_local_callbacks(",
+    );
+    assert!(
+        perm_handler.contains("ext_origin_candidate")
+            && perm_handler.contains("allow_main_frame_fallback")
+            && perm_handler.contains("if self.cfg.is_ui"),
+        "SingularityPermissionHandler must retain strict is_ui deny, subframe guard on main-frame fallback, and fallback to frame/main_frame URL for empty requesting_origin on installed extensions"
+    );
+    let standalone_pcm_fn = slice_between(
+        &cef_src,
+        "pub fn send_tab_capture_pcm_to_standalone_ext_popups(",
+        "pub fn drain_browsers_before_shutdown(",
+    );
+    assert!(
+        standalone_pcm_fn.contains("STANDALONE_POPUP_BROWSERS.with(")
+            && standalone_pcm_fn.contains("map.values().cloned().collect()")
+            && standalone_pcm_fn.contains("starts_with_ignore_ascii_case(&url, \"chrome-extension://\")"),
+        "send_tab_capture_pcm_to_standalone_ext_popups must clone browsers out of RefCell before CEF FFI and restrict delivery to chrome-extension:// frames"
+    );
+
+    // 7. windows_loop.rs: wires has_active_tab_capture into CEF pump ceiling, broadcasts PCM to all
+    //    windows + standalone popups + bumps next_cef_pump, and handles SetTabAudioMuted.
+    assert!(
+        loop_src.contains("let has_active_tab_capture = crate::wasapi_loopback::has_active_tab_capture();")
+            && loop_src.contains("cef_runtime::send_tab_capture_pcm_to_standalone_ext_popups(&payload);")
+            && loop_src.contains("CefCallbackEvent::SetTabAudioMuted { tab_id, muted } =>"),
+        "windows_loop.rs must wire has_active_tab_capture into CEF pump ceiling, broadcast PCM to all windows/standalone popups, and handle SetTabAudioMuted"
+    );
+}
+
 

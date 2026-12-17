@@ -533,11 +533,14 @@ fn test_v3_0_11_self_healing_ext_shims_cdp_auto_attach_and_zero_churn_tab_switch
     let loop_src = read_ui_asset("src/server/windows_loop.rs");
 
     // 1. Self-healing extension popup shim defeats NativeExtensionBindingsSystem running after on_context_created
+    //    without prematurely writing stubs before NativeExtensionBindingsSystem runs (uses microtask non-stub repatch + MutationObserver + setTimeout + on_load_start).
     assert!(
         cef_src.contains("__sgRepatchExtApi")
-            && cef_src.contains("queueMicrotask(() => repatch(true))")
+            && cef_src.contains("queueMicrotask(() => repatch(false))")
+            && cef_src.contains("new MutationObserver(")
+            && cef_src.contains("setTimeout(() => repatch(true), 0)")
             && cef_src.contains("singularity://init/ext_popup_repatch.js"),
-        "cef_runtime.rs must re-patch extension popup chrome.tabs via microtask and on_load_start"
+        "cef_runtime.rs must re-patch extension popup chrome.tabs via non-premature microtask, MutationObserver, setTimeout, and on_load_start"
     );
 
     // 2. CDP Service Worker bridge passes explicit service_worker filter and arms Target.setAutoAttach

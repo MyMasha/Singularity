@@ -40,11 +40,13 @@ const POWER_SAVER_MINIMIZED_CEF_PUMP_MS: u64 = 2000;
 const ACTIVITY_BURST_WINDOW: Duration = Duration::from_millis(1000);
 const POWER_SAVER_ACTIVITY_BURST_WINDOW: Duration = Duration::from_millis(350);
 
+#[allow(clippy::too_many_arguments)]
 fn compute_cef_pump_ceiling_ms(
     all_minimized: bool,
     has_loading_tab: bool,
     has_auto_popup: bool,
     has_active_toast: bool,
+    has_active_tab_capture: bool,
     power_saver_mode: bool,
     last_activity_elapsed: Duration,
     smoke_active: bool,
@@ -56,6 +58,12 @@ fn compute_cef_pump_ceiling_ms(
     };
     if smoke_active {
         ACTIVE_CEF_PUMP_MS
+    } else if has_active_tab_capture {
+        if has_loading_tab && !all_minimized && !power_saver_mode {
+            LOADING_CEF_PUMP_MS
+        } else {
+            ACTIVE_CEF_PUMP_MS
+        }
     } else if all_minimized {
         if power_saver_mode {
             POWER_SAVER_MINIMIZED_CEF_PUMP_MS
@@ -1600,11 +1608,13 @@ pub(super) fn run_windows_frameless_browser(
                     fp.visible && (fp.auto_dismiss || fp.pending_uncloak_deadline.is_some())
                 })
         });
+        let has_active_tab_capture = crate::wasapi_loopback::has_active_tab_capture();
         let pump_ceiling_ms = compute_cef_pump_ceiling_ms(
             all_minimized,
             has_loading_tab,
             has_auto_popup,
             has_active_toast,
+            has_active_tab_capture,
             power_saver_mode,
             now_tick.saturating_duration_since(last_activity_at),
             smoke_tracker.is_some(),
@@ -4210,13 +4220,13 @@ pub(super) fn run_windows_frameless_browser(
                         channels,
                         pcm_b64,
                     } => {
-                        if let Some(st) = windows.get(&wid) {
-                            if let Ok(payload) = serde_json::to_string(&serde_json::json!({
-                                "sessionId": session_id,
-                                "sampleRate": sample_rate,
-                                "channels": channels,
-                                "pcm": pcm_b64,
-                            })) {
+                        if let Ok(payload) = serde_json::to_string(&serde_json::json!({
+                            "sessionId": session_id,
+                            "sampleRate": sample_rate,
+                            "channels": channels,
+                            "pcm": pcm_b64,
+                        })) {
+                            for st in windows.values() {
                                 if let Some(ref p) = st.ext_popup {
                                     p.browser.send_tab_capture_pcm(&payload);
                                 }
@@ -4229,6 +4239,57 @@ pub(super) fn run_windows_frameless_browser(
                                             cb.send_tab_capture_pcm(&payload);
                                         }
                                     }
+                                }
+                            }
+                            cef_runtime::send_tab_capture_pcm_to_standalone_ext_popups(&payload);
+                            let soon = std::time::Instant::now() + Duration::from_millis(4);
+                            if next_cef_pump > soon {
+                                next_cef_pump = soon;
+                            }
+                        }
+                    }
+                    CefCallbackEvent::SetTabAudioMuted { tab_id, muted } => {
+                        let mut applied = false;
+                        if tab_id != 0 {
+                            for st in windows.values() {
+                                if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                    b.set_audio_muted(muted);
+                                    if let Ok(mut shell) = shared_shell.lock() {
+                                        if let Some(sess) = shell.media_sessions.get_mut(tab_id) {
+                                            sess.is_muted = muted;
+                                        }
+                                    }
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &UiAudioMutedSync {
+                                            tab_id,
+                                            audio_muted: muted,
+                                        },
+                                    );
+                                    applied = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !applied {
+                            if let Some(st) = windows.get(&wid).or_else(|| windows.values().next())
+                            {
+                                let target_id = st.active_tab_id;
+                                if let Some(b) = st.tab_browsers.get(&target_id) {
+                                    b.set_audio_muted(muted);
+                                    if let Ok(mut shell) = shared_shell.lock() {
+                                        if let Some(sess) = shell.media_sessions.get_mut(target_id)
+                                        {
+                                            sess.is_muted = muted;
+                                        }
+                                    }
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &UiAudioMutedSync {
+                                            tab_id: target_id,
+                                            audio_muted: muted,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -9579,14 +9640,16 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 Duration::from_secs(10),
                 false
             ),
             LOADING_CEF_PUMP_MS
         );
-        // Active burst, active native toast & smoke test stay responsive at 60 Hz (16 ms)
+        // Active burst, active native toast, active tab capture & smoke test stay responsive at 60 Hz (16 ms)
         assert_eq!(
             compute_cef_pump_ceiling_ms(
+                false,
                 false,
                 false,
                 false,
@@ -9604,6 +9667,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 Duration::from_secs(30),
                 false
             ),
@@ -9616,10 +9680,51 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 Duration::from_secs(60),
                 true
             ),
             ACTIVE_CEF_PUMP_MS
+        );
+        // Active WASAPI tab capture stays at 60 Hz even when idle, minimized, or in power saver mode
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                Duration::from_secs(30),
+                false
+            ),
+            ACTIVE_CEF_PUMP_MS
+        );
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(
+                true,
+                false,
+                false,
+                false,
+                true,
+                true,
+                Duration::from_secs(30),
+                false
+            ),
+            ACTIVE_CEF_PUMP_MS
+        );
+        assert_eq!(
+            compute_cef_pump_ceiling_ms(
+                false,
+                true,
+                false,
+                false,
+                true,
+                false,
+                Duration::from_secs(30),
+                false
+            ),
+            LOADING_CEF_PUMP_MS
         );
         // Open auto-dismiss extension popup keeps crisp responsiveness
         assert_eq!(
@@ -9629,6 +9734,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 Duration::from_secs(10),
                 false
             ),
@@ -9636,6 +9742,7 @@ mod tests {
         );
         // Idle visible window drops strictly below 2 Hz (>= 500 ms)
         let idle_ms = compute_cef_pump_ceiling_ms(
+            false,
             false,
             false,
             false,
@@ -9654,6 +9761,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Duration::from_secs(10),
                 false
@@ -9662,6 +9770,7 @@ mod tests {
         );
         assert_eq!(
             compute_cef_pump_ceiling_ms(
+                false,
                 false,
                 false,
                 false,
@@ -9678,6 +9787,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 true,
                 Duration::from_secs(10),
                 false
@@ -9688,6 +9798,7 @@ mod tests {
             compute_cef_pump_ceiling_ms(
                 true,
                 true,
+                false,
                 false,
                 false,
                 true,
@@ -9701,6 +9812,7 @@ mod tests {
             compute_cef_pump_ceiling_ms(
                 true,
                 true,
+                false,
                 false,
                 false,
                 false,

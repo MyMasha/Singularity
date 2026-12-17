@@ -415,6 +415,10 @@ pub enum CefCallbackEvent {
         channels: u16,
         pcm_b64: String,
     },
+    SetTabAudioMuted {
+        tab_id: u64,
+        muted: bool,
+    },
 }
 
 impl std::fmt::Debug for CefCallbackEvent {
@@ -768,6 +772,11 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("sample_rate", sample_rate)
                 .field("channels", channels)
                 .field("pcm_b64_len", &pcm_b64.len())
+                .finish(),
+            Self::SetTabAudioMuted { tab_id, muted } => f
+                .debug_struct("SetTabAudioMuted")
+                .field("tab_id", tab_id)
+                .field("muted", muted)
                 .finish(),
         }
     }
@@ -2590,22 +2599,50 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
 
   const BRIDGE_SYM = Symbol.for('singularity.ext_bridge_send');
   const API_SYM = Symbol.for('singularity.tab_capture_api');
+  const DESKTOP_API_SYM = Symbol.for('singularity.desktop_capture_api');
   const activeCaptures = new Map();
   const TAB_CAPTURE_STREAMS = new WeakSet();
   const TAB_CAPTURE_TRACKS = new WeakSet();
+  const STREAM_TO_SESSION = new WeakMap();
+  const TRACK_TO_SESSION = new WeakMap();
   const TAINTED_NODES = new WeakSet();
   const SILENT_SINKS = new WeakMap();
+  const statusListeners = new Set();
+  const OrigAudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext || null;
+  let detectedHardwareSampleRate = 0;
 
-  const isTabCaptureMediaStream = (ms) => {
-    if (!ms) return false;
-    if (TAB_CAPTURE_STREAMS.has(ms)) return true;
+  const getSessionForMediaStream = (ms) => {
+    if (!ms || typeof ms !== 'object') return null;
+    const direct = STREAM_TO_SESSION.get(ms);
+    if (direct) return direct;
     try {
       const tracks = typeof ms.getAudioTracks === 'function' ? ms.getAudioTracks() : [];
       for (let i = 0; i < tracks.length; i++) {
-        if (TAB_CAPTURE_TRACKS.has(tracks[i])) return true;
+        const s = TRACK_TO_SESSION.get(tracks[i]);
+        if (s) return s;
+      }
+    } catch (_) {}
+    return null;
+  };
+
+  const isTabCaptureMediaStream = (ms) => {
+    if (!ms) return false;
+    if (TAB_CAPTURE_STREAMS.has(ms) || STREAM_TO_SESSION.has(ms)) return true;
+    try {
+      const tracks = typeof ms.getAudioTracks === 'function' ? ms.getAudioTracks() : [];
+      for (let i = 0; i < tracks.length; i++) {
+        if (TAB_CAPTURE_TRACKS.has(tracks[i]) || TRACK_TO_SESSION.has(tracks[i])) return true;
       }
     } catch (_) {}
     return false;
+  };
+
+  const emitTabCaptureStatus = (status) => {
+    const activeId = (globalThis.__sgActiveTab && globalThis.__sgActiveTab.id) || 1;
+    const info = { tabId: activeId, status, fullscreen: false };
+    for (const fn of Array.from(statusListeners)) {
+      try { fn(info); } catch (_) {}
+    }
   };
 
   const genStreamId = () => 'sg_tab_capture_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
@@ -2647,16 +2684,89 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
     return Promise.resolve(value);
   };
 
-  // Feedback-proof echo suppression: WASAPI loopback captures system/tab audio WITHOUT muting
-  // the tab, so any AudioNode fed from a tab-capture MediaStream that connects to ctx.destination
-  // is transparently routed into a per-context 0-gain silent sink (keeps AudioWorkletNode /
-  // ScriptProcessorNode / AnalyserNode pulling every render quantum with ZERO echo feedback!).
+  // Clamp default `new AudioContext()` to 48kHz while tab capture is active on 96kHz/192kHz
+  // Windows DACs so WASM audio-fingerprinting engines (such as Shazam's `sigx.wasm`) never throw
+  // uncaught C++ exceptions on unsupported >48kHz sample rates.
   try {
+    if (typeof OrigAudioCtx === 'function' && !OrigAudioCtx.__sgRateClampWrapped) {
+      const ClampedAudioContext = function AudioContext(options) {
+        let clamped = false;
+        let effOptions = options;
+        if (activeCaptures.size > 0 && detectedHardwareSampleRate > 48000) {
+          if (options === undefined || options === null) {
+            effOptions = { sampleRate: 48000 };
+            clamped = true;
+          } else if (typeof options === 'object' && options.sampleRate === undefined) {
+            effOptions = Object.assign({}, options, { sampleRate: 48000 });
+            clamped = true;
+          }
+        }
+        const constructWith = (opts) => {
+          const args = opts !== undefined ? [opts] : [];
+          if (new.target && new.target !== ClampedAudioContext) {
+            return Reflect.construct(OrigAudioCtx, args, new.target);
+          }
+          return opts !== undefined ? new OrigAudioCtx(opts) : new OrigAudioCtx();
+        };
+        if (clamped) {
+          try {
+            return constructWith(effOptions);
+          } catch (_) {
+            return constructWith(options);
+          }
+        }
+        return constructWith(effOptions);
+      };
+      ClampedAudioContext.prototype = OrigAudioCtx.prototype;
+      try { Object.setPrototypeOf(ClampedAudioContext, OrigAudioCtx); } catch (_) {}
+      try { Object.defineProperty(ClampedAudioContext, '__sgRateClampWrapped', { value: true, configurable: false }); } catch (_) {}
+      try { globalThis.AudioContext = ClampedAudioContext; } catch (_) {}
+      if (globalThis.webkitAudioContext === OrigAudioCtx) {
+        try { globalThis.webkitAudioContext = ClampedAudioContext; } catch (_) {}
+      }
+    }
+  } catch (_) {}
+
+  // Direct same-context PCM feed + feedback-proof echo suppression (both forward and reverse-wired graphs):
+  // 1) `ctx.createMediaStreamSource(tabCaptureStream)` returns a native `GainNode` owned by the
+  //    caller's own `AudioContext`, fed directly with decoded WASAPI PCM buffers (completely
+  //    eliminating Chromium's cross-context MediaStreamAudioSourceNode silence bug!).
+  // 2) Because WASAPI loopback captures system/tab audio WITHOUT muting the tab, any AudioNode
+  //    fed from a tab-capture stream that connects to `ctx.destination` is transparently routed
+  //    into a per-context 0-gain silent sink (keeps ScriptProcessorNode / AudioWorkletNode /
+  //    AnalyserNode pulling every render quantum with ZERO echo feedback!).
+  try {
+    const DOWNSTREAM_EDGES = new WeakMap();
+    const DEST_CONNECTED_ARGS = new WeakMap();
+    let rerouteNodeIfNeeded = null;
+
     const wrapAudioCtxProto = (ctor) => {
       const proto = ctor && ctor.prototype;
       if (!proto || typeof proto.createMediaStreamSource !== 'function' || proto.__sgTabCaptureWrapped) return;
       const origCreateMSS = proto.createMediaStreamSource;
       proto.createMediaStreamSource = function(mediaStream) {
+        try {
+          const sess = getSessionForMediaStream(mediaStream);
+          if (sess && !sess.stopped && typeof this.createGain === 'function') {
+            const directGain = this.createGain();
+            try { directGain.gain.value = 1; } catch (_) {}
+            try {
+              Object.defineProperty(directGain, 'mediaStream', {
+                get: () => mediaStream,
+                enumerable: true,
+                configurable: true,
+              });
+            } catch (_) {}
+            sess.directSinks.add({ ctx: this, gain: directGain, nextTime: 0 });
+            TAINTED_NODES.add(directGain);
+            try {
+              if (this.state === 'suspended' && typeof this.resume === 'function') {
+                this.resume().catch(() => {});
+              }
+            } catch (_) {}
+            return directGain;
+          }
+        } catch (_) {}
         const node = origCreateMSS.call(this, mediaStream);
         try {
           if (isTabCaptureMediaStream(mediaStream) && node) {
@@ -2667,9 +2777,9 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       };
       try { Object.defineProperty(proto, '__sgTabCaptureWrapped', { value: true, configurable: false }); } catch (_) {}
     };
-    if (typeof AudioContext === 'function') wrapAudioCtxProto(AudioContext);
-    if (typeof webkitAudioContext === 'function' && webkitAudioContext !== globalThis.AudioContext) {
-      wrapAudioCtxProto(webkitAudioContext);
+    if (typeof OrigAudioCtx === 'function') wrapAudioCtxProto(OrigAudioCtx);
+    if (typeof globalThis.webkitAudioContext === 'function' && globalThis.webkitAudioContext !== OrigAudioCtx) {
+      wrapAudioCtxProto(globalThis.webkitAudioContext);
     }
     if (typeof AudioNode === 'function' && AudioNode.prototype && !AudioNode.prototype.__sgTabCaptureConnectWrapped) {
       const origConnect = AudioNode.prototype.connect;
@@ -2684,18 +2794,60 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
         }
         return g;
       };
+      rerouteNodeIfNeeded = (root) => {
+        const stack = [root];
+        let steps = 0;
+        while (stack.length > 0 && steps++ < 64) {
+          const cur = stack.pop();
+          if (!cur || TAINTED_NODES.has(cur)) continue;
+          TAINTED_NODES.add(cur);
+          const savedArgs = DEST_CONNECTED_ARGS.get(cur);
+          if (savedArgs && cur.context && cur.context.destination) {
+            DEST_CONNECTED_ARGS.delete(cur);
+            try {
+              if (typeof origDisconnect === 'function') {
+                origDisconnect.apply(cur, savedArgs);
+              }
+            } catch (_) {}
+            try {
+              const sink = getSilentSink(cur.context);
+              const nextArgs = savedArgs.slice();
+              nextArgs[0] = sink;
+              origConnect.apply(cur, nextArgs);
+            } catch (_) {}
+          }
+          const outs = DOWNSTREAM_EDGES.get(cur);
+          if (outs) {
+            for (const nxt of outs) {
+              if (!TAINTED_NODES.has(nxt)) stack.push(nxt);
+            }
+          }
+        }
+      };
       AudioNode.prototype.connect = function(dest) {
         try {
-          if (TAINTED_NODES.has(this) && dest) {
-            if (this.context && dest === this.context.destination) {
-              const sink = getSilentSink(this.context);
-              const args = Array.prototype.slice.call(arguments);
-              args[0] = sink;
-              origConnect.apply(this, args);
-              return dest;
-            }
-            if (dest instanceof AudioNode) {
-              TAINTED_NODES.add(dest);
+          if (dest) {
+            if (TAINTED_NODES.has(this)) {
+              if (this.context && dest === this.context.destination) {
+                const sink = getSilentSink(this.context);
+                const args = Array.prototype.slice.call(arguments);
+                args[0] = sink;
+                origConnect.apply(this, args);
+                return dest;
+              }
+              if (dest instanceof AudioNode) {
+                if (typeof rerouteNodeIfNeeded === 'function') rerouteNodeIfNeeded(dest);
+                else TAINTED_NODES.add(dest);
+              }
+            } else if (this.context && dest === this.context.destination) {
+              DEST_CONNECTED_ARGS.set(this, Array.prototype.slice.call(arguments));
+            } else if (dest instanceof AudioNode) {
+              let set = DOWNSTREAM_EDGES.get(this);
+              if (!set) {
+                set = new Set();
+                DOWNSTREAM_EDGES.set(this, set);
+              }
+              set.add(dest);
             }
           }
         } catch (_) {}
@@ -2704,6 +2856,17 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       if (typeof origDisconnect === 'function') {
         AudioNode.prototype.disconnect = function(dest) {
           try {
+            if (!dest) {
+              DEST_CONNECTED_ARGS.delete(this);
+              const outs = DOWNSTREAM_EDGES.get(this);
+              if (outs) outs.clear();
+            } else {
+              if (this.context && dest === this.context.destination) {
+                DEST_CONNECTED_ARGS.delete(this);
+              }
+              const outs = DOWNSTREAM_EDGES.get(this);
+              if (outs) outs.delete(dest);
+            }
             if (TAINTED_NODES.has(this) && dest && this.context && dest === this.context.destination) {
               const sink = SILENT_SINKS.get(this.context);
               if (sink) {
@@ -2725,7 +2888,16 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
     if (!sess || sess.stopped) return;
     sess.stopped = true;
     activeCaptures.delete(sessionId);
+    try { sess.directSinks.clear(); } catch (_) {}
+    try {
+      if (sess.pullAudio) {
+        try { sess.pullAudio.pause(); } catch (_) {}
+        try { sess.pullAudio.srcObject = null; } catch (_) {}
+        sess.pullAudio = null;
+      }
+    } catch (_) {}
     sendTabCaptureOp({ op: 'tab_capture_stop', sessionId });
+    emitTabCaptureStatus('stopped');
     try {
       if (sess.ctx && sess.ctx.state !== 'closed' && typeof sess.ctx.close === 'function') {
         sess.ctx.close().catch(() => {});
@@ -2742,16 +2914,37 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
   try { globalThis.addEventListener('pagehide', stopAllSessions); } catch (_) {}
   try { globalThis.addEventListener('beforeunload', stopAllSessions); } catch (_) {}
 
-  const makeTabCaptureStream = (requestedId) => {
-    const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
-    if (typeof AudioCtx !== 'function') {
+  const createSessionAudioContext = () => {
+    if (typeof OrigAudioCtx !== 'function') {
       throw new Error('AudioContext is not available');
     }
+    if (detectedHardwareSampleRate === 0) {
+      const probe = new OrigAudioCtx();
+      detectedHardwareSampleRate = Number(probe.sampleRate) || 48000;
+      if (detectedHardwareSampleRate > 48000) {
+        try { probe.close().catch(() => {}); } catch (_) {}
+        try {
+          return new OrigAudioCtx({ sampleRate: 48000 });
+        } catch (_) {
+          return new OrigAudioCtx();
+        }
+      }
+      return probe;
+    }
+    if (detectedHardwareSampleRate > 48000) {
+      try {
+        return new OrigAudioCtx({ sampleRate: 48000 });
+      } catch (_) {}
+    }
+    return new OrigAudioCtx();
+  };
+
+  const makeTabCaptureStream = (requestedId) => {
     const sessionId = sanitizeSessionId(requestedId);
     if (activeCaptures.has(sessionId)) {
       stopSession(sessionId);
     }
-    const ctx = new AudioCtx();
+    const ctx = createSessionAudioContext();
     const dest = ctx.createMediaStreamDestination();
     try {
       if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
@@ -2759,8 +2952,32 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       }
     } catch (_) {}
     const stream = dest.stream;
+    // Hidden muted <audio> sink pulls `dest.stream` so Chromium keeps the MediaStreamTrack
+    // graph active for `MediaRecorder` / `RTCPeerConnection` consumers too.
+    let pullAudio = null;
+    try {
+      if (typeof globalThis.Audio === 'function') {
+        pullAudio = new globalThis.Audio();
+        pullAudio.muted = true;
+        pullAudio.volume = 0;
+        pullAudio.srcObject = stream;
+        const p = pullAudio.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch (_) {
+      pullAudio = null;
+    }
+    const sess = {
+      sessionId,
+      ctx,
+      dest,
+      pullAudio,
+      nextTime: 0,
+      stopped: false,
+      directSinks: new Set(),
+    };
     TAB_CAPTURE_STREAMS.add(stream);
-    const sess = { ctx, dest, nextTime: 0, stopped: false };
+    STREAM_TO_SESSION.set(stream, sess);
     activeCaptures.set(sessionId, sess);
 
     try {
@@ -2769,6 +2986,7 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
         const track = tracks[i];
         if (!track) continue;
         TAB_CAPTURE_TRACKS.add(track);
+        TRACK_TO_SESSION.set(track, sess);
         if (typeof track.stop !== 'function') continue;
         const origStop = track.stop.bind(track);
         track.stop = function() {
@@ -2779,6 +2997,7 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
     } catch (_) {}
 
     sendTabCaptureOp({ op: 'tab_capture_start', sessionId });
+    emitTabCaptureStatus('active');
     return stream;
   };
 
@@ -2826,6 +3045,20 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       };
       try { Object.defineProperty(md, '__sgTabCaptureGumWrapped', { value: true, configurable: false }); } catch (_) {}
     }
+    if (md && typeof md.getDisplayMedia === 'function' && !md.__sgTabCaptureGdmWrapped) {
+      const origGdm = md.getDisplayMedia.bind(md);
+      md.getDisplayMedia = function(constraints) {
+        if (constraints && typeof constraints === 'object' && constraints.audio && !constraints.video) {
+          try {
+            return Promise.resolve(makeTabCaptureStream(null));
+          } catch (err) {
+            return Promise.reject(err);
+          }
+        }
+        return origGdm(constraints);
+      };
+      try { Object.defineProperty(md, '__sgTabCaptureGdmWrapped', { value: true, configurable: false }); } catch (_) {}
+    }
     if (globalThis.navigator && typeof globalThis.navigator.webkitGetUserMedia === 'function' && !globalThis.navigator.__sgTabCaptureWebkitGumWrapped) {
       const origWebkitGum = globalThis.navigator.webkitGetUserMedia.bind(globalThis.navigator);
       globalThis.navigator.webkitGetUserMedia = function(constraints, onSuccess, onError) {
@@ -2845,6 +3078,38 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
     }
   } catch (_) {}
 
+  const scheduleBufferOnTarget = (targetCtx, targetNode, stateObj, chL, chR, channels, frames, sampleRate) => {
+    if (!targetCtx || targetCtx.state === 'closed') return false;
+    if (targetCtx.state === 'suspended') {
+      if (typeof targetCtx.resume === 'function') {
+        try { targetCtx.resume().catch(() => {}); } catch (_) {}
+      }
+      return true;
+    }
+    const audioBuf = targetCtx.createBuffer(channels, frames, sampleRate);
+    if (typeof audioBuf.copyToChannel === 'function') {
+      audioBuf.copyToChannel(chL, 0);
+      if (channels === 2 && chR) audioBuf.copyToChannel(chR, 1);
+    } else {
+      audioBuf.getChannelData(0).set(chL);
+      if (channels === 2 && chR) audioBuf.getChannelData(1).set(chR);
+    }
+    const src = targetCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.onended = () => {
+      try { src.disconnect(); } catch (_) {}
+    };
+    src.connect(targetNode);
+    const now = targetCtx.currentTime;
+    if (!stateObj.nextTime || stateObj.nextTime < now - 0.35 || stateObj.nextTime > now + 0.35) {
+      stateObj.nextTime = now + 0.015;
+    }
+    const startAt = Math.max(now + 0.005, stateObj.nextTime);
+    src.start(startAt);
+    stateObj.nextTime = startAt + audioBuf.duration;
+    return true;
+  };
+
   globalThis.__sgTabCaptureOnPcm = function(rawOrObj) {
     try {
       const msg = typeof rawOrObj === 'string' ? JSON.parse(rawOrObj) : rawOrObj;
@@ -2856,11 +3121,6 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       if (!b64) return;
       const sampleRate = Number(msg.sampleRate || msg.sample_rate) || 48000;
       const channels = Math.max(1, Math.min(2, Number(msg.channels) || 2));
-      const ctx = session.ctx;
-      if (!ctx || ctx.state === 'closed') return;
-      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-        try { ctx.resume().catch(() => {}); } catch (_) {}
-      }
       const bin = atob(b64);
       const bytesPerFrame = channels * 2;
       const frames = Math.floor(bin.length / bytesPerFrame);
@@ -2870,31 +3130,54 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
         bytes[i] = bin.charCodeAt(i);
       }
       const view = new DataView(bytes.buffer);
-      const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
-      if (channels === 2) {
-        const chL = audioBuf.getChannelData(0);
-        const chR = audioBuf.getChannelData(1);
+      const chL = new Float32Array(frames);
+      const chR = channels === 2 ? new Float32Array(frames) : null;
+      if (channels === 2 && chR) {
         for (let f = 0; f < frames; f++) {
           const off = f * 4;
           chL[f] = view.getInt16(off, true) / 32768;
           chR[f] = view.getInt16(off + 2, true) / 32768;
         }
       } else {
-        const ch0 = audioBuf.getChannelData(0);
         for (let f = 0; f < frames; f++) {
-          ch0[f] = view.getInt16(f * 2, true) / 32768;
+          chL[f] = view.getInt16(f * 2, true) / 32768;
         }
       }
-      const src = ctx.createBufferSource();
-      src.buffer = audioBuf;
-      src.connect(session.dest);
-      const now = ctx.currentTime;
-      if (!session.nextTime || session.nextTime < now - 0.35 || session.nextTime > now + 0.35) {
-        session.nextTime = now + 0.015;
+
+      // 1) Feed any direct same-context `createMediaStreamSource` sinks (zero WebRTC track silence!)
+      if (session.directSinks && session.directSinks.size > 0) {
+        for (const entry of Array.from(session.directSinks)) {
+          try {
+            const alive = scheduleBufferOnTarget(
+              entry.ctx,
+              entry.gain,
+              entry,
+              chL,
+              chR,
+              channels,
+              frames,
+              sampleRate
+            );
+            if (!alive) session.directSinks.delete(entry);
+          } catch (_) {
+            session.directSinks.delete(entry);
+          }
+        }
       }
-      const startAt = Math.max(now + 0.005, session.nextTime);
-      src.start(startAt);
-      session.nextTime = startAt + audioBuf.duration;
+
+      // 2) Also feed the MediaStreamAudioDestinationNode for MediaRecorder / <audio> / WebRTC consumers
+      try {
+        scheduleBufferOnTarget(
+          session.ctx,
+          session.dest,
+          session,
+          chL,
+          chR,
+          channels,
+          frames,
+          sampleRate
+        );
+      } catch (_) {}
     } catch (_) {}
   };
 
@@ -2919,27 +3202,59 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
         : [];
       return settle(list, cb);
     },
+    onStatusChanged: {
+      addListener: function(fn) { if (typeof fn === 'function') statusListeners.add(fn); },
+      removeListener: function(fn) { statusListeners.delete(fn); },
+      hasListener: function(fn) { return statusListeners.has(fn); },
+      hasListeners: function() { return statusListeners.size > 0; },
+    },
   };
   try { Object.defineProperty(globalThis, API_SYM, { value: tabCaptureApi, enumerable: false, configurable: true }); } catch (_) { globalThis[API_SYM] = tabCaptureApi; }
 
-  const patchTabCaptureNs = (ns) => {
-    if (!ns || typeof ns !== 'object') return;
-    let target = null;
-    try { target = ns.tabCapture; } catch (_) { target = null; }
-    if (!target || typeof target !== 'object') {
-      target = {};
-      try { Object.defineProperty(ns, 'tabCapture', { value: target, writable: true, configurable: true, enumerable: true }); }
-      catch (_) { try { ns.tabCapture = target; } catch (__) { return; } }
-    }
-    for (const k of Object.keys(tabCaptureApi)) {
-      try { Object.defineProperty(target, k, { value: tabCaptureApi[k], writable: true, configurable: true, enumerable: true }); }
-      catch (_) { try { target[k] = tabCaptureApi[k]; } catch (__) {} }
-    }
+  let desktopReqSeq = 1;
+  const desktopCaptureApi = {
+    chooseDesktopMedia: function(sources, targetTabOrCb, maybeCb) {
+      const cb = typeof targetTabOrCb === 'function' ? targetTabOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+      const reqId = desktopReqSeq++;
+      const streamId = genStreamId();
+      const opts = { canRequestAudioTrack: true };
+      if (typeof cb === 'function') {
+        try { queueMicrotask(() => { try { cb(streamId, opts); } catch (_) {} }); }
+        catch (_) { setTimeout(() => { try { cb(streamId, opts); } catch (_) {} }, 0); }
+      }
+      return reqId;
+    },
+    cancelChooseDesktopMedia: function(_requestId) {},
   };
-  try {
-    if (typeof globalThis.chrome === 'object' && globalThis.chrome) patchTabCaptureNs(globalThis.chrome);
-    if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) patchTabCaptureNs(globalThis.browser);
-  } catch (_) {}
+  try { Object.defineProperty(globalThis, DESKTOP_API_SYM, { value: desktopCaptureApi, enumerable: false, configurable: true }); } catch (_) { globalThis[DESKTOP_API_SYM] = desktopCaptureApi; }
+
+  const patchCaptureNs = (ns) => {
+    if (!ns || typeof ns !== 'object') return;
+    const apply = (propName, apiObj) => {
+      let target = null;
+      try { target = ns[propName]; } catch (_) { target = null; }
+      if (!target || typeof target !== 'object') {
+        target = {};
+        try { Object.defineProperty(ns, propName, { value: target, writable: true, configurable: true, enumerable: true }); }
+        catch (_) { try { ns[propName] = target; } catch (__) { return; } }
+      }
+      for (const k of Object.keys(apiObj)) {
+        try { Object.defineProperty(target, k, { value: apiObj[k], writable: true, configurable: true, enumerable: true }); }
+        catch (_) { try { target[k] = apiObj[k]; } catch (__) {} }
+      }
+    };
+    apply('tabCapture', tabCaptureApi);
+    apply('desktopCapture', desktopCaptureApi);
+  };
+  // Only patch synchronously when invoked standalone via CDP (e.g., MV3 offscreen documents after
+  // NativeExtensionBindingsSystem has already bound `chrome`). On CEF-managed extension popups/tabs,
+  // `build_extension_popup_shim_js` orchestrates patching via MutationObserver AFTER lazy bindings.
+  if (!globalThis.__sgExtPopupShimInstalled) {
+    try {
+      if (typeof globalThis.chrome === 'object' && globalThis.chrome) patchCaptureNs(globalThis.chrome);
+      if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) patchCaptureNs(globalThis.browser);
+    } catch (_) {}
+  }
 })();"#;
 
 /// Native 1-Click Chrome Web Store bridge injected strictly on `https://chromewebstore.google.com/*`
@@ -3487,6 +3802,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
 
   const BRIDGE_SYM = Symbol.for('singularity.ext_bridge_send');
   const TAB_CAP_API_SYM = Symbol.for('singularity.tab_capture_api');
+  const DESKTOP_CAP_API_SYM = Symbol.for('singularity.desktop_capture_api');
   const ENABLE_AUTO_RESIZE = {enable_auto_resize_json};
 
   const postBridge = globalThis.__sg_ext_bridge_post;
@@ -3732,136 +4048,766 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     return false;
   }};
 
+  const PERM_STORAGE_KEY = '__sg_ext_granted_permissions_v1';
+  const permAddedListeners = new Set();
+  const permRemovedListeners = new Set();
+  const grantedOptPerms = new Set();
+  const grantedOptOrigins = new Set();
+  let permsHydrated = false;
+  let permsHydrationPromise = null;
+  let permsChangeHooked = false;
+  let nativeTabsQuery = null;
+  const sgToNativeTabId = new Map();
+
+  const isOriginPattern = (s) => typeof s === 'string' && (s === '<all_urls>' || /^(?:\*|https?|file|ftp|ws|wss):\/\//i.test(s));
+
+  const parseMatchPattern = (pat) => {{
+    if (typeof pat !== 'string') return null;
+    const trimmed = pat.trim();
+    if (!trimmed) return null;
+    if (trimmed === '<all_urls>') return {{ all: true }};
+    const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/]*)\/(.*)$/i.exec(trimmed);
+    if (!m) return null;
+    const scheme = m[1].toLowerCase();
+    const host = m[2].toLowerCase();
+    if (scheme !== 'file' && !host) return null;
+    return {{ scheme, host, path: '/' + m[3] }};
+  }};
+
+  const originPatternCovers = (grantPat, reqPat) => {{
+    if (!grantPat || !reqPat) return false;
+    const g = parseMatchPattern(grantPat);
+    const r = parseMatchPattern(reqPat);
+    if (!g || !r) return false;
+    if (g.all) return true;
+    if (r.all) return false;
+    if (grantPat === reqPat) return true;
+    if (g.scheme === '*') {{
+      if (r.scheme !== 'http' && r.scheme !== 'https' && r.scheme !== '*') return false;
+    }} else if (g.scheme !== r.scheme) {{
+      return false;
+    }}
+    if (g.host !== '*') {{
+      if (g.host.startsWith('*.')) {{
+        const base = g.host.slice(2);
+        if (r.host !== base && r.host !== g.host && !r.host.endsWith('.' + base)) return false;
+      }} else if (g.host !== r.host) {{
+        return false;
+      }}
+    }}
+    if (g.path === '/*' || g.path === r.path) return true;
+    try {{
+      const esc = g.path.replace(/[.+?^${{}}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*');
+      return new RegExp('^' + esc + '$').test(r.path);
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+
+  const readManifestPermissions = (ns) => {{
+    const reqPerms = new Set();
+    const reqOrigins = new Set();
+    const optPerms = new Set();
+    const optOrigins = new Set();
+    let manifest = null;
+    try {{
+      if (ns && ns.runtime && typeof ns.runtime.getManifest === 'function') {{
+        manifest = ns.runtime.getManifest();
+      }}
+    }} catch (_) {{}}
+    if (!manifest || typeof manifest !== 'object') {{
+      return {{ hasManifest: false, reqPerms, reqOrigins, optPerms, optOrigins }};
+    }}
+    const addList = (arr, permSet, originSet) => {{
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {{
+        const item = arr[i];
+        if (typeof item !== 'string' || !item.trim()) continue;
+        const v = item.trim();
+        if (isOriginPattern(v)) originSet.add(v);
+        else permSet.add(v);
+      }}
+    }};
+    addList(manifest.permissions, reqPerms, reqOrigins);
+    addList(manifest.host_permissions, reqPerms, reqOrigins);
+    addList(manifest.optional_permissions, optPerms, optOrigins);
+    addList(manifest.optional_host_permissions, optPerms, optOrigins);
+    return {{ hasManifest: true, reqPerms, reqOrigins, optPerms, optOrigins }};
+  }};
+
+  const applySavedPermissions = (ns, saved, replaceAll) => {{
+    if (!saved || typeof saved !== 'object') return;
+    const mf = readManifestPermissions(ns);
+    if (!mf.hasManifest) return;
+    const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
+    if (replaceAll) {{
+      grantedOptPerms.clear();
+      grantedOptOrigins.clear();
+    }}
+    if (Array.isArray(saved.permissions)) {{
+      saved.permissions.forEach((p) => {{
+        if (typeof p === 'string' && p && mf.optPerms.has(p)) grantedOptPerms.add(p);
+      }});
+    }}
+    if (Array.isArray(saved.origins)) {{
+      saved.origins.forEach((o) => {{
+        if (typeof o === 'string' && o && declaredOrigins.some((d) => originPatternCovers(d, o))) {{
+          grantedOptOrigins.add(o);
+        }}
+      }});
+    }}
+  }};
+
+  const hydrateGrantedPermissions = (ns) => {{
+    try {{
+      const onChanged = ns && ns.storage && ns.storage.onChanged;
+      if (!permsChangeHooked && onChanged && typeof onChanged.addListener === 'function') {{
+        permsChangeHooked = true;
+        onChanged.addListener((changes, areaName) => {{
+          try {{
+            if (areaName && areaName !== 'local') return;
+            if (changes && changes[PERM_STORAGE_KEY]) {{
+              applySavedPermissions(ns, changes[PERM_STORAGE_KEY].newValue || {{ permissions: [], origins: [] }}, true);
+            }}
+          }} catch (_) {{}}
+        }});
+      }}
+    }} catch (_) {{}}
+    if (permsHydrated) return permsHydrationPromise || Promise.resolve();
+    try {{
+      const local = ns && ns.storage && ns.storage.local;
+      const hasManifestFn = !!(ns && ns.runtime && typeof ns.runtime.getManifest === 'function');
+      if (local && typeof local.get === 'function' && hasManifestFn) {{
+        permsHydrated = true;
+        permsHydrationPromise = new Promise((resolve) => {{
+          let settled = false;
+          const finish = (items) => {{
+            if (settled) return;
+            settled = true;
+            try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+            try {{
+              const saved = items && items[PERM_STORAGE_KEY];
+              if (saved) applySavedPermissions(ns, saved, false);
+            }} catch (_) {{}}
+            resolve();
+          }};
+          try {{
+            const res = local.get(PERM_STORAGE_KEY, finish);
+            if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
+          }} catch (_) {{
+            finish(null);
+          }}
+        }});
+        return permsHydrationPromise;
+      }}
+    }} catch (_) {{}}
+    return Promise.resolve();
+  }};
+
+  const persistGrantedPermissions = (ns) => {{
+    try {{
+      const local = ns && ns.storage && ns.storage.local;
+      if (local && typeof local.set === 'function') {{
+        const payload = {{}};
+        payload[PERM_STORAGE_KEY] = {{
+          permissions: Array.from(grantedOptPerms),
+          origins: Array.from(grantedOptOrigins),
+        }};
+        local.set(payload);
+      }}
+    }} catch (_) {{}}
+  }};
+
+  const makeEventEmitter = (set) => ({{
+    addListener: function(fn) {{ if (typeof fn === 'function') set.add(fn); }},
+    removeListener: function(fn) {{ set.delete(fn); }},
+    hasListener: function(fn) {{ return set.has(fn); }},
+    hasListeners: function() {{ return set.size > 0; }},
+  }});
+
+  const emitToListeners = (set, payload) => {{
+    for (const fn of Array.from(set)) {{
+      try {{ fn(payload); }} catch (_) {{}}
+    }}
+  }};
+
+  const getUrlOriginSafe = (u) => {{
+    if (typeof u !== 'string' || !u) return '';
+    try {{ return new URL(u).origin; }} catch (_) {{ return ''; }}
+  }};
+
+  const refreshNativeTabCache = (origQuery, ns) => {{
+    if (typeof origQuery !== 'function') return Promise.resolve([]);
+    return new Promise((resolve) => {{
+      try {{
+        let settled = false;
+        const done = (tabs) => {{
+          if (settled) return;
+          settled = true;
+          try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+          const list = Array.isArray(tabs) ? tabs : [];
+          try {{
+            const sgTabs = getAllTabs();
+            for (let i = 0; i < sgTabs.length; i++) {{
+              const sg = sgTabs[i];
+              if (!sg || typeof sg.url !== 'string' || !sg.url) continue;
+              const match = list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url);
+              if (match) sgToNativeTabId.set(Number(sg.id), match.id);
+            }}
+          }} catch (_) {{}}
+          resolve(list);
+        }};
+        const res = origQuery({{}}, done);
+        if (res && typeof res.then === 'function') {{
+          res.then(done, () => done([]));
+        }}
+      }} catch (_) {{
+        resolve([]);
+      }}
+    }});
+  }};
+
+  const resolveNativeTabIdAsync = (requestedTabId, origQuery, ns) => {{
+    const numId = Number(requestedTabId);
+    if (!Number.isFinite(numId)) return Promise.resolve(requestedTabId);
+    if (typeof origQuery !== 'function') {{
+      const cached = sgToNativeTabId.get(numId);
+      return Promise.resolve(cached !== undefined ? cached : requestedTabId);
+    }}
+    return refreshNativeTabCache(origQuery, ns).then((nativeTabs) => {{
+      const list = Array.isArray(nativeTabs) ? nativeTabs : [];
+      const sgTabs = getAllTabs();
+      const sgTab = sgTabs.find((t) => t && Number(t.id) === numId);
+      if (sgTab) {{
+        if (typeof sgTab.url === 'string' && sgTab.url) {{
+          const sameIdAndUrl = list.find((t) => t && Number(t.id) === numId && t.url === sgTab.url);
+          if (sameIdAndUrl) return numId;
+          const exact = list.find((t) => t && typeof t.id === 'number' && t.url === sgTab.url);
+          if (exact) {{
+            sgToNativeTabId.set(numId, exact.id);
+            return exact.id;
+          }}
+          const sgOrigin = getUrlOriginSafe(sgTab.url);
+          if (sgOrigin) {{
+            const byOrigin = list.find((t) => t && typeof t.id === 'number' && getUrlOriginSafe(t.url) === sgOrigin);
+            if (byOrigin) {{
+              sgToNativeTabId.set(numId, byOrigin.id);
+              return byOrigin.id;
+            }}
+          }}
+        }}
+        if (sgTab.active) {{
+          const activeNative = list.find((t) => t && typeof t.id === 'number' && t.active && (!t.url || /^(https?|file):\/\//i.test(t.url)));
+          if (activeNative) {{
+            sgToNativeTabId.set(numId, activeNative.id);
+            return activeNative.id;
+          }}
+        }}
+        const cached = sgToNativeTabId.get(numId);
+        if (cached !== undefined) return cached;
+      }} else if (list.some((t) => t && Number(t.id) === numId)) {{
+        return numId;
+      }}
+      const firstWeb = list.find((t) => t && typeof t.id === 'number' && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
+      if (firstWeb) {{
+        sgToNativeTabId.set(numId, firstWeb.id);
+        return firstWeb.id;
+      }}
+      const cachedFallback = sgToNativeTabId.get(numId);
+      return cachedFallback !== undefined ? cachedFallback : requestedTabId;
+    }});
+  }};
+
   const installOn = (ns, createIfMissing) => {{
     if (!ns || typeof ns !== 'object') return;
-    let rawTabs = null;
-    try {{ rawTabs = ns.tabs; }} catch (_) {{}}
+    hydrateGrantedPermissions(ns);
+
     const tabCapApi = globalThis[TAB_CAP_API_SYM];
     if (tabCapApi) {{
-      patchObject(ns, 'tabCapture', tabCapApi, true);
+      patchObject(ns, 'tabCapture', tabCapApi, createIfMissing);
     }}
-    if (rawTabs && rawTabs[SHIM_MARK] === true && ns.windows && ns.windows[SHIM_MARK] === true) return;
-    const origQuery = (rawTabs && typeof rawTabs.query === 'function') ? rawTabs.query.bind(rawTabs) : null;
-    const origGet = (rawTabs && typeof rawTabs.get === 'function') ? rawTabs.get.bind(rawTabs) : null;
+    const desktopCapApi = globalThis[DESKTOP_CAP_API_SYM];
+    if (desktopCapApi) {{
+      patchObject(ns, 'desktopCapture', desktopCapApi, createIfMissing);
+    }}
 
-    patchObject(ns, 'tabs', {{
-      query: function(queryInfo, cb) {{
-        const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
-        const all = getAllTabs();
-        if (all.length > 0 && !wantsExtSchemeQuery(q.url)) {{
-          return settle(filterTabs(q), cb);
-        }}
-        if (origQuery) {{
-          try {{
-            if (typeof cb === 'function') {{
-              return origQuery(q, (tabs) => {{
-                const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
-                cb(valid ? tabs : (all.length > 0 ? filterTabs(q) : (Array.isArray(tabs) ? tabs : [])));
-              }});
-            }}
-            const res = origQuery(q);
-            if (res && typeof res.then === 'function') {{
-              return res.then((tabs) => {{
-                const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
-                return valid ? tabs : (all.length > 0 ? filterTabs(q) : (Array.isArray(tabs) ? tabs : []));
-              }}).catch(() => (all.length > 0 ? filterTabs(q) : []));
-            }}
-          }} catch (_) {{}}
-        }}
-        return settle(all.length > 0 ? filterTabs(q) : [], cb);
-      }},
+    let rawTabs = null;
+    try {{ rawTabs = ns.tabs; }} catch (_) {{}}
+    if ((rawTabs && typeof rawTabs === 'object' && rawTabs[SHIM_MARK] !== true) || (!rawTabs && createIfMissing)) {{
+      const isNativeTabs = !!(rawTabs && typeof rawTabs === 'object' && rawTabs[SHIM_MARK] !== true);
+      const origQuery = (isNativeTabs && typeof rawTabs.query === 'function') ? rawTabs.query.bind(rawTabs) : null;
+      if (origQuery) nativeTabsQuery = origQuery;
+      const origGet = (isNativeTabs && typeof rawTabs.get === 'function') ? rawTabs.get.bind(rawTabs) : null;
+      const origSendMessage = (isNativeTabs && typeof rawTabs.sendMessage === 'function') ? rawTabs.sendMessage.bind(rawTabs) : null;
+      const origConnect = (isNativeTabs && typeof rawTabs.connect === 'function') ? rawTabs.connect.bind(rawTabs) : null;
+      if (origQuery && sgToNativeTabId.size === 0) {{
+        refreshNativeTabCache(origQuery, ns);
+      }}
 
-      get: function(tabId, cb) {{
-        const all = getAllTabs();
-        const exact = all.find((t) => Number(t.id) === Number(tabId));
-        if (exact) {{
-          return settle(exact, cb);
-        }}
-        const act = makeActiveTab();
-        const hasRealTab = typeof act.url === 'string' && act.url.length > 0;
-        if (hasRealTab && (!origGet || tabId === act.id || tabId === 1)) {{
-          return settle(act, cb);
-        }}
-        if (origGet) {{
-          try {{
-            if (typeof cb === 'function') {{
-              return origGet(tabId, (tab) => cb(tab || (hasRealTab ? act : undefined)));
-            }}
-            const res = origGet(tabId);
-            if (res && typeof res.then === 'function') {{
-              return res.then((tab) => tab || (hasRealTab ? act : undefined))
-                        .catch(() => (hasRealTab ? act : undefined));
-            }}
-          }} catch (_) {{}}
-        }}
-        return settle(hasRealTab ? act : undefined, cb);
-      }},
+      const tabsOverrides = {{
+        query: function(queryInfo, cb) {{
+          const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
+          const all = getAllTabs();
+          if (all.length > 0 && !wantsExtSchemeQuery(q.url)) {{
+            return settle(filterTabs(q), cb);
+          }}
+          if (origQuery) {{
+            try {{
+              if (typeof cb === 'function') {{
+                return origQuery(q, (tabs) => {{
+                  try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+                  const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
+                  cb(valid ? tabs : (all.length > 0 ? filterTabs(q) : (Array.isArray(tabs) ? tabs : [])));
+                }});
+              }}
+              const res = origQuery(q);
+              if (res && typeof res.then === 'function') {{
+                return res.then((tabs) => {{
+                  const valid = Array.isArray(tabs) && tabs.some(t => t && typeof t.url === 'string' && !t.url.startsWith('chrome-extension://'));
+                  return valid ? tabs : (all.length > 0 ? filterTabs(q) : (Array.isArray(tabs) ? tabs : []));
+                }}).catch(() => (all.length > 0 ? filterTabs(q) : []));
+              }}
+            }} catch (_) {{}}
+          }}
+          return settle(all.length > 0 ? filterTabs(q) : [], cb);
+        }},
 
-      create: function(createProps, cb) {{
-        const props = (createProps && typeof createProps === 'object') ? createProps : {{}};
-        const url = resolveUrl(props.url || '');
-        const active = props.active !== false;
-        if (url) {{
-          sendOp({{ op: 'tabs_create', url, active }});
-        }}
-        const cur = makeActiveTab();
-        const stub = {{
-          id: (cur.id || 1) + 1,
-          index: 1,
-          windowId: 1,
-          active,
-          highlighted: active,
-          pinned: false,
-          incognito: false,
-          status: 'loading',
-          url,
-          pendingUrl: url,
-          title: '',
+        get: function(tabId, cb) {{
+          const all = getAllTabs();
+          const exact = all.find((t) => Number(t.id) === Number(tabId));
+          if (exact) {{
+            return settle(exact, cb);
+          }}
+          const act = makeActiveTab();
+          const hasRealTab = typeof act.url === 'string' && act.url.length > 0;
+          if (hasRealTab && (!origGet || tabId === act.id || tabId === 1)) {{
+            return settle(act, cb);
+          }}
+          if (origGet) {{
+            try {{
+              if (typeof cb === 'function') {{
+                return origGet(tabId, (tab) => {{
+                  try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+                  cb(tab || (hasRealTab ? act : undefined));
+                }});
+              }}
+              const res = origGet(tabId);
+              if (res && typeof res.then === 'function') {{
+                return res.then((tab) => tab || (hasRealTab ? act : undefined))
+                          .catch(() => (hasRealTab ? act : undefined));
+              }}
+            }} catch (_) {{}}
+          }}
+          return settle(hasRealTab ? act : undefined, cb);
+        }},
+
+        create: function(createProps, cb) {{
+          const props = (createProps && typeof createProps === 'object') ? createProps : {{}};
+          const url = resolveUrl(props.url || '');
+          const active = props.active !== false;
+          if (url) {{
+            sendOp({{ op: 'tabs_create', url, active }});
+          }}
+          const cur = makeActiveTab();
+          const stub = {{
+            id: (cur.id || 1) + 1,
+            index: 1,
+            windowId: 1,
+            active,
+            highlighted: active,
+            pinned: false,
+            incognito: false,
+            status: 'loading',
+            url,
+            pendingUrl: url,
+            title: '',
+          }};
+          return settle(stub, cb);
+        }},
+
+        update: function(tabIdOrProps, maybeProps, maybeCb) {{
+          let targetTabId = 0;
+          let props = null;
+          let cb = null;
+          if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
+            props = tabIdOrProps;
+            cb = typeof maybeProps === 'function' ? maybeProps : null;
+          }} else {{
+            targetTabId = typeof tabIdOrProps === 'number' ? tabIdOrProps : 0;
+            props = (maybeProps && typeof maybeProps === 'object') ? maybeProps : {{}};
+            cb = typeof maybeCb === 'function' ? maybeCb : null;
+          }}
+          const url = props && props.url ? resolveUrl(props.url) : '';
+          if (url) {{
+            sendOp({{ op: 'tabs_update', url, active: props.active !== false }});
+          }}
+          if (props && typeof props.muted === 'boolean') {{
+            sendOp({{ op: 'tabs_mute', tabId: targetTabId, muted: props.muted }});
+          }}
+          const tab = makeActiveTab();
+          if (url) tab.url = url;
+          if (props && typeof props.muted === 'boolean') {{
+            tab.mutedInfo = {{ muted: props.muted }};
+          }}
+          return settle(tab, cb);
+        }},
+
+        remove: function(_tabIds, cb) {{
+          return settle(undefined, cb);
+        }},
+
+        reload: function(tabIdOrProps, maybeProps, maybeCb) {{
+          let props = null;
+          let cb = null;
+          if (typeof tabIdOrProps === 'function') {{
+            cb = tabIdOrProps;
+          }} else if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
+            props = tabIdOrProps;
+            cb = typeof maybeProps === 'function' ? maybeProps : null;
+          }} else if (typeof maybeProps === 'function') {{
+            cb = maybeProps;
+          }} else {{
+            props = (maybeProps && typeof maybeProps === 'object') ? maybeProps : null;
+            cb = typeof maybeCb === 'function' ? maybeCb : null;
+          }}
+          sendOp({{ op: 'tabs_reload', bypassCache: Boolean(props && props.bypassCache) }});
+          return settle(undefined, cb);
+        }},
+      }};
+
+      if (origSendMessage) {{
+        tabsOverrides.sendMessage = function(tabId, message, optionsOrCb, maybeCb) {{
+          const hasOpts = typeof optionsOrCb === 'object' && optionsOrCb !== null;
+          const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+          const invoke = (realId) => {{
+            if (cb) {{
+              return hasOpts ? origSendMessage(realId, message, optionsOrCb, cb) : origSendMessage(realId, message, cb);
+            }}
+            return hasOpts ? origSendMessage(realId, message, optionsOrCb) : origSendMessage(realId, message);
+          }};
+          if (cb) {{
+            resolveNativeTabIdAsync(tabId, nativeTabsQuery, ns).then((realId) => {{
+              try {{ invoke(realId); }} catch (_) {{ try {{ cb(undefined); }} catch (__) {{}} }}
+            }});
+            return undefined;
+          }}
+          return resolveNativeTabIdAsync(tabId, nativeTabsQuery, ns).then((realId) => invoke(realId));
         }};
-        return settle(stub, cb);
-      }},
+      }}
 
-      update: function(tabIdOrProps, maybeProps, maybeCb) {{
-        let props = null;
-        let cb = null;
-        if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
-          props = tabIdOrProps;
-          cb = typeof maybeProps === 'function' ? maybeProps : null;
-        }} else {{
-          props = (maybeProps && typeof maybeProps === 'object') ? maybeProps : {{}};
-          cb = typeof maybeCb === 'function' ? maybeCb : null;
-        }}
-        const url = props && props.url ? resolveUrl(props.url) : '';
-        if (url) {{
-          sendOp({{ op: 'tabs_update', url, active: props.active !== false }});
-        }}
-        const tab = makeActiveTab();
-        if (url) tab.url = url;
-        return settle(tab, cb);
-      }},
+      if (origConnect) {{
+        tabsOverrides.connect = function(tabId, connectInfo) {{
+          const mapped = sgToNativeTabId.get(Number(tabId));
+          const effId = mapped !== undefined ? mapped : tabId;
+          return connectInfo !== undefined ? origConnect(effId, connectInfo) : origConnect(effId);
+        }};
+      }}
 
-      remove: function(_tabIds, cb) {{
-        return settle(undefined, cb);
-      }},
+      patchObject(ns, 'tabs', tabsOverrides, createIfMissing);
+    }}
 
-      reload: function(tabIdOrProps, maybeProps, maybeCb) {{
-        let props = null;
-        let cb = null;
-        if (typeof tabIdOrProps === 'function') {{
-          cb = tabIdOrProps;
-        }} else if (typeof tabIdOrProps === 'object' && tabIdOrProps !== null) {{
-          props = tabIdOrProps;
-          cb = typeof maybeProps === 'function' ? maybeProps : null;
-        }} else if (typeof maybeProps === 'function') {{
-          cb = maybeProps;
-        }} else {{
-          props = (maybeProps && typeof maybeProps === 'object') ? maybeProps : null;
-          cb = typeof maybeCb === 'function' ? maybeCb : null;
+    // Patch `chrome.scripting` methods to resolve Singularity tab IDs to Chromium's real SessionTabHelper IDs.
+    let rawScripting = null;
+    try {{ rawScripting = ns.scripting; }} catch (_) {{}}
+    if (rawScripting && typeof rawScripting === 'object' && rawScripting[SHIM_MARK] !== true) {{
+      const scriptingOverrides = {{}};
+      for (const methodName of ['executeScript', 'insertCSS', 'removeCSS']) {{
+        if (typeof rawScripting[methodName] !== 'function') continue;
+        const origFn = rawScripting[methodName].bind(rawScripting);
+        scriptingOverrides[methodName] = function(injection, cb) {{
+          const inj = (injection && typeof injection === 'object') ? injection : null;
+          const targetTabId = inj && inj.target && typeof inj.target.tabId === 'number' ? inj.target.tabId : null;
+          if (targetTabId === null) {{
+            return cb !== undefined ? origFn(injection, cb) : origFn(injection);
+          }}
+          const runWith = (realId) => {{
+            const nextInj = Object.assign({{}}, inj, {{ target: Object.assign({{}}, inj.target, {{ tabId: realId }}) }});
+            return cb !== undefined ? origFn(nextInj, cb) : origFn(nextInj);
+          }};
+          if (typeof cb === 'function') {{
+            resolveNativeTabIdAsync(targetTabId, nativeTabsQuery, ns).then((realId) => {{
+              try {{ runWith(realId); }} catch (_) {{ try {{ cb([]); }} catch (__) {{}} }}
+            }});
+            return undefined;
+          }}
+          return resolveNativeTabIdAsync(targetTabId, nativeTabsQuery, ns).then((realId) => runWith(realId));
+        }};
+      }}
+      if (Object.keys(scriptingOverrides).length > 0) {{
+        patchObject(ns, 'scripting', scriptingOverrides, false);
+      }}
+    }}
+
+    // Manifest-validated `chrome.permissions` shim: CEF Alloy has no Chrome ExtensionInstallPrompt
+    // modal, causing native `permissions.request()` to fail with "Could not find an active window."
+    // Strictly enforces manifest declaration boundaries (`permissions`/`host_permissions`/
+    // `optional_permissions`/`optional_host_permissions`) and persists grants in `storage.local`.
+    let rawPerms = null;
+    try {{ rawPerms = ns.permissions; }} catch (_) {{}}
+    if ((rawPerms && typeof rawPerms === 'object' && rawPerms[SHIM_MARK] !== true) || (!rawPerms && createIfMissing)) {{
+      const origGetAll = (rawPerms && typeof rawPerms.getAll === 'function') ? rawPerms.getAll.bind(rawPerms) : null;
+      const origRemove = (rawPerms && typeof rawPerms.remove === 'function') ? rawPerms.remove.bind(rawPerms) : null;
+      const collectAll = () => {{
+        const mf = readManifestPermissions(ns);
+        const perms = new Set([...mf.reqPerms, ...grantedOptPerms]);
+        const origins = new Set([...mf.reqOrigins, ...grantedOptOrigins]);
+        return {{ permissions: Array.from(perms), origins: Array.from(origins) }};
+      }};
+      const mergeWithNative = (base) => {{
+        if (!origGetAll) return Promise.resolve(base);
+        return new Promise((resolve) => {{
+          try {{
+            let done = false;
+            const finish = (nativeVal) => {{
+              if (done) return;
+              done = true;
+              try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+              const p = new Set(base.permissions);
+              const o = new Set(base.origins);
+              if (nativeVal && typeof nativeVal === 'object') {{
+                if (Array.isArray(nativeVal.permissions)) nativeVal.permissions.forEach((x) => {{ if (typeof x === 'string') p.add(x); }});
+                if (Array.isArray(nativeVal.origins)) nativeVal.origins.forEach((x) => {{ if (typeof x === 'string') o.add(x); }});
+              }}
+              resolve({{ permissions: Array.from(p), origins: Array.from(o) }});
+            }};
+            const res = origGetAll(finish);
+            if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
+          }} catch (_) {{
+            resolve(base);
+          }}
+        }});
+      }};
+      const checkContains = (query, all) => {{
+        const qPerms = Array.isArray(query && query.permissions) ? query.permissions : [];
+        const qOrigins = Array.isArray(query && query.origins) ? query.origins : [];
+        for (let i = 0; i < qPerms.length; i++) {{
+          if (!all.permissions.includes(qPerms[i])) return false;
         }}
-        sendOp({{ op: 'tabs_reload', bypassCache: Boolean(props && props.bypassCache) }});
-        return settle(undefined, cb);
-      }},
-    }}, createIfMissing);
+        for (let i = 0; i < qOrigins.length; i++) {{
+          const reqO = qOrigins[i];
+          if (!all.origins.some((g) => originPatternCovers(g, reqO))) return false;
+        }}
+        return true;
+      }};
+      const permsOverrides = {{
+        getAll: function(cb) {{
+          const p = hydrateGrantedPermissions(ns).then(() => mergeWithNative(collectAll()));
+          if (typeof cb === 'function') {{
+            p.then((val) => {{ try {{ cb(val); }} catch (_) {{}} }});
+            return undefined;
+          }}
+          return p;
+        }},
+        contains: function(perms, cb) {{
+          const q = (perms && typeof perms === 'object') ? perms : {{}};
+          const p = hydrateGrantedPermissions(ns).then(() => mergeWithNative(collectAll())).then((all) => checkContains(q, all));
+          if (typeof cb === 'function') {{
+            p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
+            return undefined;
+          }}
+          return p;
+        }},
+        request: function(perms, cb) {{
+          const q = (perms && typeof perms === 'object') ? perms : {{}};
+          const p = hydrateGrantedPermissions(ns).then(() => {{
+            const reqP = Array.isArray(q.permissions) ? q.permissions.filter((x) => typeof x === 'string' && x.trim()) : [];
+            const reqO = Array.isArray(q.origins) ? q.origins.filter((x) => typeof x === 'string' && x.trim()) : [];
+            const mf = readManifestPermissions(ns);
+            if (!mf.hasManifest) return false;
+            for (let i = 0; i < reqP.length; i++) {{
+              if (!mf.reqPerms.has(reqP[i]) && !mf.optPerms.has(reqP[i])) return false;
+            }}
+            const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
+            for (let i = 0; i < reqO.length; i++) {{
+              if (!declaredOrigins.some((d) => originPatternCovers(d, reqO[i]))) return false;
+            }}
+            const addedP = [];
+            const addedO = [];
+            for (let i = 0; i < reqP.length; i++) {{
+              const perm = reqP[i];
+              if (!mf.reqPerms.has(perm) && !grantedOptPerms.has(perm)) {{
+                grantedOptPerms.add(perm);
+                addedP.push(perm);
+              }}
+            }}
+            for (let i = 0; i < reqO.length; i++) {{
+              const orig = reqO[i];
+              if (!mf.reqOrigins.has(orig) && !grantedOptOrigins.has(orig)) {{
+                grantedOptOrigins.add(orig);
+                addedO.push(orig);
+              }}
+            }}
+            if (addedP.length > 0 || addedO.length > 0) {{
+              persistGrantedPermissions(ns);
+              emitToListeners(permAddedListeners, {{ permissions: addedP, origins: addedO }});
+            }}
+            return true;
+          }});
+          if (typeof cb === 'function') {{
+            p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
+            return undefined;
+          }}
+          return p;
+        }},
+        remove: function(perms, cb) {{
+          const q = (perms && typeof perms === 'object') ? perms : {{}};
+          const p = hydrateGrantedPermissions(ns).then(() => {{
+            const remP = Array.isArray(q.permissions) ? q.permissions.filter((x) => typeof x === 'string') : [];
+            const remO = Array.isArray(q.origins) ? q.origins.filter((x) => typeof x === 'string') : [];
+            const mf = readManifestPermissions(ns);
+            for (let i = 0; i < remP.length; i++) {{
+              if (mf.reqPerms.has(remP[i])) return false;
+            }}
+            for (let i = 0; i < remO.length; i++) {{
+              if (mf.reqOrigins.has(remO[i])) return false;
+            }}
+            const removedP = [];
+            const removedO = [];
+            for (let i = 0; i < remP.length; i++) {{
+              if (grantedOptPerms.delete(remP[i])) removedP.push(remP[i]);
+            }}
+            for (let i = 0; i < remO.length; i++) {{
+              if (grantedOptOrigins.delete(remO[i])) removedO.push(remO[i]);
+            }}
+            if (removedP.length > 0 || removedO.length > 0) {{
+              persistGrantedPermissions(ns);
+              emitToListeners(permRemovedListeners, {{ permissions: removedP, origins: removedO }});
+            }}
+            if (origRemove) {{
+              try {{
+                const r = origRemove(q, () => {{ try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}} }});
+                if (r && typeof r.catch === 'function') r.catch(() => {{}});
+              }} catch (_) {{}}
+            }}
+            return true;
+          }});
+          if (typeof cb === 'function') {{
+            p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
+            return undefined;
+          }}
+          return p;
+        }},
+        onAdded: makeEventEmitter(permAddedListeners),
+        onRemoved: makeEventEmitter(permRemovedListeners),
+      }};
+      patchObject(ns, 'permissions', permsOverrides, createIfMissing);
+    }}
+
+    // Ensure MV3 `chrome.offscreen.Reason` enum and non-crashing defaults exist.
+    let rawOffscreen = null;
+    try {{ rawOffscreen = ns.offscreen; }} catch (_) {{}}
+    if (rawOffscreen && typeof rawOffscreen === 'object' && rawOffscreen[SHIM_MARK] !== true) {{
+      const offscreenPatch = {{}};
+      if (!rawOffscreen.Reason || typeof rawOffscreen.Reason !== 'object') {{
+        offscreenPatch.Reason = {{
+          TESTING: 'TESTING',
+          AUDIO_PLAYBACK: 'AUDIO_PLAYBACK',
+          IFRAME_SCRIPTING: 'IFRAME_SCRIPTING',
+          DOM_SCRAPING: 'DOM_SCRAPING',
+          BLOBS: 'BLOBS',
+          DOM_PARSER: 'DOM_PARSER',
+          USER_MEDIA: 'USER_MEDIA',
+          DISPLAY_MEDIA: 'DISPLAY_MEDIA',
+          WEB_RTC: 'WEB_RTC',
+          CLIPBOARD: 'CLIPBOARD',
+          LOCAL_STORAGE: 'LOCAL_STORAGE',
+          WORKERS: 'WORKERS',
+          BATTERY_STATUS: 'BATTERY_STATUS',
+          MATCH_MEDIA: 'MATCH_MEDIA',
+          GEOLOCATION: 'GEOLOCATION',
+        }};
+      }}
+      if (typeof rawOffscreen.hasDocument !== 'function') {{
+        offscreenPatch.hasDocument = function(cb) {{ return settle(false, cb); }};
+      }}
+      if (typeof rawOffscreen.closeDocument !== 'function') {{
+        offscreenPatch.closeDocument = function(cb) {{ return settle(undefined, cb); }};
+      }}
+      if (Object.keys(offscreenPatch).length > 0) {{
+        patchObject(ns, 'offscreen', offscreenPatch, false);
+      }}
+    }}
+
+    // Alloy-safe `chrome.notifications` wrapper (prevents uncaught errors if OS notification service fails).
+    let rawNotif = null;
+    try {{ rawNotif = ns.notifications; }} catch (_) {{}}
+    if (rawNotif && typeof rawNotif === 'object' && rawNotif[SHIM_MARK] !== true) {{
+      const origNotifCreate = typeof rawNotif.create === 'function' ? rawNotif.create.bind(rawNotif) : null;
+      const origNotifClear = typeof rawNotif.clear === 'function' ? rawNotif.clear.bind(rawNotif) : null;
+      const notifPatch = {{
+        create: function(idOrOpts, optsOrCb, maybeCb) {{
+          const id = typeof idOrOpts === 'string' && idOrOpts ? idOrOpts : ('sg_notif_' + Date.now());
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+          if (origNotifCreate) {{
+            try {{
+              const res = origNotifCreate.apply(null, arguments);
+              if (res && typeof res.catch === 'function') return res.catch(() => id);
+              return res;
+            }} catch (_) {{}}
+          }}
+          return settle(id, cb);
+        }},
+        clear: function(id, cb) {{
+          if (origNotifClear) {{
+            try {{
+              const res = origNotifClear.apply(null, arguments);
+              if (res && typeof res.catch === 'function') return res.catch(() => true);
+              return res;
+            }} catch (_) {{}}
+          }}
+          return settle(true, cb);
+        }},
+      }};
+      patchObject(ns, 'notifications', notifPatch, false);
+    }}
+
+    // Alloy-safe `chrome.action` / `chrome.browserAction` wrapper: if a call includes a Singularity
+    // tabId that Chromium rejects with "No tab with id", retry cleanly without tabId.
+    for (const actionKey of ['action', 'browserAction']) {{
+      let rawAct = null;
+      try {{ rawAct = ns[actionKey]; }} catch (_) {{}}
+      if (rawAct && typeof rawAct === 'object' && rawAct[SHIM_MARK] !== true) {{
+        const actOverrides = {{}};
+        for (const fnName of ['setBadgeText', 'setBadgeBackgroundColor', 'setIcon', 'setTitle']) {{
+          if (typeof rawAct[fnName] !== 'function') continue;
+          const origActFn = rawAct[fnName].bind(rawAct);
+          actOverrides[fnName] = function(details, cb) {{
+            const hasTabId = details && typeof details === 'object' && details.tabId !== undefined;
+            const stripTab = () => {{
+              const copy = Object.assign({{}}, details);
+              delete copy.tabId;
+              return copy;
+            }};
+            try {{
+              if (typeof cb === 'function') {{
+                return origActFn(details, (res) => {{
+                  const err = ns.runtime && ns.runtime.lastError;
+                  if (err && hasTabId) {{
+                    try {{ origActFn(stripTab(), () => {{ try {{ cb(res); }} catch (_) {{}} }}); }}
+                    catch (_) {{ try {{ cb(res); }} catch (__) {{}} }}
+                  }} else {{
+                    try {{ cb(res); }} catch (_) {{}}
+                  }}
+                }});
+              }}
+              const r = origActFn(details);
+              if (r && typeof r.catch === 'function') {{
+                return r.catch(() => (hasTabId ? Promise.resolve(origActFn(stripTab())).catch(() => undefined) : undefined));
+              }}
+              return r;
+            }} catch (_) {{
+              if (hasTabId) {{
+                try {{ return origActFn(stripTab(), cb); }} catch (__) {{}}
+              }}
+              return settle(undefined, cb);
+            }}
+          }};
+        }}
+        if (Object.keys(actOverrides).length > 0) {{
+          patchObject(ns, actionKey, actOverrides, false);
+        }}
+      }}
+    }}
 
     const makeWinObj = (id, state) => ({{
       id: typeof id === 'number' ? id : 1,
@@ -3957,15 +4903,37 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   try {{ Object.defineProperty(globalThis, '__sgRepatchExtApi', {{ value: () => repatch(true), enumerable: false, configurable: true }}); }} catch (_) {{}}
 
   // Chromium calls RenderFrameObserver::DidCreateScriptContext (CEF on_context_created)
-  // BEFORE ExtensionsRendererClient::DidCreateScriptContext (NativeExtensionBindingsSystem).
-  // Patch any already-present API now without creating fake stubs that could shadow lazy getters,
-  // then immediately re-patch in a microtask right after DidCreateScriptContext finishes (BEFORE
-  // Blink parses popup.html scripts!) and again on readystatechange / DOMContentLoaded / on_load_start.
+  // BEFORE ExtensionsRendererClient::DidCreateScriptContext (NativeExtensionBindingsSystem),
+  // and `ExecuteScript` drains microtasks before returning. Therefore:
+  // 1) Do NOT create stub properties synchronously during `on_context_created` (which lazy
+  //    bindings would immediately overwrite).
+  // 2) Attach a `MutationObserver` on `document` so the VERY FIRST parsed DOM node (`<html>`/
+  //    `<head>`) triggers `repatch(true)` AFTER `NativeExtensionBindingsSystem` has finished
+  //    binding `chrome.*` and BEFORE any `<script>` tag in the extension page executes!
+  // 3) Re-verify on `setTimeout(0)`, `readystatechange`, `DOMContentLoaded`, `load`, and `on_load_start`.
   repatch(false);
-  try {{ queueMicrotask(() => repatch(true)); }} catch (_) {{}}
-  try {{ Promise.resolve().then(() => repatch(true)); }} catch (_) {{}}
+  try {{ queueMicrotask(() => repatch(false)); }} catch (_) {{}}
+  try {{
+    if (typeof MutationObserver === 'function' && typeof document === 'object' && document) {{
+      const bindMo = new MutationObserver(() => {{
+        repatch(true);
+        if (document.readyState === 'complete') {{
+          try {{ bindMo.disconnect(); }} catch (_) {{}}
+        }}
+      }});
+      bindMo.observe(document, {{ childList: true, subtree: true }});
+      try {{
+        document.addEventListener('DOMContentLoaded', () => {{
+          repatch(true);
+          try {{ bindMo.disconnect(); }} catch (_) {{}}
+        }}, {{ capture: true, once: true }});
+      }} catch (_) {{}}
+    }}
+  }} catch (_) {{}}
+  try {{ setTimeout(() => repatch(true), 0); }} catch (_) {{}}
   try {{ document.addEventListener('readystatechange', () => repatch(true), true); }} catch (_) {{}}
   try {{ document.addEventListener('DOMContentLoaded', () => repatch(true), true); }} catch (_) {{}}
+  try {{ window.addEventListener('load', () => repatch(true), true); }} catch (_) {{}}
 
   if (!ENABLE_AUTO_RESIZE) return;
 
@@ -4270,13 +5238,15 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   window.addEventListener('load', scheduleMeasure, {{ once: true }});
 }})();"#,
     );
-    // Run popup bridge setup FIRST (captures `__sg_ext_bridge_post` into `BRIDGE_SYM`),
-    // then install the shared `tabCapture` + `getUserMedia` + echo-suppression DOM shim,
-    // then immediately trigger `__sgRepatchExtApi()` so `chrome.tabCapture` is wired onto `chrome`.
-    format!(
-        "{}\n{}\ntry{{if(typeof globalThis.__sgRepatchExtApi==='function')globalThis.__sgRepatchExtApi();}}catch(_){{}}",
-        popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS
-    )
+    // Run popup bridge setup FIRST (captures `__sg_ext_bridge_post` into `BRIDGE_SYM` and arms
+    // the `MutationObserver` + lifecycle repatchers), then install the shared `tabCapture` +
+    // `desktopCapture` + `getUserMedia` + echo-suppression DOM shim. Do NOT invoke
+    // `__sgRepatchExtApi()` synchronously here because `on_context_created` runs BEFORE
+    // Chromium's `NativeExtensionBindingsSystem::UpdateBindingsForContext`; the `MutationObserver`
+    // fires on the very first parsed DOM node (after lazy bindings are installed and BEFORE any
+    // `<script>` executes), followed by `setTimeout(0)`, `readystatechange`, `DOMContentLoaded`,
+    // `load`, and `on_load_start`.
+    format!("{}\n{}", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)
 }
 
 /// Strictly passive DOM observer for web pages (`!is_ui && !is_ext_popup`).
@@ -5636,6 +6606,7 @@ impl CefRuntimeGuard {
     ) -> Result<Self, String> {
         let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
         let _ = std::fs::create_dir_all(profile_dir);
+        let _ = crate::drm_webview::ensure_cef_preferences_extension_compat(profile_dir);
 
         let effective_widevine_drm = enable_widevine_drm
             && std::env::var("SINGULARITY_DISABLE_WIDEVINE")
@@ -6616,6 +7587,39 @@ pub fn close_all_standalone_popups() -> usize {
         }
     }
     count
+}
+
+/// Delivers a real-time WASAPI loopback PCM chunk JSON payload to any open standalone popup
+/// browser currently displaying a `chrome-extension://` document (clones out of `RefCell` before
+/// invoking any CEF FFI calls).
+pub fn send_tab_capture_pcm_to_standalone_ext_popups(json_payload: &str) {
+    if json_payload.is_empty() || json_payload.len() > 524_288 {
+        return;
+    }
+    let popups: Vec<Browser> = STANDALONE_POPUP_BROWSERS.with(|cell| {
+        if let Ok(map) = cell.try_borrow() {
+            map.values().cloned().collect()
+        } else {
+            Vec::new()
+        }
+    });
+    for browser in popups {
+        if let Some(frame) = browser.main_frame() {
+            if frame.is_valid() != 0 {
+                let url = cef_str_userfree(frame.url());
+                if starts_with_ignore_ascii_case(&url, "chrome-extension://") {
+                    if let Some(mut msg) = process_message_create(Some(&CefString::from(
+                        TAB_CAPTURE_PCM_MESSAGE_NAME,
+                    ))) {
+                        if let Some(args) = msg.argument_list() {
+                            let _ = args.set_string(0, Some(&CefString::from(json_payload)));
+                        }
+                        frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Pumps CEF's external message loop until all closing child browsers complete `on_before_close`
@@ -9992,8 +10996,8 @@ wrap_permission_handler! {
     impl PermissionHandler {
         fn on_request_media_access_permission(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut MediaAccessCallback>,
@@ -10010,7 +11014,29 @@ wrap_permission_handler! {
             let raw_origin = requesting_origin
                 .map(CefString::to_string)
                 .unwrap_or_default();
-            if is_installed_chrome_extension_origin(&raw_origin, &self.cfg.roaming_root) {
+            let allow_main_frame_fallback =
+                frame.is_none() || frame.as_ref().is_some_and(|f| f.is_main() != 0);
+            let ext_origin_candidate = if !raw_origin.trim().is_empty() {
+                raw_origin.clone()
+            } else {
+                frame
+                    .as_ref()
+                    .filter(|f| f.is_valid() != 0)
+                    .map(|f| cef_str_userfree(f.url()))
+                    .filter(|u| !u.trim().is_empty())
+                    .or_else(|| {
+                        if !allow_main_frame_fallback {
+                            return None;
+                        }
+                        browser
+                            .as_ref()
+                            .and_then(|b| b.main_frame())
+                            .filter(|f| f.is_valid() != 0)
+                            .map(|f| cef_str_userfree(f.url()))
+                    })
+                    .unwrap_or_default()
+            };
+            if is_installed_chrome_extension_origin(&ext_origin_candidate, &self.cfg.roaming_root) {
                 cb.cont(requested_permissions);
                 return 1;
             }
@@ -10072,7 +11098,7 @@ wrap_permission_handler! {
 
         fn on_show_permission_prompt(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             cef_prompt_id: u64,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
@@ -10090,7 +11116,17 @@ wrap_permission_handler! {
             let raw_origin = requesting_origin
                 .map(CefString::to_string)
                 .unwrap_or_default();
-            if is_installed_chrome_extension_origin(&raw_origin, &self.cfg.roaming_root) {
+            let ext_origin_candidate = if !raw_origin.trim().is_empty() {
+                raw_origin.clone()
+            } else {
+                browser
+                    .as_ref()
+                    .and_then(|b| b.main_frame())
+                    .filter(|f| f.is_valid() != 0)
+                    .map(|f| cef_str_userfree(f.url()))
+                    .unwrap_or_default()
+            };
+            if is_installed_chrome_extension_origin(&ext_origin_candidate, &self.cfg.roaming_root) {
                 cb.cont(PermissionRequestResult::ACCEPT);
                 return 1;
             }
@@ -10539,6 +11575,11 @@ wrap_client! {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         (self.cfg.sink)(CefCallbackEvent::ReloadActiveTab { bypass_cache });
+                    }
+                    "tabs_mute" => {
+                        let tab_id = val.get("tabId").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let muted = val.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
+                        (self.cfg.sink)(CefCallbackEvent::SetTabAudioMuted { tab_id, muted });
                     }
                     "sg_ext_resize" => {
                         if self.cfg.is_ext_popup && self.cfg.ext_auto_resize {
@@ -14003,6 +15044,11 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
                 .unwrap_or(false);
             (sink)(CefCallbackEvent::ReloadActiveTab { bypass_cache });
         }
+        "tabs_mute" => {
+            let tab_id = val.get("tabId").and_then(|v| v.as_u64()).unwrap_or(0);
+            let muted = val.get("muted").and_then(|v| v.as_bool()).unwrap_or(false);
+            (sink)(CefCallbackEvent::SetTabAudioMuted { tab_id, muted });
+        }
         _ => {}
     }
 }
@@ -15523,17 +16569,344 @@ fn build_extension_worker_shim_js(
       }}
     }};
 
+    const TAB_CAP_API_SYM = Symbol.for('singularity.tab_capture_api');
+    const DESKTOP_CAP_API_SYM = Symbol.for('singularity.desktop_capture_api');
+    const PERM_STORAGE_KEY = '__sg_ext_granted_permissions_v1';
+    const permAddedListeners = new Set();
+    const permRemovedListeners = new Set();
+    const statusListeners = new Set();
+    const grantedOptPerms = new Set();
+    const grantedOptOrigins = new Set();
+    let permsHydrated = false;
+    let permsHydrationPromise = null;
+    let permsChangeHooked = false;
+    let nativeTabsQuery = null;
+    const realTabIdByUrl = new Map();
+    const sgToNativeTabId = new Map();
+
+    const isOriginPattern = (s) => typeof s === 'string' && (s === '<all_urls>' || /^(?:\*|https?|file|ftp|ws|wss):\/\//i.test(s));
+
+    const parseMatchPattern = (pat) => {{
+      if (typeof pat !== 'string') return null;
+      const trimmed = pat.trim();
+      if (!trimmed) return null;
+      if (trimmed === '<all_urls>') return {{ all: true }};
+      const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/]*)\/(.*)$/i.exec(trimmed);
+      if (!m) return null;
+      const scheme = m[1].toLowerCase();
+      const host = m[2].toLowerCase();
+      if (scheme !== 'file' && !host) return null;
+      return {{ scheme, host, path: '/' + m[3] }};
+    }};
+
+    const originPatternCovers = (grantPat, reqPat) => {{
+      if (!grantPat || !reqPat) return false;
+      const g = parseMatchPattern(grantPat);
+      const r = parseMatchPattern(reqPat);
+      if (!g || !r) return false;
+      if (g.all) return true;
+      if (r.all) return false;
+      if (grantPat === reqPat) return true;
+      if (g.scheme === '*') {{
+        if (r.scheme !== 'http' && r.scheme !== 'https' && r.scheme !== '*') return false;
+      }} else if (g.scheme !== r.scheme) {{
+        return false;
+      }}
+      if (g.host !== '*') {{
+        if (g.host.startsWith('*.')) {{
+          const base = g.host.slice(2);
+          if (r.host !== base && r.host !== g.host && !r.host.endsWith('.' + base)) return false;
+        }} else if (g.host !== r.host) {{
+          return false;
+        }}
+      }}
+      if (g.path === '/*' || g.path === r.path) return true;
+      try {{
+        const esc = g.path.replace(/[.+?^${{}}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*');
+        return new RegExp('^' + esc + '$').test(r.path);
+      }} catch (_) {{
+        return false;
+      }}
+    }};
+
+    const readManifestPermissions = (ns) => {{
+      const reqPerms = new Set();
+      const reqOrigins = new Set();
+      const optPerms = new Set();
+      const optOrigins = new Set();
+      let manifest = null;
+      try {{
+        if (ns && ns.runtime && typeof ns.runtime.getManifest === 'function') {{
+          manifest = ns.runtime.getManifest();
+        }}
+      }} catch (_) {{}}
+      if (!manifest || typeof manifest !== 'object') {{
+        return {{ hasManifest: false, reqPerms, reqOrigins, optPerms, optOrigins }};
+      }}
+      const addList = (arr, permSet, originSet) => {{
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {{
+          const item = arr[i];
+          if (typeof item !== 'string' || !item.trim()) continue;
+          const v = item.trim();
+          if (isOriginPattern(v)) originSet.add(v);
+          else permSet.add(v);
+        }}
+      }};
+      addList(manifest.permissions, reqPerms, reqOrigins);
+      addList(manifest.host_permissions, reqPerms, reqOrigins);
+      addList(manifest.optional_permissions, optPerms, optOrigins);
+      addList(manifest.optional_host_permissions, optPerms, optOrigins);
+      return {{ hasManifest: true, reqPerms, reqOrigins, optPerms, optOrigins }};
+    }};
+
+    const applySavedPermissions = (ns, saved, replaceAll) => {{
+      if (!saved || typeof saved !== 'object') return;
+      const mf = readManifestPermissions(ns);
+      if (!mf.hasManifest) return;
+      const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
+      if (replaceAll) {{
+        grantedOptPerms.clear();
+        grantedOptOrigins.clear();
+      }}
+      if (Array.isArray(saved.permissions)) {{
+        saved.permissions.forEach((p) => {{
+          if (typeof p === 'string' && p && mf.optPerms.has(p)) grantedOptPerms.add(p);
+        }});
+      }}
+      if (Array.isArray(saved.origins)) {{
+        saved.origins.forEach((o) => {{
+          if (typeof o === 'string' && o && declaredOrigins.some((d) => originPatternCovers(d, o))) {{
+            grantedOptOrigins.add(o);
+          }}
+        }});
+      }}
+    }};
+
+    const hydrateGrantedPermissions = (ns) => {{
+      try {{
+        const onChanged = ns && ns.storage && ns.storage.onChanged;
+        if (!permsChangeHooked && onChanged && typeof onChanged.addListener === 'function') {{
+          permsChangeHooked = true;
+          onChanged.addListener((changes, areaName) => {{
+            try {{
+              if (areaName && areaName !== 'local') return;
+              if (changes && changes[PERM_STORAGE_KEY]) {{
+                applySavedPermissions(ns, changes[PERM_STORAGE_KEY].newValue || {{ permissions: [], origins: [] }}, true);
+              }}
+            }} catch (_) {{}}
+          }});
+        }}
+      }} catch (_) {{}}
+      if (permsHydrated) return permsHydrationPromise || Promise.resolve();
+      try {{
+        const local = ns && ns.storage && ns.storage.local;
+        const hasManifestFn = !!(ns && ns.runtime && typeof ns.runtime.getManifest === 'function');
+        if (local && typeof local.get === 'function' && hasManifestFn) {{
+          permsHydrated = true;
+          permsHydrationPromise = new Promise((resolve) => {{
+            let settled = false;
+            const finish = (items) => {{
+              if (settled) return;
+              settled = true;
+              try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+              try {{
+                const saved = items && items[PERM_STORAGE_KEY];
+                if (saved) applySavedPermissions(ns, saved, false);
+              }} catch (_) {{}}
+              resolve();
+            }};
+            try {{
+              const res = local.get(PERM_STORAGE_KEY, finish);
+              if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
+            }} catch (_) {{
+              finish(null);
+            }}
+          }});
+          return permsHydrationPromise;
+        }}
+      }} catch (_) {{}}
+      return Promise.resolve();
+    }};
+
+    const persistGrantedPermissions = (ns) => {{
+      try {{
+        const local = ns && ns.storage && ns.storage.local;
+        if (local && typeof local.set === 'function') {{
+          const payload = {{}};
+          payload[PERM_STORAGE_KEY] = {{
+            permissions: Array.from(grantedOptPerms),
+            origins: Array.from(grantedOptOrigins),
+          }};
+          local.set(payload);
+        }}
+      }} catch (_) {{}}
+    }};
+
+    const makeEventEmitter = (set) => ({{
+      addListener(fn) {{ if (typeof fn === 'function') set.add(fn); }},
+      removeListener(fn) {{ set.delete(fn); }},
+      hasListener(fn) {{ return set.has(fn); }},
+      hasListeners() {{ return set.size > 0; }},
+    }});
+
+    const emitToListeners = (set, payload) => {{
+      for (const fn of Array.from(set)) {{
+        try {{ fn(payload); }} catch (_) {{}}
+      }}
+    }};
+
+    const getUrlOriginSafe = (u) => {{
+      if (typeof u !== 'string' || !u) return '';
+      try {{ return new URL(u).origin; }} catch (_) {{ return ''; }}
+    }};
+
+    const getSenderTabUrl = (sender) => {{
+      if (!sender || typeof sender !== 'object') return '';
+      if (sender.tab && typeof sender.tab.url === 'string' && sender.tab.url) return sender.tab.url;
+      return typeof sender.url === 'string' ? sender.url : '';
+    }};
+
+    const findMatchingSgTab = (tabUrl, tabs, allowActiveFallback) => {{
+      if (tabUrl && Array.isArray(tabs) && tabs.length > 0) {{
+        const exact = tabs.find((t) => t && t.url === tabUrl);
+        if (exact) return exact;
+        const orig = getUrlOriginSafe(tabUrl);
+        if (orig) {{
+          const originMatches = tabs.filter((t) => t && getUrlOriginSafe(t.url) === orig);
+          if (originMatches.length === 1) return originMatches[0];
+        }}
+      }}
+      return allowActiveFallback ? cloneActiveTab() : null;
+    }};
+
+    const recordRealSenderTabId = (sender, tabs) => {{
+      if (!sender || typeof sender !== 'object') return;
+      if (typeof sender.url === 'string' && /^chrome-extension:\/\//i.test(sender.url)) return;
+      const tabUrl = getSenderTabUrl(sender);
+      if (!tabUrl || !/^(https?|file):\/\//i.test(tabUrl)) return;
+      if (sender.tab && typeof sender.tab.id === 'number' && sender.tab.id > 0) {{
+        realTabIdByUrl.set(tabUrl, sender.tab.id);
+        const sgMatch = findMatchingSgTab(tabUrl, tabs, tabs.length <= 1);
+        if (sgMatch && typeof sgMatch.id === 'number') {{
+          sgToNativeTabId.set(Number(sgMatch.id), sender.tab.id);
+        }}
+      }}
+    }};
+
+    // CRITICAL: Record Chromium's real SessionTabHelper `sender.tab.id` FIRST (for translating
+    // `tabs.sendMessage` / `tabs.connect` / `scripting` back to native Chromium tab IDs), then
+    // align `sender.tab.id` to Singularity's unified tab ID for web/file content scripts so
+    // Dark Reader / uBOL tab-state maps match `chrome.tabs.query` 100%. NEVER fabricate
+    // `sender.tab` for `chrome-extension://` senders (popups, offscreen docs, options pages),
+    // and never misattribute an unmatched background iframe to the active tab in multi-tab sessions.
     const shouldAlignSenderTab = (sender, tabs) => {{
       if (!sender || typeof sender !== 'object') return false;
-      if (typeof sender.url !== 'string' || !/^(https?|file):\/\//i.test(sender.url)) return false;
+      if (typeof sender.url === 'string' && /^chrome-extension:\/\//i.test(sender.url)) return false;
+      const tabUrl = getSenderTabUrl(sender);
+      if (!tabUrl || !/^(https?|file):\/\//i.test(tabUrl)) return false;
       if (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0) return true;
-      if (tabs.length > 0 && !tabs.some((t) => t && Number(t.id) === Number(sender.tab.id))) return true;
+      if (tabs.length > 0) {{
+        const sgMatch = findMatchingSgTab(tabUrl, tabs, tabs.length <= 1);
+        if (!sgMatch) return false;
+        return Number(sgMatch.id) !== Number(sender.tab.id);
+      }}
       return false;
     }};
 
-    // CRITICAL: ONLY synthesize/align `sender.tab` for web/file content scripts (`http(s)://` or `file://`).
-    // NEVER fabricate `sender.tab` for `chrome-extension://` senders (popups, offscreen docs, options
-    // pages MUST keep `sender.tab === undefined`, matching Google Chrome!).
+    const refreshNativeTabCache = (origQuery, ns) => {{
+      if (typeof origQuery !== 'function') return Promise.resolve([]);
+      return new Promise((resolve) => {{
+        try {{
+          let settled = false;
+          const done = (tabs) => {{
+            if (settled) return;
+            settled = true;
+            try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+            const list = Array.isArray(tabs) ? tabs : [];
+            try {{
+              const sgTabs = getAllTabs();
+              for (let i = 0; i < list.length; i++) {{
+                const nt = list[i];
+                if (nt && typeof nt.id === 'number' && nt.id > 0 && typeof nt.url === 'string' && nt.url) {{
+                  realTabIdByUrl.set(nt.url, nt.id);
+                }}
+              }}
+              for (let i = 0; i < sgTabs.length; i++) {{
+                const sg = sgTabs[i];
+                if (!sg || typeof sg.url !== 'string' || !sg.url) continue;
+                const match = list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url);
+                if (match) sgToNativeTabId.set(Number(sg.id), match.id);
+              }}
+            }} catch (_) {{}}
+            resolve(list);
+          }};
+          const res = origQuery({{}}, done);
+          if (res && typeof res.then === 'function') {{
+            res.then(done, () => done([]));
+          }}
+        }} catch (_) {{
+          resolve([]);
+        }}
+      }});
+    }};
+
+    const resolveNativeTabIdAsync = (requestedTabId, origQuery, ns) => {{
+      const numId = Number(requestedTabId);
+      if (!Number.isFinite(numId)) return Promise.resolve(requestedTabId);
+      if (typeof origQuery !== 'function') {{
+        const cached = sgToNativeTabId.get(numId);
+        return Promise.resolve(cached !== undefined ? cached : requestedTabId);
+      }}
+      return refreshNativeTabCache(origQuery, ns).then((nativeTabs) => {{
+        const list = Array.isArray(nativeTabs) ? nativeTabs : [];
+        const sgTabs = getAllTabs();
+        const sgTab = sgTabs.find((t) => t && Number(t.id) === numId);
+        if (sgTab) {{
+          if (typeof sgTab.url === 'string' && sgTab.url) {{
+            const sameIdAndUrl = list.find((t) => t && Number(t.id) === numId && t.url === sgTab.url);
+            if (sameIdAndUrl) return numId;
+            const exact = list.find((t) => t && typeof t.id === 'number' && t.url === sgTab.url);
+            if (exact) {{
+              sgToNativeTabId.set(numId, exact.id);
+              return exact.id;
+            }}
+            const mappedByUrl = realTabIdByUrl.get(sgTab.url);
+            if (typeof mappedByUrl === 'number' && mappedByUrl > 0) {{
+              sgToNativeTabId.set(numId, mappedByUrl);
+              return mappedByUrl;
+            }}
+            const sgOrigin = getUrlOriginSafe(sgTab.url);
+            if (sgOrigin) {{
+              const byOrigin = list.find((t) => t && typeof t.id === 'number' && getUrlOriginSafe(t.url) === sgOrigin);
+              if (byOrigin) {{
+                sgToNativeTabId.set(numId, byOrigin.id);
+                return byOrigin.id;
+              }}
+            }}
+          }}
+          if (sgTab.active) {{
+            const activeNative = list.find((t) => t && typeof t.id === 'number' && t.active && (!t.url || /^(https?|file):\/\//i.test(t.url)));
+            if (activeNative) {{
+              sgToNativeTabId.set(numId, activeNative.id);
+              return activeNative.id;
+            }}
+          }}
+          const cached = sgToNativeTabId.get(numId);
+          if (cached !== undefined) return cached;
+        }} else if (list.some((t) => t && Number(t.id) === numId)) {{
+          return numId;
+        }}
+        const firstWeb = list.find((t) => t && typeof t.id === 'number' && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
+        if (firstWeb) {{
+          sgToNativeTabId.set(numId, firstWeb.id);
+          return firstWeb.id;
+        }}
+        const cachedFallback = sgToNativeTabId.get(numId);
+        return cachedFallback !== undefined ? cachedFallback : requestedTabId;
+      }});
+    }};
+
     const wrapEventSenderTab = (evObj) => {{
       if (!evObj || typeof evObj.addListener !== 'function' || isShimmed(evObj)) return;
       const origAdd = evObj.addListener.bind(evObj);
@@ -15549,8 +16922,10 @@ fn build_extension_worker_shim_js(
               let effSender = sender;
               try {{
                 const tabs = getAllTabs();
+                recordRealSenderTabId(sender, tabs);
                 if (shouldAlignSenderTab(sender, tabs)) {{
-                  const matched = tabs.find((t) => t && t.url === sender.url) || cloneActiveTab() || {{
+                  const tabUrl = getSenderTabUrl(sender);
+                  const matched = findMatchingSgTab(tabUrl, tabs, true) || {{
                     id: 1,
                     windowId: 1,
                     index: 0,
@@ -15562,7 +16937,7 @@ fn build_extension_worker_shim_js(
                     title: '',
                     audible: false
                   }};
-                  const baseTab = Object.assign({{}}, matched, {{ url: sender.url }});
+                  const baseTab = Object.assign({{}}, matched, {{ url: tabUrl }});
                   effSender = Object.assign({{}}, sender, {{ tab: baseTab }});
                 }}
               }} catch (_) {{}}
@@ -15594,11 +16969,19 @@ fn build_extension_worker_shim_js(
 
     const installNs = (ns) => {{
       if (!ns) return;
+      hydrateGrantedPermissions(ns);
+
       if (ns.tabs && !isShimmed(ns.tabs)) {{
         const origTabs = ns.tabs;
         const origQuery = typeof origTabs.query === 'function' ? origTabs.query.bind(origTabs) : null;
+        if (origQuery) nativeTabsQuery = origQuery;
         const origGet = typeof origTabs.get === 'function' ? origTabs.get.bind(origTabs) : null;
         const origRemove = typeof origTabs.remove === 'function' ? origTabs.remove.bind(origTabs) : null;
+        const origSendMessage = typeof origTabs.sendMessage === 'function' ? origTabs.sendMessage.bind(origTabs) : null;
+        const origConnect = typeof origTabs.connect === 'function' ? origTabs.connect.bind(origTabs) : null;
+        if (origQuery && sgToNativeTabId.size === 0) {{
+          refreshNativeTabCache(origQuery, ns);
+        }}
         const tabsPatch = {{
           query(queryInfo, cb) {{
             const q = (queryInfo && typeof queryInfo === 'object') ? queryInfo : {{}};
@@ -15676,17 +17059,26 @@ fn build_extension_worker_shim_js(
             return finishApi(cb, fake);
           }},
           update(tabId, props, cb) {{
+            let targetTabId = 0;
             let realProps = props;
             let realCb = cb;
             if (typeof tabId === 'object' && tabId !== null) {{
               realProps = tabId;
               realCb = props;
+            }} else {{
+              targetTabId = typeof tabId === 'number' ? tabId : 0;
             }}
             const rawUrl = (realProps && typeof realProps.url === 'string') ? realProps.url : '';
             const resolved = resolveExtUrl(rawUrl);
             if (resolved) sendSwBridge({{ op: 'tabs_update', url: resolved, active: true }});
+            if (realProps && typeof realProps.muted === 'boolean') {{
+              sendSwBridge({{ op: 'tabs_mute', tabId: targetTabId, muted: realProps.muted }});
+            }}
             const t = cloneActiveTab() || {{ id: 1, windowId: 1, active: true, status: 'complete' }};
             if (resolved) t.url = resolved;
+            if (realProps && typeof realProps.muted === 'boolean') {{
+              t.mutedInfo = {{ muted: realProps.muted }};
+            }}
             return finishApi(realCb, t);
           }},
           remove(tabIds, cb) {{
@@ -15726,7 +17118,70 @@ fn build_extension_worker_shim_js(
             return finishApi(realCb, undefined);
           }}
         }};
+        if (origSendMessage) {{
+          tabsPatch.sendMessage = function(tabId, message, optionsOrCb, maybeCb) {{
+            const hasOpts = typeof optionsOrCb === 'object' && optionsOrCb !== null;
+            const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+            const invoke = (realId) => {{
+              if (cb) {{
+                return hasOpts ? origSendMessage(realId, message, optionsOrCb, cb) : origSendMessage(realId, message, cb);
+              }}
+              return hasOpts ? origSendMessage(realId, message, optionsOrCb) : origSendMessage(realId, message);
+            }};
+            if (cb) {{
+              resolveNativeTabIdAsync(tabId, nativeTabsQuery, ns).then((realId) => {{
+                try {{ invoke(realId); }} catch (_) {{ try {{ cb(undefined); }} catch (__) {{}} }}
+              }});
+              return undefined;
+            }}
+            return resolveNativeTabIdAsync(tabId, nativeTabsQuery, ns).then((realId) => invoke(realId));
+          }};
+        }}
+        if (origConnect) {{
+          tabsPatch.connect = function(tabId, connectInfo) {{
+            const mapped = sgToNativeTabId.get(Number(tabId));
+            let effId = mapped !== undefined ? mapped : tabId;
+            if (mapped === undefined) {{
+              const sgTab = getAllTabs().find((t) => t && Number(t.id) === Number(tabId));
+              if (sgTab && sgTab.url && realTabIdByUrl.has(sgTab.url)) {{
+                effId = realTabIdByUrl.get(sgTab.url);
+                sgToNativeTabId.set(Number(tabId), effId);
+              }}
+            }}
+            return connectInfo !== undefined ? origConnect(effId, connectInfo) : origConnect(effId);
+          }};
+        }}
         patchObject(ns, 'tabs', tabsPatch, false);
+      }}
+
+      if (ns.scripting && !isShimmed(ns.scripting)) {{
+        const origScripting = ns.scripting;
+        const scriptingPatch = {{}};
+        for (const methodName of ['executeScript', 'insertCSS', 'removeCSS']) {{
+          if (typeof origScripting[methodName] !== 'function') continue;
+          const origFn = origScripting[methodName].bind(origScripting);
+          scriptingPatch[methodName] = function(injection, cb) {{
+            const inj = (injection && typeof injection === 'object') ? injection : null;
+            const targetTabId = inj && inj.target && typeof inj.target.tabId === 'number' ? inj.target.tabId : null;
+            if (targetTabId === null) {{
+              return cb !== undefined ? origFn(injection, cb) : origFn(injection);
+            }}
+            const runWith = (realId) => {{
+              const nextInj = Object.assign({{}}, inj, {{ target: Object.assign({{}}, inj.target, {{ tabId: realId }}) }});
+              return cb !== undefined ? origFn(nextInj, cb) : origFn(nextInj);
+            }};
+            if (typeof cb === 'function') {{
+              resolveNativeTabIdAsync(targetTabId, nativeTabsQuery, ns).then((realId) => {{
+                try {{ runWith(realId); }} catch (_) {{ try {{ cb([]); }} catch (__) {{}} }}
+              }});
+              return undefined;
+            }}
+            return resolveNativeTabIdAsync(targetTabId, nativeTabsQuery, ns).then((realId) => runWith(realId));
+          }};
+        }}
+        if (Object.keys(scriptingPatch).length > 0) {{
+          patchObject(ns, 'scripting', scriptingPatch, false);
+        }}
       }}
 
       if (ns.windows && !isShimmed(ns.windows)) {{
@@ -15766,7 +17221,159 @@ fn build_extension_worker_shim_js(
         patchObject(ns, 'windows', winPatch, false);
       }}
 
-      const tabCapturePatch = {{
+      // Manifest-validated `chrome.permissions` shim for Service Workers & offscreen docs.
+      if (!ns.permissions || !isShimmed(ns.permissions)) {{
+        const origPerms = ns.permissions && typeof ns.permissions === 'object' ? ns.permissions : null;
+        const origGetAll = origPerms && typeof origPerms.getAll === 'function' ? origPerms.getAll.bind(origPerms) : null;
+        const origRemove = origPerms && typeof origPerms.remove === 'function' ? origPerms.remove.bind(origPerms) : null;
+        const collectAll = () => {{
+          const mf = readManifestPermissions(ns);
+          const perms = new Set([...mf.reqPerms, ...grantedOptPerms]);
+          const origins = new Set([...mf.reqOrigins, ...grantedOptOrigins]);
+          return {{ permissions: Array.from(perms), origins: Array.from(origins) }};
+        }};
+        const mergeWithNative = (base) => {{
+          if (!origGetAll) return Promise.resolve(base);
+          return new Promise((resolve) => {{
+            try {{
+              let done = false;
+              const finish = (nativeVal) => {{
+                if (done) return;
+                done = true;
+                try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+                const p = new Set(base.permissions);
+                const o = new Set(base.origins);
+                if (nativeVal && typeof nativeVal === 'object') {{
+                  if (Array.isArray(nativeVal.permissions)) nativeVal.permissions.forEach((x) => {{ if (typeof x === 'string') p.add(x); }});
+                  if (Array.isArray(nativeVal.origins)) nativeVal.origins.forEach((x) => {{ if (typeof x === 'string') o.add(x); }});
+                }}
+                resolve({{ permissions: Array.from(p), origins: Array.from(o) }});
+              }};
+              const res = origGetAll(finish);
+              if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
+            }} catch (_) {{
+              resolve(base);
+            }}
+          }});
+        }};
+        const checkContains = (query, all) => {{
+          const qPerms = Array.isArray(query && query.permissions) ? query.permissions : [];
+          const qOrigins = Array.isArray(query && query.origins) ? query.origins : [];
+          for (let i = 0; i < qPerms.length; i++) {{
+            if (!all.permissions.includes(qPerms[i])) return false;
+          }}
+          for (let i = 0; i < qOrigins.length; i++) {{
+            const reqO = qOrigins[i];
+            if (!all.origins.some((g) => originPatternCovers(g, reqO))) return false;
+          }}
+          return true;
+        }};
+        const permsPatch = {{
+          getAll(cb) {{
+            const p = hydrateGrantedPermissions(ns).then(() => mergeWithNative(collectAll()));
+            if (typeof cb === 'function') {{
+              p.then((val) => {{ try {{ cb(val); }} catch (_) {{}} }});
+              return undefined;
+            }}
+            return p;
+          }},
+          contains(perms, cb) {{
+            const q = (perms && typeof perms === 'object') ? perms : {{}};
+            const p = hydrateGrantedPermissions(ns).then(() => mergeWithNative(collectAll())).then((all) => checkContains(q, all));
+            if (typeof cb === 'function') {{
+              p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
+              return undefined;
+            }}
+            return p;
+          }},
+          request(perms, cb) {{
+            const q = (perms && typeof perms === 'object') ? perms : {{}};
+            const p = hydrateGrantedPermissions(ns).then(() => {{
+              const reqP = Array.isArray(q.permissions) ? q.permissions.filter((x) => typeof x === 'string' && x.trim()) : [];
+              const reqO = Array.isArray(q.origins) ? q.origins.filter((x) => typeof x === 'string' && x.trim()) : [];
+              const mf = readManifestPermissions(ns);
+              if (!mf.hasManifest) return false;
+              for (let i = 0; i < reqP.length; i++) {{
+                if (!mf.reqPerms.has(reqP[i]) && !mf.optPerms.has(reqP[i])) return false;
+              }}
+              const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
+              for (let i = 0; i < reqO.length; i++) {{
+                if (!declaredOrigins.some((d) => originPatternCovers(d, reqO[i]))) return false;
+              }}
+              const addedP = [];
+              const addedO = [];
+              for (let i = 0; i < reqP.length; i++) {{
+                const perm = reqP[i];
+                if (!mf.reqPerms.has(perm) && !grantedOptPerms.has(perm)) {{
+                  grantedOptPerms.add(perm);
+                  addedP.push(perm);
+                }}
+              }}
+              for (let i = 0; i < reqO.length; i++) {{
+                const orig = reqO[i];
+                if (!mf.reqOrigins.has(orig) && !grantedOptOrigins.has(orig)) {{
+                  grantedOptOrigins.add(orig);
+                  addedO.push(orig);
+                }}
+              }}
+              if (addedP.length > 0 || addedO.length > 0) {{
+                persistGrantedPermissions(ns);
+                emitToListeners(permAddedListeners, {{ permissions: addedP, origins: addedO }});
+              }}
+              return true;
+            }});
+            if (typeof cb === 'function') {{
+              p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
+              return undefined;
+            }}
+            return p;
+          }},
+          remove(perms, cb) {{
+            const q = (perms && typeof perms === 'object') ? perms : {{}};
+            const p = hydrateGrantedPermissions(ns).then(() => {{
+              const remP = Array.isArray(q.permissions) ? q.permissions.filter((x) => typeof x === 'string') : [];
+              const remO = Array.isArray(q.origins) ? q.origins.filter((x) => typeof x === 'string') : [];
+              const mf = readManifestPermissions(ns);
+              for (let i = 0; i < remP.length; i++) {{
+                if (mf.reqPerms.has(remP[i])) return false;
+              }}
+              for (let i = 0; i < remO.length; i++) {{
+                if (mf.reqOrigins.has(remO[i])) return false;
+              }}
+              const removedP = [];
+              const removedO = [];
+              for (let i = 0; i < remP.length; i++) {{
+                if (grantedOptPerms.delete(remP[i])) removedP.push(remP[i]);
+              }}
+              for (let i = 0; i < remO.length; i++) {{
+                if (grantedOptOrigins.delete(remO[i])) removedO.push(remO[i]);
+              }}
+              if (removedP.length > 0 || removedO.length > 0) {{
+                persistGrantedPermissions(ns);
+                emitToListeners(permRemovedListeners, {{ permissions: removedP, origins: removedO }});
+              }}
+              if (origRemove) {{
+                try {{
+                  const r = origRemove(q, () => {{ try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}} }});
+                  if (r && typeof r.catch === 'function') r.catch(() => {{}});
+                }} catch (_) {{}}
+              }}
+              return true;
+            }});
+            if (typeof cb === 'function') {{
+              p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
+              return undefined;
+            }}
+            return p;
+          }},
+          onAdded: makeEventEmitter(permAddedListeners),
+          onRemoved: makeEventEmitter(permRemovedListeners),
+        }};
+        patchObject(ns, 'permissions', permsPatch, true);
+      }}
+
+      const domTabCapApi = globalThis[TAB_CAP_API_SYM];
+      const tabCapturePatch = domTabCapApi || {{
         getMediaStreamId(optionsOrCb, maybeCb) {{
           const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
           const streamId = 'sg_tab_capture_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
@@ -15778,9 +17385,134 @@ fn build_extension_worker_shim_js(
             ? [{{ tabId: activeId, status: 'active', fullscreen: false }}]
             : [];
           return finishApi(cb, list);
-        }}
+        }},
+        onStatusChanged: makeEventEmitter(statusListeners),
       }};
       patchObject(ns, 'tabCapture', tabCapturePatch, true);
+
+      const domDesktopCapApi = globalThis[DESKTOP_CAP_API_SYM];
+      let swDesktopReqSeq = 1;
+      const desktopCapturePatch = domDesktopCapApi || {{
+        chooseDesktopMedia(sources, targetTabOrCb, maybeCb) {{
+          const cb = typeof targetTabOrCb === 'function' ? targetTabOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+          const reqId = swDesktopReqSeq++;
+          const streamId = 'sg_tab_capture_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+          if (typeof cb === 'function') {{
+            try {{ queueMicrotask(() => {{ try {{ cb(streamId, {{ canRequestAudioTrack: true }}); }} catch (_) {{}} }}); }}
+            catch (_) {{ setTimeout(() => {{ try {{ cb(streamId, {{ canRequestAudioTrack: true }}); }} catch (_) {{}} }}, 0); }}
+          }}
+          return reqId;
+        }},
+        cancelChooseDesktopMedia(_requestId) {{}},
+      }};
+      patchObject(ns, 'desktopCapture', desktopCapturePatch, true);
+
+      if (ns.offscreen && !isShimmed(ns.offscreen)) {{
+        const offPatch = {{}};
+        if (!ns.offscreen.Reason || typeof ns.offscreen.Reason !== 'object') {{
+          offPatch.Reason = {{
+            TESTING: 'TESTING',
+            AUDIO_PLAYBACK: 'AUDIO_PLAYBACK',
+            IFRAME_SCRIPTING: 'IFRAME_SCRIPTING',
+            DOM_SCRAPING: 'DOM_SCRAPING',
+            BLOBS: 'BLOBS',
+            DOM_PARSER: 'DOM_PARSER',
+            USER_MEDIA: 'USER_MEDIA',
+            DISPLAY_MEDIA: 'DISPLAY_MEDIA',
+            WEB_RTC: 'WEB_RTC',
+            CLIPBOARD: 'CLIPBOARD',
+            LOCAL_STORAGE: 'LOCAL_STORAGE',
+            WORKERS: 'WORKERS',
+            BATTERY_STATUS: 'BATTERY_STATUS',
+            MATCH_MEDIA: 'MATCH_MEDIA',
+            GEOLOCATION: 'GEOLOCATION',
+          }};
+        }}
+        if (typeof ns.offscreen.hasDocument !== 'function') {{
+          offPatch.hasDocument = (cb) => finishApi(cb, false);
+        }}
+        if (typeof ns.offscreen.closeDocument !== 'function') {{
+          offPatch.closeDocument = (cb) => finishApi(cb, undefined);
+        }}
+        if (Object.keys(offPatch).length > 0) {{
+          patchObject(ns, 'offscreen', offPatch, false);
+        }}
+      }}
+
+      if (ns.notifications && !isShimmed(ns.notifications)) {{
+        const origN = ns.notifications;
+        const origCreate = typeof origN.create === 'function' ? origN.create.bind(origN) : null;
+        const origClear = typeof origN.clear === 'function' ? origN.clear.bind(origN) : null;
+        patchObject(ns, 'notifications', {{
+          create(idOrOpts, optsOrCb, maybeCb) {{
+            const id = typeof idOrOpts === 'string' && idOrOpts ? idOrOpts : ('sg_notif_' + Date.now());
+            const cb = typeof optsOrCb === 'function' ? optsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+            if (origCreate) {{
+              try {{
+                const res = origCreate.apply(null, arguments);
+                if (res && typeof res.catch === 'function') return res.catch(() => id);
+                return res;
+              }} catch (_) {{}}
+            }}
+            return finishApi(cb, id);
+          }},
+          clear(id, cb) {{
+            if (origClear) {{
+              try {{
+                const res = origClear.apply(null, arguments);
+                if (res && typeof res.catch === 'function') return res.catch(() => true);
+                return res;
+              }} catch (_) {{}}
+            }}
+            return finishApi(cb, true);
+          }}
+        }}, false);
+      }}
+
+      for (const actionKey of ['action', 'browserAction']) {{
+        if (ns[actionKey] && !isShimmed(ns[actionKey])) {{
+          const rawAct = ns[actionKey];
+          const actOverrides = {{}};
+          for (const fnName of ['setBadgeText', 'setBadgeBackgroundColor', 'setIcon', 'setTitle']) {{
+            if (typeof rawAct[fnName] !== 'function') continue;
+            const origActFn = rawAct[fnName].bind(rawAct);
+            actOverrides[fnName] = function(details, cb) {{
+              const hasTabId = details && typeof details === 'object' && details.tabId !== undefined;
+              const stripTab = () => {{
+                const copy = Object.assign({{}}, details);
+                delete copy.tabId;
+                return copy;
+              }};
+              try {{
+                if (typeof cb === 'function') {{
+                  return origActFn(details, (res) => {{
+                    const err = ns.runtime && ns.runtime.lastError;
+                    if (err && hasTabId) {{
+                      try {{ origActFn(stripTab(), () => {{ try {{ cb(res); }} catch (_) {{}} }}); }}
+                      catch (_) {{ try {{ cb(res); }} catch (__) {{}} }}
+                    }} else {{
+                      try {{ cb(res); }} catch (_) {{}}
+                    }}
+                  }});
+                }}
+                const r = origActFn(details);
+                if (r && typeof r.catch === 'function') {{
+                  return r.catch(() => (hasTabId ? Promise.resolve(origActFn(stripTab())).catch(() => undefined) : undefined));
+                }}
+                return r;
+              }} catch (_) {{
+                if (hasTabId) {{
+                  try {{ return origActFn(stripTab(), cb); }} catch (__) {{}}
+                }}
+                return finishApi(cb, undefined);
+              }}
+            }};
+          }}
+          if (Object.keys(actOverrides).length > 0) {{
+            patchObject(ns, actionKey, actOverrides, false);
+          }}
+        }}
+      }}
 
       if (ns.runtime) {{
         if (ns.runtime.onMessageExternal) wrapEventSenderTab(ns.runtime.onMessageExternal);
@@ -15800,12 +17532,14 @@ fn build_extension_worker_shim_js(
                   try {{
                     const sender = port && port.sender;
                     const tabs = getAllTabs();
+                    recordRealSenderTabId(sender, tabs);
                     if (shouldAlignSenderTab(sender, tabs)) {{
-                      const matched = tabs.find((t) => t && t.url === sender.url) || cloneActiveTab() || {{
+                      const tabUrl = getSenderTabUrl(sender);
+                      const matched = findMatchingSgTab(tabUrl, tabs, true) || {{
                         id: 1, windowId: 1, index: 0, active: true, highlighted: true,
                         incognito: false, status: 'complete', url: '', title: '', audible: false
                       }};
-                      const baseTab = Object.assign({{}}, matched, {{ url: sender.url }});
+                      const baseTab = Object.assign({{}}, matched, {{ url: tabUrl }});
                       try {{
                         Object.defineProperty(sender, 'tab', {{ value: baseTab, writable: true, configurable: true, enumerable: true }});
                       }} catch (_) {{
@@ -15966,7 +17700,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             snap_audible,
                             &snap_all_tabs,
                         );
-                        let dom_js = format!("{}\n{}", js, TAB_CAPTURE_MEDIA_SHIM_JS);
+                        let dom_js = format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js);
                         for ev in pending_attached {
                             let is_ext_worker = (ev.target_type == "service_worker"
                                 || ev.target_type == "worker")
@@ -16111,7 +17845,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         snap_audible,
                         &snap_all_tabs,
                     );
-                    let dom_js = format!("{}\n{}", js, TAB_CAPTURE_MEDIA_SHIM_JS);
+                    let dom_js = format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js);
 
                     for (tid, is_dom) in live_ext_targets {
                         let sid = if let Some(existing) = sessions.get(&tid) {
