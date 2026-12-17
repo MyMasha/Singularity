@@ -1241,6 +1241,7 @@ pub(super) fn dispatch_http_request(
         | "/index.html"
         | "/api/logo.png"
         | "/api/favicon"
+        | "/api/tab_snapshot"
         | "/api/extensions/icon"
         | "/api/local_media"
         | "/api/web_proxy"
@@ -1361,6 +1362,35 @@ fn dispatch_static_routes(
                 return r;
             }
             handle_favicon_request_with_cfg(req, shell_mutex, Some(cfg))
+        }
+        "/api/tab_snapshot" => {
+            if let Err(r) = require_get_authed(req, cfg) {
+                return r;
+            }
+            let q = parse_query_params(&req.query);
+            let target_url = q.get("url").map(String::as_str).unwrap_or("").trim();
+            if target_url.is_empty()
+                || crate::tab_snapshot::snapshot_key_for_url(target_url).is_none()
+            {
+                return HttpResponse::text("400 Bad Request", "Invalid snapshot URL");
+            }
+            let (root, is_private) = {
+                let shell = lock_recover(shell_mutex);
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.private_browsing_active,
+                )
+            };
+            if is_private {
+                return HttpResponse::text("404 Not Found", "Snapshots disabled in private mode");
+            }
+            if let Some(bytes) = crate::tab_snapshot::load_tab_snapshot_image(&root, target_url) {
+                return HttpResponse::new("200 OK", "image/jpeg", bytes)
+                    .with_header("Cache-Control", "private, no-store")
+                    .with_header("Content-Security-Policy", "default-src 'none'")
+                    .with_header("X-Content-Type-Options", "nosniff");
+            }
+            HttpResponse::text("404 Not Found", "Tab snapshot not found")
         }
         "/api/extensions/icon" => {
             if let Err(r) = require_get_authed(req, cfg) {
@@ -2752,6 +2782,7 @@ fn dispatch_extensions_and_browsing_routes(
             let mut shell = lock_recover(shell_mutex);
             shell.roaming.profile.history.clear();
             shell.history_store.clear_all();
+            crate::tab_snapshot::clear_all_tab_snapshots(shell.roaming.root_dir());
             let _ = shell.save_history_store();
             let _ = shell.roaming.save_profile();
             HttpResponse::json_ok_true()

@@ -138,6 +138,25 @@ pub fn trim_process_working_set() {
     }
 }
 
+static LAST_FREEZE_WS_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Debounced working-set trim invoked after Stage-2 tab freezing (at most once every 15s)
+/// so frozen tab pages move out of active RAM into Windows compressed memory without thrashing.
+fn trim_process_working_set_debounced() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    let prev = LAST_FREEZE_WS_TRIM_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 15_000
+        && LAST_FREEZE_WS_TRIM_MS
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        trim_process_working_set();
+    }
+}
+
 fn is_ctrl_or_mbutton_down_cef() -> bool {
     const VK_MBUTTON: i32 = 0x04;
     const VK_CONTROL: i32 = 0x11;
@@ -239,6 +258,7 @@ pub enum CefCallbackEvent {
         width: u32,
         height: u32,
         dpr: f64,
+        ready: bool,
     },
     PrismDownloadHandoffResult {
         download_id: u32,
@@ -477,11 +497,17 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .debug_struct("ReloadActiveTab")
                 .field("bypass_cache", bypass_cache)
                 .finish(),
-            Self::ExtensionPopupResized { width, height, dpr } => f
+            Self::ExtensionPopupResized {
+                width,
+                height,
+                dpr,
+                ready,
+            } => f
                 .debug_struct("ExtensionPopupResized")
                 .field("width", width)
                 .field("height", height)
                 .field("dpr", dpr)
+                .field("ready", ready)
                 .finish(),
             Self::PrismDownloadHandoffResult {
                 download_id,
@@ -3584,7 +3610,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
 
   const filterTabs = (q) => {{
     const tabs = getAllTabs();
-    return tabs.filter((t) => {{
+    const filtered = tabs.filter((t) => {{
       if (q.active === true && !t.active) return false;
       if (q.active === false && t.active) return false;
       if (q.audible === true && !t.audible) return false;
@@ -3594,6 +3620,17 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       if (q.url && !matchesUrlPattern(t.url, q.url)) return false;
       return true;
     }});
+    if (filtered.length === 0 && q.active === true && q.audible !== true && q.pinned !== true) {{
+      const act = makeActiveTab();
+      if (act && typeof act.url === 'string' && /^(https?|file):\/\//i.test(act.url) && (!q.url || matchesUrlPattern(act.url, q.url))) {{
+        return [Object.assign({{}}, act, {{ active: true, highlighted: true, selected: true }})];
+      }}
+      const firstReal = tabs.find((t) => t && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url) && (!q.url || matchesUrlPattern(t.url, q.url)));
+      if (firstReal) {{
+        return [Object.assign({{}}, firstReal, {{ active: true, highlighted: true, selected: true }})];
+      }}
+    }}
+    return filtered;
   }};
 
   const resolveUrl = (raw) => {{
@@ -3947,13 +3984,14 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     const n = Number(m[1]);
     return isFinite(n) && n > 0 ? Math.ceil(n) : 0;
   }};
+  const isOverflowClipped = (val) => val === 'hidden' || val === 'clip';
   const isVisibleContentEl = (el) => {{
     if (!el || el.nodeType !== 1) return false;
     const tag = (el.tagName || '').toUpperCase();
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return false;
     try {{
       const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0' || cs.position === 'fixed') return false;
     }} catch (_) {{}}
     return true;
   }};
@@ -3969,21 +4007,24 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }} catch (_) {{}}
     return false;
   }};
-  const measureAndEmit = () => {{
-    timer = 0;
+  const computePopupSize = () => {{
     const html = document.documentElement;
     const body = document.body;
-    if (!body || !hasRenderedContent(body)) return;
+    if (!body || !hasRenderedContent(body)) return null;
     const vw = Math.ceil(window.innerWidth || 0);
     const vh = Math.ceil(window.innerHeight || 0);
     let htmlCs = null;
     let bodyCs = null;
     try {{ htmlCs = html ? getComputedStyle(html) : null; }} catch (_) {{}}
     try {{ bodyCs = getComputedStyle(body); }} catch (_) {{}}
-    const padRight = (bodyCs ? (parsePx(bodyCs.paddingRight) + parsePx(bodyCs.marginRight)) : 0)
-      + (htmlCs ? parsePx(htmlCs.paddingRight) : 0);
-    const padBottom = (bodyCs ? (parsePx(bodyCs.paddingBottom) + parsePx(bodyCs.marginBottom)) : 0)
-      + (htmlCs ? parsePx(htmlCs.paddingBottom) : 0);
+    const bodyClipsX = !!(bodyCs && isOverflowClipped(bodyCs.overflowX || bodyCs.overflow));
+    const bodyClipsY = !!(bodyCs && isOverflowClipped(bodyCs.overflowY || bodyCs.overflow));
+    const htmlClipsX = !!(htmlCs && isOverflowClipped(htmlCs.overflowX || htmlCs.overflow));
+    const htmlClipsY = !!(htmlCs && isOverflowClipped(htmlCs.overflowY || htmlCs.overflow));
+    const clipsX = bodyClipsX || htmlClipsX;
+    const clipsY = bodyClipsY || htmlClipsY;
+    const bodyMarginRight = bodyCs ? parsePx(bodyCs.marginRight) : 0;
+    const bodyMarginBottom = bodyCs ? parsePx(bodyCs.marginBottom) : 0;
     const htmlMinW = htmlCs ? parsePx(htmlCs.minWidth) : 0;
     const htmlMinH = htmlCs ? parsePx(htmlCs.minHeight) : 0;
     const htmlCssW = htmlCs ? parsePx(htmlCs.width) : 0;
@@ -3993,16 +4034,30 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     const bodyCssW = bodyCs ? parsePx(bodyCs.width) : 0;
     const bodyCssH = bodyCs ? parsePx(bodyCs.height) : 0;
     const bodyRect = body.getBoundingClientRect();
+    const bodyLeft = bodyRect.left || 0;
+    const bodyTop = bodyRect.top || 0;
     const bodyOffW = Math.ceil(Math.max(body.offsetWidth || 0, bodyRect.width || 0));
     const bodyOffH = Math.ceil(Math.max(body.offsetHeight || 0, bodyRect.height || 0));
     const bodyScrollW = body.scrollWidth || 0;
     const bodyScrollH = body.scrollHeight || 0;
     const htmlScrollW = html ? (html.scrollWidth || 0) : 0;
     const htmlScrollH = html ? (html.scrollHeight || 0) : 0;
-    const bodyMarginRight = bodyCs ? parsePx(bodyCs.marginRight) : 0;
-    const bodyMarginBottom = bodyCs ? parsePx(bodyCs.marginBottom) : 0;
-    const bodyRightEdge = Math.ceil((bodyRect.right || bodyOffW) + bodyMarginRight);
-    const bodyBottomEdge = Math.ceil((bodyRect.bottom || bodyOffH) + bodyMarginBottom);
+    // Detect `margin: 0 auto` centering (e.g., Dark Reader's 276px body inside a 440px viewport)
+    // so auto centering margins are never added back into the measured popup width/height.
+    const bodyCenteredX = vw > 0 && bodyOffW > 0 && bodyOffW < vw - 4 && bodyLeft >= 4 && Math.abs(bodyLeft - bodyMarginRight) <= 3;
+    const bodyCenteredY = vh > 0 && bodyOffH > 0 && bodyOffH < vh - 4 && bodyTop >= 4 && Math.abs(bodyTop - bodyMarginBottom) <= 3;
+    const padRight = (bodyCs ? (parsePx(bodyCs.paddingRight) + (bodyCenteredX ? 0 : bodyMarginRight)) : 0)
+      + (htmlCs ? parsePx(htmlCs.paddingRight) : 0);
+    const padBottom = (bodyCs ? (parsePx(bodyCs.paddingBottom) + (bodyCenteredY ? 0 : bodyMarginBottom)) : 0)
+      + (htmlCs ? parsePx(htmlCs.paddingBottom) : 0);
+    const bodyBoxW = bodyCenteredX
+      ? bodyOffW
+      : Math.ceil((bodyRect.right || bodyOffW) + bodyMarginRight);
+    const bodyBoxH = bodyCenteredY
+      ? bodyOffH
+      : Math.ceil((bodyRect.bottom || bodyOffH) + bodyMarginBottom);
+    const xOrigin = bodyCenteredX ? bodyLeft : 0;
+    const yOrigin = bodyCenteredY ? bodyTop : 0;
 
     let childUnionW = 0;
     let childUnionH = 0;
@@ -4013,64 +4068,115 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     for (let i = 0; i < children.length; i++) {{
       const el = children[i];
       if (!isVisibleContentEl(el)) continue;
-      visibleCount++;
       const r = el.getBoundingClientRect();
+      if ((r.width || 0) <= 0 && (r.height || 0) <= 0) continue;
+      let cs = null;
       let cMinW = 0;
       let cMinH = 0;
       try {{
-        const cs = getComputedStyle(el);
+        cs = getComputedStyle(el);
         cMinW = parsePx(cs.minWidth);
         cMinH = parsePx(cs.minHeight);
       }} catch (_) {{}}
+      const isAbs = !!(cs && cs.position === 'absolute');
+      if (isAbs) {{
+        const offRight = bodyOffW > 0 && (r.left || 0) >= (bodyLeft + bodyOffW - 1);
+        const offBottom = bodyOffH > 0 && (r.top || 0) >= (bodyTop + bodyOffH - 1);
+        const offLeft = (r.right || 0) <= xOrigin + 1;
+        const offTop = (r.bottom || 0) <= yOrigin + 1;
+        if (offRight || offBottom || offLeft || offTop) continue;
+      }}
+      visibleCount++;
       childMinW = Math.max(childMinW, cMinW);
       childMinH = Math.max(childMinH, cMinH);
-      const rightEdge = Math.ceil(Math.max(r.right || 0, (r.left || 0) + (el.scrollWidth || 0), r.width || 0));
-      const bottomEdge = Math.ceil(Math.max(r.bottom || 0, (r.top || 0) + (el.scrollHeight || 0), r.height || 0));
+      const childClipsX = !!(cs && isOverflowClipped(cs.overflowX || cs.overflow));
+      const childClipsY = !!(cs && isOverflowClipped(cs.overflowY || cs.overflow));
+      const relLeft = Math.max(0, (r.left || 0) - xOrigin);
+      const relTop = Math.max(0, (r.top || 0) - yOrigin);
+      const relRight = Math.max(0, (r.right || 0) - xOrigin);
+      const relBottom = Math.max(0, (r.bottom || 0) - yOrigin);
+      const rightEdge = Math.ceil(Math.max(
+        relRight,
+        childClipsX ? relRight : (relLeft + (el.scrollWidth || 0)),
+        r.width || 0
+      ));
+      const bottomEdge = Math.ceil(Math.max(
+        relBottom,
+        childClipsY ? relBottom : (relTop + (el.scrollHeight || 0)),
+        r.height || 0
+      ));
       childUnionW = Math.max(childUnionW, rightEdge);
       childUnionH = Math.max(childUnionH, bottomEdge);
     }}
 
+    if (bodyClipsX && bodyOffW >= 160 && childUnionW > bodyBoxW) {{
+      childUnionW = bodyBoxW;
+    }}
+    if (bodyClipsY && bodyOffH >= 100 && childUnionH > bodyBoxH) {{
+      childUnionH = bodyBoxH;
+    }}
+
     const explicitMinW = Math.max(htmlMinW, bodyMinW, childMinW);
     const explicitMinH = Math.max(htmlMinH, bodyMinH, childMinH);
-    const bodyStretchesViewportW = vw > 0 && Math.abs(bodyOffW - vw) <= 2 && bodyMinW === 0 && htmlMinW === 0;
+    const bodyStretchesViewportW = !bodyClipsX && vw > 0 && Math.abs(bodyOffW - vw) <= 2 && bodyMinW === 0 && htmlMinW === 0;
     const htmlFixedW = htmlCssW > 0 && (vw === 0 || Math.abs(htmlCssW - vw) > 2) ? htmlCssW : 0;
+    const bodyFixedW = bodyCssW > 0 && !bodyStretchesViewportW ? bodyCssW : 0;
     let wRaw = 0;
-    if (bodyStretchesViewportW && visibleCount > 0 && childUnionW > 0 && childUnionW < vw - 4) {{
+    if (clipsX && (bodyFixedW > 0 || htmlFixedW > 0)) {{
+      wRaw = Math.max(explicitMinW, htmlFixedW, bodyFixedW, !bodyStretchesViewportW ? bodyBoxW : 0);
+    }} else if (bodyStretchesViewportW && visibleCount > 0 && childUnionW > 0 && childUnionW < vw - 4) {{
       wRaw = Math.max(childUnionW + padRight, explicitMinW);
     }} else {{
       wRaw = Math.max(
         explicitMinW,
         htmlFixedW,
         bodyCssW > 0 && (!bodyStretchesViewportW || bodyCssW !== vw) ? bodyCssW : 0,
-        !bodyStretchesViewportW ? bodyRightEdge : 0,
-        bodyScrollW > vw ? bodyScrollW : 0,
-        htmlScrollW > vw ? htmlScrollW : 0,
+        !bodyStretchesViewportW ? bodyBoxW : 0,
+        (!clipsX && bodyScrollW > vw) ? bodyScrollW : 0,
+        (!clipsX && htmlScrollW > vw) ? htmlScrollW : 0,
         childUnionW > 0 ? childUnionW : bodyOffW
       );
     }}
 
-    const bodyStretchesViewportH = vh > 0 && Math.abs(bodyOffH - vh) <= 2 && bodyMinH === 0 && htmlMinH === 0;
+    const bodyStretchesViewportH = !bodyClipsY && vh > 0 && Math.abs(bodyOffH - vh) <= 2 && bodyMinH === 0 && htmlMinH === 0;
     const htmlFixedH = htmlCssH > 0 && (vh === 0 || Math.abs(htmlCssH - vh) > 2) ? htmlCssH : 0;
+    const bodyFixedH = bodyCssH > 0 && !bodyStretchesViewportH ? bodyCssH : 0;
     let hRaw = 0;
-    if (bodyStretchesViewportH && visibleCount > 0 && childUnionH > 0 && childUnionH < vh - 4) {{
+    if (clipsY && (bodyFixedH > 0 || htmlFixedH > 0)) {{
+      hRaw = Math.max(explicitMinH, htmlFixedH, bodyFixedH, !bodyStretchesViewportH ? bodyBoxH : 0);
+    }} else if (bodyStretchesViewportH && visibleCount > 0 && childUnionH > 0 && childUnionH < vh - 4) {{
       hRaw = Math.max(childUnionH + padBottom, explicitMinH);
     }} else {{
       hRaw = Math.max(
         explicitMinH,
         htmlFixedH,
         bodyCssH > 0 && (!bodyStretchesViewportH || bodyCssH !== vh) ? bodyCssH : 0,
-        !bodyStretchesViewportH ? bodyBottomEdge : 0,
-        bodyScrollH > vh ? bodyScrollH : 0,
-        htmlScrollH > vh ? htmlScrollH : 0,
+        !bodyStretchesViewportH ? bodyBoxH : 0,
+        (!clipsY && bodyScrollH > vh) ? bodyScrollH : 0,
+        (!clipsY && htmlScrollH > vh) ? htmlScrollH : 0,
         childUnionH > 0 ? childUnionH : bodyOffH
       );
     }}
 
-    if (wRaw < 160 || hRaw < 100) return;
+    if (wRaw < 160 || hRaw < 100) return null;
     const width = Math.max(240, Math.min(800, Math.ceil(wRaw)));
     const height = Math.max(180, Math.min(680, Math.ceil(hRaw)));
     const rawDpr = Number(window.devicePixelRatio || 1);
     const dpr = (isFinite(rawDpr) && rawDpr >= 0.5 && rawDpr <= 4.0) ? rawDpr : 1;
+    return {{ width, height, dpr }};
+  }};
+  const measureAndEmit = (forceReady) => {{
+    timer = 0;
+    const sz = computePopupSize();
+    if (!sz) return;
+    const {{ width, height, dpr }} = sz;
+    if (forceReady === true) {{
+      lastW = width;
+      lastH = height;
+      lastDpr = dpr;
+      sendOp({{ op: 'sg_ext_resize', width, height, dpr, ready: true }});
+      return;
+    }}
     if (Math.abs(width - lastW) >= 2 || Math.abs(height - lastH) >= 2 || Math.abs(dpr - lastDpr) >= 0.01) {{
       lastW = width;
       lastH = height;
@@ -4079,7 +4185,54 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }}
   }};
   const scheduleMeasure = () => {{
+    if (!initialRevealed) {{
+      scheduleInitialSettle();
+      return;
+    }}
     if (!timer) timer = setTimeout(measureAndEmit, 32);
+  }};
+  let initialRevealed = false;
+  let settleW = 0;
+  let settleH = 0;
+  let settleFrames = 0;
+  let settleRaf = 0;
+  const mountStartedAt = Date.now();
+  const runInitialSettle = () => {{
+    settleRaf = 0;
+    if (initialRevealed) return;
+    const sz = computePopupSize();
+    const elapsed = Date.now() - mountStartedAt;
+    if (sz) {{
+      if (Math.abs(sz.width - settleW) <= 1 && Math.abs(sz.height - settleH) <= 1) {{
+        settleFrames++;
+      }} else {{
+        settleW = sz.width;
+        settleH = sz.height;
+        settleFrames = 1;
+      }}
+      if (settleFrames >= 2 || elapsed >= 240) {{
+        initialRevealed = true;
+        measureAndEmit(true);
+        return;
+      }}
+    }} else if (elapsed >= 280) {{
+      return;
+    }}
+    if (typeof requestAnimationFrame === 'function') {{
+      settleRaf = requestAnimationFrame(runInitialSettle);
+    }} else {{
+      initialRevealed = true;
+      measureAndEmit(true);
+    }}
+  }};
+  const scheduleInitialSettle = () => {{
+    if (initialRevealed || settleRaf) return;
+    if (typeof requestAnimationFrame === 'function') {{
+      settleRaf = requestAnimationFrame(runInitialSettle);
+    }} else {{
+      initialRevealed = true;
+      measureAndEmit(true);
+    }}
   }};
   const attachObservers = () => {{
     try {{
@@ -4096,9 +4249,18 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
         mo.observe(document.body, {{ childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'aria-expanded', 'open'] }});
       }}
     }} catch (_) {{}}
-    scheduleMeasure();
-    try {{ setTimeout(measureAndEmit, 180); }} catch (_) {{}}
-    try {{ setTimeout(measureAndEmit, 520); }} catch (_) {{}}
+    scheduleInitialSettle();
+    try {{
+      setTimeout(() => {{
+        if (!initialRevealed) {{
+          const sz = computePopupSize();
+          if (sz) {{
+            initialRevealed = true;
+            measureAndEmit(true);
+          }}
+        }}
+      }}, 220);
+    }} catch (_) {{}}
   }};
   if (document.readyState === 'loading') {{
     document.addEventListener('DOMContentLoaded', attachObservers, {{ once: true }});
@@ -7084,6 +7246,7 @@ wrap_display_handler! {
                     width,
                     height,
                     dpr: 0.0,
+                    ready: false,
                 });
                 return 1;
             }
@@ -10298,6 +10461,10 @@ wrap_client! {
                                 .and_then(|v| v.as_f64())
                                 .filter(|d| d.is_finite() && *d >= 0.5 && *d <= 4.0)
                                 .unwrap_or(0.0);
+                            let ready = val
+                                .get("ready")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
                             if let (Some(w), Some(h)) = (w_opt, h_opt) {
                                 let width = (w.round() as i64).clamp(240, 800) as u32;
                                 let height = (h.round() as i64).clamp(180, 680) as u32;
@@ -10305,6 +10472,7 @@ wrap_client! {
                                     width,
                                     height,
                                     dpr,
+                                    ready,
                                 });
                             }
                         }
@@ -14313,6 +14481,7 @@ pub fn freeze_tab_via_cdp(
     expected_url: String,
     ui_port: u16,
     excluded_urls: Vec<String>,
+    snapshot_root: Option<PathBuf>,
 ) {
     let trimmed = expected_url.trim();
     if trimmed.is_empty()
@@ -14403,14 +14572,111 @@ pub fn freeze_tab_via_cdp(
                 return;
             };
 
-            // Trigger a full V8 Major Mark-Sweep-Compact + Blink Oilpan GC strictly on this
-            // hidden background tab BEFORE freezing (never `Memory.forciblyPurgeJavaScriptMemory`,
+            // Stage 2 proactive zero-RAM disk snapshot (strictly skipped in private mode):
+            // capture scroll offset, non-sensitive form drafts, and a lightweight JPEG preview
+            // BEFORE freezing so if this tab later transitions to Stage 3 Deep Unload, its state
+            // is already preserved on disk with zero UI-thread stall.
+            if let Some(root_dir) = snapshot_root {
+                if still_current() {
+                    let mut snap_title = String::new();
+                    let mut snap_sx = 0u32;
+                    let mut snap_sy = 0u32;
+                    let mut snap_fields: Vec<crate::tab_snapshot::SavedFormField> = Vec::new();
+                    if let Ok(eval_res) = cdp_call_session(
+                        Some(&session_id),
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": crate::tab_snapshot::CDP_CAPTURE_TAB_STATE_JS,
+                            "returnByValue": true,
+                            "silent": true
+                        }),
+                        std::time::Duration::from_millis(350),
+                        false,
+                    ) {
+                        if let Some(val) = eval_res.get("result").and_then(|r| r.get("value")) {
+                            if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+                                snap_title = t.to_string();
+                            }
+                            snap_sx = val
+                                .get("scroll_x")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                .min(u32::MAX as u64) as u32;
+                            snap_sy = val
+                                .get("scroll_y")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                .min(u32::MAX as u64) as u32;
+                            if let Some(arr) = val.get("form_fields") {
+                                if let Ok(parsed) = serde_json::from_value::<
+                                    Vec<crate::tab_snapshot::SavedFormField>,
+                                >(arr.clone())
+                                {
+                                    snap_fields = parsed;
+                                }
+                            }
+                        }
+                    }
+                    let jpeg_bytes = if still_current() {
+                        cdp_call_session(
+                            Some(&session_id),
+                            "Page.captureScreenshot",
+                            serde_json::json!({
+                                "format": "jpeg",
+                                "quality": 45,
+                                "fromSurface": true,
+                                "optimizeForSpeed": true
+                            }),
+                            std::time::Duration::from_millis(500),
+                            false,
+                        )
+                        .ok()
+                        .and_then(|v| {
+                            v.get("data")
+                                .and_then(|d| d.as_str())
+                                .map(str::to_string)
+                        })
+                        .and_then(|b64| {
+                            base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                        })
+                        .filter(|b| b.len() <= crate::tab_snapshot::MAX_SNAPSHOT_JPEG_BYTES)
+                    } else {
+                        None
+                    };
+                    if snap_sx > 0
+                        || snap_sy > 0
+                        || !snap_fields.is_empty()
+                        || jpeg_bytes.is_some()
+                    {
+                        let _ = crate::tab_snapshot::save_tab_snapshot(
+                            &root_dir,
+                            &expected_url,
+                            &snap_title,
+                            snap_sx,
+                            snap_sy,
+                            snap_fields,
+                            jpeg_bytes.as_deref(),
+                        );
+                    }
+                }
+            }
+
+            // Trigger a full V8 Major Mark-Sweep-Compact + Blink Oilpan GC plus a moderate
+            // memory-pressure notification to evict decoded image/font/layout caches strictly on
+            // this hidden background tab BEFORE freezing (never `Memory.forciblyPurgeJavaScriptMemory`,
             // which tears down execution contexts and breaks JS on resume).
             let _ = cdp_call_session(
                 Some(&session_id),
                 "HeapProfiler.collectGarbage",
                 serde_json::json!({}),
                 std::time::Duration::from_millis(1500),
+                false,
+            );
+            let _ = cdp_call_session(
+                Some(&session_id),
+                "Memory.simulatePressureNotification",
+                serde_json::json!({ "level": "moderate" }),
+                std::time::Duration::from_millis(500),
                 false,
             );
 
@@ -14430,6 +14696,7 @@ pub fn freeze_tab_via_cdp(
                 }
             };
 
+            let mut stayed_frozen = false;
             if should_freeze {
                 let _ = cdp_call_session(
                     Some(&session_id),
@@ -14448,6 +14715,8 @@ pub fn freeze_tab_via_cdp(
                         std::time::Duration::from_millis(2000),
                         false,
                     );
+                } else {
+                    stayed_frozen = true;
                 }
             }
 
@@ -14458,6 +14727,9 @@ pub fn freeze_tab_via_cdp(
                 std::time::Duration::from_millis(400),
                 false,
             );
+            if stayed_frozen {
+                trim_process_working_set_debounced();
+            }
         });
 }
 
@@ -14831,6 +15103,7 @@ struct ExtWorkerActiveTabState {
     audible: bool,
     all_tabs: Vec<ExtensionTabSnapshot>,
     seq: u64,
+    done_seq: u64,
     urgent: bool,
     attached_events: VecDeque<CdpAttachedEvent>,
 }
@@ -14838,6 +15111,7 @@ struct ExtWorkerActiveTabState {
 struct ExtWorkerSyncShared {
     state: Mutex<ExtWorkerActiveTabState>,
     cvar: Condvar,
+    done_cvar: Condvar,
 }
 
 static EXT_WORKER_SYNC: OnceLock<Arc<ExtWorkerSyncShared>> = OnceLock::new();
@@ -14927,8 +15201,22 @@ fn build_extension_worker_shim_js(
       }}
     }}
 
-    if (globalThis.__sgSwShimInstalled || globalThis.__sgExtPopupShimInstalled) return;
+    if (globalThis.__sgExtPopupShimInstalled) return;
+    if (globalThis.__sgSwShimInstalled) {{
+      if (typeof globalThis.__sgSwRepatch === 'function') {{
+        try {{ globalThis.__sgSwRepatch(); }} catch (_) {{}}
+      }}
+      return;
+    }}
     globalThis.__sgSwShimInstalled = true;
+    const SW_SHIM_MARK = Symbol.for('singularity.sw_api_shimmed');
+    const shimmedObjects = new WeakSet();
+    const isShimmed = (o) => !!(o && (shimmedObjects.has(o) || o[SW_SHIM_MARK] === true));
+    const markShimmed = (o) => {{
+      if (!o || (typeof o !== 'object' && typeof o !== 'function')) return;
+      try {{ shimmedObjects.add(o); }} catch (_) {{}}
+      try {{ Object.defineProperty(o, SW_SHIM_MARK, {{ value: true, enumerable: false, configurable: true }}); }} catch (_) {{}}
+    }};
 
     const sendSwBridge = (payload) => {{
       try {{
@@ -14978,7 +15266,7 @@ fn build_extension_worker_shim_js(
 
     const filterTabs = (q) => {{
       const tabs = getAllTabs();
-      return tabs.filter((t) => {{
+      const filtered = tabs.filter((t) => {{
         if (q.active === true && !t.active) return false;
         if (q.active === false && t.active) return false;
         if (q.audible === true && !t.audible) return false;
@@ -14988,6 +15276,17 @@ fn build_extension_worker_shim_js(
         if (q.url && !matchesUrlPattern(t.url, q.url)) return false;
         return true;
       }});
+      if (filtered.length === 0 && q.active === true && q.audible !== true && q.pinned !== true) {{
+        const act = cloneActiveTab();
+        if (act && typeof act.url === 'string' && /^(https?|file):\/\//i.test(act.url) && (!q.url || matchesUrlPattern(act.url, q.url))) {{
+          return [Object.assign({{}}, act, {{ active: true, highlighted: true, selected: true }})];
+        }}
+        const firstReal = tabs.find((t) => t && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url) && (!q.url || matchesUrlPattern(t.url, q.url)));
+        if (firstReal) {{
+          return [Object.assign({{}}, firstReal, {{ active: true, highlighted: true, selected: true }})];
+        }}
+      }}
+      return filtered;
     }};
 
     const finishApi = (cb, value) => {{
@@ -15010,28 +15309,34 @@ fn build_extension_worker_shim_js(
           try {{ ns[propName] = orig; }} catch (__) {{ return; }}
         }}
       }}
+      if (isShimmed(orig)) return;
       let allWritten = true;
       for (const [k, v] of Object.entries(patch)) {{
         let written = false;
         try {{
           Object.defineProperty(orig, k, {{ value: v, writable: true, configurable: true, enumerable: true }});
-          written = true;
+          written = (orig[k] === v);
         }} catch (_) {{}}
         if (!written) {{
           try {{ orig[k] = v; written = (orig[k] === v); }} catch (_) {{}}
         }}
         if (!written) allWritten = false;
       }}
-      if (!allWritten && typeof Proxy === 'function') {{
+      if (allWritten) {{
+        markShimmed(orig);
+        return;
+      }}
+      if (typeof Proxy === 'function') {{
         try {{
           const proxy = new Proxy(Object.create(null), {{
             get(_t, prop) {{
+              if (prop === SW_SHIM_MARK) return true;
               if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(patch, prop)) return patch[prop];
               const val = orig[prop];
               return typeof val === 'function' ? val.bind(orig) : val;
             }},
             has(_t, prop) {{
-              return (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(patch, prop)) || (prop in orig);
+              return prop === SW_SHIM_MARK || (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(patch, prop)) || (prop in orig);
             }},
             ownKeys() {{
               return Array.from(new Set([...Reflect.ownKeys(orig), ...Object.keys(patch)]));
@@ -15047,15 +15352,25 @@ fn build_extension_worker_shim_js(
             }}
           }});
           Object.defineProperty(ns, propName, {{ value: proxy, writable: true, configurable: true, enumerable: true }});
+          markShimmed(proxy);
+          markShimmed(orig);
         }} catch (_) {{}}
       }}
     }};
 
-    // CRITICAL: ONLY synthesize `sender.tab` for web/file content scripts (`http(s)://` or `file://`).
+    const shouldAlignSenderTab = (sender, tabs) => {{
+      if (!sender || typeof sender !== 'object') return false;
+      if (typeof sender.url !== 'string' || !/^(https?|file):\/\//i.test(sender.url)) return false;
+      if (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0) return true;
+      if (tabs.length > 0 && !tabs.some((t) => t && Number(t.id) === Number(sender.tab.id))) return true;
+      return false;
+    }};
+
+    // CRITICAL: ONLY synthesize/align `sender.tab` for web/file content scripts (`http(s)://` or `file://`).
     // NEVER fabricate `sender.tab` for `chrome-extension://` senders (popups, offscreen docs, options
     // pages MUST keep `sender.tab === undefined`, matching Google Chrome!).
     const wrapEventSenderTab = (evObj) => {{
-      if (!evObj || typeof evObj.addListener !== 'function') return;
+      if (!evObj || typeof evObj.addListener !== 'function' || isShimmed(evObj)) return;
       const origAdd = evObj.addListener.bind(evObj);
       const origRem = typeof evObj.removeListener === 'function' ? evObj.removeListener.bind(evObj) : null;
       const origHas = typeof evObj.hasListener === 'function' ? evObj.hasListener.bind(evObj) : null;
@@ -15068,14 +15383,8 @@ fn build_extension_worker_shim_js(
             wrapped = function(message, sender, sendResponse) {{
               let effSender = sender;
               try {{
-                if (
-                  sender &&
-                  typeof sender === 'object' &&
-                  (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0) &&
-                  typeof sender.url === 'string' &&
-                  /^(https?|file):\/\//i.test(sender.url)
-                ) {{
-                  const tabs = getAllTabs();
+                const tabs = getAllTabs();
+                if (shouldAlignSenderTab(sender, tabs)) {{
                   const matched = tabs.find((t) => t && t.url === sender.url) || cloneActiveTab() || {{
                     id: 1,
                     windowId: 1,
@@ -15115,11 +15424,12 @@ fn build_extension_worker_shim_js(
         try {{ Object.defineProperty(evObj, k, {{ value: v, writable: true, configurable: true }}); }}
         catch (_) {{ try {{ evObj[k] = v; }} catch (__) {{}} }}
       }}
+      markShimmed(evObj);
     }};
 
     const installNs = (ns) => {{
       if (!ns) return;
-      if (ns.tabs) {{
+      if (ns.tabs && !isShimmed(ns.tabs)) {{
         const origTabs = ns.tabs;
         const origQuery = typeof origTabs.query === 'function' ? origTabs.query.bind(origTabs) : null;
         const origGet = typeof origTabs.get === 'function' ? origTabs.get.bind(origTabs) : null;
@@ -15254,7 +15564,7 @@ fn build_extension_worker_shim_js(
         patchObject(ns, 'tabs', tabsPatch, false);
       }}
 
-      if (ns.windows) {{
+      if (ns.windows && !isShimmed(ns.windows)) {{
         const fakeWin = () => {{
           return {{ id: 1, focused: true, alwaysOnTop: false, incognito: false, type: 'normal', state: 'normal', tabs: getAllTabs() }};
         }};
@@ -15310,7 +15620,7 @@ fn build_extension_worker_shim_js(
       if (ns.runtime) {{
         if (ns.runtime.onMessageExternal) wrapEventSenderTab(ns.runtime.onMessageExternal);
         if (ns.runtime.onMessage) wrapEventSenderTab(ns.runtime.onMessage);
-        if (ns.runtime.onConnect && typeof ns.runtime.onConnect.addListener === 'function') {{
+        if (ns.runtime.onConnect && typeof ns.runtime.onConnect.addListener === 'function' && !isShimmed(ns.runtime.onConnect)) {{
           const evObj = ns.runtime.onConnect;
           const origAdd = evObj.addListener.bind(evObj);
           const origRem = typeof evObj.removeListener === 'function' ? evObj.removeListener.bind(evObj) : null;
@@ -15324,14 +15634,8 @@ fn build_extension_worker_shim_js(
                 wrapped = function(port) {{
                   try {{
                     const sender = port && port.sender;
-                    if (
-                      sender &&
-                      typeof sender === 'object' &&
-                      (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0) &&
-                      typeof sender.url === 'string' &&
-                      /^(https?|file):\/\//i.test(sender.url)
-                    ) {{
-                      const tabs = getAllTabs();
+                    const tabs = getAllTabs();
+                    if (shouldAlignSenderTab(sender, tabs)) {{
                       const matched = tabs.find((t) => t && t.url === sender.url) || cloneActiveTab() || {{
                         id: 1, windowId: 1, index: 0, active: true, highlighted: true,
                         incognito: false, status: 'complete', url: '', title: '', audible: false
@@ -15357,12 +15661,21 @@ fn build_extension_worker_shim_js(
             try {{ Object.defineProperty(evObj, k, {{ value: v, writable: true, configurable: true }}); }}
             catch (_) {{ try {{ evObj[k] = v; }} catch (__) {{}} }}
           }}
+          markShimmed(evObj);
         }}
       }}
     }};
 
-    if (typeof chrome !== 'undefined') installNs(chrome);
-    if (typeof browser !== 'undefined' && browser !== chrome) installNs(browser);
+    const patchAllNs = () => {{
+      try {{
+        if (typeof chrome !== 'undefined') installNs(chrome);
+        if (typeof browser !== 'undefined' && browser !== chrome) installNs(browser);
+      }} catch (_) {{}}
+    }};
+    try {{ Object.defineProperty(globalThis, '__sgSwRepatch', {{ value: patchAllNs, enumerable: false, configurable: true }}); }} catch (_) {{ globalThis.__sgSwRepatch = patchAllNs; }}
+    patchAllNs();
+    try {{ queueMicrotask(patchAllNs); }} catch (_) {{}}
+    try {{ setTimeout(patchAllNs, 0); }} catch (_) {{}}
   }} catch (_) {{}}
 }})();"#,
         url_json = url_json,
@@ -15383,10 +15696,12 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 audible: false,
                 all_tabs: Vec::new(),
                 seq: 0,
+                done_seq: 0,
                 urgent: false,
                 attached_events: VecDeque::new(),
             }),
             cvar: Condvar::new(),
+            done_cvar: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
@@ -15395,6 +15710,14 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 let mut sessions: HashMap<String, String> = HashMap::new();
                 let mut installed_sessions: HashSet<String> = HashSet::new();
                 let mut last_seq = 0u64;
+                let mark_seq_done = |seq: u64| {
+                    if let Ok(mut g) = worker_shared.state.lock() {
+                        if g.done_seq != seq {
+                            g.done_seq = seq;
+                            worker_shared.done_cvar.notify_all();
+                        }
+                    }
+                };
                 loop {
                     let mut pending_attached: Vec<CdpAttachedEvent> = Vec::new();
                     let snapshot_opt: Option<(u64, String, String, bool, Vec<ExtensionTabSnapshot>)> = {
@@ -15553,6 +15876,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     }
 
                     if !is_dynamic_extensions_active() {
+                        mark_seq_done(last_seq);
                         continue;
                     }
                     // CRITICAL: Always pass an explicit `filter` including `service_worker`, `page`,
@@ -15564,10 +15888,12 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         std::time::Duration::from_millis(1200),
                         false,
                     ) else {
+                        mark_seq_done(last_seq);
                         continue;
                     };
                     let Some(infos) = targets_val.get("targetInfos").and_then(|v| v.as_array())
                     else {
+                        mark_seq_done(last_seq);
                         continue;
                     };
 
@@ -15609,6 +15935,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     }
 
                     if live_ext_targets.is_empty() {
+                        mark_seq_done(last_seq);
                         continue;
                     }
 
@@ -15687,6 +16014,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             }
                         }
                     }
+                    mark_seq_done(last_seq);
                 }
             });
         shared
@@ -15755,6 +16083,57 @@ pub fn sync_extension_workers_tabs_cef(
         }
         guard.seq = guard.seq.wrapping_add(1);
         shared.cvar.notify_one();
+    }
+}
+
+/// Urgently updates every running `chrome-extension://` Service Worker with the active-tab snapshot
+/// and pumps CEF briefly (up to `max_wait`, typically 3–10ms) so the Service Worker ALREADY holds
+/// the current tab URL and patched `chrome.tabs` BEFORE an extension popup queries it (fixes
+/// Dark Reader showing `× about:` on initial popup open).
+pub fn sync_extension_workers_tabs_cef_wait(
+    tab_id: u64,
+    url: &str,
+    title: &str,
+    audible: bool,
+    tabs: Vec<ExtensionTabSnapshot>,
+    max_wait: std::time::Duration,
+) {
+    let shared = ensure_ext_worker_sync_thread();
+    let target_seq = {
+        let Ok(mut guard) = shared.state.lock() else {
+            return;
+        };
+        guard.tab_id = tab_id;
+        guard.url.clear();
+        guard.url.push_str(url);
+        guard.title.clear();
+        guard.title.push_str(title);
+        guard.audible = audible;
+        guard.all_tabs = tabs;
+        guard.urgent = true;
+        guard.seq = guard.seq.wrapping_add(1);
+        let seq = guard.seq;
+        shared.cvar.notify_one();
+        seq
+    };
+    if !is_dynamic_extensions_active() || max_wait.is_zero() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        pump_cef_message_loop();
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let Ok(guard) = shared.state.lock() else {
+            break;
+        };
+        if (guard.done_seq.wrapping_sub(target_seq) as i64) >= 0 {
+            break;
+        }
+        let slice = (deadline - now).min(std::time::Duration::from_millis(3));
+        let _ = shared.done_cvar.wait_timeout(guard, slice);
     }
 }
 

@@ -563,6 +563,8 @@ pub(super) struct ExtPopupState {
     pub(super) anchor_bottom: Option<f64>,
     pub(super) viewport_w: Option<f64>,
     pub(super) opened_at: std::time::Instant,
+    pub(super) cloaked: bool,
+    pub(super) pending_uncloak_deadline: Option<std::time::Instant>,
     // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
     pub(super) browser: CefBrowserHandle,
     pub(super) window: Window,
@@ -984,6 +986,66 @@ pub(super) fn get_win32_monitor_work_area(
     Some((mi.rc_work.left, mi.rc_work.top, w, h))
 }
 
+/// Forces Windows to re-run `WM_NCCALCSIZE` when a maximized borderless window's client rect
+/// diverges from its monitor `rcWork` (e.g., Windows Aero Snap drag-to-top, where `WM_NCCALCSIZE`
+/// fires before `WS_MAXIMIZE` settles and `tao` subtracts `insets.bottom`, leaving an ~8px gap
+/// at the bottom showing windows behind Singularity). A 2px tolerance absorbs `tao`'s 1px
+/// auto-hide taskbar adjustment so this never loops.
+pub(super) fn reconcile_maximized_work_area_win32(hwnd: *mut core::ffi::c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsZoomed(hwnd: *mut core::ffi::c_void) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    let is_zoomed = unsafe { IsWindow(hwnd) != 0 && IsZoomed(hwnd) != 0 };
+    if !is_zoomed {
+        return false;
+    }
+    let Some((cx, cy, cw, ch)) = get_win32_client_screen_rect(hwnd) else {
+        return false;
+    };
+    let Some((mx, my, mw, mh)) = get_win32_monitor_work_area(hwnd) else {
+        return false;
+    };
+    let mismatch = cx.abs_diff(mx) > 2
+        || cy.abs_diff(my) > 2
+        || cw.abs_diff(mw) > 2
+        || ch.abs_diff(mh) > 2;
+    if !mismatch {
+        return false;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+    ensure_win32_clip_children(hwnd);
+    true
+}
+
 /// Atomically moves and sizes a frameless `WS_POPUP` floating popover in physical screen pixels
 /// via a single `SetWindowPos` call (avoids two-step `set_inner_size` + `set_outer_position` drift).
 pub(super) fn set_floating_popover_bounds_win32(
@@ -1245,6 +1307,7 @@ pub(super) struct BrowserWindowState {
     pub(super) ui_recovery_attempts: u8,
     pub(super) was_minimized: bool,
     pub(super) last_ext_popup_closed: Option<(String, std::time::Instant)>,
+    pub(super) ext_popup_size_cache: HashMap<String, (u32, u32)>,
     pub(super) last_floating_popover_closed: Option<(String, std::time::Instant)>,
     pub(super) last_nav_at: Option<std::time::Instant>,
     pub(super) top_bar_extra_logical_px: u32,
@@ -1396,6 +1459,22 @@ impl BrowserWindowState {
         }
     }
 
+    pub(super) fn reveal_ext_popup_now(&mut self) {
+        if let Some(ref mut p) = self.ext_popup {
+            let pop_hwnd = p.window.hwnd() as *mut core::ffi::c_void;
+            p.cloaked = false;
+            p.pending_uncloak_deadline = None;
+            p.opened_at = std::time::Instant::now();
+            if p.auto_dismiss {
+                p.window.set_visible(true);
+                enforce_floating_popover_style_win32(pop_hwnd);
+                set_win32_window_cloaked(pop_hwnd, false);
+                super::win32_native::bring_win32_window_to_front(p.window.hwnd());
+                p.browser.focus();
+            }
+        }
+    }
+
     pub(super) fn hide_floating_popover(&mut self) {
         let mut closed_kind: Option<String> = None;
         if let Some(ref mut fp) = self.floating_popover {
@@ -1537,6 +1616,10 @@ impl BrowserWindowState {
             // before `ITaskbarList2::MarkFullscreenWindow`, so we avoid firing a second
             // `SWP_FRAMECHANGED` that could resurface the taskbar strip.
             ensure_win32_clip_children(hwnd);
+            if self.window.is_maximized() && reconcile_maximized_work_area_win32(hwnd) {
+                self.layout_cache.invalidate_ui();
+                self.layout_cache.invalidate_tab(None);
+            }
         }
 
         let mut phys = self.window.inner_size();
@@ -2235,7 +2318,14 @@ pub(super) fn build_resume_init_script(
     start_paused: bool,
 ) -> Option<String> {
     let resume_ms = resume_time_sec.filter(|&s| s >= 1).map(|s| s.saturating_mul(1000));
-    build_resume_init_script_exact(target_url, resume_ms, resume_scroll_y, start_paused, false)
+    build_resume_init_script_exact(
+        target_url,
+        resume_ms,
+        resume_scroll_y,
+        start_paused,
+        false,
+        None,
+    )
 }
 
 pub(super) fn build_resume_init_script_exact(
@@ -2244,15 +2334,30 @@ pub(super) fn build_resume_init_script_exact(
     resume_scroll_y: Option<u32>,
     start_paused: bool,
     strip_injected_t: bool,
+    disk_snapshot: Option<&crate::tab_snapshot::TabDiskSnapshot>,
 ) -> Option<String> {
     let target_ms = resume_time_ms.unwrap_or(0).min(864_000_000);
-    let target_scroll = resume_scroll_y.unwrap_or(0).min(10_000_000);
-    if !start_paused && target_ms < 500 && target_scroll < 40 {
+    let snap_scroll_x = disk_snapshot.map(|s| s.scroll_x).unwrap_or(0).min(10_000_000);
+    let target_scroll = resume_scroll_y
+        .filter(|&sy| sy >= 40)
+        .or_else(|| disk_snapshot.map(|s| s.scroll_y))
+        .unwrap_or(0)
+        .min(10_000_000);
+    let saved_forms = disk_snapshot
+        .map(|s| s.form_fields.as_slice())
+        .unwrap_or(&[]);
+    if !start_paused
+        && target_ms < 500
+        && target_scroll < 40
+        && snap_scroll_x < 40
+        && saved_forms.is_empty()
+    {
         return None;
     }
     let target_sec_js = format!("{:.3}", (target_ms as f64) / 1000.0);
     let expected_norm = normalize_url_without_media_time(target_url);
     let expected_json = serde_json::to_string(&expected_norm).ok()?;
+    let saved_forms_json = serde_json::to_string(saved_forms).unwrap_or_else(|_| "[]".to_string());
     let nonce_key = format!("__singularity_resumed_{}", random_hex::<8>());
     let nonce_json = serde_json::to_string(&nonce_key).ok()?;
     let start_paused_js = if start_paused { "true" } else { "false" };
@@ -2263,7 +2368,9 @@ pub(super) fn build_resume_init_script_exact(
   const expectedNorm = {expected_json};
   const nonceKey = {nonce_json};
   const targetSec = {target_sec_js};
+  const targetScrollX = {snap_scroll_x};
   const targetScroll = {target_scroll};
+  const savedForms = {saved_forms_json};
   const startPaused = {start_paused_js};
   const stripInjectedT = {strip_injected_t_js};
   function normUrl(raw) {{
@@ -2298,7 +2405,10 @@ pub(super) fn build_resume_init_script_exact(
   const needSeek = targetSec >= 0.5;
   let mediaSettled = !needSeek;
   let firstSeekAt = 0;
-  let scrollDone = targetScroll < 40;
+  let scrollDone = targetScroll < 40 && targetScrollX < 40;
+  let userScrolled = false;
+  let formsDone = !Array.isArray(savedForms) || savedForms.length === 0;
+  const restoredFormIndices = new Set();
   let userPlayIntent = !startPaused;
   let userSeekInteracted = false;
   let urlCleaned = !stripInjectedT;
@@ -2457,13 +2567,95 @@ pub(super) fn build_resume_init_script_exact(
     }}
   }}
 
+  function setNativeControlValue(el, val) {{
+    try {{
+      const proto = el.tagName === "TEXTAREA"
+        ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
+        : (el.tagName === "SELECT"
+          ? (typeof HTMLSelectElement !== "undefined" ? HTMLSelectElement.prototype : null)
+          : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null));
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+      if (desc && typeof desc.set === "function") {{
+        desc.set.call(el, val);
+      }} else {{
+        el.value = val;
+      }}
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    }} catch (_) {{}}
+  }}
+
+  function tryApplySavedForms() {{
+    if (formsDone) return;
+    if (!matchesTargetPage()) {{ formsDone = true; return; }}
+    if (!document.body) return;
+    let remaining = 0;
+    for (let i = 0; i < savedForms.length; i++) {{
+      if (restoredFormIndices.has(i)) continue;
+      const spec = savedForms[i];
+      if (!spec || typeof spec !== "object") {{ restoredFormIndices.add(i); continue; }}
+      let el = null;
+      if (spec.id) {{
+        el = document.getElementById(spec.id);
+      }}
+      if (!el && spec.name) {{
+        const list = document.getElementsByName(spec.name);
+        for (let j = 0; j < list.length; j++) {{
+          const cand = list[j];
+          if (cand && String(cand.tagName || "").toLowerCase() === spec.tag) {{
+            if (spec.field_type === "radio" && String(cand.value || "") !== String(spec.value || "")) continue;
+            el = cand;
+            break;
+          }}
+        }}
+      }}
+      if (!el) {{
+        remaining++;
+        continue;
+      }}
+      const t = String(el.type || "").toLowerCase();
+      if (t === "password" || t === "hidden" || t === "file" || el.disabled || el.readOnly) {{
+        restoredFormIndices.add(i);
+        continue;
+      }}
+      if (spec.tag === "input" && (t === "checkbox" || t === "radio") && typeof spec.checked === "boolean") {{
+        if (el.checked !== spec.checked) {{
+          el.checked = spec.checked;
+          try {{ el.dispatchEvent(new Event("change", {{ bubbles: true }})); }} catch (_) {{}}
+        }}
+      }} else if (typeof spec.value === "string" && spec.value.length > 0) {{
+        const cur = String(el.value || "");
+        let defVal = typeof el.defaultValue === "string" ? el.defaultValue : "";
+        if (spec.tag === "select" && el.options) {{
+          const opts = Array.from(el.options);
+          const defOpt = opts.find((o) => o && o.defaultSelected) || opts[0];
+          defVal = defOpt ? String(defOpt.value || "") : "";
+        }}
+        if (cur === "" || cur === defVal) {{
+          setNativeControlValue(el, spec.value);
+        }}
+      }}
+      restoredFormIndices.add(i);
+    }}
+    if (remaining === 0) formsDone = true;
+  }}
+
   function tryApplyScroll() {{
-    if (scrollDone) return;
+    if (scrollDone || userScrolled) return;
     if (!matchesTargetPage()) {{ scrollDone = true; return; }}
-    if (window.scrollY < 40 && document.documentElement.scrollHeight > targetScroll + 80) {{
-      window.scrollTo(0, targetScroll);
+    const docEl = document.documentElement;
+    const canY = targetScroll < 40 || (docEl && docEl.scrollHeight > targetScroll + 80);
+    const canX = targetScrollX < 40 || (docEl && docEl.scrollWidth > targetScrollX + 40);
+    if (window.scrollY < 40 && window.scrollX < 40 && canY && canX) {{
+      window.scrollTo(targetScrollX, targetScroll);
       scrollDone = true;
     }}
+  }}
+
+  if (!scrollDone) {{
+    const cancelScrollRestore = () => {{ userScrolled = true; scrollDone = true; }};
+    window.addEventListener("wheel", cancelScrollRestore, {{ once: true, passive: true }});
+    window.addEventListener("touchmove", cancelScrollRestore, {{ once: true, passive: true }});
   }}
 
   function pauseAllMediaAndYt() {{
@@ -2579,6 +2771,7 @@ pub(super) fn build_resume_init_script_exact(
     window.addEventListener("popstate", finishMediaResume, true);
   }}
 
+  document.addEventListener("DOMContentLoaded", function() {{ tryApplySavedForms(); tryApplyScroll(); }}, {{ once: true }});
   document.addEventListener("loadedmetadata", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
   document.addEventListener("loadeddata", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
   document.addEventListener("canplay", function() {{ tryApplyMedia(); if (startPaused && !userPlayIntent) pauseAllMediaAndYt(); }}, true);
@@ -2591,15 +2784,17 @@ pub(super) fn build_resume_init_script_exact(
   document.addEventListener("playing", tryApplyMedia, true);
   window.addEventListener("load", function() {{
     tryApplyMedia();
+    tryApplySavedForms();
     if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
     setTimeout(tryApplyScroll, 350);
   }}, {{ once: true }});
   const timer = setInterval(function() {{
     attempts++;
     tryApplyMedia();
+    tryApplySavedForms();
     tryApplyScroll();
     if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
-    if ((mediaSettled && scrollDone && (!startPaused || userPlayIntent)) || attempts >= 45) {{
+    if ((mediaSettled && scrollDone && formsDone && (!startPaused || userPlayIntent)) || attempts >= 45) {{
       finishMediaResume();
       clearInterval(timer);
     }}
@@ -2847,6 +3042,7 @@ pub(super) fn create_browser_window(
         floating_popover: None,
         toast_overlay: None,
         last_ext_popup_closed: None,
+        ext_popup_size_cache: HashMap::new(),
         last_floating_popover_closed: None,
         last_nav_at: None,
         top_bar_extra_logical_px: 0,

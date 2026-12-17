@@ -13,6 +13,7 @@ pub mod prism;
 pub mod roaming_store;
 pub mod server;
 pub mod shell;
+pub mod tab_snapshot;
 pub mod ui_app;
 pub mod updater;
 pub(crate) mod wasapi_loopback;

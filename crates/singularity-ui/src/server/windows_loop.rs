@@ -130,6 +130,8 @@ fn collect_extension_tabs_snapshot(
 
     let mut snapshots = Vec::with_capacity(tab_ids.len());
     let mut active_audible = false;
+    let active_web_live =
+        st.web_visible || (!st.overlay_open && st.tab_browsers.contains_key(&st.active_tab_id));
 
     for tid in tab_ids {
         let url = st
@@ -148,7 +150,7 @@ fn collect_extension_tabs_snapshot(
             continue;
         }
         let title = st.tab_last_titles.get(&tid).cloned().unwrap_or_default();
-        let is_active = st.web_visible && tid == st.active_tab_id;
+        let is_active = active_web_live && tid == st.active_tab_id;
         let is_muted = st
             .tab_browsers
             .get(&tid)
@@ -178,7 +180,9 @@ fn sync_extension_workers_for_window(
     urgent: bool,
 ) {
     let (active_audible, all_tabs) = collect_extension_tabs_snapshot(st, audible_tabs, wid, bind_port);
-    let (eff_url, eff_title) = if st.web_visible {
+    let active_web_live =
+        st.web_visible || (!st.overlay_open && st.tab_browsers.contains_key(&st.active_tab_id));
+    let (eff_url, eff_title) = if active_web_live {
         let u = st
             .tab_browsers
             .get(&st.active_tab_id)
@@ -1576,6 +1580,10 @@ pub(super) fn run_windows_frameless_browser(
             st.floating_popover
                 .as_ref()
                 .is_some_and(|fp| fp.visible && fp.pending_uncloak_deadline.is_some())
+                || st
+                    .ext_popup
+                    .as_ref()
+                    .is_some_and(|p| p.cloaked && p.pending_uncloak_deadline.is_some())
         });
         let has_loading_tab = has_pending_popover_reveal
             || windows
@@ -1585,7 +1593,9 @@ pub(super) fn run_windows_frameless_browser(
             .values()
             .any(|st| st.toast_overlay.as_ref().is_some_and(|t| t.is_active()));
         let has_auto_popup = windows.values().any(|st| {
-            st.ext_popup.as_ref().is_some_and(|p| p.auto_dismiss)
+            st.ext_popup
+                .as_ref()
+                .is_some_and(|p| p.auto_dismiss || p.pending_uncloak_deadline.is_some())
                 || st.floating_popover.as_ref().is_some_and(|fp| {
                     fp.visible && (fp.auto_dismiss || fp.pending_uncloak_deadline.is_some())
                 })
@@ -1642,6 +1652,13 @@ pub(super) fn run_windows_frameless_browser(
                                 .is_some_and(|deadline| now >= deadline)
                     }) {
                         st.reveal_floating_popover_now();
+                    }
+                    if st.ext_popup.as_ref().is_some_and(|p| {
+                        p.cloaked
+                            && p.pending_uncloak_deadline
+                                .is_some_and(|deadline| now >= deadline)
+                    }) {
+                        st.reveal_ext_popup_now();
                     }
                 }
                 if has_active_toast {
@@ -1804,6 +1821,16 @@ pub(super) fn run_windows_frameless_browser(
                             next_cef_pump = deadline;
                         }
                     }
+                    if let Some(deadline) = st
+                        .ext_popup
+                        .as_ref()
+                        .filter(|p| p.cloaked)
+                        .and_then(|p| p.pending_uncloak_deadline)
+                    {
+                        if next_cef_pump > deadline {
+                            next_cef_pump = deadline;
+                        }
+                    }
                 }
                 *control_flow = if cef_guard.is_some() {
                     ControlFlow::WaitUntil(next_cef_pump)
@@ -1943,7 +1970,10 @@ pub(super) fn run_windows_frameless_browser(
                     if let Some(ref p) = st.ext_popup {
                         let inside_popup =
                             is_win32_focus_inside_popup(p.window.hwnd() as *mut core::ffi::c_void);
-                        if p.opened_at.elapsed() < Duration::from_millis(500) || inside_popup {
+                        if p.cloaked
+                            || p.opened_at.elapsed() < Duration::from_millis(500)
+                            || inside_popup
+                        {
                             return;
                         }
                         if p.auto_dismiss {
@@ -1992,6 +2022,7 @@ pub(super) fn run_windows_frameless_browser(
                             .map(|p| {
                                 p.window_id == window_id
                                     && p.auto_dismiss
+                                    && !p.cloaked
                                     && p.opened_at.elapsed() >= Duration::from_millis(500)
                                     && !is_win32_focus_inside_popup(
                                         p.window.hwnd() as *mut core::ffi::c_void,
@@ -2158,7 +2189,9 @@ pub(super) fn run_windows_frameless_browser(
                         .ext_popup
                         .as_ref()
                         .map(|p| {
-                            p.auto_dismiss && p.opened_at.elapsed() >= Duration::from_millis(500)
+                            p.auto_dismiss
+                                && !p.cloaked
+                                && p.opened_at.elapsed() >= Duration::from_millis(500)
                         })
                         .unwrap_or(false);
                     if should_close {
@@ -2201,6 +2234,7 @@ pub(super) fn run_windows_frameless_browser(
                             && windows.values().any(|w| {
                                 w.ext_popup.as_ref().is_some_and(|p| {
                                     p.auto_dismiss
+                                        && !p.cloaked
                                         && p.opened_at.elapsed() >= Duration::from_millis(500)
                                 }) || w.floating_popover.as_ref().is_some_and(|fp| {
                                     fp.visible
@@ -2222,6 +2256,7 @@ pub(super) fn run_windows_frameless_browser(
                                         .as_ref()
                                         .map(|p| {
                                             p.auto_dismiss
+                                                && !p.cloaked
                                                 && p.opened_at.elapsed()
                                                     >= Duration::from_millis(500)
                                                 && !is_win32_focus_inside_popup(
@@ -3342,7 +3377,12 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
-                    CefCallbackEvent::ExtensionPopupResized { width, height, dpr } => {
+                    CefCallbackEvent::ExtensionPopupResized {
+                        width,
+                        height,
+                        dpr,
+                        ready,
+                    } => {
                         if let Some(st) = windows.get_mut(&wid) {
                             let scale = sanitize_scale_factor(st.window.scale_factor());
                             let main_hwnd = st.window.hwnd() as *mut core::ffi::c_void;
@@ -3361,7 +3401,26 @@ pub(super) fn run_windows_frameless_browser(
                                         ws.height.min(i32::MAX as u32) as i32,
                                     )
                                 });
-                            if let Some(ref p) = st.ext_popup {
+                            let top_chrome_logical = st.effective_top_chrome_logical_height();
+                            let monitor_work = get_win32_monitor_work_area(main_hwnd).or_else(|| {
+                                st.window
+                                    .current_monitor()
+                                    .or_else(|| st.window.primary_monitor())
+                                    .map(|m| {
+                                        let mpos = m.position();
+                                        let msize = m.size();
+                                        (
+                                            mpos.x,
+                                            mpos.y,
+                                            msize.width.min(i32::MAX as u32) as i32,
+                                            msize.height.min(i32::MAX as u32) as i32,
+                                        )
+                                    })
+                            });
+                            let mut cache_entry: Option<(String, u32, u32)> = None;
+                            let mut reveal_now = false;
+                            let mut reveal_deadline: Option<std::time::Instant> = None;
+                            if let Some(ref mut p) = st.ext_popup {
                                 if p.auto_dismiss {
                                     // `ui_css_to_phys` converts UI-shell CSS coordinates (anchor_x,
                                     // anchor_bottom, top bar height) into screen pixels. The popup
@@ -3381,13 +3440,13 @@ pub(super) fn run_windows_frameless_browser(
                                             p.window.scale_factor()
                                         },
                                     );
-                                    let pop_w = (width.clamp(240, 800)) as f64;
-                                    let pop_h = (height.clamp(180, 680)) as f64;
+                                    let clamped_w = width.clamp(240, 800);
+                                    let clamped_h = height.clamp(180, 680);
+                                    let pop_w = clamped_w as f64;
+                                    let pop_h = clamped_h as f64;
                                     let mut pop_phys_w = (pop_w * popup_scale).round() as i32;
                                     let mut pop_phys_h = (pop_h * popup_scale).round() as i32;
-                                    let bar_phys_h = (st.effective_top_chrome_logical_height()
-                                        * ui_css_to_phys)
-                                        .round() as i32;
+                                    let bar_phys_h = (top_chrome_logical * ui_css_to_phys).round() as i32;
                                     let margin = (8.0 * ui_css_to_phys).round() as i32;
                                     let anchor_phys_x = p
                                         .anchor_x
@@ -3422,23 +3481,7 @@ pub(super) fn run_windows_frameless_browser(
                                             )
                                         });
                                     let mut py = client_y.saturating_add(anchor_y_off);
-                                    if let Some((mx, my, mon_w, mon_h)) =
-                                        get_win32_monitor_work_area(main_hwnd).or_else(|| {
-                                            st.window
-                                                .current_monitor()
-                                                .or_else(|| st.window.primary_monitor())
-                                                .map(|m| {
-                                                    let mpos = m.position();
-                                                    let msize = m.size();
-                                                    (
-                                                        mpos.x,
-                                                        mpos.y,
-                                                        msize.width.min(i32::MAX as u32) as i32,
-                                                        msize.height.min(i32::MAX as u32) as i32,
-                                                    )
-                                                })
-                                        })
-                                    {
+                                    if let Some((mx, my, mon_w, mon_h)) = monitor_work {
                                         let avail_w = mon_w.saturating_sub(margin.saturating_mul(2));
                                         let avail_h = mon_h.saturating_sub(margin.saturating_mul(2));
                                         if avail_w > 0 {
@@ -3465,6 +3508,13 @@ pub(super) fn run_windows_frameless_browser(
                                         py = py.clamp(mon_min_y, mon_max_y);
                                     }
                                     let pop_hwnd = p.window.hwnd() as *mut core::ffi::c_void;
+                                    let prev_client = get_win32_client_screen_rect(pop_hwnd);
+                                    let size_changed = prev_client
+                                        .map(|(_, _, cw, ch)| {
+                                            cw.abs_diff(pop_phys_w) > 2
+                                                || ch.abs_diff(pop_phys_h) > 2
+                                        })
+                                        .unwrap_or(true);
                                     enforce_floating_popover_style_win32(pop_hwnd);
                                     set_floating_popover_bounds_win32(
                                         pop_hwnd,
@@ -3482,6 +3532,31 @@ pub(super) fn run_windows_frameless_browser(
                                         actual_w.max(1) as u32,
                                         actual_h.max(1) as u32,
                                     );
+                                    if ready {
+                                        cache_entry = Some((p.ext_id.clone(), clamped_w, clamped_h));
+                                        if p.cloaked {
+                                            if !size_changed {
+                                                reveal_now = true;
+                                            } else {
+                                                // Let Chromium composite 2 frames at the exact
+                                                // final dimensions while cloaked, then uncloak once.
+                                                let dl = std::time::Instant::now()
+                                                    + Duration::from_millis(36);
+                                                p.pending_uncloak_deadline = Some(dl);
+                                                reveal_deadline = Some(dl);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((eid, cw, ch)) = cache_entry {
+                                st.ext_popup_size_cache.insert(eid, (cw, ch));
+                            }
+                            if reveal_now {
+                                st.reveal_ext_popup_now();
+                            } else if let Some(dl) = reveal_deadline {
+                                if next_cef_pump > dl {
+                                    next_cef_pump = dl;
                                 }
                             }
                         }
@@ -5921,6 +5996,16 @@ pub(super) fn run_windows_frameless_browser(
                                     cef_runtime::set_cef_nestable_tasks_allowed(true);
                                     let _ = st.window.drag_window();
                                     cef_runtime::set_cef_nestable_tasks_allowed(false);
+                                    let hwnd = st.window.hwnd() as *mut core::ffi::c_void;
+                                    if !st.is_fullscreen() {
+                                        let _ = reconcile_maximized_work_area_win32(hwnd);
+                                    }
+                                    ensure_win32_clip_children(hwnd);
+                                    st.layout_cache.invalidate_ui();
+                                    st.layout_cache.invalidate_tab(None);
+                                    st.capture_geometry(&cfg_clone, &shared_shell);
+                                    st.sync_layout();
+                                    st.sync_maximized(false);
                                 }
                             }
                             UiIpcCmd::DragResize { direction } => {
@@ -6759,6 +6844,14 @@ pub(super) fn run_windows_frameless_browser(
                                             "ram_active_count": st.tab_browsers.len()
                                         });
                                         if let Some(u) = exact_url {
+                                            if !st.is_private && live_sy >= 40 {
+                                                let _ = crate::tab_snapshot::save_tab_scroll_fallback(
+                                                    &root_dir,
+                                                    &u,
+                                                    preserved_title.as_deref().unwrap_or(""),
+                                                    live_sy,
+                                                );
+                                            }
                                             let canon = canonical_tab_metadata_key(&u);
                                             if let Some(ref pt) = preserved_title {
                                                 st.tab_last_titles.insert(tab_id, pt.clone());
@@ -6859,9 +6952,14 @@ pub(super) fn run_windows_frameless_browser(
                                         return;
                                     }
                                     // Transition the tab out of the Win32-visible `keep_hot` pool (`SW_HIDE`)
-                                    // to release its GPU Viz surface/VRAM even in Normal mode, then purge
-                                    // V8/Blink/PartitionAlloc memory and freeze its Page Lifecycle state via CDP
-                                    // (0% background CPU, <10ms instant wake, 0% network reload!).
+                                    // to release its GPU Viz surface/VRAM even in Normal mode, save a zero-RAM
+                                    // disk snapshot (non-private only), purge V8/Blink/PartitionAlloc caches,
+                                    // and freeze its Page Lifecycle state via CDP (0% CPU, <15ms zero-reload wake!).
+                                    let snapshot_root = if st.is_private {
+                                        None
+                                    } else {
+                                        Some(root_dir.clone())
+                                    };
                                     st.frozen_tabs.insert(tab_id);
                                     st.sync_layout();
                                     cef_runtime::freeze_tab_via_cdp(
@@ -6869,6 +6967,7 @@ pub(super) fn run_windows_frameless_browser(
                                         url,
                                         bind_port,
                                         visible_urls,
+                                        snapshot_root,
                                     );
                                 }
                             }
@@ -7150,6 +7249,9 @@ pub(super) fn run_windows_frameless_browser(
 
                                 let (pop_w, pop_h) = if open_options {
                                     (740.0_f64, 580.0_f64)
+                                } else if let Some(&(cw, ch)) = st.ext_popup_size_cache.get(&ext_id)
+                                {
+                                    (cw.clamp(240, 800) as f64, ch.clamp(180, 680) as f64)
                                 } else {
                                     (440.0_f64, 600.0_f64)
                                 };
@@ -7264,6 +7366,7 @@ pub(super) fn run_windows_frameless_browser(
                                     // decorated options windows already use native OS chrome.
                                     .with_undecorated_shadow(false)
                                     .with_skip_taskbar(true)
+                                    .with_visible(open_options)
                                     .with_resizable(open_options)
                                     .with_maximizable(open_options)
                                     .with_minimizable(open_options)
@@ -7286,6 +7389,10 @@ pub(super) fn run_windows_frameless_browser(
                                 let pop_hwnd = popup_win.hwnd() as *mut core::ffi::c_void;
                                 enable_win32_immersive_dark_window(pop_hwnd);
                                 if !open_options {
+                                    // DWM-cloak BEFORE showing so Chromium composites, runs rAF,
+                                    // and settles to its final intrinsic size completely offscreen;
+                                    // the user sees a single crisp reveal with zero resize jumps.
+                                    set_win32_window_cloaked(pop_hwnd, true);
                                     enforce_floating_popover_style_win32(pop_hwnd);
                                     set_floating_popover_bounds_win32(
                                         pop_hwnd,
@@ -7294,6 +7401,7 @@ pub(super) fn run_windows_frameless_browser(
                                         pop_phys_w.max(1) as u32,
                                         pop_phys_h.max(1) as u32,
                                     );
+                                    show_floating_popover_noactivate(pop_hwnd);
                                 } else {
                                     ensure_win32_clip_children(pop_hwnd);
                                 }
@@ -7305,7 +7413,10 @@ pub(super) fn run_windows_frameless_browser(
                                                 trimmed, bind_port,
                                             )
                                     };
-                                    let active_url = if st.web_visible {
+                                    let active_web_live = st.web_visible
+                                        || (!st.overlay_open
+                                            && st.tab_browsers.contains_key(&st.active_tab_id));
+                                    let active_url = if active_web_live {
                                         st.tab_browsers
                                             .get(&st.active_tab_id)
                                             .and_then(read_live_http_url)
@@ -7320,7 +7431,7 @@ pub(super) fn run_windows_frameless_browser(
                                     } else {
                                         String::new()
                                     };
-                                    let active_title = if st.web_visible {
+                                    let active_title = if active_web_live {
                                         st.tab_last_titles
                                             .get(&st.active_tab_id)
                                             .cloned()
@@ -7335,13 +7446,13 @@ pub(super) fn run_windows_frameless_browser(
                                         bind_port,
                                     );
                                     if !active_url.is_empty() || !all_tabs.is_empty() {
-                                        cef_runtime::sync_extension_workers_tabs_cef(
+                                        cef_runtime::sync_extension_workers_tabs_cef_wait(
                                             st.active_tab_id,
                                             &active_url,
                                             &active_title,
                                             active_audible,
                                             all_tabs.clone(),
-                                            true,
+                                            Duration::from_millis(50),
                                         );
                                         Some(ActiveTabMeta {
                                             tab_id: st.active_tab_id,
@@ -7383,8 +7494,19 @@ pub(super) fn run_windows_frameless_browser(
                                     Arc::clone(&shared_shell),
                                     Arc::clone(&download_resolver),
                                 ) {
-                                    bring_win32_window_to_front(popup_win.hwnd());
-                                    popup_b.focus();
+                                    let now = std::time::Instant::now();
+                                    let (cloaked, pending_uncloak_deadline) = if open_options {
+                                        bring_win32_window_to_front(popup_win.hwnd());
+                                        popup_b.focus();
+                                        (false, None)
+                                    } else {
+                                        let fallback_dl = now + Duration::from_millis(360);
+                                        let soon = now + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
+                                        if next_cef_pump > soon {
+                                            next_cef_pump = soon;
+                                        }
+                                        (true, Some(fallback_dl))
+                                    };
                                     let pid = popup_win.id();
                                     st.ext_popup = Some(ExtPopupState {
                                         ext_id,
@@ -7393,7 +7515,9 @@ pub(super) fn run_windows_frameless_browser(
                                         anchor_x,
                                         anchor_bottom,
                                         viewport_w,
-                                        opened_at: std::time::Instant::now(),
+                                        opened_at: now,
+                                        cloaked,
+                                        pending_uncloak_deadline,
                                         browser: popup_b,
                                         window: popup_win,
                                     });

@@ -8886,9 +8886,13 @@ let visualRegistryState = {{
   "performance.energy.throttle_shaders_on_battery": true,
 }};
 const unloadedIpc = [];
+const frozenIpc = [];
 let renderCalls = 0;
 function isInternalUiUrl(u) {{ return !u || u.startsWith("singularity://"); }}
-function sendNativeIpc(msg) {{ if (msg.cmd === "unload_tab") unloadedIpc.push(msg.tab_id); }}
+function sendNativeIpc(msg) {{
+  if (msg.cmd === "unload_tab") unloadedIpc.push(msg.tab_id);
+  if (msg.cmd === "freeze_tab") frozenIpc.push(msg.tab_id);
+}}
 function renderTabs() {{ renderCalls++; }}
 
 {sweep_fn}
@@ -8898,7 +8902,7 @@ function renderTabs() {{ renderCalls++; }}
 assert.strictEqual(maxActiveBackgroundTabsForMode(), 6);
 assert.strictEqual(isShaderStaticEcoPaused(), false);
 
-// Power Saver mode: caps background tabs to 2 and static-pauses WebGL2 shader
+// Power Saver mode: caps active background tabs to 2 and static-pauses WebGL2 shader
 powerSaverMode = true;
 assert.strictEqual(maxActiveBackgroundTabsForMode(), 2);
 assert.strictEqual(isShaderStaticEcoPaused(), true);
@@ -8908,28 +8912,42 @@ visualRegistryState["performance.energy.throttle_shaders_on_battery"] = false;
 assert.strictEqual(isShaderStaticEcoPaused(), false);
 visualRegistryState["performance.energy.throttle_shaders_on_battery"] = true;
 
-// Sweep in Power Saver mode: 3 min old tab (> 2 min eco cap) unloads, pinned & audible survive, excess > 2 oldest unload
+// Progressive Brave-style sweep in Power Saver mode:
+// Sweep 1: 3m idle tab (> 2m eco threshold) and oldest excess active tab (> max-2 eco cap)
+// progressively FREEZE first (Stage 2, zero reload!), while pinned & audible stay untouched.
 const now = Date.now();
 var tabs = [
-  {{ id: 1, url: "https://active.example", lastActiveAt: now, unloaded: false }},
-  {{ id: 2, url: "https://pinned.example", lastActiveAt: now - 600000, pinned: true, unloaded: false }},
-  {{ id: 3, url: "https://music.example", lastActiveAt: now - 600000, audible: true, unloaded: false }},
-  {{ id: 4, url: "https://old-idle.example", lastActiveAt: now - 180000, unloaded: false }},
-  {{ id: 5, url: "https://recent-a.example", lastActiveAt: now - 50000, unloaded: false }},
-  {{ id: 6, url: "https://recent-b.example", lastActiveAt: now - 30000, unloaded: false }},
-  {{ id: 7, url: "https://recent-c.example", lastActiveAt: now - 10000, unloaded: false }},
+  {{ id: 1, url: "https://active.example", lastActiveAt: now, unloaded: false, frozen: false }},
+  {{ id: 2, url: "https://pinned.example", lastActiveAt: now - 600000, pinned: true, unloaded: false, frozen: false }},
+  {{ id: 3, url: "https://music.example", lastActiveAt: now - 600000, audible: true, unloaded: false, frozen: false }},
+  {{ id: 4, url: "https://old-idle.example", lastActiveAt: now - 180000, unloaded: false, frozen: false }},
+  {{ id: 5, url: "https://recent-a.example", lastActiveAt: now - 50000, unloaded: false, frozen: false }},
+  {{ id: 6, url: "https://recent-b.example", lastActiveAt: now - 15000, unloaded: false, frozen: false }},
+  {{ id: 7, url: "https://recent-c.example", lastActiveAt: now - 10000, unloaded: false, frozen: false }},
 ];
 sweepInactiveTabsForRam();
 
 assert.strictEqual(tabs.find(t => t.id === 1).unloaded, false, "active tab must stay live");
 assert.strictEqual(tabs.find(t => t.id === 2).unloaded, false, "pinned tab must be protected");
+assert.strictEqual(tabs.find(t => t.id === 2).frozen, false, "pinned tab must not freeze");
 assert.strictEqual(tabs.find(t => t.id === 3).unloaded, false, "audible tab must be protected");
-assert.strictEqual(tabs.find(t => t.id === 4).unloaded, true, "3m idle tab must unload under 2m power saver timeout");
-assert.strictEqual(tabs.find(t => t.id === 5).unloaded, true, "oldest excess background tab must unload under max-2 eco cap");
+assert.strictEqual(tabs.find(t => t.id === 3).frozen, false, "audible tab must not freeze");
+assert.strictEqual(tabs.find(t => t.id === 4).frozen, true, "3m idle tab must progressively freeze first (Stage 2 zero-reload)");
+assert.strictEqual(tabs.find(t => t.id === 4).unloaded, false, "3m idle tab must not jump straight to Stage 3 before freezing");
+assert.strictEqual(tabs.find(t => t.id === 5).frozen, true, "oldest excess background tab must freeze under max-2 eco cap");
+assert.strictEqual(tabs.find(t => t.id === 5).unloaded, false, "excess background tab freezes instead of immediate unload");
 assert.strictEqual(tabs.find(t => t.id === 6).unloaded, false, "2nd newest recent tab stays live");
+assert.strictEqual(tabs.find(t => t.id === 6).frozen, false, "15s recent tab stays Stage 1 active");
 assert.strictEqual(tabs.find(t => t.id === 7).unloaded, false, "newest recent tab stays live");
-assert.ok(unloadedIpc.includes(4) && unloadedIpc.includes(5));
+assert.ok(frozenIpc.includes(4) && frozenIpc.includes(5));
 assert.ok(renderCalls >= 1);
+
+// Sweep 2: once frozen tab 4 ages past the 2m eco threshold, it smoothly advances Stage 2 -> Stage 3 (0 RAM, disk snapshot saved)
+tabs.find(t => t.id === 4).frozenAt = now - 130000;
+sweepInactiveTabsForRam();
+assert.strictEqual(tabs.find(t => t.id === 4).unloaded, true, "already-frozen tab past eco grace must transition to Stage 3 unload");
+assert.strictEqual(tabs.find(t => t.id === 5).unloaded, false, "freshly frozen tab 5 must stay zero-reload frozen");
+assert.ok(unloadedIpc.includes(4));
 console.log("POWER_SAVER_FRONTEND_OK");
 "#
     );
@@ -10629,8 +10647,285 @@ console.log("V3044_EXT_POPUP_AND_PRISM_OK");
     );
 }
 
+#[test]
+fn test_v3045_dark_reader_popup_sizing_worker_shim_and_progressive_unload() {
+    let js = app_js();
+    let cef_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cef_runtime.rs"),
+    )
+    .expect("read cef_runtime.rs")
+    .replace("\r\n", "\n");
 
+    // 1. UI copy & controls for progressive 3-stage freezing/saved state
+    for needle in [
+        "Geler l'onglet (0 % CPU · instantané)",
+        "Freeze tab (0% CPU · instant)",
+        "case \"freeze_tab\":",
+        "sauvegardé",
+        "gelé",
+    ] {
+        assert!(js.contains(needle), "app.js must contain {needle}");
+    }
 
+    // 2. Extract real popup measure + 2-rAF settle logic from cef_runtime.rs
+    let raw_popup_resize = slice_between(
+        &cef_src,
+        "let lastW = 0;\n  let lastH = 0;\n  let lastDpr = 0;",
+        "const attachObservers = () => {{",
+    );
+    let popup_resize_js = raw_popup_resize.replace("{{", "{").replace("}}", "}");
 
+    // 3. Extract real worker shim body strictly from build_extension_worker_shim_js
+    let worker_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread()",
+    );
+    let raw_worker_shim = slice_between(
+        worker_fn_src,
+        "r#\"(function(){{",
+        "url_json = url_json,",
+    );
+    let raw_worker_shim = raw_worker_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_worker_shim);
+    let raw_worker_shim = raw_worker_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_worker_shim);
+    let worker_shim_tpl = raw_worker_shim
+        .replace("{{", "{")
+        .replace("}}", "}");
 
+    // 4. Extract real progressive sweep logic from app.js
+    let sweep_fn = slice_between(
+        &js,
+        "function maxActiveBackgroundTabsForMode()",
+        "function unloadInactiveTabsNow()",
+    );
 
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+// A) Dark Reader 276x580 body with margin: 0 auto + overflow: hidden + offscreen slide-in panels
+function makeStyleMock(spec, styles) {{
+  const el = {{
+    nodeType: 1,
+    tagName: (spec.tag || "DIV").toUpperCase(),
+    offsetWidth: spec.offW || 0,
+    offsetHeight: spec.offH || 0,
+    scrollWidth: spec.scrollW || spec.offW || 0,
+    scrollHeight: spec.scrollH || spec.offH || 0,
+    innerText: spec.text || "",
+    textContent: spec.text || "",
+    children: (spec.children || []).map((c) => makeStyleMock(c, styles)),
+    getBoundingClientRect: () => ({{
+      left: spec.left || 0,
+      top: spec.top || 0,
+      right: spec.right != null ? spec.right : ((spec.left || 0) + (spec.rectW != null ? spec.rectW : (spec.offW || 0))),
+      bottom: spec.bottom != null ? spec.bottom : ((spec.top || 0) + (spec.rectH != null ? spec.rectH : (spec.offH || 0))),
+      width: spec.rectW != null ? spec.rectW : (spec.offW || 0),
+      height: spec.rectH != null ? spec.rectH : (spec.offH || 0),
+    }}),
+    querySelector: () => null,
+  }};
+  styles.set(el, Object.assign({{
+    display: "block",
+    visibility: "visible",
+    opacity: "1",
+    position: "static",
+    overflow: "visible",
+    overflowX: "visible",
+    overflowY: "visible",
+    width: "auto",
+    height: "auto",
+    minWidth: "0px",
+    minHeight: "0px",
+    paddingLeft: "0px",
+    paddingRight: "0px",
+    paddingTop: "0px",
+    paddingBottom: "0px",
+    marginLeft: "0px",
+    marginRight: "0px",
+    marginTop: "0px",
+    marginBottom: "0px",
+  }}, spec.cs || {{}}));
+  return el;
+}}
+
+const popupResizeCode = {popup_code_json};
+{{
+  const emitted = [];
+  const styles = new Map();
+  const html = makeStyleMock({{ tag: "HTML", offW: 440, offH: 600, scrollH: 840, cs: {{ overflowX: "hidden", overflowY: "hidden" }} }}, styles);
+  const body = makeStyleMock({{
+    tag: "BODY",
+    left: 82,
+    right: 358,
+    offW: 276,
+    offH: 580,
+    scrollH: 840,
+    text: "Dark Reader gofile.io",
+    cs: {{
+      width: "276px",
+      height: "580px",
+      marginLeft: "82px",
+      marginRight: "82px",
+      overflow: "hidden",
+      overflowX: "hidden",
+      overflowY: "hidden",
+    }},
+    children: [
+      {{ tag: "DIV", left: 82, top: 0, offW: 276, offH: 580, cs: {{ overflow: "hidden" }} }},
+      // Offscreen slide-in News/Settings panel positioned below 580px (caused 680px inflation in v3.0.44!)
+      {{ tag: "DIV", left: 82, top: 580, offW: 276, offH: 260, cs: {{ position: "absolute" }} }},
+      // Fullscreen fixed backdrop and invisible opacity:0 overlay
+      {{ tag: "DIV", left: 0, top: 0, offW: 440, offH: 600, cs: {{ position: "fixed" }} }},
+      {{ tag: "DIV", left: 0, top: 0, offW: 440, offH: 650, cs: {{ opacity: "0" }} }},
+    ],
+  }}, styles);
+  const rafQueue = [];
+  const requestAnimationFrame = (cb) => {{ rafQueue.push(cb); return rafQueue.length; }};
+  const window = {{ innerWidth: 440, innerHeight: 600, devicePixelRatio: 1 }};
+  const document = {{ documentElement: html, body }};
+  const getComputedStyle = (el) => styles.get(el) || {{}};
+  const sendOp = (op) => emitted.push(op);
+
+  const run = new Function("window", "document", "getComputedStyle", "requestAnimationFrame", "sendOp", `
+    ${{popupResizeCode}}
+    scheduleInitialSettle();
+    return {{ computePopupSize, rafQueueLen: () => 0 }};
+  `);
+  run(window, document, getComputedStyle, requestAnimationFrame, sendOp);
+
+  // Frame 1: first measurement (276x580), not yet settled -> MUST NOT emit yet!
+  assert.strictEqual(emitted.length, 0, "must not emit before 2-rAF settle");
+  assert.strictEqual(rafQueue.length, 1);
+  rafQueue.shift()();
+  assert.strictEqual(emitted.length, 0, "single frame must wait for confirmation frame");
+  assert.strictEqual(rafQueue.length, 1);
+
+  // Frame 2: second consecutive frame agrees at 276x580 -> emits ONCE with ready: true!
+  rafQueue.shift()();
+  assert.strictEqual(emitted.length, 1, "must emit exactly once when settled");
+  assert.deepStrictEqual(emitted[0], {{ op: "sg_ext_resize", width: 276, height: 580, dpr: 1, ready: true }});
+
+  // A2) 2nd open pre-sized from cache (vw=276, vh=580) with shorter inner child during mount must STILL hold 276x580!
+  const styles2 = new Map();
+  const html2 = makeStyleMock({{ tag: "HTML", offW: 276, offH: 580, cs: {{ overflow: "hidden" }} }}, styles2);
+  const body2 = makeStyleMock({{
+    tag: "BODY",
+    offW: 276,
+    offH: 580,
+    text: "Dark Reader",
+    cs: {{ width: "276px", height: "580px", overflow: "hidden", overflowX: "hidden", overflowY: "hidden" }},
+    children: [{{ tag: "DIV", offW: 276, offH: 420 }}],
+  }}, styles2);
+  const res2 = new Function("window", "document", "getComputedStyle", "sendOp", `
+    ${{popupResizeCode}}
+    return computePopupSize();
+  `)({{ innerWidth: 276, innerHeight: 580, devicePixelRatio: 1 }}, {{ documentElement: html2, body: body2 }}, (el) => styles2.get(el) || {{}}, () => {{}});
+  assert.deepStrictEqual(res2, {{ width: 276, height: 580, dpr: 1 }});
+}}
+
+// B) Worker shim lazy chrome.tabs repatch (SW_SHIM_MARK) + filterTabs active fallback + sender.tab alignment
+{{
+  const workerTpl = {worker_tpl_json};
+  const makeWorkerCode = (tabId, url, title, audible, allTabs) =>
+    workerTpl
+      .replace("{{url_json}}", JSON.stringify(url))
+      .replace("{{title_json}}", JSON.stringify(title))
+      .replace("{{tid}}", String(tabId))
+      .replace("{{audible_json}}", audible ? "true" : "false")
+      .replace("{{all_tabs_json}}", JSON.stringify(allTabs));
+
+  const g = {{}};
+  const chrome = {{}}; // Initially NO chrome.tabs (simulating waitingForDebugger pause!)
+  // Pass 1: runs before chrome.tabs exists
+  new Function("globalThis", "chrome", "browser", "self", makeWorkerCode(1, "", "", false, []))(g, chrome, undefined, g);
+
+  // Now Chromium initializes chrome.tabs lazily (returning broken Alloy about:blank natively)
+  let onMsgHandler = null;
+  chrome.tabs = {{
+    query: (_q, cb) => cb([{{ id: 999, url: "about:blank", active: true }}]),
+    get: (_id, cb) => cb(null),
+  }};
+  chrome.windows = {{
+    getAll: (_o, cb) => cb([]),
+  }};
+  chrome.runtime = {{
+    onMessage: {{
+      addListener: (fn) => {{ onMsgHandler = fn; }},
+    }},
+  }};
+
+  // Pass 2: urgent sync before Dark Reader popup opens -> MUST lazily repatch chrome.tabs!
+  const allTabs = [{{ tab_id: 7, url: "https://gofile.io/d/abc123", title: "Gofile", active: false, audible: false, pinned: false }}];
+  new Function("globalThis", "chrome", "browser", "self", makeWorkerCode(7, "https://gofile.io/d/abc123", "Gofile", false, allTabs))(g, chrome, undefined, g);
+
+  let queried = null;
+  chrome.tabs.query({{ active: true, lastFocusedWindow: true }}, (res) => {{ queried = res; }});
+  assert.ok(Array.isArray(queried) && queried.length === 1, "worker chrome.tabs.query must return active tab after lazy repatch");
+  assert.strictEqual(queried[0].url, "https://gofile.io/d/abc123", "Dark Reader must receive real gofile.io URL, never about:blank");
+  assert.strictEqual(queried[0].id, 7);
+
+  // Content script sender with Chromium internal tab id 9999 must align to Singularity tab id 7
+  let receivedSender = null;
+  chrome.runtime.onMessage.addListener((_msg, sender) => {{ receivedSender = sender; }});
+  onMsgHandler({{ type: "cs-frame-connect" }}, {{ url: "https://gofile.io/d/abc123", tab: {{ id: 9999 }} }}, () => {{}});
+  assert.strictEqual(receivedSender.tab.id, 7, "content script sender.tab.id must align with Singularity tab id");
+}}
+
+// C) Progressive 3-stage sweep in Normal/Medium mode (maxBg = 6, maxTotalLiveBg = 12)
+{{
+  let tabUnloadMode = "medium";
+  let tabUnloadEffectiveSeconds = 900;
+  let powerSaverMode = false;
+  let activeTabId = 1;
+  let visualRegistryState = {{}};
+  const frozenIpc = [];
+  const unloadedIpc = [];
+  function isInternalUiUrl(u) {{ return !u || u.startsWith("singularity://"); }}
+  function sendNativeIpc(msg) {{
+    if (msg.cmd === "freeze_tab") frozenIpc.push(msg.tab_id);
+    if (msg.cmd === "unload_tab") unloadedIpc.push(msg.tab_id);
+  }}
+  function renderTabs() {{}}
+
+  const now = Date.now();
+  var tabs = [{{ id: 1, url: "https://active.example", lastActiveAt: now, unloaded: false, frozen: false }}];
+  // 8 recent background tabs (all < 15m threshold, > maxBg=6): oldest 2 must FREEZE first (NOT unload!)
+  for (let i = 2; i <= 9; i++) {{
+    tabs.push({{ id: i, url: `https://site-${{i}}.example`, lastActiveAt: now - (10 - i) * 5000, unloaded: false, frozen: false }});
+  }}
+
+  const runSweep = new Function("tabs", "activeTabId", "tabUnloadMode", "tabUnloadEffectiveSeconds", "powerSaverMode", "visualRegistryState", "isInternalUiUrl", "sendNativeIpc", "renderTabs", `
+    {sweep_fn}
+    sweepInactiveTabsForRam();
+  `);
+  runSweep(tabs, activeTabId, tabUnloadMode, tabUnloadEffectiveSeconds, powerSaverMode, visualRegistryState, isInternalUiUrl, sendNativeIpc, renderTabs);
+
+  assert.strictEqual(unloadedIpc.length, 0, "8 background tabs in Medium mode must freeze progressively without unloading any tab");
+  assert.ok(frozenIpc.includes(2) && frozenIpc.includes(3), "oldest 2 excess background tabs must enter Stage-2 zero-reload freeze");
+  assert.strictEqual(tabs.find(t => t.id === 2).frozen, true);
+  assert.strictEqual(tabs.find(t => t.id === 2).unloaded, false);
+}}
+
+console.log("V3045_ALL_BEHAVIORAL_OK");
+"#,
+        popup_code_json = serde_json::to_string(&popup_resize_js).unwrap(),
+        worker_tpl_json = serde_json::to_string(&worker_shim_tpl).unwrap(),
+        sweep_fn = sweep_fn,
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.45 behavioral test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3045_ALL_BEHAVIORAL_OK"),
+        "v3.0.45 Node behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

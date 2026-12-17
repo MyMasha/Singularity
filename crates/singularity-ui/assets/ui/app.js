@@ -2666,7 +2666,10 @@
       addBtn(t.pinned ? L("Unpin tab", "Désépingler l'onglet") : L("Pin tab", "Épingler l'onglet"), "", () => executeTabContextAction("toggle_pin_tab", t.id, null, null));
       addBtn(t.audioMuted ? L("Unmute tab", "Rétablir le son de l'onglet") : L("Mute tab", "Couper le son de l'onglet"), "", () => executeTabContextAction("toggle_mute_tab", t.id, null, null));
       addBtn(L("Reload", "Recharger"), "Ctrl+R", () => executeTabContextAction("reload_tab", t.id, null, null));
-      addBtn(t.unloaded ? L("Wake tab", "Réveiller l'onglet") : L("Put to sleep (RAM)", "Mettre en veille (RAM)"), "", () => executeTabContextAction("unload_tab", t.id, null, null));
+      if (!t.unloaded && !t.frozen && !t.audible && t.id !== activeTabId && t.url && !isInternalUiUrl(t.url) && !isMediaFreezeExemptUrl(t.url) && Number(t.mediaTimeSec || 0) <= 0) {
+        addBtn(L("Freeze tab (0% CPU · instant)", "Geler l'onglet (0 % CPU · instantané)"), "", () => executeTabContextAction("freeze_tab", t.id, null, null));
+      }
+      addBtn(t.unloaded ? L("Restore tab", "Restaurer l'onglet") : L("Save & sleep tab (0 RAM)", "Sauvegarder et libérer la RAM"), "", () => executeTabContextAction("unload_tab", t.id, null, null));
       addSep();
       addBtn(L("Move tab to new window", "Déplacer dans une nouvelle fenêtre"), "", () => executeTabContextAction("move_tab_new_window", t.id, null, null, null));
       addSep();
@@ -2843,6 +2846,22 @@
         if (tabId && tabId !== activeTabId) activateTab(tabId);
         reloadActivePage();
         break;
+      case "freeze_tab": {
+        const t = tabs.find(x => x.id === tabId);
+        if (!t || t.unloaded || t.frozen) return;
+        if (t.id === activeTabId) {
+          showToast(L("Active tab cannot be frozen", "L'onglet actif ne peut pas être gelé"));
+          return;
+        }
+        if (!t.url || isInternalUiUrl(t.url)) return;
+        t.frozen = true;
+        t.frozenAt = Date.now();
+        sendNativeIpc({ cmd: "freeze_tab", tab_id: t.id });
+        updateSingleTabPill(t);
+        updateRamStatusUI();
+        showToast(L(`Tab frozen (instant resume): ${t.title || t.url}`, `Onglet gelé (reprise instantanée) : ${t.title || t.url}`));
+        break;
+      }
       case "unload_tab": {
         const t = tabs.find(x => x.id === tabId);
         if (!t) return;
@@ -2855,10 +2874,12 @@
           }
           if (!t.url || isInternalUiUrl(t.url)) return;
           t.unloaded = true;
+          t.frozen = false;
+          t.frozenAt = 0;
           sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
           updateSingleTabPill(t);
           updateRamStatusUI();
-          showToast(L(`Tab put to sleep: ${t.title || t.url}`, `Onglet mis en veille : ${t.title || t.url}`));
+          showToast(L(`Tab saved & slept: ${t.title || t.url}`, `Onglet sauvegardé hors RAM : ${t.title || t.url}`));
         }
         break;
       }
@@ -3420,7 +3441,7 @@
     const grpHint = grp && grp.title ? ` [${grp.title}]` : "";
     const pinHint = t.pinned ? L(" (pinned)", " (épinglé)") : "";
     const stateHint = t.unloaded
-      ? L(" (sleeping / RAM freed — click to wake)", " (en veille / RAM libérée — cliquez pour charger)")
+      ? L(" (saved off-RAM · scroll & forms preserved — click to restore)", " (sauvegardé hors RAM · position et champs conservés — cliquez pour restaurer)")
       : (t.frozen ? L(" (frozen · 0% CPU · instant resume)", " (gelé · 0 % CPU · reprise instantanée)") : "");
     return (t.title || L("New Tab", "Nouvel onglet"))
       + pinHint
@@ -3916,6 +3937,7 @@
       const shouldStartPaused = !!targetTab.startPaused;
       targetTab.unloaded = false;
       targetTab.frozen = false;
+      targetTab.frozenAt = 0;
       targetTab.startPaused = false;
       sendNativeIpc({
         cmd: "activate_tab",
@@ -5368,12 +5390,14 @@
     if (!badge) return;
     const webTabs = tabs.filter(t => !!t.url && !isInternalUiUrl(t.url));
     const unloadedCount = webTabs.filter(t => t.unloaded).length;
-    const activeCount = hasNativeIpc()
+    const frozenCount = webTabs.filter(t => t.frozen && !t.unloaded).length;
+    const liveCount = hasNativeIpc()
       ? nativeRamActiveCount
       : Math.max(0, webTabs.length - unloadedCount);
+    const activeCount = Math.max(0, liveCount - frozenCount);
     badge.textContent = currentLang === "fr"
-      ? `${activeCount} actif${activeCount > 1 ? "s" : ""} en RAM · ${unloadedCount} déchargé${unloadedCount > 1 ? "s" : ""}`
-      : `${activeCount} active in RAM · ${unloadedCount} sleeping`;
+      ? `${activeCount} actif${activeCount > 1 ? "s" : ""} · ${frozenCount} gelé${frozenCount > 1 ? "s" : ""} · ${unloadedCount} sauvegardé${unloadedCount > 1 ? "s" : ""}`
+      : `${activeCount} active · ${frozenCount} frozen · ${unloadedCount} saved`;
   }
 
   async function selectRamMode(mode) {
@@ -5458,40 +5482,113 @@
     const baseThresholdMs = Math.max(60, tabUnloadEffectiveSeconds) * 1000;
     const eco = typeof powerSaverMode !== "undefined" && !!powerSaverMode;
     const thresholdMs = eco ? Math.min(baseThresholdMs, 120000) : baseThresholdMs;
+    const deepUnloadMs = Math.max(thresholdMs * 2, thresholdMs + 60000);
     const now = Date.now();
     const protectPinned = isPinnedFreezeExceptionEnabled();
     const protectAudible = isAudibleFreezeExceptionEnabled();
+    const visibleTabIds = new Set([activeTabId]);
+    if (typeof splitActive !== "undefined" && splitActive) {
+      if (typeof splitLeftTabId !== "undefined" && splitLeftTabId != null) visibleTabIds.add(splitLeftTabId);
+      if (typeof splitRightTabId !== "undefined" && splitRightTabId != null) visibleTabIds.add(splitRightTabId);
+    }
+    const visibleUrls = new Set();
+    for (const vt of tabs) {
+      if (vt && visibleTabIds.has(vt.id) && typeof vt.url === "string" && vt.url.trim()) {
+        visibleUrls.add(vt.url.trim());
+      }
+    }
+    const canFreezeZeroReload = (t) => (
+      !t.isLoading
+      && !isMediaFreezeExemptUrl(t.url)
+      && Number(t.mediaTimeSec || 0) <= 0
+      && !visibleUrls.has(String(t.url || "").trim())
+    );
+    const unloadTabStage3 = (t) => {
+      if (typeof rememberTabTitle === "function") rememberTabTitle(t.url, t.title);
+      t.unloaded = true;
+      t.frozen = false;
+      t.frozenAt = 0;
+      sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
+    };
+    const freezeTabStage2 = (t) => {
+      t.frozen = true;
+      t.frozenAt = now;
+      sendNativeIpc({ cmd: "freeze_tab", tab_id: t.id });
+    };
+
     let unloadedNow = 0;
-    const liveBackground = [];
+    let frozenNow = 0;
+    const activeBackground = [];
+    const frozenBackground = [];
+
+    // Brave-style progressive 3-stage pipeline:
+    //   Stage 1 (Active) -> Stage 2 (Frozen: 0% CPU + GC/cache purge + disk snapshot + 0ms wake)
+    //                    -> Stage 3 (Deep Unload: 0 B RAM + saved scroll/form/JPEG state on disk)
     for (const t of tabs) {
-      if (t.id === activeTabId || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
+      if (!t || visibleTabIds.has(t.id) || !t.url || isInternalUiUrl(t.url) || t.unloaded) continue;
       if (protectPinned && t.pinned) continue;
       if (protectAudible && t.audible) continue;
-      if (now - (t.lastActiveAt || now) >= thresholdMs) {
-        if (typeof rememberTabTitle === "function") rememberTabTitle(t.url, t.title);
-        t.unloaded = true;
-        t.frozen = false;
-        sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
+      const idleMs = now - (t.lastActiveAt || now);
+      if (t.frozen) {
+        const frozenElapsed = now - (t.frozenAt || t.lastActiveAt || now);
+        if (frozenElapsed >= thresholdMs || idleMs >= deepUnloadMs) {
+          unloadTabStage3(t);
+          unloadedNow++;
+        } else {
+          frozenBackground.push(t);
+        }
+      } else if (idleMs >= deepUnloadMs) {
+        unloadTabStage3(t);
         unloadedNow++;
+      } else if (idleMs >= thresholdMs) {
+        if (canFreezeZeroReload(t)) {
+          freezeTabStage2(t);
+          frozenNow++;
+          frozenBackground.push(t);
+        } else {
+          unloadTabStage3(t);
+          unloadedNow++;
+        }
       } else {
-        liveBackground.push(t);
+        activeBackground.push(t);
       }
     }
-    // Hard cap on concurrent background Chromium renderers so RAM/battery never balloon
+
+    // Active unfrozen background cap: progressively FREEZE oldest excess renderers first
+    // (zero reload!) instead of immediately destroying them.
     const maxBg = maxActiveBackgroundTabsForMode();
-    if (liveBackground.length > maxBg) {
-      liveBackground.sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
-      const excess = liveBackground.length - maxBg;
+    if (activeBackground.length > maxBg) {
+      activeBackground.sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
+      const excess = activeBackground.length - maxBg;
       for (let i = 0; i < excess; i++) {
-        const victim = liveBackground[i];
-        if (typeof rememberTabTitle === "function") rememberTabTitle(victim.url, victim.title);
-        victim.unloaded = true;
-        victim.frozen = false;
-        sendNativeIpc({ cmd: "unload_tab", tab_id: victim.id });
+        const victim = activeBackground[i];
+        if (canFreezeZeroReload(victim)) {
+          freezeTabStage2(victim);
+          frozenNow++;
+          frozenBackground.push(victim);
+        } else {
+          unloadTabStage3(victim);
+          unloadedNow++;
+        }
+      }
+    }
+
+    // Total live background cap (active + frozen): only evict the oldest already-frozen tabs
+    // to Stage 3 (0 B RAM, state already preserved on disk at Stage 2) when total live tabs
+    // exceed 2x the active cap.
+    const maxTotalLiveBg = maxBg * 2;
+    const liveActiveRemaining = Math.min(activeBackground.length, maxBg);
+    const totalLiveBg = liveActiveRemaining + frozenBackground.length;
+    if (totalLiveBg > maxTotalLiveBg) {
+      frozenBackground.sort((a, b) => (a.frozenAt || a.lastActiveAt || 0) - (b.frozenAt || b.lastActiveAt || 0));
+      const excessFrozen = Math.min(frozenBackground.length, totalLiveBg - maxTotalLiveBg);
+      for (let i = 0; i < excessFrozen; i++) {
+        unloadTabStage3(frozenBackground[i]);
         unloadedNow++;
       }
     }
-    const frozenNow = freezeInactiveTabsZeroReload(true);
+
+    frozenNow += freezeInactiveTabsZeroReload(true);
     if (unloadedNow > 0 || frozenNow > 0) {
       renderTabs(false);
       if (unloadedNow > 0 && typeof persistOpenTabsIfEnabled === "function") persistOpenTabsIfEnabled(true);
@@ -5567,6 +5664,7 @@
       if (visibleUrls.has(String(t.url).trim())) continue;
       if (now - (t.lastActiveAt || now) >= freezeAfterMs) {
         t.frozen = true;
+        t.frozenAt = now;
         sendNativeIpc({ cmd: "freeze_tab", tab_id: t.id });
         frozenNow++;
       }
@@ -6788,7 +6886,9 @@
       const targetTab = tabs.find(t => t.id === targetTabId);
       if (targetTab && !!targetTab.frozen !== msg.frozen) {
         targetTab.frozen = !!msg.frozen;
+        targetTab.frozenAt = targetTab.frozen ? (targetTab.frozenAt || Date.now()) : 0;
         updateSingleTabPill(targetTab);
+        updateRamStatusUI();
       }
       if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.is_loading !== "boolean" && typeof msg.unloaded !== "boolean") return;
     }

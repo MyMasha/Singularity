@@ -150,12 +150,19 @@ pub(super) fn spawn_content_tab(
         }
     }
 
+    let disk_snapshot = if !is_private {
+        crate::tab_snapshot::load_tab_snapshot_meta(root_dir, url)
+    } else {
+        None
+    };
+
     let resume_script = build_resume_init_script_exact(
         url,
         exact_resume_ms,
         resume_scroll_y,
         start_paused,
         strip_injected_t,
+        disk_snapshot.as_ref(),
     );
 
     let req_ctx = if is_private {

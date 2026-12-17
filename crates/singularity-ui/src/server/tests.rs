@@ -2039,5 +2039,81 @@ fn test_zone09_favicon_prune_caps_miss_files() {
     );
 }
 
+#[test]
+fn test_v3045_api_tab_snapshot_auth_serving_and_private_mode() {
+    let (shell, _guard) = isolated_test_shell("tab-snapshot-api");
+    let cfg = ServerConfig::new(54329);
 
+    // 1. Unauthenticated request must fail closed with 401
+    let unauth = make_req(
+        "GET",
+        "/api/tab_snapshot",
+        "url=https%3A%2F%2Fexample.com%2Farticle",
+        "127.0.0.1:54329",
+        None,
+        None,
+        "",
+    );
+    assert_eq!(
+        dispatch_http_request(&unauth, &cfg, &shell).status,
+        "401 Unauthorized"
+    );
 
+    // 2. Non-http(s) URL must be rejected with 400 even when authenticated
+    let bad_scheme = make_req(
+        "GET",
+        "/api/tab_snapshot",
+        "url=file%3A%2F%2F%2Fetc%2Fpasswd",
+        "127.0.0.1:54329",
+        Some(&cfg.ipc_token),
+        None,
+        "",
+    );
+    assert_eq!(
+        dispatch_http_request(&bad_scheme, &cfg, &shell).status,
+        "400 Bad Request"
+    );
+
+    // 3. Save a valid snapshot on disk and serve it via authenticated session cookie
+    let target = "https://example.com/article";
+    let mut fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    fake_jpeg.extend_from_slice(&[0x42; 64]);
+    let root = shell.lock().unwrap().roaming.root_dir().to_path_buf();
+    assert!(crate::tab_snapshot::save_tab_snapshot(
+        &root,
+        target,
+        "Article",
+        0,
+        320,
+        Vec::new(),
+        Some(&fake_jpeg),
+    ));
+
+    let mut authed = make_req(
+        "GET",
+        "/api/tab_snapshot",
+        "url=https%3A%2F%2Fexample.com%2Farticle",
+        "127.0.0.1:54329",
+        None,
+        None,
+        "",
+    );
+    authed
+        .headers
+        .insert("cookie".into(), format!("singularity_sid={}", cfg.session_cookie));
+    let resp = dispatch_http_request(&authed, &cfg, &shell);
+    assert_eq!(resp.status, "200 OK");
+    assert_eq!(resp.content_type, "image/jpeg");
+    assert_eq!(resp.body.as_ref(), fake_jpeg.as_slice());
+    assert!(
+        resp.extra_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-content-type-options") && v == "nosniff"),
+        "snapshot response must include X-Content-Type-Options: nosniff"
+    );
+
+    // 4. Private browsing mode must refuse to serve saved snapshots
+    shell.lock().unwrap().private_browsing_active = true;
+    let priv_resp = dispatch_http_request(&authed, &cfg, &shell);
+    assert_eq!(priv_resp.status, "404 Not Found");
+}

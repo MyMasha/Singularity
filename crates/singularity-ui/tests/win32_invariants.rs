@@ -2294,8 +2294,8 @@ fn test_v3038_download_cancel_popover_toggle_and_ext_popup_sizing_invariants() {
         state_src.contains("pub(super) anchor_bottom: Option<f64>")
             && state_src.contains("pub(super) viewport_w: Option<f64>")
             && loop_src.contains("(440.0_f64, 600.0_f64)")
-            && loop_src.contains("let pop_w = (width.clamp(240, 800)) as f64;")
-            && loop_src.contains("let pop_h = (height.clamp(180, 680)) as f64;"),
+            && loop_src.contains("let clamped_w = width.clamp(240, 800);")
+            && loop_src.contains("let clamped_h = height.clamp(180, 680);"),
         "windows_state.rs and windows_loop.rs must default extension popups to 440x600 and preserve 240x180 min bounds + DPI anchoring in ExtensionPopupResized"
     );
 }
@@ -2533,12 +2533,12 @@ fn test_v3042_fullscreen_cws_oneclick_shazam_tabcapture_and_icons_invariants() {
     );
     let sender_tab_fn = slice_between(
         &cef_src,
-        "const wrapEventSenderTab = (evObj) => {{",
+        "const shouldAlignSenderTab = (sender, tabs) => {{",
         "const installNs = (ns) => {{",
     );
     assert!(
         sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(sender.url)"),
-        "wrapEventSenderTab must only synthesize sender.tab for content-script web origins (never chrome-extension:// popups or offscreen docs)"
+        "wrapEventSenderTab/shouldAlignSenderTab must only synthesize/align sender.tab for content-script web origins (never chrome-extension:// popups or offscreen docs)"
     );
 
     // 4. Broken extension icons fix: inline data URL + magic-byte sniffing + scoped SVG CSP + singularity_sid cookie protection
@@ -2630,7 +2630,7 @@ fn test_v3044_extension_popup_dpr_sizing_and_native_prism_invariants() {
     //    never ui_css_to_phys (UI shell zoom), preventing the 1.1x #1f1f1f dead strip on popups.
     let resized_arm = slice_between(
         &loop_src,
-        "CefCallbackEvent::ExtensionPopupResized { width, height, dpr } => {",
+        "CefCallbackEvent::ExtensionPopupResized {",
         "CefCallbackEvent::PrismDownloadHandoffResult {",
     );
     assert!(
@@ -2674,7 +2674,7 @@ fn test_v3044_extension_popup_dpr_sizing_and_native_prism_invariants() {
     assert!(
         cef_src.contains("getAll: function(getInfoOrCb, maybeCb)")
             && cef_src.contains("getAll(opts, cb)")
-            && cef_src.contains("if (ns.runtime.onConnect && typeof ns.runtime.onConnect.addListener === 'function')"),
+            && cef_src.contains("if (ns.runtime.onConnect && typeof ns.runtime.onConnect.addListener === 'function'"),
         "cef_runtime.rs must shim chrome.windows.getAll in popup & worker and wrap chrome.runtime.onConnect"
     );
 
@@ -2704,8 +2704,86 @@ fn test_v3044_extension_popup_dpr_sizing_and_native_prism_invariants() {
     );
 }
 
+#[test]
+fn test_v3045_aero_snap_maximize_cloaked_ext_popup_and_progressive_snapshots_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let routes_src = read_crate_file("src/server/routes.rs");
+    let privacy_routes_src = read_crate_file("src/api_v3/routes_tools_privacy.rs");
 
+    // 1. Aero Snap maximize bottom-gap fix: reconcile_maximized_work_area_win32 forces SWP_FRAMECHANGED
+    //    when IsZoomed client rect diverges >2px from rcWork, invoked in DragWindow AND sync_layout.
+    let reconcile_fn = slice_between(
+        &state_src,
+        "pub(super) fn reconcile_maximized_work_area_win32(",
+        "pub(super) fn set_floating_popover_bounds_win32(",
+    );
+    assert!(
+        reconcile_fn.contains("IsZoomed(hwnd)")
+            && reconcile_fn.contains("get_win32_client_screen_rect(hwnd)")
+            && reconcile_fn.contains("get_win32_monitor_work_area(hwnd)")
+            && reconcile_fn.contains("SWP_FRAMECHANGED")
+            && reconcile_fn.contains("ensure_win32_clip_children(hwnd)"),
+        "reconcile_maximized_work_area_win32 must verify IsZoomed, compare client rect vs rcWork, and re-run WM_NCCALCSIZE via SWP_FRAMECHANGED"
+    );
+    let drag_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::DragWindow => {",
+        "UiIpcCmd::DragResize {",
+    );
+    assert!(
+        drag_arm.contains("reconcile_maximized_work_area_win32(hwnd)")
+            && drag_arm.contains("st.layout_cache.invalidate_ui();")
+            && drag_arm.contains("st.sync_layout();")
+            && drag_arm.contains("st.sync_maximized(false);"),
+        "UiIpcCmd::DragWindow must reconcile maximized work area and resync layout after drag_window()"
+    );
+    let sync_layout_fn = slice_between(
+        &state_src,
+        "pub(super) fn sync_layout(&mut self) {",
+        "let mut phys = self.window.inner_size();",
+    );
+    assert!(
+        sync_layout_fn.contains("self.window.is_maximized() && reconcile_maximized_work_area_win32(hwnd)"),
+        "sync_layout must reconcile Aero-Snapped maximized work area before reading inner_size"
+    );
 
+    // 2. Zero-jump cloaked extension popups + per-extension size cache + synchronous Service Worker sync
+    assert!(
+        state_src.contains("pub(super) cloaked: bool,")
+            && state_src.contains("pub(super) pending_uncloak_deadline: Option<std::time::Instant>,")
+            && state_src.contains("pub(super) ext_popup_size_cache: HashMap<String, (u32, u32)>,")
+            && state_src.contains("pub(super) fn reveal_ext_popup_now(&mut self)")
+            && loop_src.contains("st.ext_popup_size_cache.get(&ext_id)")
+            && loop_src.contains(".with_visible(open_options)")
+            && loop_src.contains("set_win32_window_cloaked(pop_hwnd, true);")
+            && loop_src.contains("show_floating_popover_noactivate(pop_hwnd);")
+            && loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef_wait(")
+            && loop_src.contains("st.reveal_ext_popup_now();")
+            && cef_src.contains("pub fn sync_extension_workers_tabs_cef_wait(")
+            && cef_src.contains("const SW_SHIM_MARK = Symbol.for('singularity.sw_api_shimmed');")
+            && cef_src.contains("const runInitialSettle = () => {{"),
+        "Extension popups must pre-size from cache, DWM-cloak with SW_SHOWNOACTIVATE until final settled paint, and synchronously sync Service Workers before opening"
+    );
 
-
-
+    // 3. Progressive Stage-2 tab freeze with moderate memory pressure, debounced working-set trim,
+    //    zero-RAM disk snapshots (disabled in private mode, cleared on Ctrl+Shift+Del), resume form/scroll restore, and authed /api/tab_snapshot
+    assert!(
+        cef_src.contains("Memory.simulatePressureNotification")
+            && cef_src.contains("crate::tab_snapshot::CDP_CAPTURE_TAB_STATE_JS")
+            && cef_src.contains("Page.captureScreenshot")
+            && cef_src.contains("crate::tab_snapshot::save_tab_snapshot(")
+            && cef_src.contains("trim_process_working_set_debounced();")
+            && loop_src.contains("let snapshot_root = if st.is_private {")
+            && loop_src.contains("crate::tab_snapshot::save_tab_scroll_fallback(")
+            && tabs_src.contains("crate::tab_snapshot::load_tab_snapshot_meta(root_dir, url)")
+            && state_src.contains("function tryApplySavedForms()")
+            && routes_src.contains("\"/api/tab_snapshot\" => {")
+            && routes_src.contains("crate::tab_snapshot::load_tab_snapshot_image(&root, target_url)")
+            && routes_src.contains("crate::tab_snapshot::clear_all_tab_snapshots(")
+            && privacy_routes_src.contains("crate::tab_snapshot::clear_tab_snapshots_since("),
+        "Progressive tab freeze & disk snapshots must capture non-private state before freezing, purge caches, clear on Clear Browsing Data, restore scroll/forms on wake, and serve authenticated /api/tab_snapshot"
+    );
+}

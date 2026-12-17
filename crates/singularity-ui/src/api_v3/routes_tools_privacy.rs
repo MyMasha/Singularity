@@ -1385,6 +1385,12 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 } else {
                     0
                 };
+                if clear_history || clear_cache {
+                    crate::tab_snapshot::clear_tab_snapshots_since(
+                        shell.roaming.root_dir(),
+                        cutoff,
+                    );
+                }
 
                 (hist_removed, dl_removed, perm_removed, tok_removed, cache_removed)
             };
