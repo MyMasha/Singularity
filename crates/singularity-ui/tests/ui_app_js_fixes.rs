@@ -10341,6 +10341,100 @@ console.log("V3042_EXTENSION_ICONS_OK");
     );
 }
 
+#[test]
+fn test_v3043_darkreader_lock_and_ui_extension_style_guard() {
+    let head = read_ui_asset("assets/ui/head.html");
+    let css = read_ui_asset("assets/ui/styles.css");
+    let js = app_js();
+
+    // 1. Official Dark Reader lock meta tag + Chromium Force Dark opt-out for dark surfaces
+    assert!(
+        head.contains("<meta name=\"darkreader-lock\">"),
+        "head.html must declare <meta name=\"darkreader-lock\"> so Dark Reader never alters Singularity UI"
+    );
+    assert!(
+        css.contains("html:not([data-surface=\"soleil_light\"]) {\n    color-scheme: dark only;\n  }"),
+        "styles.css must set color-scheme: dark only on non-light UI surfaces"
+    );
+
+    // 2. Runtime Node behavioral test of UI shell extension style purge guard
+    let guard_fns = slice_between(
+        &js,
+        "function isExtensionInjectedUiStyleNode(node) {",
+        "(function installUiShellExtensionStyleGuard()",
+    );
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+function makeNode(tag, opts) {{
+  const o = opts || {{}};
+  const attrs = Object.assign({{}}, o.attrs || {{}});
+  const cls = String(o.className || "");
+  const clsSet = new Set(cls.split(/\s+/).filter(Boolean));
+  const node = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className: cls,
+    classList: {{ contains: (c) => clsSet.has(c) }},
+    removed: false,
+    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+    getAttributeNames: () => Object.keys(attrs),
+    removeAttribute: (k) => {{ delete attrs[k]; }},
+    remove() {{ this.removed = true; }},
+    children: o.children || [],
+  }};
+  return node;
+}}
+
+{guard_fns}
+
+const ownStyle = makeNode("style");
+const drLockMeta = makeNode("meta", {{ attrs: {{ name: "darkreader-lock" }} }});
+const drStyle1 = makeNode("style", {{ className: "darkreader darkreader--fallback" }});
+const drStyle2 = makeNode("style", {{ className: "darkreader darkreader--sync" }});
+const drMeta = makeNode("meta", {{ attrs: {{ name: "darkreader", content: "abc" }} }});
+const extLink = makeNode("link", {{ attrs: {{ rel: "stylesheet", href: "chrome-extension://eimadpbcbfnmbkopoojfekhnkhdbieeh/inject.css" }} }});
+const ownLink = makeNode("link", {{ attrs: {{ rel: "icon", href: "/favicon.ico" }} }});
+const rootDrStyle = makeNode("style", {{ className: "darkreader" }});
+
+const fakeDoc = {{
+  head: {{ children: [ownStyle, drLockMeta, drStyle1, drStyle2, drMeta, extLink, ownLink] }},
+  documentElement: makeNode("html", {{
+    attrs: {{ lang: "en", "data-theme": "singularity", "data-darkreader-mode": "dynamic", "data-darkreader-scheme": "dark" }},
+    children: [rootDrStyle],
+  }}),
+}};
+
+const count = purgeExtensionInjectedUiStyles(fakeDoc);
+assert.strictEqual(count, 7, "Expected 5 injected extension nodes + 2 data-darkreader-* attrs removed, got " + count);
+assert.strictEqual(ownStyle.removed, false, "Singularity own <style> must never be removed");
+assert.strictEqual(drLockMeta.removed, false, "<meta name=\"darkreader-lock\"> must never be removed");
+assert.strictEqual(ownLink.removed, false, "Local UI <link> must never be removed");
+assert.strictEqual(drStyle1.removed, true);
+assert.strictEqual(drStyle2.removed, true);
+assert.strictEqual(drMeta.removed, true);
+assert.strictEqual(extLink.removed, true);
+assert.strictEqual(rootDrStyle.removed, true);
+assert.strictEqual(fakeDoc.documentElement.getAttribute("data-darkreader-mode"), null);
+assert.strictEqual(fakeDoc.documentElement.getAttribute("data-darkreader-scheme"), null);
+assert.strictEqual(fakeDoc.documentElement.getAttribute("data-theme"), "singularity");
+
+console.log("V3043_UI_EXTENSION_ISOLATION_OK");
+"#
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.43 UI style guard test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3043_UI_EXTENSION_ISOLATION_OK"),
+        "v3.0.43 UI extension style guard Node test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 
 
 

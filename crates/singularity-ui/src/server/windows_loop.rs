@@ -1202,6 +1202,8 @@ pub(super) fn run_windows_frameless_browser(
         choose_unique_download_path(&routed_dir, &effective_suggested, uri)
     });
 
+    let mut ui_shell_ctx: Option<cef::RequestContext> =
+        cef_runtime::create_ui_shell_request_context();
     let mut incognito_ctx: Option<cef::RequestContext> = None;
     let mut drm_web_context: Option<crate::drm_webview::DrmWebContext> = None;
 
@@ -1216,6 +1218,7 @@ pub(super) fn run_windows_frameless_browser(
         &shared_shell,
         &proxy,
         &download_resolver,
+        ui_shell_ctx.clone(),
         primary_session_id,
         primary_session,
         startup_pos,
@@ -1287,6 +1290,7 @@ pub(super) fn run_windows_frameless_browser(
                     &shared_shell,
                     &proxy,
                     &download_resolver,
+                    ui_shell_ctx.clone(),
                     sid,
                     sess,
                     None,
@@ -1886,6 +1890,7 @@ pub(super) fn run_windows_frameless_browser(
                         );
                         drop(drm_web_context.take());
                         drop(incognito_ctx.take());
+                        drop(ui_shell_ctx.take());
                         drop(cef_guard.take());
                         *control_flow = ControlFlow::Exit;
                     }
@@ -2257,6 +2262,7 @@ pub(super) fn run_windows_frameless_browser(
                         &shared_shell,
                         &proxy,
                         &download_resolver,
+                        ui_shell_ctx.clone(),
                         sid,
                         sess,
                         None,
@@ -2701,6 +2707,7 @@ pub(super) fn run_windows_frameless_browser(
                         }
                         drop(drm_web_context.take());
                         drop(incognito_ctx.take());
+                        drop(ui_shell_ctx.take());
                         drop(cef_guard.take());
                         std::process::exit(exit_code);
                     }
@@ -2731,6 +2738,7 @@ pub(super) fn run_windows_frameless_browser(
                         }
                         drop(drm_web_context.take());
                         drop(incognito_ctx.take());
+                        drop(ui_shell_ctx.take());
                         drop(cef_guard.take());
                         std::process::exit(1);
                     }
@@ -5984,6 +5992,7 @@ pub(super) fn run_windows_frameless_browser(
                                         );
                                         drop(drm_web_context.take());
                                         drop(incognito_ctx.take());
+                                        drop(ui_shell_ctx.take());
                                         drop(cef_guard.take());
                                         *control_flow = ControlFlow::Exit;
                                     }
@@ -7034,6 +7043,7 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                                 drop(drm_web_context.take());
                                 drop(incognito_ctx.take());
+                                drop(ui_shell_ctx.take());
                                 drop(cef_guard.take());
                                 *control_flow = ControlFlow::Exit;
                             }
@@ -7629,6 +7639,7 @@ pub(super) fn run_windows_frameless_browser(
                                     &shared_shell,
                                     &proxy,
                                     &download_resolver,
+                                    ui_shell_ctx.clone(),
                                     sid,
                                     sess,
                                     None,
@@ -7796,6 +7807,7 @@ pub(super) fn run_windows_frameless_browser(
                                         &shared_shell,
                                         &proxy,
                                         &download_resolver,
+                                        ui_shell_ctx.clone(),
                                         new_sid,
                                         new_sess,
                                         drop_pos,
@@ -7849,6 +7861,7 @@ pub(super) fn run_windows_frameless_browser(
                                             );
                                             drop(drm_web_context.take());
                                             drop(incognito_ctx.take());
+                                            drop(ui_shell_ctx.take());
                                             drop(cef_guard.take());
                                             *control_flow = ControlFlow::Exit;
                                         }
@@ -8662,7 +8675,7 @@ pub(super) fn run_windows_frameless_browser(
                                                 bind_port,
                                                 None,
                                                 None,
-                                                None,
+                                                ui_shell_ctx.clone(),
                                                 pop_sink,
                                                 Arc::clone(&shared_shell),
                                                 Arc::clone(&download_resolver),
@@ -9107,6 +9120,7 @@ pub(super) fn run_windows_frameless_browser(
                                             &shared_shell,
                                             &proxy,
                                             &download_resolver,
+                                            ui_shell_ctx.clone(),
                                             sid,
                                             sess,
                                             None,
@@ -9148,6 +9162,7 @@ pub(super) fn run_windows_frameless_browser(
                                                 &shared_shell,
                                                 &proxy,
                                                 &download_resolver,
+                                                ui_shell_ctx.clone(),
                                                 sid,
                                                 sess,
                                                 None,
@@ -9308,6 +9323,7 @@ pub(super) fn run_windows_frameless_browser(
                 drop(shutdown_sentinel.take());
                 drop(drm_web_context.take());
                 drop(incognito_ctx.take());
+                drop(ui_shell_ctx.take());
                 drop(cef_guard.take());
                 if let Some(ref priv_dir) = ephemeral_private_profile_dir {
                     let _ = std::fs::remove_dir_all(priv_dir);

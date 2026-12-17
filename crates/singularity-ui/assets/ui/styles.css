@@ -42,6 +42,9 @@
     --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
     --font-mono: "SF Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
   }
+  html:not([data-surface="soleil_light"]) {
+    color-scheme: dark only;
+  }
 
   /* Theme 2: Soleil (Couronne Solaire 3D) */
   :root[data-theme="soleil"] {

@@ -5605,6 +5605,27 @@ pub fn create_incognito_request_context() -> Option<RequestContext> {
     request_context_create_context(Some(&settings), None)
 }
 
+/// Creates a dedicated in-memory off-the-record Chromium `RequestContext` exclusively for
+/// Singularity's internal UI shell (`ui_browser`) and floating UI popovers (`?popover=1`).
+///
+/// Security & rendering isolation:
+/// - Chromium disables unpacked/installed extensions in OTR `RequestContext`s by default
+///   (`ExtensionPrefs::IsIncognitoEnabled == false`), so third-party extensions (Dark Reader,
+///   Proton Pass, uBlock Origin Lite, Stylus, etc.) NEVER inject content scripts, CSS overrides,
+///   or declarativeNetRequest rules into `http://127.0.0.1:<bind_port>/` (preventing both UI
+///   corruption at launch and untrusted DOM access to Settings / Vault / IPC).
+/// - Keeps `singularity_sid` strictly isolated from browsing cookies (clearing web cookies can
+///   never evict the UI shell session cookie), while normal web tabs on `localhost`/`127.0.0.1`
+///   remain in the default `RequestContext` so developer extensions keep working there.
+pub fn create_ui_shell_request_context() -> Option<RequestContext> {
+    let settings = RequestContextSettings {
+        cache_path: CefString::default(),
+        persist_session_cookies: 0,
+        ..Default::default()
+    };
+    request_context_create_context(Some(&settings), None)
+}
+
 /// Creates a persistent isolated Chromium `RequestContext` backed by `cache_path` (for
 /// multi-profiles and Multi-Account Container tabs with isolated cookies/storage).
 pub fn create_isolated_request_context(cache_path: &Path) -> Option<RequestContext> {
@@ -7359,9 +7380,15 @@ wrap_resource_request_handler! {
             };
             let url = cef_str_userfree(req.url());
             if self.cfg.is_ui {
-                // Hard navigation lock for `ui_browser`: allow all UI sub-resources (favicons,
-                // images, API calls, stylesheets, scripts), but strictly cancel any main-frame
-                // request outside the exact local UI shell document (`/` or `/index.html`).
+                // Hard navigation & extension isolation lock for `ui_browser` and floating UI
+                // popovers: never allow third-party extension subresources to load inside the
+                // privileged UI shell, and strictly cancel any main-frame request outside the
+                // exact local UI shell document (`/` or `/index.html`).
+                if starts_with_ignore_ascii_case(&url, "chrome-extension://")
+                    || starts_with_ignore_ascii_case(&url, "chrome-untrusted://")
+                {
+                    return ReturnValue::CANCEL;
+                }
                 if req.resource_type() == ResourceType::MAIN_FRAME
                     && !is_exact_local_ui_origin(&url, self.cfg.bind_port)
                 {

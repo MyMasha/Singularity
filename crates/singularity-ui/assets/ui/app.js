@@ -20,6 +20,98 @@
     }
   } catch (_) {}
 
+  /* ============================================================================
+   * UI SHELL EXTENSION STYLE GUARD (DEFENSE-IN-DEPTH AGAINST DARK READER, ETC.)
+   * ============================================================================ */
+  function isExtensionInjectedUiStyleNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "STYLE") {
+      if (node.classList && node.classList.contains("darkreader")) return true;
+      const cls = String(node.className || "");
+      if (/\bdarkreader\b/i.test(cls)) return true;
+    } else if (tag === "META") {
+      const name = String((node.getAttribute && node.getAttribute("name")) || "").toLowerCase();
+      if (name === "darkreader") return true;
+    } else if (tag === "LINK") {
+      const href = String((node.getAttribute && node.getAttribute("href")) || "");
+      if (/^chrome-extension:\/\//i.test(href)) return true;
+    }
+    return false;
+  }
+
+  function purgeExtensionInjectedUiStyles(doc) {
+    const targetDoc = doc || (typeof document !== "undefined" ? document : null);
+    if (!targetDoc) return 0;
+    let removed = 0;
+    try {
+      const containers = [targetDoc.head, targetDoc.documentElement];
+      for (let c = 0; c < containers.length; c++) {
+        const container = containers[c];
+        if (container && container.children) {
+          const kids = Array.from(container.children);
+          for (let i = 0; i < kids.length; i++) {
+            if (isExtensionInjectedUiStyleNode(kids[i])) {
+              try { kids[i].remove(); removed++; } catch (_) {}
+            }
+          }
+        }
+      }
+      const root = targetDoc.documentElement;
+      if (root && root.getAttributeNames) {
+        const attrs = root.getAttributeNames();
+        for (let i = 0; i < attrs.length; i++) {
+          if (/^data-darkreader-/i.test(attrs[i])) {
+            try { root.removeAttribute(attrs[i]); removed++; } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+    return removed;
+  }
+
+  (function installUiShellExtensionStyleGuard() {
+    purgeExtensionInjectedUiStyles(typeof document !== "undefined" ? document : null);
+    try {
+      if (typeof MutationObserver !== "function" || typeof document === "undefined") return;
+      const onChildList = (mutations) => {
+        for (let i = 0; i < mutations.length; i++) {
+          const added = mutations[i].addedNodes;
+          if (!added) continue;
+          for (let j = 0; j < added.length; j++) {
+            if (isExtensionInjectedUiStyleNode(added[j])) {
+              try { added[j].remove(); } catch (_) {}
+            }
+          }
+        }
+      };
+      if (document.head) {
+        new MutationObserver(onChildList).observe(document.head, { childList: true });
+      }
+      if (document.documentElement) {
+        new MutationObserver((mutations) => {
+          for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            if (
+              m.type === "attributes" &&
+              m.attributeName &&
+              /^data-darkreader-/i.test(m.attributeName) &&
+              document.documentElement.hasAttribute(m.attributeName)
+            ) {
+              try { document.documentElement.removeAttribute(m.attributeName); } catch (_) {}
+            } else if (m.type === "childList" && m.addedNodes) {
+              for (let j = 0; j < m.addedNodes.length; j++) {
+                if (isExtensionInjectedUiStyleNode(m.addedNodes[j])) {
+                  try { m.addedNodes[j].remove(); } catch (_) {}
+                }
+              }
+            }
+          }
+        }).observe(document.documentElement, { attributes: true, childList: true });
+      }
+    } catch (_) {}
+  })();
+
   function apiFetch(url, opts) {
     const o = Object.assign({}, opts || {});
     const headers = Object.assign({}, o.headers || {}, {

@@ -2550,6 +2550,74 @@ fn test_v3042_fullscreen_cws_oneclick_shazam_tabcapture_and_icons_invariants() {
     );
 }
 
+#[test]
+fn test_v3043_ui_shell_isolated_from_extensions_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+
+    // 1. Dedicated in-memory OTR RequestContext factory for Singularity UI shell + popovers
+    assert!(
+        cef_src.contains("pub fn create_ui_shell_request_context() -> Option<RequestContext>"),
+        "cef_runtime.rs must expose create_ui_shell_request_context()"
+    );
+
+    // 2. is_ui resource loader must cancel any chrome-extension:// or chrome-untrusted:// subresource
+    let ui_res_block = slice_between(
+        &cef_src,
+        "if self.cfg.is_ui {",
+        "if starts_with_ignore_ascii_case(&url, \"chrome-extension://\")\n                || starts_with_ignore_ascii_case(&url, \"chrome-untrusted://\")\n            {\n                return ReturnValue::CONTINUE;",
+    );
+    assert!(
+        ui_res_block.contains("starts_with_ignore_ascii_case(&url, \"chrome-extension://\")")
+            && ui_res_block.contains("return ReturnValue::CANCEL;"),
+        "SingularityResourceRequestHandler::on_before_resource_load must cancel chrome-extension:// subresources inside is_ui browsers"
+    );
+
+    // 3. create_browser_window must accept and forward ui_shell_ctx to spawn_cef_child_browser
+    let create_win_fn = slice_between(
+        &state_src,
+        "pub(super) fn create_browser_window(",
+        "window.set_visible(true);",
+    );
+    assert!(
+        create_win_fn.contains("ui_shell_ctx: Option<cef::RequestContext>")
+            && create_win_fn.contains("\n        ui_shell_ctx,\n"),
+        "windows_state::create_browser_window must forward ui_shell_ctx into ui_browser"
+    );
+
+    // 4. windows_loop.rs must initialize ui_shell_ctx, pass it to EVERY create_browser_window + floating popover,
+    //    and drop ui_shell_ctx before cef_guard on EVERY exit/teardown path (including Event::LoopDestroyed)
+    assert!(
+        loop_src.contains("let mut ui_shell_ctx: Option<cef::RequestContext> =\n        cef_runtime::create_ui_shell_request_context();"),
+        "windows_loop.rs must initialize ui_shell_ctx via create_ui_shell_request_context()"
+    );
+    let create_win_calls = loop_src.matches("create_browser_window(").count();
+    let ui_ctx_clones = loop_src.matches("ui_shell_ctx.clone(),").count();
+    assert_eq!(
+        ui_ctx_clones,
+        create_win_calls + 1,
+        "every create_browser_window call ({create_win_calls}) plus floating popover must pass ui_shell_ctx.clone() (found {ui_ctx_clones})"
+    );
+    let cef_guard_drops = loop_src.matches("drop(cef_guard.take());").count();
+    let ui_ctx_drops = loop_src.matches("drop(ui_shell_ctx.take());").count();
+    assert_eq!(
+        ui_ctx_drops, cef_guard_drops,
+        "every drop(cef_guard.take()) ({cef_guard_drops}) must be preceded by drop(ui_shell_ctx.take()) (found {ui_ctx_drops})"
+    );
+    let loop_destroyed = slice_between(&loop_src, "Event::LoopDestroyed => {", "if let Some(ref priv_dir)");
+    let ui_drop_pos = loop_destroyed
+        .find("drop(ui_shell_ctx.take());")
+        .expect("drop(ui_shell_ctx.take()) in Event::LoopDestroyed");
+    let cef_drop_pos = loop_destroyed
+        .find("drop(cef_guard.take());")
+        .expect("drop(cef_guard.take()) in Event::LoopDestroyed");
+    assert!(
+        ui_drop_pos < cef_drop_pos,
+        "ui_shell_ctx must be dropped BEFORE cef_guard in Event::LoopDestroyed"
+    );
+}
+
 
 
 
