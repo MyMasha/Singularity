@@ -3190,8 +3190,9 @@ fn v3_0_49_proton_trap_proxy_sw_before_script_and_shazam_tabcapture_invariants()
     let dispatch_fn = slice_between(&cef_src, "fn dispatch_cdp_frame(", "struct CdpPipeBridge {");
     assert!(
         dispatch_fn.contains("\"Debugger.paused\" =>")
-            && dispatch_fn.contains("enqueue_cdp_paused(CdpPausedEvent"),
-        "dispatch_cdp_frame must forward Debugger.paused for known extension sessions to enqueue_cdp_paused"
+            && dispatch_fn.contains("enqueue_cdp_paused(CdpPausedEvent")
+            && dispatch_fn.contains("CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire)"),
+        "dispatch_cdp_frame must forward Debugger.paused to enqueue_cdp_paused and avoid nudging Target.getTargets on auto-attached service_worker/background_page creation"
     );
     let sync_thread_fn = slice_between(
         &cef_src,
@@ -3207,8 +3208,10 @@ fn v3_0_49_proton_trap_proxy_sw_before_script_and_shazam_tabcapture_invariants()
             && sync_thread_fn.contains("\"Debugger.disable\"")
             && sync_thread_fn.contains("armed_breakpoints.retain(|sid, (bp_id, t)|")
             && sync_thread_fn.contains("for (sid, bp_id_opt) in expired_breakpoints")
-            && sync_thread_fn.contains("if armed_breakpoints.contains_key(&sid) {"),
-        "ensure_ext_worker_sync_thread must arm beforeScriptExecution on waiting extension workers, remove breakpoint + shim + unconditionally resume/disable on Debugger.paused, and tear down expired armed_breakpoints on TTL eviction"
+            && sync_thread_fn.contains("if armed_breakpoints.contains_key(&sid) {")
+            && sync_thread_fn.contains("else if is_auto_attached && auto_attach_active")
+            && sync_thread_fn.contains("interrupted_by_urgent = true;"),
+        "ensure_ext_worker_sync_thread must arm beforeScriptExecution on waiting extension workers, remove breakpoint + shim + unconditionally resume/disable on Debugger.paused, tear down expired armed_breakpoints, never manually attach auto-attached SWs, and yield to urgent debugger events"
     );
 
     // 5. Permanent real Windows CEF 150 Proton Pass + Shazam extension smoke verification wired

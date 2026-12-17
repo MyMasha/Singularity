@@ -15409,11 +15409,14 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                 if let Some(info) = val.get("params").and_then(|p| p.get("targetInfo")) {
                     let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    if (kind == "service_worker"
-                        || kind == "background_page"
-                        || kind == "worker"
-                        || kind == "page"
-                        || kind == "other")
+                    let auto_owned = (kind == "service_worker" || kind == "background_page")
+                        && CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire);
+                    if !auto_owned
+                        && (kind == "service_worker"
+                            || kind == "background_page"
+                            || kind == "worker"
+                            || kind == "page"
+                            || kind == "other")
                         && starts_with_ignore_ascii_case(url, "chrome-extension://")
                     {
                         nudge_ext_worker_sync_cef(true);
@@ -16508,7 +16511,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         std::time::Duration::from_millis(1500),
         true,
     );
-    let _ = cdp_call(
+    if cdp_call(
         "Target.setAutoAttach",
         serde_json::json!({
             "autoAttach": true,
@@ -16518,7 +16521,11 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         }),
         std::time::Duration::from_millis(1500),
         true,
-    );
+    )
+    .is_ok()
+    {
+        CDP_AUTO_ATTACH_ACTIVE.store(true, Ordering::Release);
+    }
 
     // One-time v3.0.48 self-heal: profiles that ran v3.0.47 had `Default/Preferences` edited on
     // disk before `cef::initialize`, tripping Chromium 150 `PrefHashFilter` and stripping persisted
@@ -16611,6 +16618,8 @@ fn cdp_extension_target_filter() -> serde_json::Value {
         { "type": "other", "exclude": false }
     ])
 }
+
+static CDP_AUTO_ATTACH_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn cdp_auto_attach_worker_filter() -> serde_json::Value {
     serde_json::json!([
@@ -18388,11 +18397,13 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         continue;
                     };
 
-                    let mut live_ext_targets: Vec<(String, bool)> = Vec::new();
+                    let mut live_ext_targets: Vec<(String, bool, bool)> = Vec::new();
                     for info in infos {
                         let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         let is_dom =
                             kind == "background_page" || kind == "page" || kind == "other";
+                        let is_auto_attached =
+                            kind == "service_worker" || kind == "background_page";
                         if kind != "service_worker" && kind != "worker" && !is_dom {
                             continue;
                         }
@@ -18400,17 +18411,19 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         if !starts_with_ignore_ascii_case(url, "chrome-extension://") {
                             continue;
                         }
-                        if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
-                            if !tid.is_empty() {
-                                live_ext_targets.push((tid.to_string(), is_dom));
-                            }
+                        if let Some(tid) = info
+                            .get("targetId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            live_ext_targets.push((tid.to_string(), is_dom, is_auto_attached));
                         }
                     }
 
                     {
                         let live_set: HashSet<&str> = live_ext_targets
                             .iter()
-                            .map(|(tid, _)| tid.as_str())
+                            .map(|(tid, _, _)| tid.as_str())
                             .collect();
                         sessions.retain(|tid, sid| {
                             let keep = live_set.contains(tid.as_str());
@@ -18472,10 +18485,29 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         &snap_all_tabs,
                     );
                     let dom_js = format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js);
+                    let auto_attach_active = CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire);
+                    let mut interrupted_by_urgent = false;
 
-                    for (tid, is_dom) in live_ext_targets {
+                    for (tid, is_dom, is_auto_attached) in live_ext_targets {
+                        // Never stall a newly arrived `Debugger.paused` or `Target.attachedToTarget`
+                        // behind slower `Target.getTargets` evaluations.
+                        if worker_shared
+                            .state
+                            .lock()
+                            .map(|g| !g.paused_events.is_empty() || !g.attached_events.is_empty())
+                            .unwrap_or(false)
+                        {
+                            interrupted_by_urgent = true;
+                            break;
+                        }
                         let sid = if let Some(existing) = sessions.get(&tid) {
                             existing.clone()
+                        } else if is_auto_attached && auto_attach_active {
+                            // Owned by `Target.setAutoAttach(waitForDebuggerOnStart: true)`: never
+                            // manually attach a duplicate session to a newly spawned Service Worker,
+                            // which would block for 2.2s on `Runtime.addBinding`/`Runtime.evaluate`
+                            // while the worker is still paused at `waitingForDebugger`.
+                            continue;
                         } else {
                             let Ok(attached) = cdp_call_session(
                                 None,
@@ -18544,7 +18576,11 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             }
                         }
                     }
-                    mark_seq_done(last_seq);
+                    if interrupted_by_urgent {
+                        last_seq = last_seq.wrapping_sub(1);
+                    } else {
+                        mark_seq_done(last_seq);
+                    }
                 }
             });
         shared
@@ -19118,9 +19154,10 @@ const atLine1 = {
 };
 globalThis.__sgShazamPopupPromise = (async () => {
   const out = { atLine1, cancelled: false, stopRecvBeforeCb: 0, stopRecvAfterCb: 0 };
-  // Warm up the freshly installed MV3 Service Worker before running the mount burst.
+  const t0 = Date.now();
+  // Verify the MV3 Service Worker wakes promptly without any 2.2s autoAttach deadlock.
   let swReady = false;
-  for (let attempt = 0; attempt < 8 && !swReady; attempt++) {
+  for (let attempt = 0; attempt < 10 && !swReady; attempt++) {
     swReady = await new Promise((resolve) => {
       const t = setTimeout(() => { chrome.runtime.onMessage.removeListener(fn); resolve(false); }, 150);
       const fn = (msg) => {
@@ -19135,27 +19172,38 @@ globalThis.__sgShazamPopupPromise = (async () => {
     });
   }
   out.swReady = swReady;
+  out.swBootMs = Date.now() - t0;
 
+  // Mirror Shazam 2.7.0's exact React mount + module 5712 flow:
+  // render 1 sends stopRecording -> useEffect sends startRecording -> re-renders send stopRecording
+  // at t=0 and t=15ms; module 5712 triggers chrome.tabCapture.capture on the echoed startRecording.
   let cbAttached = false;
-  const stopCounter = (msg) => {
-    if (msg && msg.type === 'stopRecording') {
+  let capturePromise = null;
+  const onMsg = (msg) => {
+    if (!msg) return;
+    if (msg.type === 'stopRecording') {
       if (cbAttached) out.stopRecvAfterCb++;
       else out.stopRecvBeforeCb++;
+    } else if (msg.type === 'startRecording' && !capturePromise) {
+      capturePromise = new Promise((resolve) => {
+        chrome.tabCapture.capture({ audio: true }, (s) => {
+          cbAttached = true;
+          resolve(s);
+        });
+      });
     }
   };
-  chrome.runtime.onMessage.addListener(stopCounter);
-
-  const capturePromise = new Promise((resolve) => {
-    chrome.tabCapture.capture({ audio: true }, (s) => {
-      cbAttached = true;
-      resolve(s);
-    });
-  });
+  chrome.runtime.onMessage.addListener(onMsg);
   chrome.runtime.sendMessage({ type: 'stopRecording' });
-  setTimeout(() => chrome.runtime.sendMessage({ type: 'stopRecording' }), 5);
+  chrome.runtime.sendMessage({ type: 'startRecording' });
+  chrome.runtime.sendMessage({ type: 'stopRecording' });
   setTimeout(() => chrome.runtime.sendMessage({ type: 'stopRecording' }), 15);
 
-  const stream = await capturePromise;
+  const waitStart = Date.now();
+  while (!capturePromise && Date.now() - waitStart < 1500) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const stream = capturePromise ? await capturePromise : null;
   out.hasStream = !!stream;
   out.trackCount = stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks().length : -1;
   if (stream) {
@@ -19171,7 +19219,7 @@ globalThis.__sgShazamPopupPromise = (async () => {
       if (msg && msg.type === 'stopRecording') {
         out.cancelled = true;
         try { stream.getAudioTracks()[0].stop(); } catch (_) {}
-        try { ctx.close(); } catch (_) {}
+        try { if (ctx.state !== 'closed') ctx.close().catch(() => {}); } catch (_) {}
       }
     };
     chrome.runtime.onMessage.addListener(onStop);
@@ -19188,9 +19236,9 @@ globalThis.__sgShazamPopupPromise = (async () => {
     out.procCalls = procCalls;
     out.sumAbs = Number(sumAbs.toFixed(2));
     try { stream.getAudioTracks()[0].stop(); } catch (_) {}
-    try { await ctx.close(); } catch (_) {}
+    try { if (ctx.state !== 'closed') await ctx.close(); } catch (_) {}
   }
-  chrome.runtime.onMessage.removeListener(stopCounter);
+  chrome.runtime.onMessage.removeListener(onMsg);
 
   out.workerRes = await new Promise((resolve) => {
     const t = setTimeout(() => resolve({ ok: false, err: 'timeout' }), 1200);
@@ -19234,8 +19282,17 @@ globalThis.__sgShazamPopupPromise = (async () => {
                 Arc::clone(&shared_shell),
                 Arc::clone(&download_resolver),
             );
+            let mut pcm_bytes = Vec::with_capacity(1920 * 4);
+            for i in 0..1920usize {
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48000.0;
+                let sample = (phase.sin() * 16000.0) as i16;
+                pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+                pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let synth_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
             let mut injected_synth = 0usize;
             let mut first_sid_seen: Option<std::time::Instant> = None;
+            let mut last_synth_sent: Option<std::time::Instant> = None;
             let start = std::time::Instant::now();
             while start.elapsed() < std::time::Duration::from_millis(4500) {
                 pump_cef_message_loop();
@@ -19247,24 +19304,20 @@ globalThis.__sgShazamPopupPromise = (async () => {
                 });
                 if let (Some(sid), Ok(ref h)) = (sid_opt, &popup_handle) {
                     let seen_at = *first_sid_seen.get_or_insert_with(std::time::Instant::now);
-                    if injected_synth < 40 {
-                        let mut pcm_bytes = Vec::with_capacity(1920 * 4);
-                        for i in 0..1920usize {
-                            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48000.0;
-                            let sample = (phase.sin() * 16000.0) as i16;
-                            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-                            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-                        }
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+                    if injected_synth < 40
+                        && last_synth_sent
+                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(35))
+                    {
                         let payload = serde_json::json!({
                             "sessionId": sid,
                             "sampleRate": 48000,
                             "channels": 2,
-                            "pcm": b64
+                            "pcm": synth_b64.as_str()
                         })
                         .to_string();
                         h.send_tab_capture_pcm(&payload);
                         injected_synth += 1;
+                        last_synth_sent = Some(std::time::Instant::now());
                     }
                     if injected_synth >= 32
                         && seen_at.elapsed() >= std::time::Duration::from_millis(1200)
@@ -19277,7 +19330,7 @@ globalThis.__sgShazamPopupPromise = (async () => {
                 {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(35));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             match eval_target_json(
                 &format!("{}/popup.html", rt_id),
@@ -19285,11 +19338,12 @@ globalThis.__sgShazamPopupPromise = (async () => {
             ) {
                 Ok(v) => {
                     let ok = v.pointer("/atLine1/tabCapShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/swReady").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/hasStream").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/trackCount").and_then(|x| x.as_i64()) == Some(1)
                         && v.pointer("/srcIsGain").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/cancelled").and_then(|x| x.as_bool()) == Some(false)
-                        && v.pointer("/stopRecvBeforeCb").and_then(|x| x.as_i64()).unwrap_or(0) >= 1
+                        && v.pointer("/stopRecvBeforeCb").and_then(|x| x.as_i64()).unwrap_or(0) >= 2
                         && v.pointer("/stopRecvAfterCb").and_then(|x| x.as_i64()) == Some(0)
                         && v.pointer("/procCalls").and_then(|x| x.as_i64()).unwrap_or(0) > 0
                         && v.pointer("/sumAbs").and_then(|x| x.as_f64()).unwrap_or(0.0) > 100.0
