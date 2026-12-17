@@ -3605,7 +3605,7 @@ fn test_bug_13_keybind_capture_cleanup_and_full_command_dispatch() {
         "switchSheetTab must cancel any active keybind capture on settings category switch"
     );
 
-    let activate_tab_fn = slice_between(&js, "function activateTab(id) {", "function pushClosedTab(");
+    let activate_tab_fn = slice_between(&js, "function activateTab(id, opts) {", "function pushClosedTab(");
     assert!(
         activate_tab_fn.contains("window.__sgCancelKeybindCapture"),
         "activateTab must cancel any active keybind capture when switching tabs"

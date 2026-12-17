@@ -438,27 +438,44 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     if id == 0 {
                         return Some(err_json("400 Bad Request", "Missing or invalid download id."));
                     }
-                    let (ok, cef_id) = {
+                    let has_cef_hook = CEF_DOWNLOAD_CONTROL_HOOK.get().is_some();
+                    let (ok, cef_id, stale_unresumable) = {
                         let mut shell = ctx.lock_shell();
-                        let (cef_id, is_ephemeral) = shell
+                        let rec_meta = shell
                             .core
                             .download_manager
                             .get(id)
-                            .map(|r| (r.cef_download_id, r.ephemeral_private))
-                            .unwrap_or((None, false));
-                        let now = unix_now();
-                        let ok = match action {
-                            "pause" => shell.core.download_manager.pause(id, now),
-                            "resume" => shell.core.download_manager.resume(id, now),
-                            "cancel" => shell.core.download_manager.cancel(id, now),
-                            "retry" => shell.core.download_manager.retry(id, now),
-                            _ => false,
-                        };
-                        if ok && !is_ephemeral {
-                            schedule_downloads_if_persistent(&mut shell);
+                            .map(|r| (r.cef_download_id, r.ephemeral_private));
+                        if let Some((cef_id, is_ephemeral)) = rec_meta {
+                            if matches!(action, "resume" | "retry")
+                                && has_cef_hook
+                                && cef_id.is_none()
+                            {
+                                (false, None, true)
+                            } else {
+                                let now = unix_now();
+                                let ok = match action {
+                                    "pause" => shell.core.download_manager.pause(id, now),
+                                    "resume" => shell.core.download_manager.resume(id, now),
+                                    "cancel" => shell.core.download_manager.cancel(id, now),
+                                    "retry" => shell.core.download_manager.retry(id, now),
+                                    _ => false,
+                                };
+                                if ok && !is_ephemeral {
+                                    schedule_downloads_if_persistent(&mut shell);
+                                }
+                                (ok, cef_id, false)
+                            }
+                        } else {
+                            (false, None, false)
                         }
-                        (ok, cef_id)
                     };
+                    if stale_unresumable {
+                        return Some(err_json(
+                            "409 Conflict",
+                            "Interrupted download from a previous session cannot be resumed directly; please restart it from the source link.",
+                        ));
+                    }
                     let mut cef_dispatched = false;
                     if matches!(action, "pause" | "resume" | "cancel") {
                         if let (Some(cid), Some(hook)) = (cef_id, CEF_DOWNLOAD_CONTROL_HOOK.get()) {

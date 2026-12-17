@@ -185,7 +185,7 @@ pub(super) fn spawn_content_tab(
         None
     };
 
-    if let Ok(browser_handle) = cef_runtime::spawn_cef_child_browser(
+    if let Ok(browser_handle) = cef_runtime::spawn_cef_child_browser_with_restore(
         st.window.hwnd(),
         0,
         bar_h as i32,
@@ -198,6 +198,7 @@ pub(super) fn spawn_content_tab(
         bind_port,
         power_saver_init,
         resume_script.as_deref(),
+        start_paused,
         req_ctx,
         sink,
         Arc::clone(shared_shell),
@@ -783,6 +784,9 @@ pub(super) fn apply_private_mode_all_windows(
         st.loading_tabs.clear();
         st.tab_is_loading.clear();
         st.recent_hot_tabs.clear();
+        st.frozen_tabs.clear();
+        st.waking_frozen_tabs.clear();
+        cef_runtime::clear_shared_tracked_downloads();
         st.layout_cache.invalidate_tab(None);
         if st.web_visible {
             if let Some(u) = active_url {

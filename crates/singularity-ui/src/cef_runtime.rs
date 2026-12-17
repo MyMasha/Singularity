@@ -6235,6 +6235,21 @@ struct TrackedDownload {
     speed_estimator: singularity_core::DownloadSpeedEstimator,
 }
 
+static SHARED_TRACKED_DOWNLOADS: OnceLock<Arc<Mutex<HashMap<u32, TrackedDownload>>>> =
+    OnceLock::new();
+
+fn shared_tracked_downloads() -> Arc<Mutex<HashMap<u32, TrackedDownload>>> {
+    Arc::clone(SHARED_TRACKED_DOWNLOADS.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))))
+}
+
+pub fn clear_shared_tracked_downloads() {
+    if let Some(shared) = SHARED_TRACKED_DOWNLOADS.get() {
+        if let Ok(mut map) = shared.lock() {
+            map.clear();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ClientConfig {
     is_ui: bool,
@@ -6251,6 +6266,9 @@ struct ClientConfig {
     downloads: Arc<Mutex<HashMap<u32, TrackedDownload>>>,
     tab_adblocked_count: Arc<AtomicU64>,
     last_user_gesture_ms: Arc<AtomicU64>,
+    restored_session_load: Arc<AtomicBool>,
+    has_finished_document_load: Arc<AtomicBool>,
+    spawned_at_ms: u64,
     no_gesture_urls: Arc<Mutex<HashMap<String, u64>>>,
     last_drag_files: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>,
     last_drag_data_image: Arc<Mutex<Option<(std::time::Instant, String)>>>,
@@ -6405,8 +6423,31 @@ impl ClientConfig {
     }
 
     fn record_user_gesture(&self) {
+        self.restored_session_load.store(false, Ordering::Release);
         self.last_user_gesture_ms
             .store(monotonic_millis(), Ordering::Release);
+    }
+
+    fn should_block_restored_startup_download(&self, url: &str, original_url: &str) -> bool {
+        let restored = self.restored_session_load.load(Ordering::Acquire);
+        if !restored {
+            return false;
+        }
+        let has_gesture = self.has_verified_user_gesture(url, original_url);
+        let finished_doc = self.has_finished_document_load.load(Ordering::Acquire);
+        let elapsed_ms = monotonic_millis().saturating_sub(self.spawned_at_ms);
+        let check_url = if !url.trim().is_empty() {
+            url
+        } else {
+            original_url
+        };
+        crate::common::should_block_restored_startup_download(
+            restored,
+            finished_doc,
+            has_gesture,
+            elapsed_ms,
+            check_url,
+        )
     }
 
     fn record_non_gesture_nav(&self, url: &str) {
@@ -6458,9 +6499,12 @@ impl ClientConfig {
             roaming_root: Arc::clone(&self.roaming_root),
             kill_switch: Arc::clone(&self.kill_switch),
             download_resolver: Arc::clone(&self.download_resolver),
-            downloads: Arc::new(Mutex::new(HashMap::new())),
+            downloads: shared_tracked_downloads(),
             tab_adblocked_count: Arc::new(AtomicU64::new(0)),
             last_user_gesture_ms: Arc::new(AtomicU64::new(last_user_gesture_ms)),
+            restored_session_load: Arc::new(AtomicBool::new(false)),
+            has_finished_document_load: Arc::new(AtomicBool::new(false)),
+            spawned_at_ms: monotonic_millis(),
             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
             last_drag_files: Arc::new(Mutex::new(None)),
             last_drag_data_image: Arc::new(Mutex::new(None)),
@@ -7389,6 +7433,11 @@ wrap_load_handler! {
             if starts_with_ignore_ascii_case(&u, "https://")
                 || starts_with_ignore_ascii_case(&u, "http://")
             {
+                if http_status_code > 0 && http_status_code < 400 {
+                    self.cfg
+                        .has_finished_document_load
+                        .store(true, Ordering::Release);
+                }
                 (self.cfg.sink)(CefCallbackEvent::PageFinished {
                     tab_id: self.cfg.tab_id,
                     url: u.clone(),
@@ -7400,6 +7449,9 @@ wrap_load_handler! {
             } else if starts_with_ignore_ascii_case(&u, "file:///")
                 && crate::default_browser::is_authorized_local_file_document_url(&u)
             {
+                self.cfg
+                    .has_finished_document_load
+                    .store(true, Ordering::Release);
                 (self.cfg.sink)(CefCallbackEvent::PageFinished {
                     tab_id: self.cfg.tab_id,
                     url: u,
@@ -8535,6 +8587,13 @@ pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &s
                 set.insert(cef_id);
             }
         });
+        let pending_before = PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .and_then(|mut map| map.remove(&cef_id))
+        });
+        let had_pending_before = pending_before.is_some();
+        drop(pending_before);
         // Collect and remove ALL matching callbacks outside any RefCell borrow before invoking
         // `cb.cancel()` so CEF re-entrancy into `on_download_updated` can never hit a live borrow.
         let matching_cbs: Vec<DownloadItemCallback> = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
@@ -8551,7 +8610,7 @@ pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &s
                 Vec::new()
             }
         });
-        let had_cb = !matching_cbs.is_empty();
+        let had_cb = had_pending_before || !matching_cbs.is_empty();
         for cb in matching_cbs {
             cb.cancel();
         }
@@ -8730,6 +8789,7 @@ wrap_download_handler! {
                 if !u.is_empty()
                     && (is_blocked_local_ipc_url(&u, self.cfg.bind_port)
                         || self.cfg.is_blocked_by_kill_switch(&u)
+                        || self.cfg.should_block_restored_startup_download(&u, &u)
                         || (is_recently_canceled_download_url(&u)
                             && !self.cfg.has_verified_user_gesture(&u, &u)))
                 {
@@ -8752,6 +8812,12 @@ wrap_download_handler! {
             let dl_id = item.id();
             let uri = cef_str_userfree(item.url());
             let orig_uri = cef_str_userfree(item.original_url());
+            if self.cfg.should_block_restored_startup_download(&uri, &orig_uri) {
+                // Returning `1` without calling `cb.cont(...)` cancels Chromium's download
+                // immediately so restored startup tabs can never silently drain bandwidth or
+                // create phantom `"download"` entries before any user interaction.
+                return 1;
+            }
             let mime = cef_str_userfree(item.mime_type());
             let total_bytes = item.total_bytes();
             let file_size = (total_bytes > 0).then_some(total_bytes as u64);
@@ -8969,6 +9035,32 @@ wrap_download_handler! {
             let user_requested_cancel = USER_CANCELED_DOWNLOADS
                 .with(|cell| cell.try_borrow().ok().is_some_and(|set| set.contains(&dl_id)));
 
+            let raw_item_url = cef_str_userfree(item.url());
+            let raw_orig_url = cef_str_userfree(item.original_url());
+            let item_url = if !raw_item_url.is_empty() {
+                raw_item_url.clone()
+            } else {
+                raw_orig_url.clone()
+            };
+
+            if self
+                .cfg
+                .should_block_restored_startup_download(&raw_item_url, &raw_orig_url)
+            {
+                if !raw_is_canceled && !is_complete {
+                    if let Some(ref cb) = callback {
+                        cb.cancel();
+                    }
+                }
+                let removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.remove(&cb_key))
+                });
+                drop(removed);
+                return;
+            }
+
             // If the user explicitly canceled this download, immediately cancel the fresh CEF
             // callback handle (even if an earlier handle was consumed by `pause()` or missed!).
             if user_requested_cancel && !raw_is_canceled && !is_complete {
@@ -9015,14 +9107,6 @@ wrap_download_handler! {
             };
             let percent = item.percent_complete();
 
-            let item_url = {
-                let u = cef_str_userfree(item.url());
-                if !u.is_empty() {
-                    u
-                } else {
-                    cef_str_userfree(item.original_url())
-                }
-            };
             if is_canceled && !item_url.is_empty() {
                 record_recently_canceled_download_url(&item_url);
             }
@@ -9111,6 +9195,11 @@ wrap_download_handler! {
                             speed_bps,
                         )
                     }
+                } else if item_full_path.is_empty() {
+                    // Unconfirmed / pre-`on_before_download` CEF tick (no resolved destination
+                    // path yet): suppress completely so Chromium never creates phantom
+                    // `"download" · 0 B / X MB · 0%` rows before a destination is confirmed.
+                    (false, false, item_url, item_suggested, item_full_path, false, 0)
                 } else {
                     let fname = Path::new(&item_full_path)
                         .file_name()
@@ -10285,6 +10374,11 @@ fn drain_cef_thread_local_callbacks() {
             map.clear();
         }
     });
+    if let Some(shared) = SHARED_TRACKED_DOWNLOADS.get() {
+        if let Ok(mut map) = shared.lock() {
+            map.clear();
+        }
+    }
 
     let pending_popups: Vec<Browser> = STANDALONE_POPUP_BROWSERS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
@@ -10906,6 +11000,8 @@ pub struct CefBrowserHandle {
     cached_hwnd: Cell<isize>,
     browser_initiated_local_file: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     active_local_file_doc: Arc<Mutex<Option<String>>>,
+    restored_session_load: Arc<AtomicBool>,
+    last_user_gesture_ms: Arc<AtomicU64>,
 }
 
 impl CefBrowserHandle {
@@ -11011,6 +11107,7 @@ impl CefBrowserHandle {
     }
 
     pub fn load_url(&self, url: &str) {
+        self.restored_session_load.store(false, Ordering::Release);
         self.mark_local_file_nav(url);
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
@@ -11077,6 +11174,7 @@ impl CefBrowserHandle {
     }
 
     pub fn reload(&self) {
+        self.restored_session_load.store(false, Ordering::Release);
         self.refresh_local_file_nav_for_reload();
         self.browser.reload();
     }
@@ -11335,6 +11433,9 @@ impl CefBrowserHandle {
     }
 
     pub fn start_download(&self, url: &str) {
+        self.restored_session_load.store(false, Ordering::Release);
+        self.last_user_gesture_ms
+            .store(monotonic_millis(), Ordering::Release);
         if let Some(host) = self.browser.host() {
             host.start_download(Some(&CefString::from(url)));
         }
@@ -11345,6 +11446,7 @@ impl CefBrowserHandle {
     }
 
     pub fn reload_ignore_cache(&self) {
+        self.restored_session_load.store(false, Ordering::Release);
         self.refresh_local_file_nav_for_reload();
         self.browser.reload_ignore_cache();
     }
@@ -11389,6 +11491,7 @@ fn spawn_cef_child_browser_inner(
     bind_port: u16,
     init_script: Option<&str>,
     resume_script: Option<&str>,
+    restored_session: bool,
     mut request_context: Option<RequestContext>,
     sink: CefEventSink,
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
@@ -11445,6 +11548,11 @@ fn spawn_cef_child_browser_inner(
             None
         },
     ));
+    let restored_session_load = Arc::new(AtomicBool::new(
+        !is_ui && !is_ext_popup && restored_session,
+    ));
+    let has_finished_document_load = Arc::new(AtomicBool::new(false));
+    let last_user_gesture_ms = Arc::new(AtomicU64::new(0));
 
     let cfg = ClientConfig {
         is_ui,
@@ -11458,9 +11566,12 @@ fn spawn_cef_child_browser_inner(
         roaming_root,
         kill_switch,
         download_resolver,
-        downloads: Arc::new(Mutex::new(HashMap::new())),
+        downloads: shared_tracked_downloads(),
         tab_adblocked_count: Arc::new(AtomicU64::new(0)),
-        last_user_gesture_ms: Arc::new(AtomicU64::new(0)),
+        last_user_gesture_ms: Arc::clone(&last_user_gesture_ms),
+        restored_session_load: Arc::clone(&restored_session_load),
+        has_finished_document_load,
+        spawned_at_ms: monotonic_millis(),
         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
         last_drag_files: Arc::new(Mutex::new(None)),
         last_drag_data_image: Arc::new(Mutex::new(None)),
@@ -11541,6 +11652,8 @@ fn spawn_cef_child_browser_inner(
         cached_hwnd: Cell::new(0),
         browser_initiated_local_file,
         active_local_file_doc,
+        restored_session_load,
+        last_user_gesture_ms,
     };
     if !is_ui && !is_ext_popup {
         handle.set_visible(false);
@@ -11583,6 +11696,52 @@ pub fn spawn_cef_child_browser(
         bind_port,
         init_script,
         resume_script,
+        false,
+        request_context,
+        sink,
+        shared_shell,
+        download_resolver,
+    )
+}
+
+/// Spawns a pure Chromium child content tab with explicit `restored_session` awareness so
+/// unprompted startup downloads from session-restored tabs are blocked before streaming bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_cef_child_browser_with_restore(
+    parent_hwnd_isize: isize,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    url: &str,
+    is_ui: bool,
+    is_ext_popup: bool,
+    tab_id: u64,
+    bind_port: u16,
+    init_script: Option<&str>,
+    resume_script: Option<&str>,
+    restored_session: bool,
+    request_context: Option<RequestContext>,
+    sink: CefEventSink,
+    shared_shell: Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: CefDownloadResolver,
+) -> Result<CefBrowserHandle, String> {
+    spawn_cef_child_browser_inner(
+        parent_hwnd_isize,
+        x,
+        y,
+        width,
+        height,
+        url,
+        is_ui,
+        is_ext_popup,
+        false,
+        None,
+        tab_id,
+        bind_port,
+        init_script,
+        resume_script,
+        restored_session,
         request_context,
         sink,
         shared_shell,
@@ -11624,6 +11783,7 @@ pub fn create_cef_extension_popup_browser(
         bind_port,
         None,
         None,
+        false,
         request_context,
         sink,
         shared_shell,
@@ -14535,10 +14695,6 @@ pub fn freeze_tab_via_cdp(
             if !still_current() {
                 return;
             }
-            let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !still_current() {
-                return;
-            }
             let Some(target_id) = cdp_find_exact_tab_target_id(
                 &expected_url,
                 ui_port,
@@ -14665,58 +14821,67 @@ pub fn freeze_tab_via_cdp(
             // memory-pressure notification to evict decoded image/font/layout caches strictly on
             // this hidden background tab BEFORE freezing (never `Memory.forciblyPurgeJavaScriptMemory`,
             // which tears down execution contexts and breaks JS on resume).
-            let _ = cdp_call_session(
-                Some(&session_id),
-                "HeapProfiler.collectGarbage",
-                serde_json::json!({}),
-                std::time::Duration::from_millis(1500),
-                false,
-            );
-            let _ = cdp_call_session(
-                Some(&session_id),
-                "Memory.simulatePressureNotification",
-                serde_json::json!({ "level": "moderate" }),
-                std::time::Duration::from_millis(500),
-                false,
-            );
+            // Check `still_current()` before each slow CDP step and do NOT hold `tab_op_lock`
+            // across GC/snapshot calls so rapid tab activation unfreezes in <15ms with 0 contention.
+            if still_current() {
+                let _ = cdp_call_session(
+                    Some(&session_id),
+                    "HeapProfiler.collectGarbage",
+                    serde_json::json!({}),
+                    std::time::Duration::from_millis(1500),
+                    false,
+                );
+            }
+            if still_current() {
+                let _ = cdp_call_session(
+                    Some(&session_id),
+                    "Memory.simulatePressureNotification",
+                    serde_json::json!({ "level": "moderate" }),
+                    std::time::Duration::from_millis(500),
+                    false,
+                );
+            }
 
-            let should_freeze = {
-                let mut reg = frozen_tab_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = reg.get_mut(&tab_id) {
-                    if entry.gen_id == gen_id {
-                        entry.target_id = Some(target_id);
-                        true
+            let mut stayed_frozen = false;
+            if still_current() {
+                let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let should_freeze = {
+                    let mut reg = frozen_tab_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = reg.get_mut(&tab_id) {
+                        if entry.gen_id == gen_id {
+                            entry.target_id = Some(target_id);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
-                } else {
-                    false
-                }
-            };
+                };
 
-            let mut stayed_frozen = false;
-            if should_freeze {
-                let _ = cdp_call_session(
-                    Some(&session_id),
-                    "Page.setWebLifecycleState",
-                    serde_json::json!({ "state": "frozen" }),
-                    std::time::Duration::from_millis(800),
-                    false,
-                );
-                // Race guard: if the user activated the tab while `frozen` was in flight,
-                // immediately restore `active` before detaching so it can never get stuck.
-                if !still_current() {
+                if should_freeze {
                     let _ = cdp_call_session(
                         Some(&session_id),
                         "Page.setWebLifecycleState",
-                        serde_json::json!({ "state": "active" }),
-                        std::time::Duration::from_millis(2000),
+                        serde_json::json!({ "state": "frozen" }),
+                        std::time::Duration::from_millis(800),
                         false,
                     );
-                } else {
-                    stayed_frozen = true;
+                    // Race guard: if the user activated the tab while `frozen` was in flight,
+                    // immediately restore `active` before releasing `tab_op_lock` and detaching.
+                    if !still_current() {
+                        let _ = cdp_call_session(
+                            Some(&session_id),
+                            "Page.setWebLifecycleState",
+                            serde_json::json!({ "state": "active" }),
+                            std::time::Duration::from_millis(2000),
+                            false,
+                        );
+                    } else {
+                        stayed_frozen = true;
+                    }
                 }
             }
 

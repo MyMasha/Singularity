@@ -1379,8 +1379,11 @@ pub fn start_prism_install_async(roaming_root: PathBuf, force_update: bool) -> b
                     t.installing = false;
                     t.progress_pct = 0;
                     t.stage = "error".to_string();
-                    t.last_error = Some(err);
+                    t.last_error = Some(err.clone());
                 });
+                record_prism_bootstrap_failure(&roaming_root, &err);
+            } else {
+                clear_prism_bootstrap_failure(&roaming_root);
             }
             PRISM_INSTALL_LOCK.store(false, Ordering::Release);
         });
@@ -1396,8 +1399,59 @@ pub fn start_prism_install_async(roaming_root: PathBuf, force_update: bool) -> b
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PrismBootstrapFailureState {
+    last_failed_unix: u64,
+    #[serde(default)]
+    consecutive_failures: u32,
+    #[serde(default)]
+    last_error: String,
+}
+
+const PRISM_AUTO_BOOTSTRAP_BACKOFF_SECS: u64 = 6 * 3600;
+
+fn prism_bootstrap_state_path(roaming_root: &Path) -> PathBuf {
+    managed_prism_dir(roaming_root).join("bootstrap-state.json")
+}
+
+fn record_prism_bootstrap_failure(roaming_root: &Path, err: &str) {
+    let dir = managed_prism_dir(roaming_root);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = prism_bootstrap_state_path(roaming_root);
+    let prev_count = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PrismBootstrapFailureState>(&b).ok())
+        .map(|s| s.consecutive_failures)
+        .unwrap_or(0);
+    let state = PrismBootstrapFailureState {
+        last_failed_unix: now_unix_secs(),
+        consecutive_failures: prev_count.saturating_add(1),
+        last_error: err.chars().take(240).collect(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn clear_prism_bootstrap_failure(roaming_root: &Path) {
+    let _ = std::fs::remove_file(prism_bootstrap_state_path(roaming_root));
+}
+
+pub(crate) fn is_prism_auto_bootstrap_in_backoff(roaming_root: &Path, now_unix: u64) -> bool {
+    let path = prism_bootstrap_state_path(roaming_root);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_slice::<PrismBootstrapFailureState>(&bytes) else {
+        return false;
+    };
+    state.last_failed_unix > 0
+        && now_unix.saturating_sub(state.last_failed_unix) < PRISM_AUTO_BOOTSTRAP_BACKOFF_SECS
+}
+
 /// Automatically installs Prism portable in the background on first launch (Windows only,
-/// strictly skipped during `--smoke-test-cef` and `--private` sessions) with zero cold-boot impact.
+/// strictly skipped during `--smoke-test-cef` and `--private` sessions) with zero cold-boot impact
+/// and a 6-hour failure backoff so startup bandwidth is never repeatedly saturated on error.
 pub fn maybe_auto_install_prism_on_startup(
     roaming_root: PathBuf,
     enabled: bool,
@@ -1413,15 +1467,19 @@ pub fn maybe_auto_install_prism_on_startup(
     {
         return;
     }
-    if is_prism_available_for_handoff(&roaming_root) {
+    if is_prism_available_for_handoff(&roaming_root)
+        || is_prism_auto_bootstrap_in_backoff(&roaming_root, now_unix_secs())
+    {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("sg-prism-bootstrap".into())
         .spawn(move || {
-            // Let the browser finish cold startup before initiating background GitHub fetch.
-            std::thread::sleep(Duration::from_secs(4));
-            if !is_prism_available_for_handoff(&roaming_root) {
+            // Let the browser & restored tabs finish cold startup cleanly before checking GitHub.
+            std::thread::sleep(Duration::from_secs(12));
+            if !is_prism_available_for_handoff(&roaming_root)
+                && !is_prism_auto_bootstrap_in_backoff(&roaming_root, now_unix_secs())
+            {
                 let _ = start_prism_install_async(roaming_root, false);
             }
         });
@@ -1821,5 +1879,48 @@ mod tests {
             challenge: false,
         };
         assert!(!verify_prism_health(&legacy_info).unwrap());
+    }
+
+    #[test]
+    fn test_v3046_prism_auto_bootstrap_failure_backoff() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sg-prism-backoff-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let now = now_unix_secs();
+        assert!(!is_prism_auto_bootstrap_in_backoff(&tmp, now));
+
+        record_prism_bootstrap_failure(&tmp, "network timeout");
+        let after = now_unix_secs();
+        assert!(
+            is_prism_auto_bootstrap_in_backoff(&tmp, after),
+            "auto-bootstrap must enter backoff right after a download error"
+        );
+        assert!(
+            is_prism_auto_bootstrap_in_backoff(
+                &tmp,
+                after.saturating_add(PRISM_AUTO_BOOTSTRAP_BACKOFF_SECS - 10)
+            ),
+            "backoff must remain active throughout the 6-hour cooldown window"
+        );
+        assert!(
+            !is_prism_auto_bootstrap_in_backoff(
+                &tmp,
+                after.saturating_add(PRISM_AUTO_BOOTSTRAP_BACKOFF_SECS + 1)
+            ),
+            "backoff must expire cleanly after the 6-hour cooldown"
+        );
+
+        clear_prism_bootstrap_failure(&tmp);
+        assert!(
+            !is_prism_auto_bootstrap_in_backoff(&tmp, after),
+            "clearing failure state on success must immediately exit backoff"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

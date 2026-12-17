@@ -206,6 +206,40 @@ pub(crate) fn is_chrome_web_store_url(url: &str) -> bool {
     false
 }
 
+/// Returns `true` when an automatic download triggered inside a session-restored tab
+/// (`restored_session_load == true`) lacks a verified user gesture and should be blocked
+/// before Chromium begins streaming bytes over the network:
+/// - Before any real document load completes (`!has_finished_document_load`), ANY unprompted
+///   download (e.g. a restored direct-download URL like `https://.../download` or a 302
+///   redirect into a file payload) is ALWAYS blocked regardless of network latency.
+/// - After the restored page loads (`has_finished_document_load == true`), unprompted HTTP(S)
+///   auto-downloads (e.g. `onload` / meta-refresh scripts left open in a restored tab) are
+///   blocked during the initial 3.5-second restore burst, while user-triggered `blob:`/`data:`
+///   exports or later `<a download>` clicks remain allowed (with Save As protection).
+#[allow(dead_code)]
+pub(crate) fn should_block_restored_startup_download(
+    restored_session_load: bool,
+    has_finished_document_load: bool,
+    has_user_gesture: bool,
+    elapsed_since_spawn_ms: u64,
+    url: &str,
+) -> bool {
+    const RESTORED_AUTO_DOWNLOAD_GRACE_MS: u64 = 3_500;
+    if !restored_session_load || has_user_gesture {
+        return false;
+    }
+    if !has_finished_document_load {
+        return true;
+    }
+    let trimmed = url.trim();
+    if starts_with_ignore_ascii_case(trimmed, "blob:")
+        || starts_with_ignore_ascii_case(trimmed, "data:")
+    {
+        return false;
+    }
+    elapsed_since_spawn_ms < RESTORED_AUTO_DOWNLOAD_GRACE_MS
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn normalize_domain_label(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim().trim_matches('.');
@@ -1019,5 +1053,76 @@ mod tests {
                 "expected rejection of non-CWS or malformed URL: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_v3046_should_block_restored_startup_download_matrix() {
+        // 1. Non-restored tabs are NEVER blocked by the restored-startup guard
+        assert!(!should_block_restored_startup_download(
+            false,
+            false,
+            false,
+            0,
+            "https://cdn.example.com/download"
+        ));
+
+        // 2. Restored tab with a verified user gesture is NEVER blocked
+        assert!(!should_block_restored_startup_download(
+            true,
+            false,
+            true,
+            0,
+            "https://cdn.example.com/download"
+        ));
+
+        // 3. Restored tab that has NOT finished loading an HTML document (e.g. a restored
+        //    direct-download URL `https://.../download` or 302 redirect) is ALWAYS blocked
+        //    regardless of elapsed latency.
+        assert!(should_block_restored_startup_download(
+            true,
+            false,
+            false,
+            500,
+            "https://cdn.example.com/download"
+        ));
+        assert!(should_block_restored_startup_download(
+            true,
+            false,
+            false,
+            60_000,
+            "https://cdn.example.com/file.zip"
+        ));
+
+        // 4. Restored HTML page triggering an unprompted HTTP(S) auto-download within the
+        //    initial 3.5s restore burst is blocked; after 3.5s (or user-triggered blob:/data:
+        //    export once loaded) it is allowed.
+        assert!(should_block_restored_startup_download(
+            true,
+            true,
+            false,
+            2_500,
+            "https://filehost.example.com/download"
+        ));
+        assert!(!should_block_restored_startup_download(
+            true,
+            true,
+            false,
+            3_500,
+            "https://filehost.example.com/download"
+        ));
+        assert!(!should_block_restored_startup_download(
+            true,
+            true,
+            false,
+            2_000,
+            "blob:https://app.example.com/1234-5678"
+        ));
+        assert!(!should_block_restored_startup_download(
+            true,
+            true,
+            false,
+            2_000,
+            "data:text/plain;base64,SGVsbG8="
+        ));
     }
 }

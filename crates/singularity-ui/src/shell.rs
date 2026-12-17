@@ -390,10 +390,19 @@ impl SingularityBrowserShell {
             // CEF download IDs are strictly per-process integers starting from 1: clear any stale
             // persisted `cef_download_id` on cold startup so old entries never collide with live
             // CEF downloads or target the wrong callback on pause/resume/cancel.
+            // Also drop any unconfirmed zero-byte phantom interrupted entries (`download`, 0 B,
+            // empty destination_path) left over from a prior crashed/interrupted session.
+            let orig_len = persisted_downloads.len();
+            persisted_downloads
+                .retain(|rec| !singularity_core::DownloadManager::is_phantom_interrupted_download(rec));
             for rec in &mut persisted_downloads {
                 rec.cef_download_id = None;
             }
             core.download_manager.import_records(persisted_downloads);
+            if core.download_manager.records().len() != orig_len {
+                let persistent = core.download_manager.persistent_records();
+                roaming.schedule_save_downloads_history(&persistent);
+            }
         }
 
         // Configure Mullvad Kill-Switch for real end users with explicit precedence:

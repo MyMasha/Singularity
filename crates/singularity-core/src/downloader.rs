@@ -1999,16 +1999,34 @@ impl DownloadManager {
         self.records.clone()
     }
 
+    /// Returns `true` if a persisted record from a previous process represents an unconfirmed
+    /// zero-byte phantom download (e.g., an empty-path `"download"` entry interrupted before
+    /// any bytes arrived) that should be purged on cold startup instead of lingering in the UI.
+    pub fn is_phantom_interrupted_download(rec: &DownloadRecord) -> bool {
+        let was_active = matches!(
+            rec.state,
+            DownloadState::InProgress | DownloadState::Queued | DownloadState::Paused
+        );
+        let name = rec.filename.trim();
+        let generic_name = name.is_empty()
+            || name.eq_ignore_ascii_case("download")
+            || name.eq_ignore_ascii_case("download.bin");
+        was_active
+            && rec.received_bytes == 0
+            && rec.destination_path.trim().is_empty()
+            && generic_name
+    }
+
     /// Restores persisted download records, sanitizes unsafe destination paths (UNC/traversal/ADS),
     /// recalculates danger levels, strips `auto_open` from any dangerous/non-allowlisted record,
-    /// advances `next_id`, and transitions any previously `InProgress` download to `Paused`.
+    /// advances `next_id`, and transitions any previously `InProgress` or `Queued` download to `Paused`.
     pub fn import_records(&mut self, mut records: Vec<DownloadRecord>) {
         let mut max_id = 0u64;
         for rec in &mut records {
             if rec.id > max_id {
                 max_id = rec.id;
             }
-            if matches!(rec.state, DownloadState::InProgress) {
+            if matches!(rec.state, DownloadState::InProgress | DownloadState::Queued) {
                 rec.state = DownloadState::Paused;
                 rec.speed_bps = 0;
             }
@@ -3659,5 +3677,74 @@ mod tests {
         );
         assert_eq!(same_done, done_id);
         assert_eq!(mgr.get(done_id).unwrap().state, DownloadState::Completed);
+    }
+
+    #[test]
+    fn test_v3046_import_records_normalizes_queued_and_detects_phantom_interrupted_downloads() {
+        let mut mgr = DownloadManager::new("/tmp/singularity-dl-v3046", 1);
+        let active_id = mgr.enqueue_download(
+            "https://cdn.example.org/a.zip",
+            "a.zip",
+            None,
+            Some("application/zip"),
+            Some(10_000_000),
+            true,
+            None,
+            1_700_000_000,
+        );
+        let queued_id = mgr.enqueue_download(
+            "https://cdn.example.org/b.zip",
+            "b.zip",
+            None,
+            Some("application/zip"),
+            Some(5_000_000),
+            true,
+            None,
+            1_700_000_001,
+        );
+        assert_eq!(mgr.get(active_id).unwrap().state, DownloadState::InProgress);
+        assert_eq!(mgr.get(queued_id).unwrap().state, DownloadState::Queued);
+
+        let exported = mgr.export_records();
+        let mut restored = DownloadManager::new("/tmp/singularity-dl-v3046", 1);
+        restored.import_records(exported);
+        assert_eq!(restored.get(active_id).unwrap().state, DownloadState::Paused);
+        assert_eq!(
+            restored.get(queued_id).unwrap().state,
+            DownloadState::Paused,
+            "persisted Queued downloads must normalize to Paused on cold startup"
+        );
+        assert_eq!(restored.active_count(), 0);
+        assert_eq!(restored.queued_count(), 0);
+
+        // Phantom zero-byte empty-path `"download"` entry (e.g. unconfirmed 0 B / 13.2 MB)
+        let mut phantom = restored.get(active_id).unwrap().clone();
+        phantom.filename = "download".into();
+        phantom.destination_path.clear();
+        phantom.received_bytes = 0;
+        phantom.total_bytes = Some(13_841_203);
+        phantom.state = DownloadState::InProgress;
+        assert!(DownloadManager::is_phantom_interrupted_download(&phantom));
+
+        // Same entry after import (`Paused`, still 0 B and empty destination_path) is still phantom
+        phantom.state = DownloadState::Paused;
+        assert!(DownloadManager::is_phantom_interrupted_download(&phantom));
+
+        // Completed, progressed, or real-named/path records must NEVER be flagged as phantom
+        let mut real_progressed = phantom.clone();
+        real_progressed.received_bytes = 4096;
+        assert!(!DownloadManager::is_phantom_interrupted_download(&real_progressed));
+
+        let mut real_path = phantom.clone();
+        real_path.destination_path = "/tmp/singularity-dl-v3046/download".into();
+        assert!(!DownloadManager::is_phantom_interrupted_download(&real_path));
+
+        let mut real_name = phantom.clone();
+        real_name.filename = "installer.zip".into();
+        assert!(!DownloadManager::is_phantom_interrupted_download(&real_name));
+
+        let mut completed = phantom;
+        completed.state = DownloadState::Completed;
+        assert!(!DownloadManager::is_phantom_interrupted_download(&completed));
     }
 }

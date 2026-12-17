@@ -3194,7 +3194,15 @@
         }
       } catch (_) {}
 
-      if (!st.started || cancelled) return;
+      if (!st.started || cancelled) {
+        if (!st.started && !cancelled && st.tabId === activeTabId) {
+          const cur = getActiveTab();
+          if (cur && cur.url && !isInternalUiUrl(cur.url) && !anyModalOpen() && hasNativeIpc()) {
+            sendNativeIpc({ cmd: "focus_active_web", toggle_media_play: false });
+          }
+        }
+        return;
+      }
       suppressTabClickUntil = performance.now() + 200;
 
       if (st.detaching) {
@@ -3237,6 +3245,12 @@
       if (!pill) return;
       const tabId = Number(pill.dataset.tabId || 0);
       if (!tabId) return;
+      // Chrome/Brave-grade instant tab switching: switch viewport on pointerdown (frame 0) with
+      // deferred web focus so rapid tab switching never waits for mouseup or loses clicks to
+      // slight mouse drift while keeping tab drag/tear-off pointer capture intact.
+      if (tabId !== activeTabId && performance.now() >= suppressTabClickUntil) {
+        activateTab(tabId, { deferFocus: true });
+      }
       dragState = {
         tabId,
         pill,
@@ -3947,7 +3961,8 @@
         overlay_open: overlayFlag,
         resume_time_sec: targetTab.mediaTimeSec >= 1 ? Math.floor(targetTab.mediaTimeSec) : null,
         resume_scroll_y: targetTab.scrollY >= 40 ? Math.floor(targetTab.scrollY) : null,
-        start_paused: shouldStartPaused
+        start_paused: shouldStartPaused,
+        defer_focus: !!(opts && opts.deferFocus)
       });
     };
 
@@ -4234,11 +4249,13 @@
     return null;
   }
 
-  function activateTab(id) {
+  function activateTab(id, opts) {
     if (activeTabId === id) {
-      const cur = getActiveTab();
-      if (cur && cur.url && !isInternalUiUrl(cur.url) && !anyModalOpen() && hasNativeIpc()) {
-        sendNativeIpc({ cmd: "focus_active_web", toggle_media_play: false });
+      if (!(opts && opts.deferFocus)) {
+        const cur = getActiveTab();
+        if (cur && cur.url && !isInternalUiUrl(cur.url) && !anyModalOpen() && hasNativeIpc()) {
+          sendNativeIpc({ cmd: "focus_active_web", toggle_media_play: false });
+        }
       }
       return;
     }
@@ -4246,7 +4263,7 @@
     if (prev) prev.lastActiveAt = Date.now();
     if (typeof window.__sgCancelKeybindCapture === "function") window.__sgCancelKeybindCapture();
     activeTabId = id;
-    syncViewportToActiveTab("activate");
+    syncViewportToActiveTab("activate", opts);
   }
 
   function pushClosedTab(tab, closedIndex) {

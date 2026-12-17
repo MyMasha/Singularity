@@ -2787,3 +2787,126 @@ fn test_v3045_aero_snap_maximize_cloaked_ext_popup_and_progressive_snapshots_inv
         "Progressive tab freeze & disk snapshots must capture non-private state before freezing, purge caches, clear on Clear Browsing Data, restore scroll/forms on wake, and serve authenticated /api/tab_snapshot"
     );
 }
+
+#[test]
+fn test_v3046_startup_download_and_rapid_tab_switch_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let tabs_src = read_crate_file("src/server/windows_tabs.rs");
+    let shell_src = read_crate_file("src/shell.rs");
+    let dl_routes_src = read_crate_file("src/api_v3/routes_downloads_media.rs");
+    let prism_src = read_crate_file("src/prism.rs");
+    let app_js = read_crate_file("assets/ui/app.js");
+
+    // 1. Startup parasite "download" suppression: restored-tab download blocking before streaming,
+    //    shared tracked downloads map, empty-path untracked tick suppression, pending-Prism cancel,
+    //    cold-boot phantom record cleanup, desktop zombie-resume guard, and Prism bootstrap backoff.
+    assert!(
+        cef_src.contains("static SHARED_TRACKED_DOWNLOADS:")
+            && cef_src.contains("fn should_block_restored_startup_download(")
+            && cef_src.contains("self.cfg.should_block_restored_startup_download(&u, &u)")
+            && cef_src.contains("self.cfg.should_block_restored_startup_download(&uri, &orig_uri)")
+            && cef_src.contains(".should_block_restored_startup_download(&raw_item_url, &raw_orig_url)")
+            && cef_src.contains("} else if item_full_path.is_empty() {")
+            && cef_src.contains("pub fn spawn_cef_child_browser_with_restore(")
+            && tabs_src.contains("cef_runtime::spawn_cef_child_browser_with_restore(")
+            && shell_src.contains("is_phantom_interrupted_download(rec)")
+            && dl_routes_src.contains("matches!(action, \"resume\" | \"retry\")")
+            && dl_routes_src.contains("&& has_cef_hook")
+            && dl_routes_src.contains("&& cef_id.is_none()")
+            && tabs_src.contains("cef_runtime::clear_shared_tracked_downloads();")
+            && prism_src.contains("is_prism_auto_bootstrap_in_backoff("),
+        "Startup download protection must block unprompted restored-tab downloads in CEF, suppress empty-path phantom ticks, purge stale zero-byte phantom entries on boot, reject stale desktop resume/retry, clear tracked downloads on private toggle, and apply Prism failure backoff"
+    );
+
+    // Cancel must drain PENDING_BEFORE_DOWNLOAD_CALLBACKS outside any RefCell borrow
+    let ctrl_fn = slice_between(
+        &cef_src,
+        "pub fn cef_control_download_for_browser(",
+        "pub fn cef_control_download(",
+    );
+    assert!(
+        ctrl_fn.contains("PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(")
+            && ctrl_fn.contains("drop(pending_before);"),
+        "cef_control_download_for_browser(cancel) must cancel pending Prism handoff callbacks outside RefCell borrow"
+    );
+
+    // 2. Rapid tab switching: zero-contention CDP unfreeze (tab_op_lock acquired AFTER slow GC/pressure),
+    //    non-null top_tab_id + SWP_SHOWWINDOW + RedrawWindow + active_surface_ready + prev_top demotion,
+    //    sync_layout before secondary metadata IPCs, 0ms CEF pump, and instant pointerdown tab activation.
+    let freeze_fn = slice_between(
+        &cef_src,
+        "pub fn freeze_tab_via_cdp(",
+        "pub fn unfreeze_tab_via_cdp(",
+    );
+    let gc_pos = freeze_fn
+        .find("HeapProfiler.collectGarbage")
+        .expect("freeze_tab_via_cdp must invoke HeapProfiler.collectGarbage");
+    let pressure_pos = freeze_fn
+        .find("Memory.simulatePressureNotification")
+        .expect("freeze_tab_via_cdp must invoke Memory.simulatePressureNotification");
+    let lock_pos = freeze_fn
+        .find("let _op_guard = tab_op_lock.lock()")
+        .expect("freeze_tab_via_cdp must acquire tab_op_lock");
+    let set_state_pos = freeze_fn
+        .find("\"Page.setWebLifecycleState\"")
+        .expect("freeze_tab_via_cdp must invoke Page.setWebLifecycleState");
+    assert!(
+        gc_pos < lock_pos && pressure_pos < lock_pos && lock_pos < set_state_pos,
+        "freeze_tab_via_cdp must NOT hold tab_op_lock during slow GC/memory-pressure CDP calls so unfreeze_tab_via_cdp never stalls"
+    );
+
+    let zorder_fn = slice_between(
+        &state_src,
+        "pub(super) fn set_child_hwnd_zorder(",
+        "pub(super) fn enforce_floating_popover_style_win32(",
+    );
+    assert!(
+        zorder_fn.contains("-> bool")
+            && zorder_fn.contains("SWP_SHOWWINDOW")
+            && zorder_fn.contains("RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME"),
+        "set_child_hwnd_zorder must return bool, pass SWP_SHOWWINDOW on raise, and trigger non-blocking RedrawWindow on child HWNDs"
+    );
+
+    let sync_fn = slice_between(
+        &state_src,
+        "pub(super) fn sync_layout(&mut self) {",
+        "pub(super) fn sync_maximized(",
+    );
+    assert!(
+        sync_fn.contains("let prev_top_tab_id = self.layout_cache.top_tab_id;")
+            && sync_fn.contains("let active_surface_ready = active_hwnd_ready")
+            && sync_fn.contains("&& !active_waking_frozen")
+            && sync_fn.contains("&& (active_was_vis || !active_loading);")
+            && sync_fn.contains("if set_child_hwnd_zorder(active_hwnd, true)")
+            && sync_fn.contains("|| prev_top_tab_id == Some(tid)")
+            && sync_fn.contains("&& self.layout_cache.ui_bounds == Some((0, 0, w, h))"),
+        "sync_layout must avoid poisoning top_tab_id on null HWND, hide inactive tabs while active tab is spawning/hidden-loading/waking, demote prev_top_tab_id to HWND_BOTTOM, and check ui_bounds before skipping UI raise"
+    );
+
+    let activate_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::ActivateTab {",
+        "UiIpcCmd::FocusActiveWeb {",
+    );
+    let sync_pos = activate_arm
+        .find("st.sync_layout();")
+        .expect("ActivateTab must invoke st.sync_layout()");
+    let ext_pos = activate_arm
+        .find("sync_extension_workers_for_window(")
+        .expect("ActivateTab must invoke sync_extension_workers_for_window");
+    assert!(
+        sync_pos < ext_pos
+            && activate_arm.contains("next_cef_pump = last_activity_at;")
+            && activate_arm.contains("if !defer_focus && st.web_visible && !st.overlay_open"),
+        "ActivateTab must switch layout before secondary IPC/extension sync, pump CEF immediately, and honor defer_focus"
+    );
+
+    assert!(
+        app_js.contains("activateTab(tabId, { deferFocus: true });")
+            && app_js.contains("defer_focus: !!(opts && opts.deferFocus)"),
+        "app.js must activate clicked tabs immediately on pointerdown with deferred focus"
+    );
+}
+

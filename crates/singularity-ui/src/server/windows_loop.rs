@@ -6354,39 +6354,20 @@ pub(super) fn run_windows_frameless_browser(
                                 resume_time_sec,
                                 resume_scroll_y,
                                 start_paused,
+                                defer_focus,
                             } => {
                                 let is_private = shared_shell
                                     .lock()
                                     .map(|s| s.private_browsing_active)
                                     .unwrap_or(false);
                                 if let Some(st) = windows.get_mut(&wid) {
-                                    if tab_id != st.active_tab_id {
+                                    let prev_tab_id = st.active_tab_id;
+                                    if tab_id != prev_tab_id {
                                         st.pending_external_protocol = None;
                                         if st.html_fullscreen {
                                             st.html_fullscreen = false;
                                             if !st.user_f11_fullscreen {
                                                 st.apply_fullscreen(true, false);
-                                            }
-                                        }
-                                        if let Some(prev_b) = st.tab_browsers.get(&st.active_tab_id)
-                                        {
-                                            if let Some(live_url) = read_live_http_url(prev_b) {
-                                                let changed = st
-                                                    .tab_last_urls
-                                                    .get(&st.active_tab_id)
-                                                    .map(String::as_str)
-                                                    != Some(live_url.as_str());
-                                                if changed {
-                                                    st.tab_last_urls
-                                                        .insert(st.active_tab_id, live_url.clone());
-                                                    emit_ui_sync(
-                                                        &st.ui_browser,
-                                                        &serde_json::json!({
-                                                            "tab_id": st.active_tab_id,
-                                                            "url": live_url
-                                                        }),
-                                                    );
-                                                }
                                             }
                                         }
                                     }
@@ -6398,15 +6379,44 @@ pub(super) fn run_windows_frameless_browser(
                                     }
 
                                     let was_frozen = st.frozen_tabs.remove(&tab_id);
+                                    if was_frozen {
+                                        st.waking_frozen_tabs
+                                            .insert(tab_id, std::time::Instant::now());
+                                    }
+                                    let mut layout_synced = false;
                                     let mut emitted_nav_state = false;
                                     if st.web_visible {
+                                        let mut unfroze_early = false;
+                                        if st.tab_browsers.contains_key(&tab_id) {
+                                            if was_frozen {
+                                                if let Some(existing) = st.tab_browsers.get(&tab_id) {
+                                                    if !existing.is_drm() {
+                                                        let wake_url = st
+                                                            .tab_last_urls
+                                                            .get(&tab_id)
+                                                            .cloned()
+                                                            .unwrap_or_else(|| url.clone());
+                                                        cef_runtime::unfreeze_tab_via_cdp(
+                                                            tab_id, wake_url, bind_port,
+                                                        );
+                                                        unfroze_early = true;
+                                                    }
+                                                }
+                                            }
+                                            // Switch Win32 child HWND Z-order & visibility FIRST on
+                                            // microsecond 0 before any secondary CEF FFI URL/history
+                                            // reads or UI sync IPCs so rapid tab switches never lag
+                                            // showing the previous tab.
+                                            st.sync_layout();
+                                            layout_synced = true;
+                                        }
                                         if let Some(existing) = st.tab_browsers.get(&tab_id) {
                                             emitted_nav_state = true;
                                             let is_drm = existing.is_drm();
                                             let can_back = existing.can_go_back();
                                             let can_fwd = existing.can_go_forward();
                                             let live_http_url = read_live_http_url(existing);
-                                            if was_frozen && !is_drm {
+                                            if was_frozen && !is_drm && !unfroze_early {
                                                 let wake_url = live_http_url
                                                     .clone()
                                                     .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
@@ -6623,13 +6633,35 @@ pub(super) fn run_windows_frameless_browser(
                                             .entry(tab_id)
                                             .or_insert_with(TabNavHistory::new_with_home);
                                     }
-                                    st.sync_layout();
-                                    last_activity_at = std::time::Instant::now();
-                                    let soon = last_activity_at
-                                        + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
-                                    if next_cef_pump > soon {
-                                        next_cef_pump = soon;
+                                    if !layout_synced {
+                                        st.sync_layout();
                                     }
+                                    if tab_id != prev_tab_id {
+                                        if let Some(prev_b) = st.tab_browsers.get(&prev_tab_id) {
+                                            if let Some(live_url) = read_live_http_url(prev_b) {
+                                                let changed = st
+                                                    .tab_last_urls
+                                                    .get(&prev_tab_id)
+                                                    .map(String::as_str)
+                                                    != Some(live_url.as_str());
+                                                if changed {
+                                                    st.tab_last_urls
+                                                        .insert(prev_tab_id, live_url.clone());
+                                                    emit_ui_sync(
+                                                        &st.ui_browser,
+                                                        &serde_json::json!({
+                                                            "tab_id": prev_tab_id,
+                                                            "url": live_url
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    last_activity_at = std::time::Instant::now();
+                                    // Pump CEF on the very next loop tick (0ms wait) so freshly
+                                    // raised or newly spawned tab HWNDs commit immediately.
+                                    next_cef_pump = last_activity_at;
                                     sync_extension_workers_for_window(
                                         st,
                                         &audible_tabs,
@@ -6649,7 +6681,7 @@ pub(super) fn run_windows_frameless_browser(
                                             },
                                         );
                                     }
-                                    if st.web_visible && !st.overlay_open {
+                                    if !defer_focus && st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                             b.focus();
                                         }
@@ -6674,6 +6706,7 @@ pub(super) fn run_windows_frameless_browser(
                                 cef_runtime::forget_frozen_tab_target(tab_id);
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.frozen_tabs.remove(&tab_id);
+                                    st.waking_frozen_tabs.remove(&tab_id);
                                     if tab_id == st.active_tab_id && st.html_fullscreen {
                                         st.html_fullscreen = false;
                                         if !st.user_f11_fullscreen {
@@ -6741,6 +6774,7 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     audible_tabs.remove(&(wid, tab_id));
                                     st.frozen_tabs.remove(&tab_id);
+                                    st.waking_frozen_tabs.remove(&tab_id);
                                     cef_runtime::forget_frozen_tab_target(tab_id);
                                     cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
                                     if let Some(b) = st.tab_browsers.remove(&tab_id) {
@@ -6960,6 +6994,7 @@ pub(super) fn run_windows_frameless_browser(
                                     } else {
                                         Some(root_dir.clone())
                                     };
+                                    st.waking_frozen_tabs.remove(&tab_id);
                                     st.frozen_tabs.insert(tab_id);
                                     st.sync_layout();
                                     cef_runtime::freeze_tab_via_cdp(
