@@ -10435,6 +10435,200 @@ console.log("V3043_UI_EXTENSION_ISOLATION_OK");
     );
 }
 
+#[test]
+fn test_v3044_ext_popup_measure_and_prism_ui_behavior() {
+    let body = read_ui_asset("assets/ui/body.html");
+    let js = app_js();
+    let cef_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cef_runtime.rs"),
+    )
+    .expect("read cef_runtime.rs");
+
+    // 1. Native Prism UI wiring in body.html & app.js
+    for needle in [
+        "id=\"btn-dl-prism-toggle\"",
+        "id=\"btn-dl-prism-install\"",
+        "id=\"btn-dl-prism-open\"",
+        "id=\"gen-prism-status-val\"",
+    ] {
+        assert!(body.contains(needle), "body.html must contain {needle}");
+    }
+    for needle in [
+        "/api/downloads/prism/status",
+        "/api/downloads/prism/install",
+        "/api/downloads/prism/toggle",
+        "/api/downloads/prism/open",
+        "/api/downloads/prism/send",
+        "Download link with Prism",
+        "Télécharger le lien avec Prism",
+        "msg.prism_download_handoff",
+    ] {
+        assert!(js.contains(needle), "app.js must contain {needle}");
+    }
+
+    // 2. Runtime Node behavioral test of the REAL extracted `measureAndEmit` from cef_runtime.rs
+    let raw_measure_block = slice_between(
+        &cef_src,
+        "let lastW = 0;\n  let lastH = 0;\n  let lastDpr = 0;",
+        "const scheduleMeasure = () => {{",
+    );
+    let measure_js = raw_measure_block
+        .replace("{{", "{")
+        .replace("}}", "}");
+
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+function runScenario(cfg) {{
+  const emitted = [];
+  const sendOp = (op) => emitted.push(op);
+  const styles = new Map();
+  const makeEl = (spec) => {{
+    const el = {{
+      nodeType: 1,
+      tagName: (spec.tag || "DIV").toUpperCase(),
+      offsetWidth: spec.offW || 0,
+      offsetHeight: spec.offH || 0,
+      scrollWidth: spec.scrollW || spec.offW || 0,
+      scrollHeight: spec.scrollH || spec.offH || 0,
+      innerText: spec.text || "",
+      textContent: spec.text || "",
+      children: (spec.children || []).map(makeEl),
+      getBoundingClientRect: () => ({{
+        left: spec.left || 0,
+        top: spec.top || 0,
+        right: spec.right != null ? spec.right : ((spec.left || 0) + (spec.rectW != null ? spec.rectW : (spec.offW || 0))),
+        bottom: spec.bottom != null ? spec.bottom : ((spec.top || 0) + (spec.rectH != null ? spec.rectH : (spec.offH || 0))),
+        width: spec.rectW != null ? spec.rectW : (spec.offW || 0),
+        height: spec.rectH != null ? spec.rectH : (spec.offH || 0),
+      }}),
+      querySelector: () => spec.media || null,
+    }};
+    styles.set(el, Object.assign({{
+      display: "block",
+      visibility: "visible",
+      width: "auto",
+      height: "auto",
+      minWidth: "0px",
+      minHeight: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      paddingBottom: "0px",
+      marginLeft: "0px",
+      marginRight: "0px",
+      marginTop: "0px",
+      marginBottom: "0px",
+    }}, spec.cs || {{}}));
+    return el;
+  }};
+
+  const html = makeEl(cfg.html || {{ tag: "HTML", offW: cfg.vw, offH: cfg.vh }});
+  const body = makeEl(cfg.body);
+  const window = {{ innerWidth: cfg.vw, innerHeight: cfg.vh, devicePixelRatio: cfg.dpr || 1 }};
+  const document = {{ documentElement: html, body }};
+  const getComputedStyle = (el) => styles.get(el) || {{}};
+
+  const runner = new Function("window", "document", "getComputedStyle", "sendOp", `
+    ${{cfg.code}}
+    measureAndEmit();
+    if (typeof cfgOnSecond === "function") {{}}
+    return {{ measureAndEmit }};
+  `);
+  const api = runner(window, document, getComputedStyle, sendOp);
+  return {{ emitted, api, window, body, styles }};
+}}
+
+const code = {code_json};
+
+// Scenario A: Empty Proton Pass React shell before mount -> MUST NOT emit 240x180!
+const emptyProton = runScenario({{
+  code,
+  vw: 440,
+  vh: 600,
+  dpr: 1,
+  body: {{ tag: "BODY", offW: 440, offH: 0, text: "", children: [{{ tag: "DIV", offW: 440, offH: 0 }}] }},
+}});
+assert.strictEqual(emptyProton.emitted.length, 0, "Empty SPA shell must NOT emit premature resize");
+
+// Scenario B: Mounted Proton Pass fluid SPA (width: 100% inside 440x600) -> stays 440 wide (NEVER 240)!
+const mountedProton = runScenario({{
+  code,
+  vw: 440,
+  vh: 600,
+  dpr: 1,
+  body: {{
+    tag: "BODY", offW: 440, offH: 600, text: "Proton Pass",
+    children: [{{ tag: "DIV", offW: 440, offH: 600 }}]
+  }},
+}});
+assert.strictEqual(mountedProton.emitted.length, 1);
+assert.deepStrictEqual(mountedProton.emitted[0], {{ op: "sg_ext_resize", width: 440, height: 600, dpr: 1 }});
+
+// Scenario C: uBlock Origin Lite fixed 273x374 inside 440x600 -> exact 273x374, dpr 1.0 (zero black strip!)
+const ubol = runScenario({{
+  code,
+  vw: 440,
+  vh: 600,
+  dpr: 1,
+  body: {{
+    tag: "BODY", offW: 273, offH: 374, text: "uBlock Origin Lite",
+    cs: {{ width: "273px", height: "374px" }},
+    children: [{{ tag: "DIV", offW: 273, offH: 374 }}]
+  }},
+}});
+assert.strictEqual(ubol.emitted.length, 1);
+assert.deepStrictEqual(ubol.emitted[0], {{ op: "sg_ext_resize", width: 273, height: 374, dpr: 1 }});
+
+// Scenario D: Shazam 420x251 with body padding 10px (stretching body) -> must NOT double-count left padding!
+const shazam = runScenario({{
+  code,
+  vw: 440,
+  vh: 600,
+  dpr: 1.25,
+  body: {{
+    tag: "BODY", offW: 440, offH: 600, text: "Click to Shazam",
+    cs: {{ paddingLeft: "10px", paddingRight: "10px", paddingTop: "10px", paddingBottom: "10px" }},
+    children: [{{ tag: "DIV", left: 10, top: 10, offW: 400, offH: 231 }}]
+  }},
+}});
+assert.strictEqual(shazam.emitted.length, 1);
+assert.deepStrictEqual(shazam.emitted[0], {{ op: "sg_ext_resize", width: 420, height: 251, dpr: 1.25 }});
+
+// Scenario E: Dark Reader fixed 276x580 -> exact 276x580
+const dr = runScenario({{
+  code,
+  vw: 440,
+  vh: 600,
+  dpr: 1,
+  html: {{ tag: "HTML", offW: 276, offH: 580, cs: {{ width: "276px", height: "580px" }} }},
+  body: {{
+    tag: "BODY", offW: 276, offH: 580, text: "Dark Reader gofile.io",
+    cs: {{ width: "276px", height: "580px" }},
+    children: [{{ tag: "DIV", offW: 276, offH: 580 }}]
+  }},
+}});
+assert.strictEqual(dr.emitted.length, 1);
+assert.deepStrictEqual(dr.emitted[0], {{ op: "sg_ext_resize", width: 276, height: 580, dpr: 1 }});
+
+console.log("V3044_EXT_POPUP_AND_PRISM_OK");
+"#,
+        code_json = serde_json::to_string(&measure_js).unwrap()
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.44 measureAndEmit test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3044_EXT_POPUP_AND_PRISM_OK"),
+        "v3.0.44 measureAndEmit Node test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+
 
 
 

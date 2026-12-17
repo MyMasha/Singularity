@@ -926,6 +926,9 @@ fn default_corner_radius_px() -> u8 {
 fn default_zoom_percent() -> u16 {
     100
 }
+fn default_prism_download_manager_enabled() -> bool {
+    true
+}
 
 fn deserialize_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
@@ -998,6 +1001,8 @@ pub struct UserProfile {
     pub download_dir: Option<String>,
     #[serde(default)]
     pub ask_where_to_save: bool,
+    #[serde(default = "default_prism_download_manager_enabled")]
+    pub prism_download_manager_enabled: bool,
     #[serde(default)]
     pub auto_open_safe_extensions: Vec<String>,
     #[serde(default = "default_zoom_percent")]
@@ -1076,6 +1081,7 @@ impl Default for UserProfile {
             corner_radius_px: default_corner_radius_px(),
             download_dir: None,
             ask_where_to_save: false,
+            prism_download_manager_enabled: default_prism_download_manager_enabled(),
             auto_open_safe_extensions: Vec::new(),
             default_zoom_percent: default_zoom_percent(),
             text_only_zoom: false,
@@ -3701,6 +3707,7 @@ fn load_profile_unlocked(root_dir: &Path) -> UserProfile {
         "corner_radius_px",
         "download_dir",
         "ask_where_to_save",
+        "prism_download_manager_enabled",
         "auto_open_safe_extensions",
         "default_zoom_percent",
         "text_only_zoom",

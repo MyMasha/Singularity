@@ -1179,6 +1179,21 @@ pub(super) fn run_windows_frameless_browser(
         }));
     }
 
+    // Native Prism Download Manager non-blocking startup bootstrap (Windows only, strictly skipped
+    // during `--smoke-test-cef` and `--private` sessions so cold startup stays unaffected).
+    {
+        let prism_enabled = shared_shell
+            .lock()
+            .map(|s| s.roaming.profile.prism_download_manager_enabled)
+            .unwrap_or(false);
+        crate::prism::maybe_auto_install_prism_on_startup(
+            root_dir.clone(),
+            prism_enabled,
+            launched_private,
+            smoke_opt.is_some(),
+        );
+    }
+
     let dl_shell = Arc::clone(&shared_shell);
     let download_resolver: CefDownloadResolver = Arc::new(move |suggested: &str, uri: &str| {
         let (base_dir, rules) = dl_shell
@@ -3327,7 +3342,7 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
-                    CefCallbackEvent::ExtensionPopupResized { width, height } => {
+                    CefCallbackEvent::ExtensionPopupResized { width, height, dpr } => {
                         if let Some(st) = windows.get_mut(&wid) {
                             let scale = sanitize_scale_factor(st.window.scale_factor());
                             let main_hwnd = st.window.hwnd() as *mut core::ffi::c_void;
@@ -3348,30 +3363,43 @@ pub(super) fn run_windows_frameless_browser(
                                 });
                             if let Some(ref p) = st.ext_popup {
                                 if p.auto_dismiss {
-                                    let css_to_phys = p
+                                    // `ui_css_to_phys` converts UI-shell CSS coordinates (anchor_x,
+                                    // anchor_bottom, top bar height) into screen pixels. The popup
+                                    // browser itself runs at its own `devicePixelRatio` (`popup_scale`),
+                                    // NOT the UI shell's zoom — mixing them caused a 1.1x `#1f1f1f`
+                                    // dead strip on right & bottom when UI zoom != monitor DPI.
+                                    let ui_css_to_phys = p
                                         .viewport_w
                                         .filter(|vw| vw.is_finite() && *vw >= 200.0)
                                         .map(|vw| (win_w as f64) / vw)
                                         .map(sanitize_scale_factor)
                                         .unwrap_or(scale);
+                                    let popup_scale = sanitize_scale_factor(
+                                        if dpr.is_finite() && (0.5..=4.0).contains(&dpr) {
+                                            dpr
+                                        } else {
+                                            p.window.scale_factor()
+                                        },
+                                    );
                                     let pop_w = (width.clamp(240, 800)) as f64;
                                     let pop_h = (height.clamp(180, 680)) as f64;
-                                    let mut pop_phys_w = (pop_w * css_to_phys).round() as i32;
-                                    let mut pop_phys_h = (pop_h * css_to_phys).round() as i32;
+                                    let mut pop_phys_w = (pop_w * popup_scale).round() as i32;
+                                    let mut pop_phys_h = (pop_h * popup_scale).round() as i32;
                                     let bar_phys_h = (st.effective_top_chrome_logical_height()
-                                        * css_to_phys)
+                                        * ui_css_to_phys)
                                         .round() as i32;
-                                    let margin = (8.0 * css_to_phys).round() as i32;
+                                    let margin = (8.0 * ui_css_to_phys).round() as i32;
                                     let anchor_phys_x = p
                                         .anchor_x
                                         .filter(|ax| ax.is_finite())
                                         .map(|ax| {
-                                            (ax.clamp(-8192.0, 16384.0) * css_to_phys).round()
+                                            (ax.clamp(-8192.0, 16384.0) * ui_css_to_phys).round()
                                                 as i32
                                         })
                                         .unwrap_or(
-                                            win_w
-                                                .saturating_sub((16.0 * css_to_phys).round() as i32),
+                                            win_w.saturating_sub(
+                                                (16.0 * ui_css_to_phys).round() as i32,
+                                            ),
                                         );
                                     let raw_x = client_x
                                         .saturating_add(anchor_phys_x)
@@ -3386,11 +3414,11 @@ pub(super) fn run_windows_frameless_browser(
                                     let anchor_y_off = p
                                         .anchor_bottom
                                         .filter(|ab| ab.is_finite() && *ab > 0.0)
-                                        .map(|ab| ((ab + 4.0) * css_to_phys).round() as i32)
+                                        .map(|ab| ((ab + 4.0) * ui_css_to_phys).round() as i32)
                                         .map(|y| y.max(bar_phys_h))
                                         .unwrap_or_else(|| {
                                             bar_phys_h.saturating_add(
-                                                (4.0 * css_to_phys).round() as i32,
+                                                (4.0 * ui_css_to_phys).round() as i32,
                                             )
                                         });
                                     let mut py = client_y.saturating_add(anchor_y_off);
@@ -3445,13 +3473,38 @@ pub(super) fn run_windows_frameless_browser(
                                         pop_phys_w.max(1) as u32,
                                         pop_phys_h.max(1) as u32,
                                     );
+                                    let (_, _, actual_w, actual_h) =
+                                        get_win32_client_screen_rect(pop_hwnd)
+                                            .unwrap_or((0, 0, pop_phys_w, pop_phys_h));
                                     let _ = p.browser.set_bounds(
                                         0,
                                         0,
-                                        pop_phys_w.max(1) as u32,
-                                        pop_phys_h.max(1) as u32,
+                                        actual_w.max(1) as u32,
+                                        actual_h.max(1) as u32,
                                     );
                                 }
+                            }
+                        }
+                    }
+                    CefCallbackEvent::PrismDownloadHandoffResult {
+                        download_id,
+                        accepted,
+                        filename,
+                        url,
+                        reason: _,
+                    } => {
+                        cef_runtime::resolve_pending_before_download_cef(download_id, accepted);
+                        if accepted {
+                            if let Some(st) = windows.get(&wid) {
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &serde_json::json!({
+                                        "prism_download_handoff": {
+                                            "filename": filename,
+                                            "url": url,
+                                        }
+                                    }),
+                                );
                             }
                         }
                     }
@@ -7117,23 +7170,27 @@ pub(super) fn run_windows_frameless_browser(
                                             ws.height.min(i32::MAX as u32) as i32,
                                         )
                                     });
-                                let css_to_phys = viewport_w
+                                let ui_css_to_phys = viewport_w
                                     .filter(|vw| vw.is_finite() && *vw >= 200.0)
                                     .map(|vw| (win_w as f64) / vw)
                                     .map(sanitize_scale_factor)
                                     .unwrap_or(scale);
-                                let mut pop_phys_w = (pop_w * css_to_phys).round() as i32;
-                                let mut pop_phys_h = (pop_h * css_to_phys).round() as i32;
-                                let bar_phys_h = (st.effective_top_chrome_logical_height() * css_to_phys)
-                                    .round() as i32;
-                                let margin = (8.0 * css_to_phys).round() as i32;
+                                let popup_scale = scale;
+                                let mut pop_phys_w = (pop_w * popup_scale).round() as i32;
+                                let mut pop_phys_h = (pop_h * popup_scale).round() as i32;
+                                let bar_phys_h =
+                                    (st.effective_top_chrome_logical_height() * ui_css_to_phys)
+                                        .round() as i32;
+                                let margin = (8.0 * ui_css_to_phys).round() as i32;
                                 let anchor_phys_x = anchor_x
                                     .filter(|ax| ax.is_finite())
                                     .map(|ax| {
-                                        (ax.clamp(-8192.0, 16384.0) * css_to_phys).round() as i32
+                                        (ax.clamp(-8192.0, 16384.0) * ui_css_to_phys).round() as i32
                                     })
                                     .unwrap_or(
-                                        win_w.saturating_sub((16.0 * css_to_phys).round() as i32),
+                                        win_w.saturating_sub(
+                                            (16.0 * ui_css_to_phys).round() as i32,
+                                        ),
                                     );
                                 let raw_x = client_x
                                     .saturating_add(anchor_phys_x)
@@ -7147,11 +7204,11 @@ pub(super) fn run_windows_frameless_browser(
                                 let mut px = raw_x.clamp(min_x, max_x);
                                 let anchor_y_off = anchor_bottom
                                     .filter(|ab| ab.is_finite() && *ab > 0.0)
-                                    .map(|ab| ((ab + 4.0) * css_to_phys).round() as i32)
+                                    .map(|ab| ((ab + 4.0) * ui_css_to_phys).round() as i32)
                                     .map(|y| y.max(bar_phys_h))
                                     .unwrap_or_else(|| {
                                         bar_phys_h.saturating_add(
-                                            (4.0 * css_to_phys).round() as i32,
+                                            (4.0 * ui_css_to_phys).round() as i32,
                                         )
                                     });
                                 let mut py = client_y.saturating_add(anchor_y_off);
@@ -7297,7 +7354,16 @@ pub(super) fn run_windows_frameless_browser(
                                         None
                                     }
                                 };
-                                let pphys = popup_win.inner_size();
+                                let (_, _, actual_w, actual_h) =
+                                    get_win32_client_screen_rect(pop_hwnd).unwrap_or_else(|| {
+                                        let pphys = popup_win.inner_size();
+                                        (
+                                            0,
+                                            0,
+                                            pphys.width.min(i32::MAX as u32) as i32,
+                                            pphys.height.min(i32::MAX as u32) as i32,
+                                        )
+                                    });
                                 let pop_proxy = proxy.clone();
                                 let pop_sink: CefEventSink = Arc::new(move |evt| {
                                     let _ = pop_proxy.send_event(WinEvent::CefCallback(wid, evt));
@@ -7306,8 +7372,8 @@ pub(super) fn run_windows_frameless_browser(
                                     popup_win.hwnd(),
                                     0,
                                     0,
-                                    pphys.width.max(1),
-                                    pphys.height.max(1),
+                                    actual_w.max(1) as u32,
+                                    actual_h.max(1) as u32,
                                     &popup_url,
                                     bind_port,
                                     active_tab_meta,

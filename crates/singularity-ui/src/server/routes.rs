@@ -858,6 +858,12 @@ fn apply_extended_profile_prefs(
     if let Some(ask) = body.get("ask_where_to_save").and_then(|v| v.as_bool()) {
         shell.roaming.profile.ask_where_to_save = ask;
     }
+    if let Some(prism_on) = body
+        .get("prism_download_manager_enabled")
+        .and_then(|v| v.as_bool())
+    {
+        shell.roaming.profile.prism_download_manager_enabled = prism_on;
+    }
     if let Some(arr) = body
         .get("auto_open_safe_extensions")
         .and_then(|v| v.as_array())
@@ -1565,6 +1571,7 @@ fn dispatch_state_and_profile_routes(
                 download_dir: Option<&'a str>,
                 effective_download_dir: std::borrow::Cow<'a, str>,
                 ask_where_to_save: bool,
+                prism_download_manager_enabled: bool,
                 auto_open_safe_extensions: &'a [String],
                 default_search_engine: &'a str,
                 private_search_engine: &'a str,
@@ -1751,6 +1758,10 @@ fn dispatch_state_and_profile_routes(
                                 download_dir: shell.roaming.profile.download_dir.as_deref(),
                                 effective_download_dir: eff_download_dir,
                                 ask_where_to_save: shell.roaming.profile.ask_where_to_save,
+                                prism_download_manager_enabled: shell
+                                    .roaming
+                                    .profile
+                                    .prism_download_manager_enabled,
                                 auto_open_safe_extensions: shell
                                     .roaming
                                     .profile
@@ -1982,6 +1993,7 @@ fn dispatch_state_and_profile_routes(
                     "download_dir": shell.roaming.profile.download_dir,
                     "effective_download_dir": eff_dl,
                     "ask_where_to_save": shell.roaming.profile.ask_where_to_save,
+                    "prism_download_manager_enabled": shell.roaming.profile.prism_download_manager_enabled,
                     "auto_open_safe_extensions": shell.roaming.profile.auto_open_safe_extensions,
                     "mullvad_linked": shell.roaming.profile.mullvad_linked,
                     "mullvad_bypass_domains": shell.roaming.profile.mullvad_bypass_domains,
@@ -5093,6 +5105,7 @@ mod opt09_routes_tests {
             "download_dir",
             "effective_download_dir",
             "ask_where_to_save",
+            "prism_download_manager_enabled",
             "auto_open_safe_extensions",
             "default_search_engine",
             "private_search_engine",

@@ -765,6 +765,10 @@
     tuto2_mullvad_sub: "Routez Singularity via votre client Mullvad VPN installé (SOCKS5 10.64.0.1:1080) avec exceptions Split-Tunnel par site.",
     btn_link_mullvad: "Lier Mullvad PC",
     gen_downloads_title: "Téléchargements",
+    gen_dl_prism_title: "Prism Download Manager (Accélérateur natif)",
+    gen_dl_prism_desc: "Accélère automatiquement vos téléchargements (jusqu'à 32 connexions parallèles) via Prism installé directement depuis GitHub avec vérification SHA-256.",
+    btn_prism_install: "Installer / Mettre à jour",
+    btn_prism_open: "Ouvrir Prism",
     gen_dl_dir_title: "Dossier de téléchargement",
     btn_choose_folder: "Choisir un dossier...",
     btn_open_downloads: "Ouvrir les téléchargements",
@@ -6659,6 +6663,15 @@
     }
     if (IS_POPOVER_MODE) return;
 
+    if (msg.prism_download_handoff) {
+      const fn = String(msg.prism_download_handoff.filename || "").trim() || L("file", "fichier");
+      showToast(
+        L(`Optimized download sent to Prism: ${fn}`, `Téléchargement optimisé envoyé à Prism : ${fn}`),
+        () => { apiPost("/api/downloads/prism/open", {}).catch(() => {}); },
+        4500
+      );
+      return;
+    }
     if (msg.download_started && msg.download_started.filename) {
       const fn = String(msg.download_started.filename);
       showToast(L(`Downloading ${fn}...`, `Téléchargement de ${fn}...`), null, 3400);
@@ -16937,6 +16950,9 @@
     let passwordNeverSaveDomains = [];
     let ignoredUpdateVersion = "";
     let askWhereToSave = false;
+    let prismDownloadManagerEnabled = true;
+    let prismStatusCache = null;
+    let prismPollTimer = 0;
     let autoOpenSafeExtensions = [];
     let effectiveDownloadDir = "";
     const SIDEBAR_MODE_STORAGE_KEY = "sg_sidebar_mode";
@@ -18668,7 +18684,25 @@
         }, { title: L("Clear completed downloads", "Effacer les téléchargements terminés"), ariaLabel: true });
         clrBtn.appendChild(mkDlSvg(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"]));
 
-        headRight.append(openDirBtn, clrBtn, closeBtn);
+        const openPrismBtn = mkBtn("sg-dl-head-btn", "", async () => {
+          const st = await apiFetch("/api/downloads/prism/status").then(x => x.json()).catch(() => null);
+          if (st && st.installed) {
+            const res = await apiPostJson("/api/downloads/prism/open", {}, { ok: false });
+            if (!res || res.ok === false) {
+              notifyDlToast((res && res.error) || L("Unable to open Prism.", "Impossible d'ouvrir Prism."));
+            }
+          } else {
+            const res = await apiPostJson("/api/downloads/prism/install", { force: false }, { ok: false });
+            if (res && res.ok !== false) {
+              notifyDlToast(L("Installing Prism from GitHub...", "Installation de Prism depuis GitHub..."));
+            } else {
+              notifyDlToast((res && res.error) || L("Prism installation requires Windows x64.", "L'installation de Prism nécessite Windows x64."));
+            }
+          }
+        }, { title: L("Open Prism Download Manager", "Ouvrir Prism Download Manager"), ariaLabel: true });
+        openPrismBtn.appendChild(mkDlSvg(["M13 2L3 14h9l-1 8 10-12h-9l1-8z"]));
+
+        headRight.append(openPrismBtn, openDirBtn, clrBtn, closeBtn);
         header.appendChild(headRight);
 
         const r = await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => ({ records: [] }));
@@ -19450,6 +19484,9 @@
           addPageRow(L("Open link in new tab", "Ouvrir le lien dans un nouvel onglet"), "", () => sendPopoverAction("open_url_new_tab", { url: linkUrl, title: linkTitle, active: false }, true));
           addPageRow(L("Open link in new window", "Ouvrir le lien dans une nouvelle fenêtre"), "", () => sendPopoverAction("open_url_new_window", { url: linkUrl }, true));
           addPageRow(L("Open link in private window", "Ouvrir le lien dans une fenêtre privée"), "", () => sendPopoverAction("open_url_private_window", { url: linkUrl }, true));
+          if (/^https?:\/\//i.test(linkUrl)) {
+            addPageRow(L("Download link with Prism", "Télécharger le lien avec Prism"), "", () => sendPopoverAction("prism_download_url", { url: linkUrl, referrer: pageUrl }, true));
+          }
           addPageRow(L("Copy link address", "Copier l'adresse du lien"), "", () => sendPopoverAction("copy_text_value", { text: linkUrl }, true));
           hasContextualTop = true;
         }
@@ -20220,7 +20257,7 @@
       const linkUrl = String(ctx.link_url || "").trim();
       const srcUrl = String(ctx.src_url || "").trim();
       const selText = String(ctx.selection_text || "").trim();
-      if (linkUrl) extraRows += 4;
+      if (linkUrl) extraRows += (/^https?:\/\//i.test(linkUrl) ? 5 : 4);
       if (srcUrl && srcUrl !== linkUrl) extraRows += 4;
       if (ctx.is_editable) extraRows += 4;
       else if (selText) extraRows += 2;
@@ -20321,6 +20358,21 @@
     async function handlePopoverActionInMain(action, payload) {
       const p = payload || {};
       switch (action) {
+        case "prism_download_url":
+          if (p.url) {
+            const res = await apiPostJson("/api/downloads/prism/send", {
+              url: String(p.url),
+              referrer: p.referrer ? String(p.referrer) : undefined
+            }, { ok: false, accepted: false });
+            if (res && res.accepted) {
+              showToast(L("Link sent to Prism Download Manager", "Lien envoyé à Prism Download Manager"), () => {
+                apiPost("/api/downloads/prism/open", {}).catch(() => {});
+              }, 4200);
+            } else {
+              showToast((res && (res.reason || res.error)) || L("Prism is not ready yet — check Settings > Downloads.", "Prism n'est pas encore prêt — vérifiez Paramètres > Téléchargements."), null, 4200);
+            }
+          }
+          break;
         case "external_protocol_decision":
           if (hasNativeIpc()) {
             sendNativeIpc({
@@ -21271,6 +21323,76 @@
       });
     }
 
+    function renderPrismDownloadStatus() {
+      const toggleBtn = byId("btn-dl-prism-toggle");
+      if (toggleBtn) {
+        toggleBtn.classList.toggle("on", !!prismDownloadManagerEnabled);
+        toggleBtn.textContent = prismDownloadManagerEnabled ? "ON" : "OFF";
+      }
+      const statusEl = byId("gen-prism-status-val");
+      const installBtn = byId("btn-dl-prism-install");
+      const openBtn = byId("btn-dl-prism-open");
+      const st = prismStatusCache;
+      if (!statusEl) return;
+      if (!st) {
+        statusEl.textContent = L("Checking Prism status...", "Vérification de l'état de Prism...");
+        return;
+      }
+      if (st.installing) {
+        const pct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
+        const stageLabels = {
+          checking: L("Checking GitHub release...", "Vérification de la release GitHub..."),
+          downloading: L("Downloading Prism from GitHub...", "Téléchargement de Prism depuis GitHub..."),
+          verifying: L("Verifying SHA-256 signature...", "Vérification SHA-256..."),
+          extracting: L("Installing portable package...", "Installation du paquet portable..."),
+        };
+        statusEl.textContent = `${stageLabels[st.stage] || L("Installing Prism...", "Installation de Prism...")} (${pct}%)`;
+        if (installBtn) installBtn.disabled = true;
+        if (openBtn) openBtn.disabled = !st.installed;
+      } else if (st.installed) {
+        const ver = st.installed_version ? `v${st.installed_version}` : "";
+        const src = st.source === "system" ? L("System", "Système") : L("Native", "Natif");
+        const stateStr = st.running ? L("Connected", "Connecté") : L("Ready", "Prêt");
+        statusEl.textContent = `Prism ${ver} (${src}) — ${stateStr}`.replace(/\s+/g, " ").trim();
+        if (installBtn) {
+          installBtn.disabled = false;
+          installBtn.textContent = L("Check update", "Mettre à jour");
+        }
+        if (openBtn) openBtn.disabled = false;
+      } else if (st.last_error) {
+        statusEl.textContent = L(`Install error: ${st.last_error}`, `Erreur d'installation : ${st.last_error}`);
+        if (installBtn) {
+          installBtn.disabled = false;
+          installBtn.textContent = L("Retry install", "Réessayer");
+        }
+        if (openBtn) openBtn.disabled = true;
+      } else {
+        statusEl.textContent = st.platform_supported
+          ? L("Not installed yet — click Install to download from GitHub.", "Pas encore installé — cliquez sur Installer depuis GitHub.")
+          : L("Native Prism portable installer is Windows x64 only.", "L'installeur portable natif Prism est réservé à Windows x64.");
+        if (installBtn) {
+          installBtn.disabled = !st.platform_supported;
+          installBtn.textContent = L("Install from GitHub", "Installer depuis GitHub");
+        }
+        if (openBtn) openBtn.disabled = true;
+      }
+    }
+
+    async function refreshPrismDownloadStatus() {
+      const st = await apiFetch("/api/downloads/prism/status").then(x => x.json()).catch(() => null);
+      if (st && typeof st === "object") {
+        prismStatusCache = st;
+        if (typeof st.enabled === "boolean") prismDownloadManagerEnabled = st.enabled;
+        renderPrismDownloadStatus();
+        if (st.installing && !prismPollTimer) {
+          prismPollTimer = setTimeout(() => {
+            prismPollTimer = 0;
+            refreshPrismDownloadStatus();
+          }, 900);
+        }
+      }
+    }
+
     function renderDownloadsSettings() {
       const dirEl = byId("gen-download-dir-val");
       if (dirEl && effectiveDownloadDir) dirEl.textContent = effectiveDownloadDir;
@@ -21283,6 +21405,8 @@
       if (extInp && document.activeElement !== extInp) {
         extInp.value = (autoOpenSafeExtensions || []).join(", ");
       }
+      renderPrismDownloadStatus();
+      refreshPrismDownloadStatus();
     }
 
     // --- INTERACTIVE KEYBINDS EDITOR + LIVE DYNAMIC DISPATCH ---
@@ -22052,6 +22176,7 @@
       if (Array.isArray(st.password_never_save_domains)) passwordNeverSaveDomains = st.password_never_save_domains;
       if (typeof st.ignored_update_version === "string") ignoredUpdateVersion = st.ignored_update_version;
       if (typeof st.ask_where_to_save === "boolean") askWhereToSave = st.ask_where_to_save;
+      if (typeof st.prism_download_manager_enabled === "boolean") prismDownloadManagerEnabled = st.prism_download_manager_enabled;
       if (Array.isArray(st.auto_open_safe_extensions)) autoOpenSafeExtensions = st.auto_open_safe_extensions;
       if (typeof st.effective_download_dir === "string" && st.effective_download_dir) effectiveDownloadDir = st.effective_download_dir;
       else if (typeof st.download_dir === "string" && st.download_dir) effectiveDownloadDir = st.download_dir;
@@ -22228,6 +22353,35 @@
       });
 
       // Downloads Settings controls
+      byId("btn-dl-prism-toggle")?.addEventListener("click", async () => {
+        prismDownloadManagerEnabled = !prismDownloadManagerEnabled;
+        renderPrismDownloadStatus();
+        const r = await apiPostJson("/api/downloads/prism/toggle", { enabled: prismDownloadManagerEnabled }, null);
+        if (r && r.status) {
+          prismStatusCache = r.status;
+          renderPrismDownloadStatus();
+          if (r.status.installing) refreshPrismDownloadStatus();
+        }
+        showToast(prismDownloadManagerEnabled
+          ? L("Prism Download Manager enabled", "Prism Download Manager activé")
+          : L("Prism Download Manager disabled (browser downloads active)", "Prism Download Manager désactivé (téléchargements navigateur actifs)"));
+      });
+      byId("btn-dl-prism-install")?.addEventListener("click", async () => {
+        const force = !!(prismStatusCache && prismStatusCache.installed);
+        const r = await apiPostJson("/api/downloads/prism/install", { force }, null);
+        if (r && r.status) {
+          prismStatusCache = r.status;
+          renderPrismDownloadStatus();
+        }
+        showToast(L("Downloading & verifying Prism from GitHub...", "Téléchargement et vérification de Prism depuis GitHub..."));
+        refreshPrismDownloadStatus();
+      });
+      byId("btn-dl-prism-open")?.addEventListener("click", async () => {
+        const r = await apiPostJson("/api/downloads/prism/open", {}, { ok: false });
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Prism is not installed yet.", "Prism n'est pas encore installé."));
+        }
+      });
       byId("btn-pick-download-dir")?.addEventListener("click", () => {
         if (!sendNativeIpc({ cmd: "pick_download_dir" })) {
           showToast(L("Folder picker requires desktop mode", "Le sélecteur de dossier nécessite le mode bureau"));

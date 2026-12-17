@@ -535,6 +535,137 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 }))
             }
         }
+        "/api/downloads/prism/status" => {
+            try_resp!(ctx.require_get());
+            let (root, enabled) = {
+                let shell = ctx.lock_shell();
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.prism_download_manager_enabled,
+                )
+            };
+            let status = crate::prism::get_prism_status(&root, enabled);
+            ok_json(&status)
+        }
+        "/api/downloads/prism/install" => {
+            let body = try_resp!(ctx.post_json());
+            let force_update = body
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (root, enabled) = {
+                let shell = ctx.lock_shell();
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.roaming.profile.prism_download_manager_enabled,
+                )
+            };
+            let started = crate::prism::start_prism_install_async(root.clone(), force_update);
+            let status = crate::prism::get_prism_status(&root, enabled);
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "started": started,
+                "status": status
+            }))
+        }
+        "/api/downloads/prism/toggle" => {
+            let body = try_resp!(ctx.post_json());
+            let next_enabled = body
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| err_json("400 Bad Request", "Missing boolean 'enabled' field"));
+            let next_enabled = try_resp!(next_enabled);
+            let (root, is_private) = {
+                let mut shell = ctx.lock_shell();
+                shell.roaming.profile.prism_download_manager_enabled = next_enabled;
+                if !shell.private_browsing_active {
+                    let _ = shell.roaming.save_profile();
+                }
+                (
+                    shell.roaming.root_dir().to_path_buf(),
+                    shell.private_browsing_active,
+                )
+            };
+            if next_enabled
+                && !is_private
+                && cfg!(target_os = "windows")
+                && !crate::prism::is_prism_available_for_handoff(&root)
+            {
+                let _ = crate::prism::start_prism_install_async(root.clone(), false);
+            }
+            let status = crate::prism::get_prism_status(&root, next_enabled);
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "status": status
+            }))
+        }
+        "/api/downloads/prism/open" => {
+            let _body = try_resp!(ctx.post_json());
+            let root = {
+                let shell = ctx.lock_shell();
+                shell.roaming.root_dir().to_path_buf()
+            };
+            match crate::prism::open_prism_ui(&root) {
+                Ok(msg) => ok_json(&serde_json::json!({ "ok": true, "message": msg })),
+                Err(e) => err_json("400 Bad Request", e),
+            }
+        }
+        "/api/downloads/prism/send" => {
+            let body = try_resp!(ctx.post_json());
+            let url = try_resp!(validate_http_url(
+                jstr(&body, "url"),
+                4096,
+                "Invalid download URL: only http:// and https:// URLs are allowed",
+            ));
+            if !crate::prism::is_prism_interceptable_url(url) {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Local loopback URLs cannot be handed off to Prism",
+                ));
+            }
+            let filename = jstr_opt(&body, "filename")
+                .map(|s| validate_bounded_str(s, "filename", 255, false))
+                .transpose();
+            let filename = try_resp!(filename).map(String::from);
+            let referrer = jstr_opt(&body, "referrer")
+                .map(|s| validate_bounded_str(s, "referrer", 4096, false))
+                .transpose();
+            let referrer = try_resp!(referrer)
+                .filter(|r| crate::prism::is_prism_interceptable_url(r))
+                .map(String::from);
+            let root = {
+                let shell = ctx.lock_shell();
+                shell.roaming.root_dir().to_path_buf()
+            };
+            let outcome = crate::prism::handoff_download_to_prism(
+                &root,
+                crate::prism::PrismDownloadRequest {
+                    url: url.to_string(),
+                    final_url: None,
+                    filename,
+                    mime: None,
+                    referrer: referrer.clone(),
+                    page_url: referrer,
+                    cookies: None,
+                    user_agent: None,
+                    file_size: None,
+                    deadline_ms: None,
+                },
+            );
+            if outcome.accepted {
+                ok_json(&serde_json::json!({
+                    "ok": true,
+                    "accepted": true,
+                    "download_id": outcome.download_id
+                }))
+            } else {
+                ok_json(&serde_json::json!({
+                    "ok": false,
+                    "accepted": false,
+                    "reason": outcome.reason.unwrap_or_else(|| "Prism did not accept download".into())
+                }))
+            }
+        }
         "/api/media/sessions" => {
             let shell = ctx.lock_shell();
             ok_json(&serde_json::json!({

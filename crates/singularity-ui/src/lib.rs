@@ -9,6 +9,7 @@ pub mod default_browser;
 pub mod drm_webview;
 pub mod extensions;
 pub mod mullvad_cli;
+pub mod prism;
 pub mod roaming_store;
 pub mod server;
 pub mod shell;

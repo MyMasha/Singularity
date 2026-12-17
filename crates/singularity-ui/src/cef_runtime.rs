@@ -238,6 +238,14 @@ pub enum CefCallbackEvent {
     ExtensionPopupResized {
         width: u32,
         height: u32,
+        dpr: f64,
+    },
+    PrismDownloadHandoffResult {
+        download_id: u32,
+        accepted: bool,
+        filename: String,
+        url: String,
+        reason: Option<String>,
     },
     AdBlocked {
         tab_id: u64,
@@ -469,10 +477,25 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .debug_struct("ReloadActiveTab")
                 .field("bypass_cache", bypass_cache)
                 .finish(),
-            Self::ExtensionPopupResized { width, height } => f
+            Self::ExtensionPopupResized { width, height, dpr } => f
                 .debug_struct("ExtensionPopupResized")
                 .field("width", width)
                 .field("height", height)
+                .field("dpr", dpr)
+                .finish(),
+            Self::PrismDownloadHandoffResult {
+                download_id,
+                accepted,
+                filename,
+                url,
+                reason,
+            } => f
+                .debug_struct("PrismDownloadHandoffResult")
+                .field("download_id", download_id)
+                .field("accepted", accepted)
+                .field("filename", filename)
+                .field("url", url)
+                .field("reason", reason)
                 .finish(),
             Self::AdBlocked { tab_id, blocked_url, domain } => f
                 .debug_struct("AdBlocked")
@@ -3840,6 +3863,16 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
         return settle(makeWinObj(windowId, updateInfo && updateInfo.state), cb);
       }},
 
+      get: function(windowId, getInfoOrCb, maybeCb) {{
+        const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+        return settle(makeWinObj(windowId, 'normal'), cb);
+      }},
+
+      getAll: function(getInfoOrCb, maybeCb) {{
+        const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+        return settle([makeWinObj(1, 'normal')], cb);
+      }},
+
       getCurrent: function(getInfoOrCb, maybeCb) {{
         const cb = typeof getInfoOrCb === 'function' ? getInfoOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
         return settle(makeWinObj(1, 'normal'), cb);
@@ -3899,9 +3932,13 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
 
   if (!ENABLE_AUTO_RESIZE) return;
 
-  // Compact intrinsic auto-resize observer for extension popups (Shazam, uBlock Origin, Proton Pass, Bitwarden)
+  // Compact intrinsic auto-resize observer for extension popups (Shazam, uBlock Origin Lite,
+  // Dark Reader, Proton Pass, Bitwarden). Emits exact intrinsic CSS dimensions + the popup's own
+  // window.devicePixelRatio so UI shell zoom never produces dark bands, and waits until visible
+  // content mounts so React SPAs (Proton Pass) are never crushed to 240px on initial empty DOM.
   let lastW = 0;
   let lastH = 0;
+  let lastDpr = 0;
   let timer = 0;
   const parsePx = (val) => {{
     if (!val || typeof val !== 'string') return 0;
@@ -3920,24 +3957,52 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }} catch (_) {{}}
     return true;
   }};
+  const hasRenderedContent = (body) => {{
+    try {{
+      const txt = (body.innerText || body.textContent || '').trim();
+      if (txt.length > 0) return true;
+      const media = body.querySelector('img, svg, canvas, video, input, button, iframe, [role="button"]');
+      if (media) {{
+        const r = media.getBoundingClientRect();
+        if ((r.width || 0) >= 8 && (r.height || 0) >= 8) return true;
+      }}
+    }} catch (_) {{}}
+    return false;
+  }};
   const measureAndEmit = () => {{
     timer = 0;
+    const html = document.documentElement;
     const body = document.body;
-    if (!body) return;
+    if (!body || !hasRenderedContent(body)) return;
     const vw = Math.ceil(window.innerWidth || 0);
     const vh = Math.ceil(window.innerHeight || 0);
+    let htmlCs = null;
     let bodyCs = null;
+    try {{ htmlCs = html ? getComputedStyle(html) : null; }} catch (_) {{}}
     try {{ bodyCs = getComputedStyle(body); }} catch (_) {{}}
-    const padX = bodyCs ? (parsePx(bodyCs.paddingLeft) + parsePx(bodyCs.paddingRight) + parsePx(bodyCs.marginLeft) + parsePx(bodyCs.marginRight)) : 0;
-    const padY = bodyCs ? (parsePx(bodyCs.paddingTop) + parsePx(bodyCs.paddingBottom) + parsePx(bodyCs.marginTop) + parsePx(bodyCs.marginBottom)) : 0;
+    const padRight = (bodyCs ? (parsePx(bodyCs.paddingRight) + parsePx(bodyCs.marginRight)) : 0)
+      + (htmlCs ? parsePx(htmlCs.paddingRight) : 0);
+    const padBottom = (bodyCs ? (parsePx(bodyCs.paddingBottom) + parsePx(bodyCs.marginBottom)) : 0)
+      + (htmlCs ? parsePx(htmlCs.paddingBottom) : 0);
+    const htmlMinW = htmlCs ? parsePx(htmlCs.minWidth) : 0;
+    const htmlMinH = htmlCs ? parsePx(htmlCs.minHeight) : 0;
+    const htmlCssW = htmlCs ? parsePx(htmlCs.width) : 0;
+    const htmlCssH = htmlCs ? parsePx(htmlCs.height) : 0;
     const bodyMinW = bodyCs ? parsePx(bodyCs.minWidth) : 0;
     const bodyMinH = bodyCs ? parsePx(bodyCs.minHeight) : 0;
     const bodyCssW = bodyCs ? parsePx(bodyCs.width) : 0;
     const bodyCssH = bodyCs ? parsePx(bodyCs.height) : 0;
-    const bodyOffW = body.offsetWidth || 0;
-    const bodyOffH = body.offsetHeight || 0;
+    const bodyRect = body.getBoundingClientRect();
+    const bodyOffW = Math.ceil(Math.max(body.offsetWidth || 0, bodyRect.width || 0));
+    const bodyOffH = Math.ceil(Math.max(body.offsetHeight || 0, bodyRect.height || 0));
     const bodyScrollW = body.scrollWidth || 0;
     const bodyScrollH = body.scrollHeight || 0;
+    const htmlScrollW = html ? (html.scrollWidth || 0) : 0;
+    const htmlScrollH = html ? (html.scrollHeight || 0) : 0;
+    const bodyMarginRight = bodyCs ? parsePx(bodyCs.marginRight) : 0;
+    const bodyMarginBottom = bodyCs ? parsePx(bodyCs.marginBottom) : 0;
+    const bodyRightEdge = Math.ceil((bodyRect.right || bodyOffW) + bodyMarginRight);
+    const bodyBottomEdge = Math.ceil((bodyRect.bottom || bodyOffH) + bodyMarginBottom);
 
     let childUnionW = 0;
     let childUnionH = 0;
@@ -3965,43 +4030,52 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       childUnionH = Math.max(childUnionH, bottomEdge);
     }}
 
-    const bodyStretchesViewportW = vw > 0 && Math.abs(bodyOffW - vw) <= 2 && bodyMinW === 0;
+    const explicitMinW = Math.max(htmlMinW, bodyMinW, childMinW);
+    const explicitMinH = Math.max(htmlMinH, bodyMinH, childMinH);
+    const bodyStretchesViewportW = vw > 0 && Math.abs(bodyOffW - vw) <= 2 && bodyMinW === 0 && htmlMinW === 0;
+    const htmlFixedW = htmlCssW > 0 && (vw === 0 || Math.abs(htmlCssW - vw) > 2) ? htmlCssW : 0;
     let wRaw = 0;
     if (bodyStretchesViewportW && visibleCount > 0 && childUnionW > 0 && childUnionW < vw - 4) {{
-      wRaw = Math.max(childUnionW + padX, childMinW + padX);
+      wRaw = Math.max(childUnionW + padRight, explicitMinW);
     }} else {{
       wRaw = Math.max(
-        bodyMinW,
+        explicitMinW,
+        htmlFixedW,
         bodyCssW > 0 && (!bodyStretchesViewportW || bodyCssW !== vw) ? bodyCssW : 0,
-        bodyOffW > 0 && !bodyStretchesViewportW ? bodyOffW : 0,
+        !bodyStretchesViewportW ? bodyRightEdge : 0,
         bodyScrollW > vw ? bodyScrollW : 0,
-        childUnionW > 0 ? childUnionW : bodyOffW,
-        childMinW
+        htmlScrollW > vw ? htmlScrollW : 0,
+        childUnionW > 0 ? childUnionW : bodyOffW
       );
     }}
 
-    const bodyStretchesViewportH = vh > 0 && Math.abs(bodyOffH - vh) <= 2 && bodyMinH === 0;
+    const bodyStretchesViewportH = vh > 0 && Math.abs(bodyOffH - vh) <= 2 && bodyMinH === 0 && htmlMinH === 0;
+    const htmlFixedH = htmlCssH > 0 && (vh === 0 || Math.abs(htmlCssH - vh) > 2) ? htmlCssH : 0;
     let hRaw = 0;
     if (bodyStretchesViewportH && visibleCount > 0 && childUnionH > 0 && childUnionH < vh - 4) {{
-      hRaw = Math.max(childUnionH + padY, childMinH + padY);
+      hRaw = Math.max(childUnionH + padBottom, explicitMinH);
     }} else {{
       hRaw = Math.max(
-        bodyMinH,
+        explicitMinH,
+        htmlFixedH,
         bodyCssH > 0 && (!bodyStretchesViewportH || bodyCssH !== vh) ? bodyCssH : 0,
-        bodyOffH > 0 && !bodyStretchesViewportH ? bodyOffH : 0,
+        !bodyStretchesViewportH ? bodyBottomEdge : 0,
         bodyScrollH > vh ? bodyScrollH : 0,
-        childUnionH > 0 ? childUnionH : bodyOffH,
-        childMinH
+        htmlScrollH > vh ? htmlScrollH : 0,
+        childUnionH > 0 ? childUnionH : bodyOffH
       );
     }}
 
     if (wRaw < 160 || hRaw < 100) return;
     const width = Math.max(240, Math.min(800, Math.ceil(wRaw)));
     const height = Math.max(180, Math.min(680, Math.ceil(hRaw)));
-    if (Math.abs(width - lastW) >= 2 || Math.abs(height - lastH) >= 2) {{
+    const rawDpr = Number(window.devicePixelRatio || 1);
+    const dpr = (isFinite(rawDpr) && rawDpr >= 0.5 && rawDpr <= 4.0) ? rawDpr : 1;
+    if (Math.abs(width - lastW) >= 2 || Math.abs(height - lastH) >= 2 || Math.abs(dpr - lastDpr) >= 0.01) {{
       lastW = width;
       lastH = height;
-      sendOp({{ op: 'sg_ext_resize', width, height }});
+      lastDpr = dpr;
+      sendOp({{ op: 'sg_ext_resize', width, height, dpr }});
     }}
   }};
   const scheduleMeasure = () => {{
@@ -4011,6 +4085,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     try {{
       if (typeof ResizeObserver === 'function') {{
         const ro = new ResizeObserver(scheduleMeasure);
+        if (document.documentElement) ro.observe(document.documentElement);
         if (document.body) {{
           ro.observe(document.body);
           if (document.body.firstElementChild) ro.observe(document.body.firstElementChild);
@@ -4018,7 +4093,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       }}
       if (typeof MutationObserver === 'function' && document.body) {{
         const mo = new MutationObserver(scheduleMeasure);
-        mo.observe(document.body, {{ childList: true, subtree: false }});
+        mo.observe(document.body, {{ childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'aria-expanded', 'open'] }});
       }}
     }} catch (_) {{}}
     scheduleMeasure();
@@ -6474,21 +6549,10 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             OPEN_CEF_BROWSERS.fetch_add(1, Ordering::AcqRel);
-            if self.cfg.is_ext_popup && self.cfg.ext_auto_resize {
-                if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
-                    host.set_auto_resize_enabled(
-                        1,
-                        Some(&Size {
-                            width: 240,
-                            height: 180,
-                        }),
-                        Some(&Size {
-                            width: 800,
-                            height: 680,
-                        }),
-                    );
-                }
-            }
+            // Extension popup sizing is driven by our JS ResizeObserver/MutationObserver
+            // (`measureAndEmit` -> `sg_ext_resize` with exact popup DPR) once rendered content
+            // mounts, instead of Blink's premature `set_auto_resize_enabled(240x180)` which fires
+            // on an empty `<div id="root"></div>` and crushes React SPAs (e.g. Proton Pass) to 240px.
             if self.cfg.is_standalone_popup {
                 if let Some(b) = browser {
                     let bid = b.identifier();
@@ -7010,13 +7074,17 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             new_size: Option<&Size>,
         ) -> ::std::os::raw::c_int {
-            if !self.cfg.is_ext_popup {
+            if !self.cfg.is_ext_popup || !self.cfg.ext_auto_resize {
                 return 0;
             }
             if let Some(sz) = new_size {
                 let width = sz.width.clamp(240, 800) as u32;
                 let height = sz.height.clamp(180, 680) as u32;
-                (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized { width, height });
+                (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized {
+                    width,
+                    height,
+                    dpr: 0.0,
+                });
                 return 1;
             }
             0
@@ -8121,9 +8189,118 @@ fn is_dangerous_download_mime(mime: &str) -> bool {
     DANGEROUS_MIMES.iter().any(|&d| m.eq_ignore_ascii_case(d))
 }
 
+struct PendingBeforeDownloadFallback {
+    callback: BeforeDownloadCallback,
+    effective_url: String,
+    filename: String,
+    dest_str: String,
+    show_dialog: ::std::os::raw::c_int,
+    emit_started_now: bool,
+    downloads: Arc<Mutex<HashMap<u32, TrackedDownload>>>,
+    sink: CefEventSink,
+}
+
+struct PrismHandoffJob {
+    download_id: u32,
+    roaming_root: PathBuf,
+    req: crate::prism::PrismDownloadRequest,
+    filename_display: String,
+    sink: CefEventSink,
+}
+
+fn spawn_prism_download_handoff_thread(mut job: PrismHandoffJob, cookies: Option<String>) {
+    job.req.cookies = cookies;
+    let dl_id = job.download_id;
+    let url_for_err = job.req.url.clone();
+    let filename_for_err = job.filename_display.clone();
+    let sink_for_err = Arc::clone(&job.sink);
+    let spawned = std::thread::Builder::new()
+        .name("sg-prism-handoff".into())
+        .spawn(move || {
+            let outcome = crate::prism::handoff_download_to_prism(&job.roaming_root, job.req);
+            (job.sink)(CefCallbackEvent::PrismDownloadHandoffResult {
+                download_id: job.download_id,
+                accepted: outcome.accepted,
+                filename: job.filename_display,
+                url: url_for_err,
+                reason: outcome.reason,
+            });
+        });
+    if spawned.is_err() {
+        (sink_for_err)(CefCallbackEvent::PrismDownloadHandoffResult {
+            download_id: dl_id,
+            accepted: false,
+            filename: filename_for_err,
+            url: String::new(),
+            reason: Some("spawn_failed".into()),
+        });
+    }
+}
+
+struct PrismUrlCookieFinalize {
+    pairs: Mutex<Vec<String>>,
+    total_bytes: AtomicUsize,
+    job: Mutex<Option<PrismHandoffJob>>,
+}
+
+impl Drop for PrismUrlCookieFinalize {
+    fn drop(&mut self) {
+        let Some(job) = self.job.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        let cookies = self
+            .pairs
+            .lock()
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.join("; "));
+        spawn_prism_download_handoff_thread(job, cookies);
+    }
+}
+
+wrap_cookie_visitor! {
+    struct SingularityPrismUrlCookieVisitor {
+        fin: Arc<PrismUrlCookieFinalize>,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            _delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let name = c.name.to_string();
+                let value = c.value.to_string();
+                if !name.is_empty() && !name.contains(['\r', '\n', ';', '=']) && !value.contains(['\r', '\n']) {
+                    let pair_len = name.len().saturating_add(value.len()).saturating_add(3);
+                    let prev = self.fin.total_bytes.fetch_add(pair_len, Ordering::AcqRel);
+                    if prev.saturating_add(pair_len) <= 32 * 1024 {
+                        if let Ok(mut pairs) = self.fin.pairs.lock() {
+                            if pairs.len() < 256 {
+                                pairs.push(format!("{}={}", name, value));
+                            }
+                        }
+                    }
+                }
+            }
+            1
+        }
+    }
+}
+
 thread_local! {
     static ACTIVE_DOWNLOAD_CALLBACKS: RefCell<HashMap<(i32, u32), DownloadItemCallback>> =
         RefCell::new(HashMap::new());
+    /// Pending `BeforeDownloadCallback` handles awaiting async Prism Download Manager handoff.
+    /// Always drained outside any `RefCell` borrow before `cef::shutdown()`.
+    static PENDING_BEFORE_DOWNLOAD_CALLBACKS: RefCell<HashMap<u32, PendingBeforeDownloadFallback>> =
+        RefCell::new(HashMap::new());
+    /// CEF download IDs accepted by Prism Download Manager whose CEF duplicate download is being
+    /// canceled silently (must NOT create phantom "Canceled" history entries or 15s URL cooldown).
+    static PRISM_ACCEPTED_DOWNLOADS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// CEF download IDs explicitly canceled by the user so any subsequent `on_download_updated`
     /// callback (even after a prior `pause()` consumed an older callback handle or before the
     /// first progress tick) immediately invokes `callback.cancel()` and terminates the stream.
@@ -8401,7 +8578,7 @@ wrap_download_handler! {
 
         fn on_before_download(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
             suggested_name: Option<&CefString>,
             callback: Option<&mut BeforeDownloadCallback>,
@@ -8413,22 +8590,31 @@ wrap_download_handler! {
             let uri = cef_str_userfree(item.url());
             let orig_uri = cef_str_userfree(item.original_url());
             let mime = cef_str_userfree(item.mime_type());
+            let total_bytes = item.total_bytes();
+            let file_size = (total_bytes > 0).then_some(total_bytes as u64);
             let suggested = suggested_name
                 .map(CefString::to_string)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| cef_str_userfree(item.suggested_file_name()));
+            let page_referrer = browser
+                .and_then(|b| b.main_frame())
+                .map(|f| cef_str_userfree(f.url()))
+                .filter(|u| crate::prism::is_prism_interceptable_url(u));
 
-            let (custom_download_dir, ask_where_to_save) = self
-                .cfg
-                .shared_shell
-                .lock()
-                .map(|shell| {
-                    (
-                        shell.roaming.profile.download_dir.clone(),
-                        shell.roaming.profile.ask_where_to_save,
-                    )
-                })
-                .unwrap_or((None, false));
+            let (custom_download_dir, ask_where_to_save, prism_enabled, is_private, roaming_root) =
+                self.cfg
+                    .shared_shell
+                    .lock()
+                    .map(|shell| {
+                        (
+                            shell.roaming.profile.download_dir.clone(),
+                            shell.roaming.profile.ask_where_to_save,
+                            shell.roaming.profile.prism_download_manager_enabled,
+                            shell.private_browsing_active,
+                            shell.roaming.root_dir().to_path_buf(),
+                        )
+                    })
+                    .unwrap_or_else(|_| (None, false, false, true, PathBuf::new()));
 
             let (default_dest_path, default_filename) = (self.cfg.download_resolver)(&suggested, &uri);
             let (dest_path, filename) = if let Some(valid_dir) = custom_download_dir
@@ -8468,8 +8654,81 @@ wrap_download_handler! {
                     0
                 };
 
-            let effective_url = if !uri.is_empty() { uri } else { orig_uri };
+            let effective_url = if !uri.is_empty() {
+                uri.clone()
+            } else {
+                orig_uri.clone()
+            };
             let emit_started_now = show_dialog == 0;
+
+            // Native Prism Download Manager handoff (non-blocking):
+            // - Never leaks private browsing downloads/cookies to external processes.
+            // - Always requires a verified user gesture and a public http(s):// URL.
+            // - Respects `ask_where_to_save` if the user explicitly wants the OS Save As picker.
+            // - Holds `BeforeDownloadCallback` until Prism accepts (dropping cb to cancel duplicate)
+            //   or declines/times out (calling `cb.cont(...)` for 100% lossless fallback).
+            if prism_enabled
+                && !is_private
+                && !ask_where_to_save
+                && has_user_gesture
+                && crate::prism::is_prism_interceptable_url(&effective_url)
+                && crate::prism::is_prism_available_for_handoff(&roaming_root)
+            {
+                let fallback = PendingBeforeDownloadFallback {
+                    callback: cb.clone(),
+                    effective_url: effective_url.clone(),
+                    filename: filename.clone(),
+                    dest_str: dest_str.clone(),
+                    show_dialog,
+                    emit_started_now,
+                    downloads: Arc::clone(&self.cfg.downloads),
+                    sink: Arc::clone(&self.cfg.sink),
+                };
+                let replaced = PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut map| map.insert(dl_id, fallback))
+                });
+                drop(replaced);
+
+                let prism_req = crate::prism::PrismDownloadRequest {
+                    url: effective_url.clone(),
+                    final_url: (!uri.is_empty() && !orig_uri.is_empty() && uri != orig_uri)
+                        .then_some(uri),
+                    filename: (!filename.trim().is_empty()).then_some(filename.clone()),
+                    mime: (!mime.trim().is_empty()).then_some(mime),
+                    referrer: page_referrer.clone(),
+                    page_url: page_referrer,
+                    cookies: None,
+                    user_agent: None,
+                    file_size,
+                    deadline_ms: None,
+                };
+                let job = PrismHandoffJob {
+                    download_id: dl_id,
+                    roaming_root,
+                    req: prism_req,
+                    filename_display: filename,
+                    sink: Arc::clone(&self.cfg.sink),
+                };
+                if let Some(mgr) = cookie_manager_get_global_manager(None) {
+                    let fin = Arc::new(PrismUrlCookieFinalize {
+                        pairs: Mutex::new(Vec::new()),
+                        total_bytes: AtomicUsize::new(0),
+                        job: Mutex::new(Some(job)),
+                    });
+                    let mut visitor = SingularityPrismUrlCookieVisitor::new(fin);
+                    let _ = mgr.visit_url_cookies(
+                        Some(&CefString::from(effective_url.as_str())),
+                        1,
+                        Some(&mut visitor),
+                    );
+                } else {
+                    spawn_prism_download_handoff_thread(job, None);
+                }
+                return 1;
+            }
+
             if let Ok(mut map) = self.cfg.downloads.lock() {
                 map.insert(
                     dl_id,
@@ -8516,6 +8775,33 @@ wrap_download_handler! {
             let is_complete = item.is_complete() != 0;
             let raw_is_canceled = item.is_canceled() != 0;
             let raw_is_paused = item.is_paused() != 0;
+
+            let is_pending_prism = PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .is_some_and(|map| map.contains_key(&dl_id))
+            });
+            if is_pending_prism {
+                return;
+            }
+            let is_prism_accepted = PRISM_ACCEPTED_DOWNLOADS
+                .with(|cell| cell.try_borrow().ok().is_some_and(|set| set.contains(&dl_id)));
+            if is_prism_accepted {
+                if raw_is_canceled || is_complete {
+                    let removed = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
+                        cell.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut map| map.remove(&cb_key))
+                    });
+                    drop(removed);
+                    PRISM_ACCEPTED_DOWNLOADS.with(|cell| {
+                        if let Ok(mut set) = cell.try_borrow_mut() {
+                            set.remove(&dl_id);
+                        }
+                    });
+                }
+                return;
+            }
 
             let user_requested_cancel = USER_CANCELED_DOWNLOADS
                 .with(|cell| cell.try_borrow().ok().is_some_and(|set| set.contains(&dl_id)));
@@ -9737,10 +10023,61 @@ wrap_jsdialog_handler! {
     }
 }
 
+/// Resolves a deferred `BeforeDownloadCallback` after async Prism Download Manager handoff.
+/// Removes the callback OUTSIDE any `RefCell` borrow:
+/// - `accepted == true`: drops `BeforeDownloadCallback` without calling `cont()`, cleanly
+///   canceling Chromium's duplicate download.
+/// - `accepted == false`: registers the download and calls `cont()` so the browser seamlessly
+///   handles the download with zero data loss (e.g. Cloudflare `browserOnly` or offline fallback).
+pub fn resolve_pending_before_download_cef(download_id: u32, accepted: bool) {
+    let pending = PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut map| map.remove(&download_id))
+    });
+    let Some(entry) = pending else {
+        return;
+    };
+    if accepted {
+        PRISM_ACCEPTED_DOWNLOADS.with(|cell| {
+            if let Ok(mut set) = cell.try_borrow_mut() {
+                set.insert(download_id);
+            }
+        });
+        drop(entry);
+        return;
+    }
+    if let Ok(mut map) = entry.downloads.lock() {
+        map.insert(
+            download_id,
+            TrackedDownload {
+                url: entry.effective_url,
+                filename: entry.filename.clone(),
+                path: entry.dest_str.clone(),
+                last_emit_ms: 0,
+                last_paused: false,
+                emitted_once: false,
+                started_emitted: entry.emit_started_now,
+                speed_estimator: singularity_core::DownloadSpeedEstimator::new(),
+            },
+        );
+    }
+    entry
+        .callback
+        .cont(Some(&CefString::from(entry.dest_str.as_str())), entry.show_dialog);
+    if entry.emit_started_now {
+        (entry.sink)(CefCallbackEvent::DownloadStarted {
+            download_id,
+            filename: entry.filename,
+            path: entry.dest_str,
+        });
+    }
+}
+
 /// Drains and releases all thread-local CEF FFI callbacks (`PENDING_PERMISSION_PROMPTS`,
-/// `ACTIVE_DOWNLOAD_CALLBACKS`, and `STANDALONE_POPUP_BROWSERS`) OUTSIDE any `RefCell` borrow so
-/// zero CEF refcounted objects survive across `cef::shutdown()` (preventing shutdown assertions
-/// and thread-exit UAF crashes).
+/// `PENDING_BEFORE_DOWNLOAD_CALLBACKS`, `ACTIVE_DOWNLOAD_CALLBACKS`, and
+/// `STANDALONE_POPUP_BROWSERS`) OUTSIDE any `RefCell` borrow so zero CEF refcounted objects
+/// survive across `cef::shutdown()` (preventing shutdown assertions and thread-exit UAF crashes).
 fn drain_cef_thread_local_callbacks() {
     stop_all_tab_capture_sessions();
     let pending_prompts: Vec<PendingCefPermissionPrompt> = PENDING_PERMISSION_PROMPTS.with(|cell| {
@@ -9751,6 +10088,21 @@ fn drain_cef_thread_local_callbacks() {
         }
     });
     dismiss_permission_prompts_unlocked(pending_prompts);
+
+    let pending_before_downloads: Vec<PendingBeforeDownloadFallback> =
+        PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                map.drain().map(|(_, entry)| entry).collect()
+            } else {
+                Vec::new()
+            }
+        });
+    drop(pending_before_downloads);
+    PRISM_ACCEPTED_DOWNLOADS.with(|cell| {
+        if let Ok(mut set) = cell.try_borrow_mut() {
+            set.clear();
+        }
+    });
 
     let pending_downloads: Vec<DownloadItemCallback> = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
@@ -9932,7 +10284,7 @@ wrap_client! {
                         (self.cfg.sink)(CefCallbackEvent::ReloadActiveTab { bypass_cache });
                     }
                     "sg_ext_resize" => {
-                        if self.cfg.is_ext_popup {
+                        if self.cfg.is_ext_popup && self.cfg.ext_auto_resize {
                             let w_opt = val
                                 .get("width")
                                 .and_then(|v| v.as_f64())
@@ -9941,12 +10293,18 @@ wrap_client! {
                                 .get("height")
                                 .and_then(|v| v.as_f64())
                                 .filter(|h| h.is_finite() && *h > 0.0);
+                            let dpr = val
+                                .get("dpr")
+                                .and_then(|v| v.as_f64())
+                                .filter(|d| d.is_finite() && *d >= 0.5 && *d <= 4.0)
+                                .unwrap_or(0.0);
                             if let (Some(w), Some(h)) = (w_opt, h_opt) {
                                 let width = (w.round() as i64).clamp(240, 800) as u32;
                                 let height = (h.round() as i64).clamp(180, 680) as u32;
                                 (self.cfg.sink)(CefCallbackEvent::ExtensionPopupResized {
                                     width,
                                     height,
+                                    dpr,
                                 });
                             }
                         }
@@ -11004,21 +11362,11 @@ fn spawn_cef_child_browser_inner(
     )
     .ok_or_else(|| "CEF browser_host_create_browser_sync returned None".to_string())?;
 
-    if is_ext_popup && ext_auto_resize {
-        if let Some(host) = browser.host() {
-            host.set_auto_resize_enabled(
-                1,
-                Some(&Size {
-                    width: 240,
-                    height: 180,
-                }),
-                Some(&Size {
-                    width: 800,
-                    height: 680,
-                }),
-            );
-        }
-    }
+    // Do NOT call `host.set_auto_resize_enabled(1, 240x180, 800x680)` here: Blink emits an
+    // immediate 240x180 resize on empty SPA shells before React mounts (crushing Proton Pass).
+    // Instead `build_extension_popup_shim_js` observes mounted content and sends exact
+    // `{ width, height, dpr }` via `sg_ext_resize`.
+    let _ = ext_auto_resize;
 
     let handle = CefBrowserHandle {
         browser,
@@ -14789,7 +15137,8 @@ fn build_extension_worker_shim_js(
               try {{
                 origQuery(q, (res) => {{
                   const lastErr = ns.runtime && ns.runtime.lastError;
-                  if (!lastErr && Array.isArray(res) && res.length > 0) {{
+                  const valid = !lastErr && Array.isArray(res) && res.some((t) => t && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
+                  if (valid) {{
                     try {{ cb(res); }} catch (_) {{}}
                   }} else {{
                     try {{ cb(fallback()); }} catch (_) {{}}
@@ -14803,7 +15152,8 @@ fn build_extension_worker_shim_js(
             if (!origQuery) return Promise.resolve(fallback());
             try {{
               return Promise.resolve(origQuery(q)).then((res) => {{
-                if (Array.isArray(res) && res.length > 0) return res;
+                const valid = Array.isArray(res) && res.some((t) => t && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
+                if (valid) return res;
                 return fallback();
               }}, () => fallback());
             }} catch (_) {{
@@ -14921,6 +15271,14 @@ fn build_extension_worker_shim_js(
             const realCb = typeof props === 'function' ? props : cb;
             return finishApi(realCb, fakeWin());
           }},
+          get(winId, opts, cb) {{
+            const realCb = typeof opts === 'function' ? opts : cb;
+            return finishApi(realCb, fakeWin());
+          }},
+          getAll(opts, cb) {{
+            const realCb = typeof opts === 'function' ? opts : cb;
+            return finishApi(realCb, [fakeWin()]);
+          }},
           getCurrent(opts, cb) {{
             const realCb = typeof opts === 'function' ? opts : cb;
             return finishApi(realCb, fakeWin());
@@ -14952,6 +15310,54 @@ fn build_extension_worker_shim_js(
       if (ns.runtime) {{
         if (ns.runtime.onMessageExternal) wrapEventSenderTab(ns.runtime.onMessageExternal);
         if (ns.runtime.onMessage) wrapEventSenderTab(ns.runtime.onMessage);
+        if (ns.runtime.onConnect && typeof ns.runtime.onConnect.addListener === 'function') {{
+          const evObj = ns.runtime.onConnect;
+          const origAdd = evObj.addListener.bind(evObj);
+          const origRem = typeof evObj.removeListener === 'function' ? evObj.removeListener.bind(evObj) : null;
+          const origHas = typeof evObj.hasListener === 'function' ? evObj.hasListener.bind(evObj) : null;
+          const pmap = new WeakMap();
+          const cPatch = {{
+            addListener(fn) {{
+              if (typeof fn !== 'function') return origAdd(fn);
+              let wrapped = pmap.get(fn);
+              if (!wrapped) {{
+                wrapped = function(port) {{
+                  try {{
+                    const sender = port && port.sender;
+                    if (
+                      sender &&
+                      typeof sender === 'object' &&
+                      (!sender.tab || typeof sender.tab.id !== 'number' || sender.tab.id < 0) &&
+                      typeof sender.url === 'string' &&
+                      /^(https?|file):\/\//i.test(sender.url)
+                    ) {{
+                      const tabs = getAllTabs();
+                      const matched = tabs.find((t) => t && t.url === sender.url) || cloneActiveTab() || {{
+                        id: 1, windowId: 1, index: 0, active: true, highlighted: true,
+                        incognito: false, status: 'complete', url: '', title: '', audible: false
+                      }};
+                      const baseTab = Object.assign({{}}, matched, {{ url: sender.url }});
+                      try {{
+                        Object.defineProperty(sender, 'tab', {{ value: baseTab, writable: true, configurable: true, enumerable: true }});
+                      }} catch (_) {{
+                        try {{ sender.tab = baseTab; }} catch (__) {{}}
+                      }}
+                    }}
+                  }} catch (_) {{}}
+                  return fn.call(this, port);
+                }};
+                pmap.set(fn, wrapped);
+              }}
+              return origAdd(wrapped);
+            }}
+          }};
+          if (origRem) cPatch.removeListener = (fn) => origRem((typeof fn === 'function' && pmap.get(fn)) || fn);
+          if (origHas) cPatch.hasListener = (fn) => origHas((typeof fn === 'function' && pmap.get(fn)) || fn);
+          for (const [k, v] of Object.entries(cPatch)) {{
+            try {{ Object.defineProperty(evObj, k, {{ value: v, writable: true, configurable: true }}); }}
+            catch (_) {{ try {{ evObj[k] = v; }} catch (__) {{}} }}
+          }}
+        }}
       }}
     }};
 

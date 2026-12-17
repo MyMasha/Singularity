@@ -2277,16 +2277,18 @@ fn test_v3038_download_cancel_popover_toggle_and_ext_popup_sizing_invariants() {
     );
 
     // 3. Extension popups (e.g. Proton Pass) must open spacious (440x600), allow compact intrinsic
-    //    popups (Shazam, uBOL) down to 240x180 without dead borders, and preserve exact DPI
-    //    css_to_phys + anchor_bottom on ExtensionPopupResized
+    //    popups (Shazam, uBOL, Dark Reader) down to 240x180 without dead borders, and preserve
+    //    exact DPI anchoring + popup_scale separation on ExtensionPopupResized
+    let has_active_set_auto_resize = cef_src
+        .lines()
+        .any(|l| !l.trim_start().starts_with("//") && l.contains("set_auto_resize_enabled("));
     assert!(
-        cef_src.contains("width: 240,")
-            && cef_src.contains("height: 180,")
+        !has_active_set_auto_resize
             && cef_src.contains("sz.width.clamp(240, 800)")
             && cef_src.contains("sz.height.clamp(180, 680)")
             && cef_src.contains("Math.max(240, Math.min(800, Math.ceil(wRaw)))")
             && cef_src.contains("Math.max(180, Math.min(680, Math.ceil(hRaw)))"),
-        "cef_runtime.rs must enforce 240x180..800x680 extension popup bounds across auto-resize and JS ResizeObserver"
+        "cef_runtime.rs must drive 240x180..800x680 extension popup bounds via JS measureAndEmit without premature Blink set_auto_resize_enabled"
     );
     assert!(
         state_src.contains("pub(super) anchor_bottom: Option<f64>")
@@ -2617,6 +2619,91 @@ fn test_v3043_ui_shell_isolated_from_extensions_invariants() {
         "ui_shell_ctx must be dropped BEFORE cef_guard in Event::LoopDestroyed"
     );
 }
+
+#[test]
+fn test_v3044_extension_popup_dpr_sizing_and_native_prism_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let prism_src = read_crate_file("src/prism.rs");
+
+    // 1. Extension popup physical dimensions MUST use popup_scale (popup's own DPR / monitor DPI),
+    //    never ui_css_to_phys (UI shell zoom), preventing the 1.1x #1f1f1f dead strip on popups.
+    let resized_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::ExtensionPopupResized { width, height, dpr } => {",
+        "CefCallbackEvent::PrismDownloadHandoffResult {",
+    );
+    assert!(
+        resized_arm.contains("let ui_css_to_phys = p")
+            && resized_arm.contains("let popup_scale = sanitize_scale_factor(")
+            && resized_arm.contains("let mut pop_phys_w = (pop_w * popup_scale).round() as i32;")
+            && resized_arm.contains("let mut pop_phys_h = (pop_h * popup_scale).round() as i32;")
+            && resized_arm.contains("get_win32_client_screen_rect(pop_hwnd)")
+            && resized_arm.contains("actual_w.max(1) as u32"),
+        "ExtensionPopupResized must separate popup_scale from ui_css_to_phys and pass actual Win32 client bounds to set_bounds"
+    );
+
+    let toggle_arm = slice_between(
+        &loop_src,
+        "let (pop_w, pop_h) = if open_options {",
+        "let pop_proxy = proxy.clone();",
+    );
+    assert!(
+        toggle_arm.contains("let ui_css_to_phys = viewport_w")
+            && toggle_arm.contains("let popup_scale = scale;")
+            && toggle_arm.contains("let mut pop_phys_w = (pop_w * popup_scale).round() as i32;")
+            && toggle_arm.contains("let mut pop_phys_h = (pop_h * popup_scale).round() as i32;")
+            && toggle_arm.contains("get_win32_client_screen_rect(pop_hwnd)"),
+        "ToggleExtensionPopup must separate initial popup_scale from ui_css_to_phys and query actual Win32 client bounds"
+    );
+
+    // 2. Premature Blink set_auto_resize_enabled(240x180) must be absent; popup shim waits for mounted content
+    //    and emits { op: 'sg_ext_resize', width, height, dpr }.
+    let has_active_set_auto_resize = cef_src
+        .lines()
+        .any(|l| !l.trim_start().starts_with("//") && l.contains("set_auto_resize_enabled("));
+    assert!(
+        !has_active_set_auto_resize
+            && cef_src.contains("const hasRenderedContent = (body) =>")
+            && cef_src.contains("sendOp({{ op: 'sg_ext_resize', width, height, dpr }});"),
+        "cef_runtime.rs must wait for mounted SPA content and emit popup dpr in sg_ext_resize"
+    );
+
+    // 3. Dark Reader active tab parity: chrome.windows.getAll + get in BOTH popup & worker shims,
+    //    and chrome.runtime.onConnect wrapped in worker shim.
+    assert!(
+        cef_src.contains("getAll: function(getInfoOrCb, maybeCb)")
+            && cef_src.contains("getAll(opts, cb)")
+            && cef_src.contains("if (ns.runtime.onConnect && typeof ns.runtime.onConnect.addListener === 'function')"),
+        "cef_runtime.rs must shim chrome.windows.getAll in popup & worker and wrap chrome.runtime.onConnect"
+    );
+
+    // 4. Native Prism Download Manager CEF handoff safety:
+    //    - Must gate on !is_private && has_user_gesture && is_prism_interceptable_url
+    //    - Must drain PENDING_BEFORE_DOWNLOAD_CALLBACKS outside RefCell borrow before cef::shutdown()
+    //    - Startup bootstrap must skip --smoke-test-cef and --private sessions
+    //    - Prism IPC must enforce HMAC-SHA256 challenge proof and constant-time SHA-256 verification
+    assert!(
+        cef_src.contains("if prism_enabled\n                && !is_private\n                && !ask_where_to_save\n                && has_user_gesture\n                && crate::prism::is_prism_interceptable_url(&effective_url)")
+            && cef_src.contains("if !self.cfg.is_ext_popup || !self.cfg.ext_auto_resize {")
+            && cef_src.contains("if self.cfg.is_ext_popup && self.cfg.ext_auto_resize {")
+            && cef_src.contains("static PRISM_ACCEPTED_DOWNLOADS: RefCell<HashSet<u32>>")
+            && cef_src.contains("pub fn resolve_pending_before_download_cef(download_id: u32, accepted: bool)")
+            && cef_src.contains("let pending_before_downloads: Vec<PendingBeforeDownloadFallback> =")
+            && loop_src.contains("crate::prism::maybe_auto_install_prism_on_startup(")
+            && loop_src.contains("cef_runtime::resolve_pending_before_download_cef(download_id, accepted);"),
+        "CEF Prism download handoff must enforce privacy/gesture gates, suppress phantom canceled rows, gate ext_auto_resize, and drain pending callbacks cleanly"
+    );
+    assert!(
+        prism_src.contains("FortoGraphy/prism-download-manager")
+            && prism_src.contains("X-Prism-Challenge")
+            && prism_src.contains("prism-ipc-health-v1:")
+            && prism_src.contains("ct_eq")
+            && prism_src.contains("if !enabled || is_private || is_smoke || !cfg!(target_os = \"windows\")"),
+        "prism.rs must verify HMAC-SHA256 health challenge, constant-time SHA-256, and skip private/smoke startup bootstrap"
+    );
+}
+
 
 
 
