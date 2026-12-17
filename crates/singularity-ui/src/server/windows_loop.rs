@@ -2743,8 +2743,24 @@ pub(super) fn run_windows_frameless_browser(
                         let _ = std::fs::remove_dir_all(&smoke_ext_dir);
                         sm.log(&format!("Dynamic extensions live check: dynamic_ext_ok={}", dynamic_ext_ok));
 
+                        if dynamic_ext_ok {
+                            if let Some(p_hwnd_isize) = windows.get(&wid).map(|st| st.window.hwnd()) {
+                                let (ext_logs, ext_fails) = cef_runtime::run_cef_extension_smoke_checks(
+                                    p_hwnd_isize,
+                                    &sm.opts.profile_dir,
+                                    bind_port,
+                                    Arc::clone(&shared_shell),
+                                    Arc::clone(&download_resolver),
+                                );
+                                for line in ext_logs {
+                                    sm.log(&line);
+                                }
+                                fail_reasons.extend(ext_fails);
+                            }
+                        }
+
                         let exit_code = if fail_reasons.is_empty() && dynamic_ext_ok {
-                            sm.log("RESULT=PASS (Pure Chromium CEF UI rendered cleanly, zero-restart dynamic extensions verified & single-tab close kept parent window alive!)");
+                            sm.log("RESULT=PASS (Pure Chromium CEF UI rendered cleanly, zero-restart dynamic extensions + Proton/Shazam parity verified & single-tab close kept parent window alive!)");
                             0
                         } else {
                             sm.log(&format!("RESULT=FAIL: {}", fail_reasons.join(" | ")));

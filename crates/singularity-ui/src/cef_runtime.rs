@@ -3190,7 +3190,28 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
       try {
         const stream = makeTabCaptureStream(null);
-        return settle(stream, cb);
+        const sess = getSessionForMediaStream(stream);
+        const deliver = (resolveFn) => {
+          if (sess && sess.stopped) {
+            if (typeof resolveFn === 'function') resolveFn(null);
+            return;
+          }
+          if (typeof resolveFn === 'function') resolveFn(stream);
+        };
+        // Start WASAPI immediately so loopback audio warms up, and deliver `stream` after a
+        // realistic ~220ms async IPC turn (matching Chrome's TabCapture + AudioService setup) so
+        // extensions such as Shazam 2.7.0 complete their initial React mount `stopRecording`
+        // re-render burst (echoed through their MV3 Service Worker) before attaching their stop
+        // listener.
+        if (typeof cb === 'function') {
+          try { setTimeout(() => { deliver((s) => { try { cb(s); } catch (_) {} }); }, 220); }
+          catch (_) { queueMicrotask(() => { deliver((s) => { try { cb(s); } catch (_) {} }); }); }
+          return undefined;
+        }
+        return new Promise((resolve) => {
+          try { setTimeout(() => deliver(resolve), 220); }
+          catch (_) { deliver(resolve); }
+        });
       } catch (_) {
         return settle(null, cb);
       }
@@ -3230,10 +3251,28 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
 
   const patchCaptureNs = (ns) => {
     if (!ns || typeof ns !== 'object') return;
+    try {
+      const live = Boolean(
+        (ns.runtime && typeof ns.runtime === 'object') ||
+        (ns.tabs && typeof ns.tabs === 'object') ||
+        (ns.permissions && typeof ns.permissions === 'object') ||
+        (ns.storage && typeof ns.storage === 'object') ||
+        (ns.tabCapture && typeof ns.tabCapture === 'object') ||
+        (ns.desktopCapture && typeof ns.desktopCapture === 'object')
+      );
+      if (!live) return;
+    } catch (_) {
+      return;
+    }
     const apply = (propName, apiObj) => {
       let target = null;
       try { target = ns[propName]; } catch (_) { target = null; }
       if (!target || typeof target !== 'object') {
+        try {
+          if (Object.getOwnPropertyDescriptor(ns, propName)) return;
+        } catch (_) {
+          return;
+        }
         target = {};
         try { Object.defineProperty(ns, propName, { value: target, writable: true, configurable: true, enumerable: true }); }
         catch (_) { try { ns[propName] = target; } catch (__) { return; } }
@@ -3995,6 +4034,13 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     try {{ target = parent[propName]; }} catch (_) {{ target = null; }}
     if (!target || typeof target !== 'object') {{
       if (!createIfMissing) return false;
+      try {{
+        // Never punch through a trap Proxy (e.g., Proton Pass locking down globalThis.chrome/browser
+        // with a `get() => undefined` Proxy that omits `defineProperty`/`getOwnPropertyDescriptor`).
+        if (Object.getOwnPropertyDescriptor(parent, propName)) return false;
+      }} catch (_) {{
+        return false;
+      }}
       target = {{}};
       try {{
         Object.defineProperty(parent, propName, {{ value: target, writable: true, configurable: true, enumerable: true }});
@@ -4054,6 +4100,20 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     return false;
   }};
 
+  const isLiveExtNs = (ns) => {{
+    try {{
+      if (!ns || typeof ns !== 'object') return false;
+      return Boolean(
+        (ns.runtime && typeof ns.runtime === 'object') ||
+        (ns.tabs && typeof ns.tabs === 'object') ||
+        (ns.permissions && typeof ns.permissions === 'object') ||
+        (ns.storage && typeof ns.storage === 'object')
+      );
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+
   const PERM_STORAGE_KEY = '__sg_ext_granted_permissions_v1';
   const permAddedListeners = new Set();
   const permRemovedListeners = new Set();
@@ -4062,6 +4122,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   let permsHydrated = false;
   let permsHydrationPromise = null;
   let permsChangeHooked = false;
+  let cachedManifestPerms = null;
   let nativeTabsQuery = null;
   const sgToNativeTabId = new Map();
 
@@ -4123,6 +4184,15 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       }}
     }} catch (_) {{}}
     if (!manifest || typeof manifest !== 'object') {{
+      if (cachedManifestPerms) {{
+        return {{
+          hasManifest: true,
+          reqPerms: new Set(cachedManifestPerms.reqPerms),
+          reqOrigins: new Set(cachedManifestPerms.reqOrigins),
+          optPerms: new Set(cachedManifestPerms.optPerms),
+          optOrigins: new Set(cachedManifestPerms.optOrigins),
+        }};
+      }}
       return {{ hasManifest: false, reqPerms, reqOrigins, optPerms, optOrigins }};
     }}
     const addList = (arr, permSet, originSet) => {{
@@ -4139,6 +4209,12 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     addList(manifest.host_permissions, reqPerms, reqOrigins);
     addList(manifest.optional_permissions, optPerms, optOrigins);
     addList(manifest.optional_host_permissions, optPerms, optOrigins);
+    cachedManifestPerms = {{
+      reqPerms: new Set(reqPerms),
+      reqOrigins: new Set(reqOrigins),
+      optPerms: new Set(optPerms),
+      optOrigins: new Set(optOrigins),
+    }};
     return {{ hasManifest: true, reqPerms, reqOrigins, optPerms, optOrigins }};
   }};
 
@@ -4555,16 +4631,39 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     let rawPerms = null;
     try {{ rawPerms = ns.permissions; }} catch (_) {{}}
     if ((rawPerms && typeof rawPerms === 'object' && rawPerms[SHIM_MARK] !== true) || (!rawPerms && createIfMissing)) {{
+      readManifestPermissions(ns);
       const origGetAll = (rawPerms && typeof rawPerms.getAll === 'function') ? rawPerms.getAll.bind(rawPerms) : null;
+      const origContains = (rawPerms && typeof rawPerms.contains === 'function') ? rawPerms.contains.bind(rawPerms) : null;
       const origRemove = (rawPerms && typeof rawPerms.remove === 'function') ? rawPerms.remove.bind(rawPerms) : null;
       const collectAll = () => {{
         const mf = readManifestPermissions(ns);
         const perms = new Set([...mf.reqPerms, ...grantedOptPerms]);
         const origins = new Set([...mf.reqOrigins, ...grantedOptOrigins]);
-        return {{ permissions: Array.from(perms), origins: Array.from(origins) }};
+        return {{ hasManifest: mf.hasManifest, permissions: Array.from(perms), origins: Array.from(origins) }};
+      }};
+      const nativeContainsSafe = (query) => {{
+        if (!origContains) return Promise.resolve(false);
+        return new Promise((resolve) => {{
+          let done = false;
+          let timer = 0;
+          const finish = (v) => {{
+            if (done) return;
+            done = true;
+            if (timer) {{ try {{ clearTimeout(timer); }} catch (_) {{}} timer = 0; }}
+            try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+            resolve(Boolean(v));
+          }};
+          try {{ timer = setTimeout(() => finish(false), 250); }} catch (_) {{}}
+          try {{
+            const res = origContains(query, finish);
+            if (res && typeof res.then === 'function') res.then(finish, () => finish(false));
+          }} catch (_) {{
+            finish(false);
+          }}
+        }});
       }};
       const mergeWithNative = (base) => {{
-        if (!origGetAll) return Promise.resolve(base);
+        if (!origGetAll) return Promise.resolve({{ permissions: base.permissions, origins: base.origins }});
         return new Promise((resolve) => {{
           let done = false;
           let timer = 0;
@@ -4613,7 +4712,11 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
         }},
         contains: function(perms, cb) {{
           const q = (perms && typeof perms === 'object') ? perms : {{}};
-          const p = hydrateGrantedPermissions(ns).then(() => mergeWithNative(collectAll())).then((all) => checkContains(q, all));
+          const p = hydrateGrantedPermissions(ns).then(() => {{
+            const base = collectAll();
+            if (!base.hasManifest && origContains) return nativeContainsSafe(q);
+            return mergeWithNative(base).then((all) => checkContains(q, all));
+          }});
           if (typeof cb === 'function') {{
             p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
             return undefined;
@@ -4929,15 +5032,29 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }}
   }};
 
+  let latchedChrome = null;
+  let latchedBrowser = null;
   const repatch = (createIfMissing) => {{
     let chromeRef = null;
     try {{
-      chromeRef = globalThis.chrome;
-      if (typeof chromeRef === 'object' && chromeRef) installOn(chromeRef, createIfMissing);
+      const curChrome = globalThis.chrome;
+      if (isLiveExtNs(curChrome)) {{
+        if (!latchedChrome) latchedChrome = curChrome;
+        chromeRef = curChrome;
+        installOn(curChrome, createIfMissing);
+      }} else if (latchedChrome && isLiveExtNs(latchedChrome)) {{
+        chromeRef = latchedChrome;
+        installOn(latchedChrome, createIfMissing);
+      }}
     }} catch (_) {{}}
     try {{
-      const browserRef = globalThis.browser;
-      if (typeof browserRef === 'object' && browserRef && browserRef !== chromeRef) installOn(browserRef, createIfMissing);
+      const curBrowser = globalThis.browser;
+      if (isLiveExtNs(curBrowser)) {{
+        if (!latchedBrowser) latchedBrowser = curBrowser;
+        if (curBrowser !== chromeRef) installOn(curBrowser, createIfMissing);
+      }} else if (latchedBrowser && isLiveExtNs(latchedBrowser) && latchedBrowser !== chromeRef) {{
+        installOn(latchedBrowser, createIfMissing);
+      }}
     }} catch (_) {{}}
   }};
   try {{ Object.defineProperty(globalThis, '__sgRepatchExtApi', {{ value: () => repatch(true), enumerable: false, configurable: true }}); }} catch (_) {{}}
@@ -15239,6 +15356,18 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                     }
                 }
             }
+            "Debugger.paused" => {
+                // Always forward non-empty sessionIds to the sync thread so even a transiently
+                // pruned session can never remain paused; `ensure_ext_worker_sync_thread` is the
+                // sole caller of `Debugger.*` on this internal CDP pipe and still gates shim
+                // evaluation on `armed_breakpoints.remove(&sid)` while resuming unconditionally.
+                let sid = val.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                if !sid.is_empty() {
+                    enqueue_cdp_paused(CdpPausedEvent {
+                        session_id: sid.to_string(),
+                    });
+                }
+            }
             "Target.attachedToTarget" => {
                 if let Some(params) = val.get("params") {
                     let sid = params
@@ -16498,6 +16627,10 @@ struct CdpAttachedEvent {
     waiting_for_debugger: bool,
 }
 
+struct CdpPausedEvent {
+    session_id: String,
+}
+
 struct ExtWorkerActiveTabState {
     tab_id: u64,
     url: String,
@@ -16508,6 +16641,7 @@ struct ExtWorkerActiveTabState {
     done_seq: u64,
     urgent: bool,
     attached_events: VecDeque<CdpAttachedEvent>,
+    paused_events: VecDeque<CdpPausedEvent>,
 }
 
 struct ExtWorkerSyncShared {
@@ -16522,6 +16656,14 @@ fn enqueue_cdp_attached_target(ev: CdpAttachedEvent) {
     let shared = ensure_ext_worker_sync_thread();
     if let Ok(mut guard) = shared.state.lock() {
         guard.attached_events.push_back(ev);
+        shared.cvar.notify_one();
+    }
+}
+
+fn enqueue_cdp_paused(ev: CdpPausedEvent) {
+    let shared = ensure_ext_worker_sync_thread();
+    if let Ok(mut guard) = shared.state.lock() {
+        guard.paused_events.push_back(ev);
         shared.cvar.notify_one();
     }
 }
@@ -16704,6 +16846,13 @@ fn build_extension_worker_shim_js(
       try {{ orig = ns && ns[propName]; }} catch (_) {{ orig = null; }}
       if (!orig || typeof orig !== 'object') {{
         if (!createIfMissing || !ns) return;
+        try {{
+          // Never punch through a trap Proxy (e.g., Proton Pass locking down globalThis.chrome/browser
+          // with a `get() => undefined` Proxy that omits `defineProperty`/`getOwnPropertyDescriptor`).
+          if (Object.getOwnPropertyDescriptor(ns, propName)) return;
+        }} catch (_) {{
+          return;
+        }}
         orig = {{}};
         try {{
           Object.defineProperty(ns, propName, {{ value: orig, writable: true, configurable: true, enumerable: true }});
@@ -16760,6 +16909,20 @@ fn build_extension_worker_shim_js(
       }}
     }};
 
+    const isLiveExtNs = (ns) => {{
+      try {{
+        if (!ns || typeof ns !== 'object') return false;
+        return Boolean(
+          (ns.runtime && typeof ns.runtime === 'object') ||
+          (ns.tabs && typeof ns.tabs === 'object') ||
+          (ns.permissions && typeof ns.permissions === 'object') ||
+          (ns.storage && typeof ns.storage === 'object')
+        );
+      }} catch (_) {{
+        return false;
+      }}
+    }};
+
     const TAB_CAP_API_SYM = Symbol.for('singularity.tab_capture_api');
     const DESKTOP_CAP_API_SYM = Symbol.for('singularity.desktop_capture_api');
     const PERM_STORAGE_KEY = '__sg_ext_granted_permissions_v1';
@@ -16771,6 +16934,7 @@ fn build_extension_worker_shim_js(
     let permsHydrated = false;
     let permsHydrationPromise = null;
     let permsChangeHooked = false;
+    let cachedManifestPerms = null;
     let nativeTabsQuery = null;
     const realTabIdByUrl = new Map();
     const sgToNativeTabId = new Map();
@@ -16833,6 +16997,15 @@ fn build_extension_worker_shim_js(
         }}
       }} catch (_) {{}}
       if (!manifest || typeof manifest !== 'object') {{
+        if (cachedManifestPerms) {{
+          return {{
+            hasManifest: true,
+            reqPerms: new Set(cachedManifestPerms.reqPerms),
+            reqOrigins: new Set(cachedManifestPerms.reqOrigins),
+            optPerms: new Set(cachedManifestPerms.optPerms),
+            optOrigins: new Set(cachedManifestPerms.optOrigins),
+          }};
+        }}
         return {{ hasManifest: false, reqPerms, reqOrigins, optPerms, optOrigins }};
       }}
       const addList = (arr, permSet, originSet) => {{
@@ -16849,6 +17022,12 @@ fn build_extension_worker_shim_js(
       addList(manifest.host_permissions, reqPerms, reqOrigins);
       addList(manifest.optional_permissions, optPerms, optOrigins);
       addList(manifest.optional_host_permissions, optPerms, optOrigins);
+      cachedManifestPerms = {{
+        reqPerms: new Set(reqPerms),
+        reqOrigins: new Set(reqOrigins),
+        optPerms: new Set(optPerms),
+        optOrigins: new Set(optOrigins),
+      }};
       return {{ hasManifest: true, reqPerms, reqOrigins, optPerms, optOrigins }};
     }};
 
@@ -17417,18 +17596,44 @@ fn build_extension_worker_shim_js(
       }}
 
       // Manifest-validated `chrome.permissions` shim for Service Workers & offscreen docs.
-      if (!ns.permissions || !isShimmed(ns.permissions)) {{
-        const origPerms = ns.permissions && typeof ns.permissions === 'object' ? ns.permissions : null;
+      let rawPerms = null;
+      try {{ rawPerms = ns.permissions; }} catch (_) {{}}
+      const hasManifestFn = !!(ns.runtime && typeof ns.runtime.getManifest === 'function');
+      if ((rawPerms && typeof rawPerms === 'object' && !isShimmed(rawPerms)) || (!rawPerms && hasManifestFn)) {{
+        readManifestPermissions(ns);
+        const origPerms = rawPerms && typeof rawPerms === 'object' ? rawPerms : null;
         const origGetAll = origPerms && typeof origPerms.getAll === 'function' ? origPerms.getAll.bind(origPerms) : null;
+        const origContains = origPerms && typeof origPerms.contains === 'function' ? origPerms.contains.bind(origPerms) : null;
         const origRemove = origPerms && typeof origPerms.remove === 'function' ? origPerms.remove.bind(origPerms) : null;
         const collectAll = () => {{
           const mf = readManifestPermissions(ns);
           const perms = new Set([...mf.reqPerms, ...grantedOptPerms]);
           const origins = new Set([...mf.reqOrigins, ...grantedOptOrigins]);
-          return {{ permissions: Array.from(perms), origins: Array.from(origins) }};
+          return {{ hasManifest: mf.hasManifest, permissions: Array.from(perms), origins: Array.from(origins) }};
+        }};
+        const nativeContainsSafe = (query) => {{
+          if (!origContains) return Promise.resolve(false);
+          return new Promise((resolve) => {{
+            let done = false;
+            let timer = 0;
+            const finish = (v) => {{
+              if (done) return;
+              done = true;
+              if (timer) {{ try {{ clearTimeout(timer); }} catch (_) {{}} timer = 0; }}
+              try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+              resolve(Boolean(v));
+            }};
+            try {{ timer = setTimeout(() => finish(false), 250); }} catch (_) {{}}
+            try {{
+              const res = origContains(query, finish);
+              if (res && typeof res.then === 'function') res.then(finish, () => finish(false));
+            }} catch (_) {{
+              finish(false);
+            }}
+          }});
         }};
         const mergeWithNative = (base) => {{
-          if (!origGetAll) return Promise.resolve(base);
+          if (!origGetAll) return Promise.resolve({{ permissions: base.permissions, origins: base.origins }});
           return new Promise((resolve) => {{
             let done = false;
             let timer = 0;
@@ -17477,7 +17682,11 @@ fn build_extension_worker_shim_js(
           }},
           contains(perms, cb) {{
             const q = (perms && typeof perms === 'object') ? perms : {{}};
-            const p = hydrateGrantedPermissions(ns).then(() => mergeWithNative(collectAll())).then((all) => checkContains(q, all));
+            const p = hydrateGrantedPermissions(ns).then(() => {{
+              const base = collectAll();
+              if (!base.hasManifest && origContains) return nativeContainsSafe(q);
+              return mergeWithNative(base).then((all) => checkContains(q, all));
+            }});
             if (typeof cb === 'function') {{
               p.then((ok) => {{ try {{ cb(ok); }} catch (_) {{}} }});
               return undefined;
@@ -17784,15 +17993,29 @@ fn build_extension_worker_shim_js(
       }}
     }};
 
+    let latchedChrome = null;
+    let latchedBrowser = null;
     const patchAllNs = () => {{
       let chromeRef = null;
       try {{
-        chromeRef = typeof chrome !== 'undefined' ? chrome : globalThis.chrome;
-        if (typeof chromeRef === 'object' && chromeRef) installNs(chromeRef);
+        const curChrome = typeof chrome !== 'undefined' ? chrome : globalThis.chrome;
+        if (isLiveExtNs(curChrome)) {{
+          if (!latchedChrome) latchedChrome = curChrome;
+          chromeRef = curChrome;
+          installNs(curChrome);
+        }} else if (latchedChrome && isLiveExtNs(latchedChrome)) {{
+          chromeRef = latchedChrome;
+          installNs(latchedChrome);
+        }}
       }} catch (_) {{}}
       try {{
-        const browserRef = typeof browser !== 'undefined' ? browser : globalThis.browser;
-        if (typeof browserRef === 'object' && browserRef && browserRef !== chromeRef) installNs(browserRef);
+        const curBrowser = typeof browser !== 'undefined' ? browser : globalThis.browser;
+        if (isLiveExtNs(curBrowser)) {{
+          if (!latchedBrowser) latchedBrowser = curBrowser;
+          if (curBrowser !== chromeRef) installNs(curBrowser);
+        }} else if (latchedBrowser && isLiveExtNs(latchedBrowser) && latchedBrowser !== chromeRef) {{
+          installNs(latchedBrowser);
+        }}
       }} catch (_) {{}}
     }};
     try {{ Object.defineProperty(globalThis, '__sgSwRepatch', {{ value: patchAllNs, enumerable: false, configurable: true }}); }} catch (_) {{ globalThis.__sgSwRepatch = patchAllNs; }}
@@ -17822,6 +18045,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 done_seq: 0,
                 urgent: false,
                 attached_events: VecDeque::new(),
+                paused_events: VecDeque::new(),
             }),
             cvar: Condvar::new(),
             done_cvar: Condvar::new(),
@@ -17832,6 +18056,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
             .spawn(move || {
                 let mut sessions: HashMap<String, String> = HashMap::new();
                 let mut installed_sessions: HashSet<String> = HashSet::new();
+                let mut armed_breakpoints: HashMap<String, (Option<String>, std::time::Instant)> =
+                    HashMap::new();
                 let mut last_seq = 0u64;
                 let mark_seq_done = |seq: u64| {
                     if let Ok(mut g) = worker_shared.state.lock() {
@@ -17842,16 +18068,20 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     }
                 };
                 loop {
+                    let mut pending_paused: Vec<CdpPausedEvent> = Vec::new();
                     let mut pending_attached: Vec<CdpAttachedEvent> = Vec::new();
                     let snapshot_opt: Option<(u64, String, String, bool, Vec<ExtensionTabSnapshot>)> = {
                         let Ok(mut guard) = worker_shared.state.lock() else {
                             return;
                         };
                         loop {
+                            while let Some(ev) = guard.paused_events.pop_front() {
+                                pending_paused.push(ev);
+                            }
                             while let Some(ev) = guard.attached_events.pop_front() {
                                 pending_attached.push(ev);
                             }
-                            if !pending_attached.is_empty() {
+                            if !pending_paused.is_empty() || !pending_attached.is_empty() {
                                 break Some((
                                     guard.tab_id,
                                     guard.url.clone(),
@@ -17871,10 +18101,15 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     ) {
                                         Ok((g, _)) => {
                                             guard = g;
+                                            while let Some(ev) = guard.paused_events.pop_front() {
+                                                pending_paused.push(ev);
+                                            }
                                             while let Some(ev) = guard.attached_events.pop_front() {
                                                 pending_attached.push(ev);
                                             }
-                                            if !pending_attached.is_empty() {
+                                            if !pending_paused.is_empty()
+                                                || !pending_attached.is_empty()
+                                            {
                                                 break Some((
                                                     guard.tab_id,
                                                     guard.url.clone(),
@@ -17913,18 +18148,68 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         continue;
                     };
 
-                    // Priority 1: Immediately service `Target.attachedToTarget` events (especially
-                    // `waitingForDebugger == true`) so extension Service Workers are shimmed BEFORE
-                    // line 1 of `background.js`, and non-extension workers resume in <1ms!
-                    if !pending_attached.is_empty() {
-                        let js = build_extension_worker_shim_js(
-                            snap_tab_id,
-                            &snap_url,
-                            &snap_title,
-                            snap_audible,
-                            &snap_all_tabs,
-                        );
-                        let dom_js = format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js);
+                    // Priority 0 + Priority 1: Immediately service `Debugger.paused` (V8
+                    // `beforeScriptExecution`, firing AFTER `WillEvaluateServiceWorkerOnWorkerThread`
+                    // binds native `chrome.*`/`browser.*` and BEFORE byte 0 of `background.js`) and
+                    // `Target.attachedToTarget` events so extension Service Workers are shimmed
+                    // pre-line-1 with zero hang!
+                    if !pending_paused.is_empty() || !pending_attached.is_empty() {
+                        let mut cached_js: Option<String> = None;
+                        let mut cached_dom_js: Option<String> = None;
+
+                        for pev in pending_paused {
+                            if let Some((bp_id_opt, _)) = armed_breakpoints.remove(&pev.session_id) {
+                                if let Some(bp_id) = bp_id_opt {
+                                    let _ = cdp_call_session(
+                                        Some(&pev.session_id),
+                                        "Debugger.removeBreakpoint",
+                                        serde_json::json!({ "breakpointId": bp_id }),
+                                        std::time::Duration::from_millis(600),
+                                        false,
+                                    );
+                                }
+                                let js_str = cached_js.get_or_insert_with(|| {
+                                    build_extension_worker_shim_js(
+                                        snap_tab_id,
+                                        &snap_url,
+                                        &snap_title,
+                                        snap_audible,
+                                        &snap_all_tabs,
+                                    )
+                                });
+                                if cdp_call_session(
+                                    Some(&pev.session_id),
+                                    "Runtime.evaluate",
+                                    serde_json::json!({
+                                        "expression": js_str.as_str(),
+                                        "silent": true,
+                                        "returnByValue": false
+                                    }),
+                                    std::time::Duration::from_millis(1200),
+                                    false,
+                                )
+                                .is_ok()
+                                {
+                                    installed_sessions.insert(pev.session_id.clone());
+                                }
+                            }
+                            // Unconditionally resume and disable the debugger so no worker can EVER stay paused.
+                            let _ = cdp_call_session(
+                                Some(&pev.session_id),
+                                "Debugger.resume",
+                                serde_json::json!({}),
+                                std::time::Duration::from_millis(1000),
+                                false,
+                            );
+                            let _ = cdp_call_session(
+                                Some(&pev.session_id),
+                                "Debugger.disable",
+                                serde_json::json!({}),
+                                std::time::Duration::from_millis(1000),
+                                false,
+                            );
+                        }
+
                         for ev in pending_attached {
                             let is_ext_worker = (ev.target_type == "service_worker"
                                 || ev.target_type == "worker")
@@ -17947,32 +18232,115 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     std::time::Duration::from_millis(1000),
                                     false,
                                 );
-                                let eval_expr = if is_ext_dom {
-                                    dom_js.as_str()
-                                } else {
-                                    js.as_str()
-                                };
-                                if cdp_call_session(
-                                    Some(&ev.session_id),
-                                    "Runtime.evaluate",
-                                    serde_json::json!({
-                                        "expression": eval_expr,
-                                        "silent": true,
-                                        "returnByValue": false
-                                    }),
-                                    std::time::Duration::from_millis(1200),
-                                    false,
-                                )
-                                .is_ok()
+                                // For extension Service Workers paused at `waitingForDebugger == true`,
+                                // Chromium has not yet invoked `WillEvaluateServiceWorkerOnWorkerThread`
+                                // (native `chrome.*`/`browser.*` bindings do not exist yet). Arm V8's
+                                // `beforeScriptExecution` instrumentation breakpoint, then release
+                                // `WaitForDebuggerIfNeeded()` so V8 pauses right AFTER native bindings
+                                // install and BEFORE byte 0 of `background.js`.
+                                let mut armed_ok = false;
+                                if is_ext_worker
+                                    && ev.waiting_for_debugger
+                                    && cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Debugger.enable",
+                                        serde_json::json!({}),
+                                        std::time::Duration::from_millis(800),
+                                        false,
+                                    )
+                                    .is_ok()
                                 {
-                                    installed_sessions.insert(ev.session_id.clone());
+                                    match cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Debugger.setInstrumentationBreakpoint",
+                                        serde_json::json!({ "instrumentation": "beforeScriptExecution" }),
+                                        std::time::Duration::from_millis(800),
+                                        false,
+                                    ) {
+                                        Ok(bp_val) => {
+                                            let bp_id = bp_val
+                                                .get("breakpointId")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_string);
+                                            armed_breakpoints.insert(
+                                                ev.session_id.clone(),
+                                                (bp_id, std::time::Instant::now()),
+                                            );
+                                            armed_ok = true;
+                                        }
+                                        Err(_) => {
+                                            let _ = cdp_call_session(
+                                                Some(&ev.session_id),
+                                                "Debugger.disable",
+                                                serde_json::json!({}),
+                                                std::time::Duration::from_millis(600),
+                                                false,
+                                            );
+                                        }
+                                    }
                                 }
-                                if ev.waiting_for_debugger {
-                                    let _ = cdp_call_session(
+                                if !armed_ok {
+                                    let js_str = cached_js.get_or_insert_with(|| {
+                                        build_extension_worker_shim_js(
+                                            snap_tab_id,
+                                            &snap_url,
+                                            &snap_title,
+                                            snap_audible,
+                                            &snap_all_tabs,
+                                        )
+                                    });
+                                    let eval_expr = if is_ext_dom {
+                                        cached_dom_js
+                                            .get_or_insert_with(|| {
+                                                format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)
+                                            })
+                                            .as_str()
+                                    } else {
+                                        js_str.as_str()
+                                    };
+                                    if cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Runtime.evaluate",
+                                        serde_json::json!({
+                                            "expression": eval_expr,
+                                            "silent": true,
+                                            "returnByValue": false
+                                        }),
+                                        std::time::Duration::from_millis(1200),
+                                        false,
+                                    )
+                                    .is_ok()
+                                    {
+                                        installed_sessions.insert(ev.session_id.clone());
+                                    }
+                                }
+                                if ev.waiting_for_debugger
+                                    && cdp_call_session(
                                         Some(&ev.session_id),
                                         "Runtime.runIfWaitingForDebugger",
                                         serde_json::json!({}),
                                         std::time::Duration::from_millis(1000),
+                                        false,
+                                    )
+                                    .is_err()
+                                    && armed_ok
+                                {
+                                    if let Some((Some(bp_id), _)) =
+                                        armed_breakpoints.remove(&ev.session_id)
+                                    {
+                                        let _ = cdp_call_session(
+                                            Some(&ev.session_id),
+                                            "Debugger.removeBreakpoint",
+                                            serde_json::json!({ "breakpointId": bp_id }),
+                                            std::time::Duration::from_millis(600),
+                                            false,
+                                        );
+                                    }
+                                    let _ = cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Debugger.disable",
+                                        serde_json::json!({}),
+                                        std::time::Duration::from_millis(600),
                                         false,
                                     );
                                 }
@@ -18048,6 +18416,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             let keep = live_set.contains(tid.as_str());
                             if !keep {
                                 installed_sessions.remove(sid.as_str());
+                                armed_breakpoints.remove(sid.as_str());
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.remove(sid.as_str());
                                 }
@@ -18055,6 +18424,39 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             }
                             keep
                         });
+                        let mut expired_breakpoints: Vec<(String, Option<String>)> = Vec::new();
+                        armed_breakpoints.retain(|sid, (bp_id, t)| {
+                            let keep = t.elapsed() < std::time::Duration::from_secs(10);
+                            if !keep {
+                                expired_breakpoints.push((sid.clone(), bp_id.clone()));
+                            }
+                            keep
+                        });
+                        for (sid, bp_id_opt) in expired_breakpoints {
+                            if let Some(bp_id) = bp_id_opt {
+                                let _ = cdp_call_session(
+                                    Some(&sid),
+                                    "Debugger.removeBreakpoint",
+                                    serde_json::json!({ "breakpointId": bp_id }),
+                                    std::time::Duration::from_millis(600),
+                                    false,
+                                );
+                            }
+                            let _ = cdp_call_session(
+                                Some(&sid),
+                                "Debugger.resume",
+                                serde_json::json!({}),
+                                std::time::Duration::from_millis(600),
+                                false,
+                            );
+                            let _ = cdp_call_session(
+                                Some(&sid),
+                                "Debugger.disable",
+                                serde_json::json!({}),
+                                std::time::Duration::from_millis(600),
+                                false,
+                            );
+                        }
                     }
 
                     if live_ext_targets.is_empty() {
@@ -18102,6 +18504,10 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             new_sid
                         };
 
+                        if armed_breakpoints.contains_key(&sid) {
+                            continue;
+                        }
+
                         if !installed_sessions.contains(&sid) {
                             let _ = cdp_call_session(
                                 Some(&sid),
@@ -18130,6 +18536,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             Err(_) => {
                                 sessions.remove(&tid);
                                 installed_sessions.remove(&sid);
+                                armed_breakpoints.remove(&sid);
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.remove(&sid);
                                 }
@@ -18412,6 +18819,499 @@ pub fn dynamic_reload_extension_cef(
 ) -> Result<String, String> {
     let _ = dynamic_unload_extension_cef(roaming_root, dir_id, install_path, pump_ui);
     dynamic_load_extension_cef(roaming_root, dir_id, install_path, pump_ui)
+}
+
+/// Permanent end-to-end real Windows CEF 150 extension verification run during `--smoke-test-cef`.
+/// Returns `(info_logs, failure_reasons)` verifying:
+/// 1. MV3 Service Worker pre-line-1 shimming (`Debugger.setInstrumentationBreakpoint`), dual
+///    `chrome`/`browser` `permissions.contains`, and survival across Proton Pass's lockdown trap
+///    Proxy + subsequent tab-switch nudges (`__sgSwRepatch` / `__sgRepatchExtApi`).
+/// 2. `chrome.tabCapture.capture` ~220ms async delivery surviving Shazam 2.7.0's React mount
+///    `stopRecording` re-render burst, direct same-context `GainNode` PCM delivery into
+///    `ScriptProcessorNode`, and extension Web Worker execution.
+pub fn run_cef_extension_smoke_checks(
+    parent_hwnd_isize: isize,
+    roaming_root: &Path,
+    bind_port: u16,
+    shared_shell: Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: CefDownloadResolver,
+) -> (Vec<String>, Vec<String>) {
+    let mut logs: Vec<String> = Vec::new();
+    let mut fails: Vec<String> = Vec::new();
+
+    let pump_for = |ms: u64| {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(ms) {
+            pump_cef_message_loop();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    let eval_target_json = |url_substr: &str, expr: &str| -> Result<serde_json::Value, String> {
+        let targets_val = cdp_call_session(
+            None,
+            "Target.getTargets",
+            serde_json::json!({ "filter": cdp_extension_target_filter() }),
+            std::time::Duration::from_millis(1200),
+            true,
+        )?;
+        let infos = targets_val
+            .get("targetInfos")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Target.getTargets missing targetInfos".to_string())?;
+        let tid = infos
+            .iter()
+            .find_map(|info| {
+                let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if url.contains(url_substr) {
+                    info.get("targetId")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("target not found for '{}'", url_substr))?;
+        let att = cdp_call_session(
+            None,
+            "Target.attachToTarget",
+            serde_json::json!({ "targetId": tid, "flatten": true }),
+            std::time::Duration::from_millis(1000),
+            true,
+        )?;
+        let sid = att
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "empty CDP sessionId".to_string())?;
+        let eval_res = cdp_call_session(
+            Some(sid),
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": expr,
+                "returnByValue": true,
+                "awaitPromise": true,
+                "silent": false
+            }),
+            std::time::Duration::from_millis(3000),
+            true,
+        );
+        let _ = cdp_call_session(
+            None,
+            "Target.detachFromTarget",
+            serde_json::json!({ "sessionId": sid }),
+            std::time::Duration::from_millis(600),
+            true,
+        );
+        let val = eval_res?;
+        let raw_str = val
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("unexpected Runtime.evaluate payload: {}", val))?;
+        serde_json::from_str::<serde_json::Value>(raw_str)
+            .map_err(|e| format!("invalid JSON from target '{}': {} ({})", url_substr, e, raw_str))
+    };
+
+    let sample_active_meta = || {
+        Some(ActiveTabMeta {
+            tab_id: 42,
+            url: "https://www.youtube.com/watch?v=test".to_string(),
+            title: "YouTube Test".to_string(),
+            audible: true,
+            all_tabs: vec![ExtensionTabSnapshot {
+                tab_id: 42,
+                url: "https://www.youtube.com/watch?v=test".to_string(),
+                title: "YouTube Test".to_string(),
+                active: true,
+                audible: true,
+                pinned: false,
+            }],
+        })
+    };
+
+    // 1. Proton Pass 1.46.0 parity check (pre-line-1 SW shim + trap Proxy + tab-switch nudge)
+    let proton_dir = roaming_root.join("extensions").join("smoke_proton_ext");
+    let _ = std::fs::remove_dir_all(&proton_dir);
+    let _ = std::fs::create_dir_all(&proton_dir);
+    let _ = std::fs::write(
+        proton_dir.join("manifest.json"),
+        r#"{
+  "manifest_version": 3,
+  "name": "Smoke Proton Parity",
+  "version": "1.0.0",
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" },
+  "permissions": ["activeTab","alarms","offscreen","scripting","storage","unlimitedStorage","webNavigation","webRequest"],
+  "optional_permissions": ["privacy","clipboardRead","clipboardWrite"],
+  "host_permissions": ["https://*/*", "http://*/*"]
+}"#,
+    );
+    let _ = std::fs::write(
+        proton_dir.join("background.js"),
+        r#"const SW_MARK = Symbol.for('singularity.sw_api_shimmed');
+const atLoad = {
+  chromePermsShimmed: !!(globalThis.chrome && globalThis.chrome.permissions && globalThis.chrome.permissions[SW_MARK]),
+  browserPermsShimmed: !!(globalThis.browser && globalThis.browser.permissions && globalThis.browser.permissions[SW_MARK])
+};
+const rk = (globalThis.browser && globalThis.browser.runtime && globalThis.browser.runtime.id) ? globalThis.browser : chrome;
+const ORIGINS = ['https://account.proton.me/*', 'https://pass.proton.me/*'];
+const trapTarget = (t) => new Proxy(t, { get() { return undefined; }, set() { return false; } });
+setTimeout(() => {
+  try { if (globalThis.chrome) Object.defineProperty(globalThis, 'chrome', { value: trapTarget(globalThis.chrome), configurable: false, writable: false }); } catch (_) {}
+  try { if (globalThis.browser) Object.defineProperty(globalThis, 'browser', { value: trapTarget(globalThis.browser), configurable: false, writable: false }); } catch (_) {}
+  globalThis.__sgTrapInstalled = true;
+}, 0);
+globalThis.__sgProtonSwPromise = (async () => ({
+  atLoad,
+  rkContainsAtBoot: await rk.permissions.contains({ origins: ORIGINS })
+}))();
+globalThis.__sgRecheckAfterNudge = async () => ({
+  trapInstalled: !!globalThis.__sgTrapInstalled,
+  globalChromePermsVisible: !!(globalThis.chrome && globalThis.chrome.permissions),
+  rkPermsShimmed: !!(rk.permissions && rk.permissions[SW_MARK]),
+  rkContainsAfterNudge: await rk.permissions.contains({ origins: ORIGINS })
+});
+"#,
+    );
+    let _ = std::fs::write(
+        proton_dir.join("popup.html"),
+        r#"<!doctype html><html><body><div id="app">ProtonSmoke</div><script src="popup.js"></script></body></html>"#,
+    );
+    let _ = std::fs::write(
+        proton_dir.join("popup.js"),
+        r#"const EXT_MARK = Symbol.for('singularity.ext_api_shimmed');
+const atScriptLine1 = {
+  chromePermsShimmed: !!(globalThis.chrome && globalThis.chrome.permissions && globalThis.chrome.permissions[EXT_MARK]),
+  browserPermsShimmed: !!(globalThis.browser && globalThis.browser.permissions && globalThis.browser.permissions[EXT_MARK])
+};
+const hf = (globalThis.browser && globalThis.browser.runtime && globalThis.browser.runtime.id) ? globalThis.browser : chrome;
+const ORIGINS = ['https://account.proton.me/*', 'https://pass.proton.me/*'];
+globalThis.__sgProtonPopupPromise = (async () => {
+  const hfContainsInitial = await hf.permissions.contains({ origins: ORIGINS });
+  const trap = (t) => new Proxy(t, { get() { return undefined; }, set() { return false; } });
+  try { if (globalThis.chrome) Object.defineProperty(globalThis, 'chrome', { value: trap(globalThis.chrome), configurable: false, writable: false }); } catch (_) {}
+  try { if (globalThis.browser) Object.defineProperty(globalThis, 'browser', { value: trap(globalThis.browser), configurable: false, writable: false }); } catch (_) {}
+  try { if (typeof globalThis.__sgRepatchExtApi === 'function') globalThis.__sgRepatchExtApi(); } catch (_) {}
+  const hfContainsAfterTrapRepatch = await hf.permissions.contains({ origins: ORIGINS });
+  return JSON.stringify({ atScriptLine1, hfContainsInitial, hfContainsAfterTrapRepatch });
+})();
+"#,
+    );
+
+    match dynamic_load_extension_cef(roaming_root, "smoke_proton_ext", &proton_dir, true) {
+        Ok(rt_id) => {
+            pump_for(350);
+            let popup_url = format!("chrome-extension://{}/popup.html", rt_id);
+            let noop_sink: CefEventSink = Arc::new(|_| {});
+            let popup_handle = create_cef_extension_popup_browser(
+                parent_hwnd_isize,
+                10,
+                10,
+                360,
+                420,
+                &popup_url,
+                bind_port,
+                sample_active_meta(),
+                false,
+                None,
+                noop_sink,
+                Arc::clone(&shared_shell),
+                Arc::clone(&download_resolver),
+            );
+            pump_for(900);
+            nudge_ext_worker_sync_cef(true);
+            pump_for(500);
+            match eval_target_json(
+                &format!("{}/background.js", rt_id),
+                "(async () => JSON.stringify({ boot: await globalThis.__sgProtonSwPromise, afterNudge: await globalThis.__sgRecheckAfterNudge() }))()",
+            ) {
+                Ok(v) => {
+                    let ok = v.pointer("/boot/atLoad/chromePermsShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/boot/atLoad/browserPermsShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/boot/rkContainsAtBoot").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/afterNudge/trapInstalled").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/afterNudge/globalChromePermsVisible").and_then(|x| x.as_bool()) == Some(false)
+                        && v.pointer("/afterNudge/rkPermsShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/afterNudge/rkContainsAfterNudge").and_then(|x| x.as_bool()) == Some(true);
+                    logs.push(format!("Extension smoke (Proton SW): ok={} detail={}", ok, v));
+                    if !ok {
+                        fails.push(format!("Proton Pass SW permissions parity check failed: {}", v));
+                    }
+                }
+                Err(e) => fails.push(format!("Proton Pass SW eval failed: {}", e)),
+            }
+            match eval_target_json(
+                &format!("{}/popup.html", rt_id),
+                "globalThis.__sgProtonPopupPromise",
+            ) {
+                Ok(v) => {
+                    let ok = v.pointer("/atScriptLine1/chromePermsShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/atScriptLine1/browserPermsShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/hfContainsInitial").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/hfContainsAfterTrapRepatch").and_then(|x| x.as_bool()) == Some(true);
+                    logs.push(format!("Extension smoke (Proton Popup): ok={} detail={}", ok, v));
+                    if !ok {
+                        fails.push(format!("Proton Pass popup permissions parity check failed: {}", v));
+                    }
+                }
+                Err(e) => fails.push(format!("Proton Pass popup eval failed: {}", e)),
+            }
+            if let Ok(h) = popup_handle {
+                h.close_force();
+                pump_for(200);
+            }
+            let _ = dynamic_unload_extension_cef(roaming_root, "smoke_proton_ext", &proton_dir, true);
+        }
+        Err(e) => fails.push(format!("smoke_proton_ext loadUnpacked failed: {}", e)),
+    }
+    let _ = std::fs::remove_dir_all(&proton_dir);
+
+    // 2. Shazam 2.7.0 parity check (mount stopRecording burst + 220ms tabCapture + direct GainNode PCM + Worker)
+    let shazam_dir = roaming_root.join("extensions").join("smoke_shazam_ext");
+    let _ = std::fs::remove_dir_all(&shazam_dir);
+    let _ = std::fs::create_dir_all(&shazam_dir);
+    let _ = std::fs::write(
+        shazam_dir.join("manifest.json"),
+        r#"{
+  "manifest_version": 3,
+  "name": "Smoke Shazam Parity",
+  "version": "2.7.0",
+  "background": { "service_worker": "bg.js" },
+  "action": { "default_popup": "popup.html" },
+  "permissions": ["tabCapture", "storage", "unlimitedStorage"],
+  "content_scripts": [
+    {
+      "matches": ["*://www.shazam.com/*", "*://amp.shazam.com/*"],
+      "js": ["cs.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  }
+}"#,
+    );
+    let _ = std::fs::write(shazam_dir.join("cs.js"), "// noop");
+    let _ = std::fs::write(
+        shazam_dir.join("bg.js"),
+        r#"chrome.runtime.onMessage.addListener((e) => {
+  chrome.runtime.sendMessage({ type: e && e.type, echo: true });
+});"#,
+    );
+    let _ = std::fs::write(
+        shazam_dir.join("worker.js"),
+        r#"self.addEventListener('message', (ev) => {
+  self.postMessage({ ok: true, len: ev.data && ev.data.len || 0 });
+});"#,
+    );
+    let _ = std::fs::write(
+        shazam_dir.join("popup.html"),
+        r#"<!doctype html><html><body><div id="app">ShazamSmoke</div><script src="popup.js"></script></body></html>"#,
+    );
+    let _ = std::fs::write(
+        shazam_dir.join("popup.js"),
+        r#"const EXT_MARK = Symbol.for('singularity.ext_api_shimmed');
+const atLine1 = {
+  tabCapShimmed: !!(globalThis.chrome && globalThis.chrome.tabCapture && globalThis.chrome.tabCapture[EXT_MARK])
+};
+globalThis.__sgShazamPopupPromise = (async () => {
+  const out = { atLine1, cancelled: false, stopRecvBeforeCb: 0, stopRecvAfterCb: 0 };
+  // Warm up the freshly installed MV3 Service Worker before running the mount burst.
+  let swReady = false;
+  for (let attempt = 0; attempt < 8 && !swReady; attempt++) {
+    swReady = await new Promise((resolve) => {
+      const t = setTimeout(() => { chrome.runtime.onMessage.removeListener(fn); resolve(false); }, 150);
+      const fn = (msg) => {
+        if (msg && msg.type === 'ping') {
+          clearTimeout(t);
+          chrome.runtime.onMessage.removeListener(fn);
+          resolve(true);
+        }
+      };
+      chrome.runtime.onMessage.addListener(fn);
+      chrome.runtime.sendMessage({ type: 'ping' });
+    });
+  }
+  out.swReady = swReady;
+
+  let cbAttached = false;
+  const stopCounter = (msg) => {
+    if (msg && msg.type === 'stopRecording') {
+      if (cbAttached) out.stopRecvAfterCb++;
+      else out.stopRecvBeforeCb++;
+    }
+  };
+  chrome.runtime.onMessage.addListener(stopCounter);
+
+  const capturePromise = new Promise((resolve) => {
+    chrome.tabCapture.capture({ audio: true }, (s) => {
+      cbAttached = true;
+      resolve(s);
+    });
+  });
+  chrome.runtime.sendMessage({ type: 'stopRecording' });
+  setTimeout(() => chrome.runtime.sendMessage({ type: 'stopRecording' }), 5);
+  setTimeout(() => chrome.runtime.sendMessage({ type: 'stopRecording' }), 15);
+
+  const stream = await capturePromise;
+  out.hasStream = !!stream;
+  out.trackCount = stream && typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks().length : -1;
+  if (stream) {
+    const ctx = new AudioContext();
+    const src = ctx.createMediaStreamSource(stream);
+    out.srcIsGain = (typeof GainNode === 'function') && (src instanceof GainNode);
+    const input = ctx.createGain();
+    src.connect(input);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    let procCalls = 0;
+    let sumAbs = 0;
+    const onStop = (msg) => {
+      if (msg && msg.type === 'stopRecording') {
+        out.cancelled = true;
+        try { stream.getAudioTracks()[0].stop(); } catch (_) {}
+        try { ctx.close(); } catch (_) {}
+      }
+    };
+    chrome.runtime.onMessage.addListener(onStop);
+    proc.onaudioprocess = (ev) => {
+      procCalls++;
+      const ch = ev.inputBuffer.getChannelData(0);
+      for (let i = 0; i < ch.length; i++) sumAbs += Math.abs(ch[i]);
+    };
+    input.connect(proc);
+    proc.connect(ctx.destination);
+    src.connect(ctx.destination);
+    await new Promise((r) => setTimeout(r, 700));
+    chrome.runtime.onMessage.removeListener(onStop);
+    out.procCalls = procCalls;
+    out.sumAbs = Number(sumAbs.toFixed(2));
+    try { stream.getAudioTracks()[0].stop(); } catch (_) {}
+    try { await ctx.close(); } catch (_) {}
+  }
+  chrome.runtime.onMessage.removeListener(stopCounter);
+
+  out.workerRes = await new Promise((resolve) => {
+    const t = setTimeout(() => resolve({ ok: false, err: 'timeout' }), 1200);
+    const w = new Worker(chrome.runtime.getURL('worker.js'));
+    w.addEventListener('message', (ev) => { clearTimeout(t); w.terminate(); resolve(ev.data); });
+    w.addEventListener('error', (ev) => { clearTimeout(t); w.terminate(); resolve({ ok: false, err: ev.message || 'err' }); });
+    w.postMessage({ len: 1234 });
+  });
+  return JSON.stringify(out);
+})();
+"#,
+    );
+
+    match dynamic_load_extension_cef(roaming_root, "smoke_shazam_ext", &shazam_dir, true) {
+        Ok(rt_id) => {
+            pump_for(350);
+            let popup_url = format!("chrome-extension://{}/popup.html", rt_id);
+            let captured_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let sid_sink = Arc::clone(&captured_sid);
+            let shazam_sink: CefEventSink = Arc::new(move |evt| {
+                if let CefCallbackEvent::ExtensionTabCapturePcm { session_id, .. } = evt {
+                    if let Ok(mut g) = sid_sink.lock() {
+                        if g.is_none() {
+                            *g = Some(session_id);
+                        }
+                    }
+                }
+            });
+            let popup_handle = create_cef_extension_popup_browser(
+                parent_hwnd_isize,
+                10,
+                10,
+                360,
+                420,
+                &popup_url,
+                bind_port,
+                sample_active_meta(),
+                false,
+                None,
+                shazam_sink,
+                Arc::clone(&shared_shell),
+                Arc::clone(&download_resolver),
+            );
+            let mut injected_synth = 0usize;
+            let mut first_sid_seen: Option<std::time::Instant> = None;
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(4500) {
+                pump_cef_message_loop();
+                let sid_opt = captured_sid.lock().ok().and_then(|g| g.clone()).or_else(|| {
+                    BROWSER_TAB_CAPTURE_SESSIONS
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .and_then(|g| g.values().flat_map(|s| s.iter()).next().cloned())
+                });
+                if let (Some(sid), Ok(ref h)) = (sid_opt, &popup_handle) {
+                    let seen_at = *first_sid_seen.get_or_insert_with(std::time::Instant::now);
+                    if injected_synth < 40 {
+                        let mut pcm_bytes = Vec::with_capacity(1920 * 4);
+                        for i in 0..1920usize {
+                            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48000.0;
+                            let sample = (phase.sin() * 16000.0) as i16;
+                            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+                            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+                        let payload = serde_json::json!({
+                            "sessionId": sid,
+                            "sampleRate": 48000,
+                            "channels": 2,
+                            "pcm": b64
+                        })
+                        .to_string();
+                        h.send_tab_capture_pcm(&payload);
+                        injected_synth += 1;
+                    }
+                    if injected_synth >= 32
+                        && seen_at.elapsed() >= std::time::Duration::from_millis(1200)
+                    {
+                        break;
+                    }
+                }
+                if first_sid_seen
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(1300))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(35));
+            }
+            match eval_target_json(
+                &format!("{}/popup.html", rt_id),
+                "globalThis.__sgShazamPopupPromise",
+            ) {
+                Ok(v) => {
+                    let ok = v.pointer("/atLine1/tabCapShimmed").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/hasStream").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/trackCount").and_then(|x| x.as_i64()) == Some(1)
+                        && v.pointer("/srcIsGain").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/cancelled").and_then(|x| x.as_bool()) == Some(false)
+                        && v.pointer("/stopRecvBeforeCb").and_then(|x| x.as_i64()).unwrap_or(0) >= 1
+                        && v.pointer("/stopRecvAfterCb").and_then(|x| x.as_i64()) == Some(0)
+                        && v.pointer("/procCalls").and_then(|x| x.as_i64()).unwrap_or(0) > 0
+                        && v.pointer("/sumAbs").and_then(|x| x.as_f64()).unwrap_or(0.0) > 100.0
+                        && v.pointer("/workerRes/ok").and_then(|x| x.as_bool()) == Some(true);
+                    logs.push(format!("Extension smoke (Shazam Popup): ok={} detail={}", ok, v));
+                    if !ok {
+                        fails.push(format!("Shazam tabCapture parity check failed: {}", v));
+                    }
+                }
+                Err(e) => fails.push(format!("Shazam popup eval failed: {}", e)),
+            }
+            if let Ok(h) = popup_handle {
+                h.close_force();
+                pump_for(200);
+            }
+            let _ = dynamic_unload_extension_cef(roaming_root, "smoke_shazam_ext", &shazam_dir, true);
+        }
+        Err(e) => fails.push(format!("smoke_shazam_ext loadUnpacked failed: {}", e)),
+    }
+    let _ = std::fs::remove_dir_all(&shazam_dir);
+
+    (logs, fails)
 }
 
 #[cfg(test)]

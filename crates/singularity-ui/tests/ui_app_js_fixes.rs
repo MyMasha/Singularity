@@ -10932,3 +10932,250 @@ console.log("V3045_ALL_BEHAVIORAL_OK");
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn test_v3049_proton_trap_proxy_and_shazam_tabcapture_burst_behavioral() {
+    let cef_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cef_runtime.rs"),
+    )
+    .expect("read cef_runtime.rs")
+    .replace("\r\n", "\n");
+
+    let tab_cap_raw = slice_between(
+        &cef_src,
+        "const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#\"",
+        "\"#;\n\n/// Native 1-Click Chrome Web Store bridge",
+    );
+    let tab_cap_raw = tab_cap_raw
+        .strip_prefix("const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#\"")
+        .unwrap_or(tab_cap_raw);
+
+    let worker_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread()",
+    );
+    let raw_worker_shim = slice_between(worker_fn_src, "r#\"(function(){{", "url_json = url_json,");
+    let raw_worker_shim = raw_worker_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_worker_shim);
+    let raw_worker_shim = raw_worker_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_worker_shim);
+    let worker_shim_tpl = raw_worker_shim.replace("{{", "{").replace("}}", "}");
+
+    let popup_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_popup_shim_js(",
+        "const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str =",
+    );
+    let raw_popup_shim = slice_between(
+        popup_fn_src,
+        "r#\"(function(){{",
+        "format!(\"{}\\n{}\", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)",
+    );
+    let raw_popup_shim = raw_popup_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_popup_shim);
+    let raw_popup_shim = raw_popup_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_popup_shim);
+    let popup_shim_tpl = raw_popup_shim.replace("{{", "{").replace("}}", "}");
+
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+const tabCapJs = {tab_cap_json};
+const workerTpl = {worker_tpl_json};
+const popupTpl = {popup_tpl_json};
+
+const workerJs = workerTpl
+  .replace("{{url_json}}", JSON.stringify("https://www.youtube.com/watch?v=test"))
+  .replace("{{title_json}}", JSON.stringify("YT"))
+  .replace("{{tid}}", "42")
+  .replace("{{audible_json}}", "true")
+  .replace("{{all_tabs_json}}", "[]");
+
+const popupJs = popupTpl
+  .replace("{{enable_auto_resize_json}}", "false")
+  .replace("{{tab_id_json}}", "42")
+  .replace("{{tab_url_json}}", JSON.stringify("https://www.youtube.com/watch?v=test"))
+  .replace("{{tab_title_json}}", JSON.stringify("YT"))
+  .replace("{{tab_audible_json}}", "true")
+  .replace("{{all_tabs_json}}", "[]");
+
+// Verify all three real templates parse cleanly
+new Function(tabCapJs);
+new Function(workerJs);
+new Function(popupJs);
+
+const manifest = {{
+  manifest_version: 3,
+  permissions: ["activeTab", "alarms", "scripting", "storage"],
+  host_permissions: ["https://*/*", "http://*/*"],
+  optional_permissions: ["clipboardRead"]
+}};
+
+const makeNs = () => ({{
+  runtime: {{
+    id: "ghmbeldphafepmbegfdlkpapadhbakde",
+    getManifest: () => manifest,
+    onMessage: {{ addListener() {{}} }},
+    onConnect: {{ addListener() {{}} }},
+  }},
+  storage: {{
+    local: {{ get: (_k, cb) => cb && cb({{}}) }},
+    onChanged: {{ addListener() {{}} }},
+  }},
+  tabs: {{ query: (_q, cb) => cb && cb([]) }},
+  permissions: {{
+    getAll: (cb) => {{ const r = {{ permissions: ["storage"], origins: [] }}; if (cb) cb(r); return Promise.resolve(r); }},
+    contains: (_q, cb) => {{ if (cb) cb(false); return Promise.resolve(false); }},
+    remove: (_q, cb) => {{ if (cb) cb(true); return Promise.resolve(true); }},
+  }},
+}});
+
+const makeTrap = (t, counter) => new Proxy(t, {{
+  get() {{ counter.hits++; return undefined; }},
+  set() {{ return false; }}
+}});
+const ORIGINS = ["https://account.proton.me/*", "https://pass.proton.me/*"];
+
+(async () => {{
+  // 1) Proton Pass SW: full trap Proxy on globalThis.chrome & browser + __sgSwRepatch() tab-switch nudge
+  //    CRITICAL: do NOT pass chrome/browser as local Function parameters, otherwise globalThis mutations
+  //    would be shadowed and the trap Proxy would never be exercised!
+  {{
+    const realChrome = makeNs();
+    const realBrowser = makeNs();
+    const g = {{ chrome: realChrome, browser: realBrowser }};
+    new Function("globalThis", "self", workerJs)(g, g);
+    const rk = g.browser;
+    assert.strictEqual(await rk.permissions.contains({{ origins: ORIGINS }}), true);
+    const allShape = await rk.permissions.getAll();
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(allShape, "hasManifest"), false, "permissions.getAll() must not leak internal hasManifest");
+    const fullCounter = {{ hits: 0 }};
+    g.chrome = makeTrap(realChrome, fullCounter);
+    g.browser = makeTrap(realBrowser, fullCounter);
+    g.__sgSwRepatch();
+    assert.ok(fullCounter.hits > 0, "SW full trap Proxy must actually be hit during __sgSwRepatch()");
+    assert.strictEqual(await rk.permissions.contains({{ origins: ORIGINS }}), true, "SW rk.permissions.contains must stay true after full trap Proxy + nudge");
+
+    // Partial trap Proxy hiding permissions while keeping runtime visible must also not punch through!
+    const partialBrowser = makeNs();
+    const g2 = {{ chrome: makeNs(), browser: partialBrowser }};
+    new Function("globalThis", "self", workerJs)(g2, g2);
+    const partialCounter = {{ hits: 0 }};
+    g2.browser = new Proxy(partialBrowser, {{
+      get(t, k) {{
+        if (k === "permissions") {{ partialCounter.hits++; return undefined; }}
+        return t[k];
+      }}
+    }});
+    g2.__sgSwRepatch();
+    assert.ok(partialCounter.hits > 0, "SW partial trap Proxy must actually be hit during __sgSwRepatch()");
+    assert.strictEqual(await partialBrowser.permissions.contains({{ origins: ORIGINS }}), true, "SW partial trap Proxy must not punch through permissions");
+  }}
+
+  // 2) Proton Pass Popup: full + partial trap Proxy + __sgRepatchExtApi()
+  {{
+    const pChrome = makeNs();
+    const pBrowser = makeNs();
+    const pg = {{ chrome: pChrome, browser: pBrowser, window: {{ addEventListener() {{}} }}, document: {{ addEventListener() {{}} }} }};
+    new Function("globalThis", "window", "document", popupJs)(pg, pg.window, pg.document);
+    pg.__sgRepatchExtApi();
+    const hf = pg.browser;
+    assert.strictEqual(await hf.permissions.contains({{ origins: ORIGINS }}), true);
+    const pAllShape = await hf.permissions.getAll();
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(pAllShape, "hasManifest"), false, "popup permissions.getAll() must not leak internal hasManifest");
+    const popupFullCounter = {{ hits: 0 }};
+    pg.chrome = makeTrap(pChrome, popupFullCounter);
+    pg.browser = makeTrap(pBrowser, popupFullCounter);
+    pg.__sgRepatchExtApi();
+    assert.ok(popupFullCounter.hits > 0, "Popup full trap Proxy must actually be hit during __sgRepatchExtApi()");
+    assert.strictEqual(await hf.permissions.contains({{ origins: ORIGINS }}), true, "Popup hf.permissions.contains must stay true after full trap Proxy + repatch");
+
+    // Partial trap Proxy on Popup hiding permissions while exposing runtime
+    const pPartialBrowser = makeNs();
+    const pg2 = {{ chrome: makeNs(), browser: pPartialBrowser, window: {{ addEventListener() {{}} }}, document: {{ addEventListener() {{}} }} }};
+    new Function("globalThis", "window", "document", popupJs)(pg2, pg2.window, pg2.document);
+    pg2.__sgRepatchExtApi();
+    const popupPartialCounter = {{ hits: 0 }};
+    pg2.browser = new Proxy(pPartialBrowser, {{
+      get(t, k) {{
+        if (k === "permissions") {{ popupPartialCounter.hits++; return undefined; }}
+        return t[k];
+      }}
+    }});
+    pg2.__sgRepatchExtApi();
+    assert.ok(popupPartialCounter.hits > 0, "Popup partial trap Proxy must actually be hit during __sgRepatchExtApi()");
+    assert.strictEqual(await pPartialBrowser.permissions.contains({{ origins: ORIGINS }}), true, "Popup partial trap Proxy must not punch through permissions");
+  }}
+
+  // 3) Shazam tabCapture.capture: starts WASAPI immediately, delivers after ~220ms (surviving mount stopRecording burst),
+  //    and delivers null cleanly if pagehide stops the capture before 220ms!
+  {{
+    const timers = [];
+    const bridgeOps = [];
+    const pagehideListeners = [];
+    class FakeAudioContext {{
+      constructor() {{ this.state = "running"; this.sampleRate = 48000; this.currentTime = 0; }}
+      createMediaStreamDestination() {{
+        return {{ stream: {{ getTracks: () => [{{ stop() {{}} }}], getAudioTracks: () => [{{ stop() {{}} }}] }} }};
+      }}
+      close() {{ this.state = "closed"; return Promise.resolve(); }}
+    }}
+    const g = {{
+      location: {{ href: "chrome-extension://mmioliijnhnoblpgimnlajmefafdfilb/popup.html" }},
+      AudioContext: FakeAudioContext,
+      addEventListener: (ev, fn) => {{ if (ev === "pagehide") pagehideListeners.push(fn); }},
+      setTimeout: (fn, ms) => {{ timers.push({{ fn, ms }}); return timers.length; }},
+      queueMicrotask: (fn) => fn(),
+    }};
+    g[Symbol.for("singularity.ext_bridge_send")] = (raw) => bridgeOps.push(JSON.parse(raw));
+    new Function("globalThis", "setTimeout", "queueMicrotask", tabCapJs)(g, g.setTimeout, g.queueMicrotask);
+    const api = g[Symbol.for("singularity.tab_capture_api")];
+    assert.ok(api && typeof api.capture === "function");
+
+    // 3a. Normal capture: WASAPI starts synchronously, stream delivered via 220ms setTimeout
+    let delivered = null;
+    api.capture({{ audio: true }}, (s) => {{ delivered = s; }});
+    assert.strictEqual(bridgeOps.length, 1);
+    assert.strictEqual(bridgeOps[0].op, "tab_capture_start", "WASAPI must start immediately at t=0");
+    assert.strictEqual(delivered, null, "stream must NOT be delivered synchronously before mount stopRecording burst");
+    assert.strictEqual(timers.length, 1);
+    assert.strictEqual(timers[0].ms, 220, "stream delivery timer must be 220ms");
+    timers.shift().fn();
+    assert.ok(delivered && typeof delivered.getAudioTracks === "function", "stream must be delivered when 220ms timer fires");
+
+    // 3b. Early popup close (pagehide before 220ms) must deliver null, never a stopped stream!
+    let earlyDelivered = "unset";
+    api.capture({{ audio: true }}, (s) => {{ earlyDelivered = s; }});
+    assert.strictEqual(timers.length, 1);
+    pagehideListeners.forEach((fn) => fn());
+    timers.shift().fn();
+    assert.strictEqual(earlyDelivered, null, "early pagehide before 220ms must deliver null instead of a stopped stream");
+  }}
+
+  console.log("V3049_PROTON_SHAZAM_BEHAVIORAL_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        tab_cap_json = serde_json::to_string(&tab_cap_raw).unwrap(),
+        worker_tpl_json = serde_json::to_string(&worker_shim_tpl).unwrap(),
+        popup_tpl_json = serde_json::to_string(&popup_shim_tpl).unwrap(),
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.49 behavioral test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3049_PROTON_SHAZAM_BEHAVIORAL_OK"),
+        "v3.0.49 Node behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+

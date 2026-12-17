@@ -3128,4 +3128,95 @@ fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
     );
 }
 
+#[test]
+fn v3_0_49_proton_trap_proxy_sw_before_script_and_shazam_tabcapture_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
 
+    // 1. TAB_CAPTURE_MEDIA_SHIM_JS: tabCapture.capture starts WASAPI immediately and delivers the
+    //    MediaStream asynchronously after ~220ms (beating Shazam 2.7.0's React mount stopRecording
+    //    re-render burst echoed through MV3 SW) while guarding early popup close via sess.stopped.
+    let tab_cap_shim = slice_between(
+        &cef_src,
+        "const TAB_CAPTURE_MEDIA_SHIM_JS: &str =",
+        "const CHROME_WEB_STORE_BRIDGE_JS: &str =",
+    );
+    assert!(
+        tab_cap_shim.contains("const sess = getSessionForMediaStream(stream);")
+            && tab_cap_shim.contains("if (sess && sess.stopped)")
+            && tab_cap_shim.contains(", 220);"),
+        "TAB_CAPTURE_MEDIA_SHIM_JS tabCapture.capture must warm up WASAPI immediately, deliver asynchronously at 220ms, and guard early close with sess.stopped"
+    );
+
+    // 2. Popup shim: trap Proxy own-property guard, isLiveExtNs, cachedManifestPerms,
+    //    nativeContainsSafe fallback, and latchedChrome/latchedBrowser in repatch.
+    let popup_shim_fn = slice_between(
+        &cef_src,
+        "fn build_extension_popup_shim_js(",
+        "const PASSIVE_PASSWORD_FORM_OBSERVER_JS: &str =",
+    );
+    assert!(
+        popup_shim_fn.contains("if (Object.getOwnPropertyDescriptor(parent, propName)) return false;")
+            && popup_shim_fn.contains("const isLiveExtNs = (ns) =>")
+            && popup_shim_fn.contains("let cachedManifestPerms = null;")
+            && popup_shim_fn.contains("const nativeContainsSafe = (query) =>")
+            && popup_shim_fn.contains("if (!base.hasManifest && origContains) return nativeContainsSafe(q);")
+            && popup_shim_fn.contains("let latchedChrome = null;")
+            && popup_shim_fn.contains("let latchedBrowser = null;"),
+        "build_extension_popup_shim_js must guard trap Proxies via getOwnPropertyDescriptor + isLiveExtNs + latched references and preserve manifest cache + nativeContainsSafe fallback"
+    );
+
+    // 3. Worker shim: matching trap Proxy own-property guard, isLiveExtNs, cachedManifestPerms,
+    //    nativeContainsSafe fallback, and latchedChrome/latchedBrowser in patchAllNs.
+    let worker_shim_fn = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread(",
+    );
+    assert!(
+        worker_shim_fn.contains("if (Object.getOwnPropertyDescriptor(ns, propName)) return;")
+            && worker_shim_fn.contains("const isLiveExtNs = (ns) =>")
+            && worker_shim_fn.contains("let cachedManifestPerms = null;")
+            && worker_shim_fn.contains("const nativeContainsSafe = (query) =>")
+            && worker_shim_fn.contains("if (!base.hasManifest && origContains) return nativeContainsSafe(q);")
+            && worker_shim_fn.contains("let latchedChrome = null;")
+            && worker_shim_fn.contains("let latchedBrowser = null;"),
+        "build_extension_worker_shim_js must guard trap Proxies via getOwnPropertyDescriptor + isLiveExtNs + latched references and preserve manifest cache + nativeContainsSafe fallback"
+    );
+
+    // 4. CDP pre-line-1 MV3 Service Worker shimming via Debugger.setInstrumentationBreakpoint
+    //    ("beforeScriptExecution") with unconditional Debugger.resume + Debugger.disable and
+    //    armed_breakpoints TTL so no Service Worker can ever stall.
+    let dispatch_fn = slice_between(&cef_src, "fn dispatch_cdp_frame(", "struct CdpPipeBridge {");
+    assert!(
+        dispatch_fn.contains("\"Debugger.paused\" =>")
+            && dispatch_fn.contains("enqueue_cdp_paused(CdpPausedEvent"),
+        "dispatch_cdp_frame must forward Debugger.paused for known extension sessions to enqueue_cdp_paused"
+    );
+    let sync_thread_fn = slice_between(
+        &cef_src,
+        "fn ensure_ext_worker_sync_thread(",
+        "fn nudge_ext_worker_sync_cef(",
+    );
+    assert!(
+        sync_thread_fn.contains("\"Debugger.enable\"")
+            && sync_thread_fn.contains("\"Debugger.setInstrumentationBreakpoint\"")
+            && sync_thread_fn.contains("\"beforeScriptExecution\"")
+            && sync_thread_fn.contains("\"Debugger.removeBreakpoint\"")
+            && sync_thread_fn.contains("\"Debugger.resume\"")
+            && sync_thread_fn.contains("\"Debugger.disable\"")
+            && sync_thread_fn.contains("armed_breakpoints.retain(|sid, (bp_id, t)|")
+            && sync_thread_fn.contains("for (sid, bp_id_opt) in expired_breakpoints")
+            && sync_thread_fn.contains("if armed_breakpoints.contains_key(&sid) {"),
+        "ensure_ext_worker_sync_thread must arm beforeScriptExecution on waiting extension workers, remove breakpoint + shim + unconditionally resume/disable on Debugger.paused, and tear down expired armed_breakpoints on TTL eviction"
+    );
+
+    // 5. Permanent real Windows CEF 150 Proton Pass + Shazam extension smoke verification wired
+    //    into --smoke-test-cef.
+    assert!(
+        cef_src.contains("pub fn run_cef_extension_smoke_checks(")
+            && loop_src.contains("cef_runtime::run_cef_extension_smoke_checks(")
+            && loop_src.contains("fail_reasons.extend(ext_fails);"),
+        "cef_runtime::run_cef_extension_smoke_checks must exist and be wired into windows_loop.rs --smoke-test-cef failure gating"
+    );
+}
