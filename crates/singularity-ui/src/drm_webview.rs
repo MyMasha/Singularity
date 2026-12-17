@@ -323,75 +323,6 @@ fn ensure_cef_preferences_protected_media(cef_profile_dir: &Path) -> bool {
     atomic_write_regular_file(&prefs_path, &serialized)
 }
 
-/// Ensures `<cef_profile_dir>/Default/Preferences` enables `extensions.ui.developer_mode = true`
-/// so Chromium 120+ MV3 extensions using `chrome.userScripts` (Tampermonkey, Violentmonkey, etc.)
-/// are permitted in CEF Alloy without overwriting unrelated keys and without following symlinks.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn ensure_cef_preferences_extension_compat(cef_profile_dir: &Path) -> bool {
-    if !ensure_safe_dir(cef_profile_dir) {
-        return false;
-    }
-    let default_dir = cef_profile_dir.join("Default");
-    if !ensure_safe_dir(&default_dir) {
-        return false;
-    }
-    let prefs_path = default_dir.join("Preferences");
-
-    let mut root = match std::fs::symlink_metadata(&prefs_path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta)
-                || !meta.file_type().is_file()
-                || meta.len() > MAX_PREFERENCES_BYTES
-            {
-                return false;
-            }
-            let Ok(raw) = std::fs::read_to_string(&prefs_path) else {
-                return false;
-            };
-            let trimmed = raw.trim_start_matches('\u{feff}').trim();
-            if trimmed.is_empty() {
-                serde_json::Value::Object(serde_json::Map::new())
-            } else {
-                match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(v) if v.is_object() => v,
-                    _ => return false,
-                }
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            serde_json::Value::Object(serde_json::Map::new())
-        }
-        Err(_) => return false,
-    };
-
-    let Some(root_obj) = root.as_object_mut() else {
-        return false;
-    };
-    let ext_val = root_obj
-        .entry("extensions".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let Some(ext_obj) = ext_val.as_object_mut() else {
-        return false;
-    };
-    let ui_val = ext_obj
-        .entry("ui".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let Some(ui_obj) = ui_val.as_object_mut() else {
-        return false;
-    };
-
-    if ui_obj.get("developer_mode").and_then(|v| v.as_bool()) == Some(true) {
-        return true;
-    }
-
-    ui_obj.insert("developer_mode".to_string(), serde_json::Value::Bool(true));
-
-    let Ok(serialized) = serde_json::to_vec(&root) else {
-        return false;
-    };
-    atomic_write_regular_file(&prefs_path, &serialized)
-}
-
 fn parse_numeric_version(raw: &str) -> Option<Vec<u64>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -2313,57 +2244,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&roaming);
-    }
-
-    #[test]
-    fn test_ensure_cef_preferences_extension_compat_preserves_keys_and_refuses_symlink() {
-        let prof = unique_test_dir("ext_compat_prefs");
-        // Fresh profile creates Default/Preferences with extensions.ui.developer_mode = true
-        assert!(ensure_cef_preferences_extension_compat(&prof));
-        let prefs_path = prof.join("Default").join("Preferences");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&prefs_path).expect("read prefs"))
-                .expect("parse prefs");
-        assert_eq!(parsed["extensions"]["ui"]["developer_mode"], true);
-        // Idempotent second call
-        assert!(ensure_cef_preferences_extension_compat(&prof));
-
-        // Existing unrelated keys and protected_media_identifier are preserved
-        std::fs::write(
-            &prefs_path,
-            r#"{"profile":{"name":"Singularity","default_content_setting_values":{"protected_media_identifier":1}},"extensions":{"settings":{"abc":{"state":1}}}}"#,
-        )
-        .expect("seed existing prefs");
-        assert!(ensure_cef_preferences_extension_compat(&prof));
-        let merged: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&prefs_path).expect("read merged"))
-                .expect("parse merged");
-        assert_eq!(merged["extensions"]["ui"]["developer_mode"], true);
-        assert_eq!(merged["extensions"]["settings"]["abc"]["state"], 1);
-        assert_eq!(merged["profile"]["name"], "Singularity");
-        assert_eq!(
-            merged["profile"]["default_content_setting_values"]["protected_media_identifier"],
-            1
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let sym_prof = unique_test_dir("ext_compat_symlink");
-            std::fs::create_dir_all(sym_prof.join("Default")).expect("mkdir Default");
-            let outside = sym_prof.join("outside.json");
-            std::fs::write(&outside, br#"{"keep":true}"#).expect("write outside");
-            symlink(&outside, sym_prof.join("Default").join("Preferences"))
-                .expect("create prefs symlink");
-            assert!(!ensure_cef_preferences_extension_compat(&sym_prof));
-            assert_eq!(
-                std::fs::read_to_string(&outside).expect("read outside"),
-                r#"{"keep":true}"#
-            );
-            let _ = std::fs::remove_dir_all(&sym_prof);
-        }
-
-        let _ = std::fs::remove_dir_all(&prof);
     }
 
     #[cfg(target_os = "windows")]

@@ -2935,16 +2935,78 @@ fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
         "wasapi_loopback.rs must implement multi-endpoint peak selection, 48kHz AUTOCONVERTPCM fallback, invalidation recovery, RAII Stop guard, and error logging"
     );
 
-    // 2. CEF Preferences enables extensions.ui.developer_mode safely before cef::initialize
+    // 2. Live CEF PrefService developer_mode (NEVER raw disk Preferences rewrite which breaks
+    //    Chromium 144+/150 PrefHashFilter HMACs) + one-time v3.0.48 profile self-heal reload.
     assert!(
-        drm_src.contains("pub(crate) fn ensure_cef_preferences_extension_compat(")
-            && drm_src.contains("\"developer_mode\""),
-        "drm_webview.rs must expose symlink-safe ensure_cef_preferences_extension_compat"
+        !drm_src.contains("ensure_cef_preferences_extension_compat"),
+        "drm_webview.rs must NOT rewrite Default/Preferences on disk for extensions.ui.developer_mode (trips Chromium 150 PrefHashFilter HMACs)"
     );
     let init_fn = slice_between(&cef_src, "pub fn initialize(", "let effective_widevine_drm");
     assert!(
-        init_fn.contains("ensure_cef_preferences_extension_compat(profile_dir)"),
-        "CefRuntimeGuard::initialize must enable extensions.ui.developer_mode before cef::initialize"
+        !init_fn.contains("ensure_cef_preferences_extension_compat"),
+        "CefRuntimeGuard::initialize must NOT edit Default/Preferences on disk before cef::initialize"
+    );
+    let dev_pref_fn = slice_between(
+        &cef_src,
+        "fn enable_cef_extension_developer_mode_pref()",
+        "wrap_browser_process_handler!",
+    );
+    assert!(
+        dev_pref_fn.contains("request_context_get_global_context()")
+            && dev_pref_fn.contains("value_create()")
+            && dev_pref_fn.contains("val.set_bool(1)")
+            && dev_pref_fn.contains("\"extensions.ui.developer_mode\"")
+            && dev_pref_fn.contains("ctx.set_preference("),
+        "enable_cef_extension_developer_mode_pref must set extensions.ui.developer_mode via CEF RequestContext::set_preference"
+    );
+    let bp_handler = slice_between(
+        &cef_src,
+        "struct SingularityBrowserProcessHandler {",
+        "fn on_schedule_message_pump_work(",
+    );
+    assert!(
+        bp_handler.contains("enable_cef_extension_developer_mode_pref();"),
+        "SingularityBrowserProcessHandler::on_context_initialized must invoke enable_cef_extension_developer_mode_pref()"
+    );
+    let sync_ext_fn = slice_between(
+        &cef_src,
+        "pub fn init_and_sync_dynamic_extensions_cef(",
+        "fn cdp_extension_target_filter()",
+    );
+    assert!(
+        sync_ext_fn.contains("ext_prefs_healed_v3048.marker")
+            && sync_ext_fn.contains("needs_pref_heal")
+            && sync_ext_fn.contains("create_new(true)")
+            && sync_ext_fn.contains("\"Extensions.loadUnpacked\""),
+        "init_and_sync_dynamic_extensions_cef must run one-time symlink-safe v3.0.48 in-place Extensions.loadUnpacked heal"
+    );
+
+    // 2b. Renderer-side SingularityRendererLoadHandler wired into SingularityRenderProcessHandler::load_handler:
+    //     forces frame.v8_context() (completing on_context_created + NativeExtensionBindingsSystem)
+    //     and synchronously executes __sgRepatchExtApi() BEFORE Blink parses popup.html / offscreen.html.
+    let renderer_lh = slice_between(
+        &cef_src,
+        "struct SingularityRendererLoadHandler;",
+        "fn enable_cef_extension_developer_mode_pref()",
+    );
+    assert!(
+        renderer_lh.contains("fn on_load_start(")
+            && renderer_lh.contains("frame.is_valid() == 0 || frame.is_main() == 0")
+            && renderer_lh.contains("if let Some(v8_ctx) = frame.v8_context()")
+            && renderer_lh.contains("drop(v8_ctx);")
+            && renderer_lh.contains("globalThis.__sgRepatchExtApi()")
+            && renderer_lh.contains("chrome-extension://"),
+        "SingularityRendererLoadHandler::on_load_start must force v8_context() and synchronously run __sgRepatchExtApi() on chrome-extension:// main frames before HTML parsing"
+    );
+    let rph_top = slice_between(
+        &cef_src,
+        "struct SingularityRenderProcessHandler;",
+        "fn on_browser_created(",
+    );
+    assert!(
+        rph_top.contains("fn load_handler(&self) -> Option<LoadHandler>")
+            && rph_top.contains("Some(SingularityRendererLoadHandler::new())"),
+        "SingularityRenderProcessHandler must return SingularityRendererLoadHandler from load_handler()"
     );
 
     // 3. TAB_CAPTURE_MEDIA_SHIM_JS: direct same-context PCM feed, 48kHz AudioContext clamp,
@@ -2969,13 +3031,14 @@ fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
             && tab_cap_shim.contains("DESKTOP_API_SYM")
             && tab_cap_shim.contains("md.getDisplayMedia = function(constraints)")
             && tab_cap_shim.contains("if (!globalThis.__sgExtPopupShimInstalled)"),
-        "TAB_CAPTURE_MEDIA_SHIM_JS must provide direct same-context PCM feed, 48kHz AudioContext clamp, muted puller, reverse-wired echo suppression, suspended-context skip, onStatusChanged, desktopCapture, audio-only getDisplayMedia, and MutationObserver-safe timing"
+        "TAB_CAPTURE_MEDIA_SHIM_JS must provide direct same-context PCM feed, 48kHz AudioContext clamp, muted puller, reverse-wired echo suppression, suspended-context skip, onStatusChanged, desktopCapture, audio-only getDisplayMedia, and renderer-LoadHandler-safe timing"
     );
 
-    // 4. Popup shim: MutationObserver repatch AFTER NativeExtensionBindingsSystem (no synchronous
-    //    __sgRepatchExtApi or premature repatch(true) microtask at end of on_context_created),
+    // 4. Popup shim: renderer LoadHandler + MessageChannel + MutationObserver repatch AFTER
+    //    NativeExtensionBindingsSystem (no synchronous __sgRepatchExtApi or premature repatch(true)
+    //    microtask at end of on_context_created), bare-origin match patterns, 250ms timeout guards,
     //    manifest-validated chrome.permissions with async hydration, nativeTabsQuery closure,
-    //    native tabId resolution for sendMessage/connect/scripting, tabs_mute, offscreen/notifications/action.
+    //    native tabId resolution, tabs_mute, offscreen.createDocument CDP nudge, notifications/action.
     let popup_shim_fn = slice_between(
         &cef_src,
         "fn build_extension_popup_shim_js(",
@@ -2983,27 +3046,30 @@ fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
     );
     assert!(
         popup_shim_fn.contains("const bindMo = new MutationObserver(")
+            && popup_shim_fn.contains("new MessageChannel()")
             && popup_shim_fn.contains("queueMicrotask(() => repatch(false))")
             && popup_shim_fn.contains("let nativeTabsQuery = null;")
             && popup_shim_fn.contains("let permsHydrationPromise = null;")
             && popup_shim_fn.contains("applySavedPermissions")
             && popup_shim_fn.contains("readManifestPermissions")
             && popup_shim_fn.contains("originPatternCovers")
+            && popup_shim_fn.contains("setTimeout(() => finish(null), 250)")
             && popup_shim_fn.contains("patchObject(ns, 'permissions', permsOverrides")
+            && popup_shim_fn.contains("op: 'ext_offscreen_created'")
             && popup_shim_fn.contains("resolveNativeTabIdAsync")
             && popup_shim_fn.contains("op: 'tabs_mute'")
             && popup_shim_fn.contains("patchObject(ns, 'desktopCapture', desktopCapApi")
             && popup_shim_fn.contains("format!(\"{}\\n{}\", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)")
             && !popup_shim_fn.contains("queueMicrotask(() => repatch(true))")
             && !popup_shim_fn.contains("globalThis.__sgRepatchExtApi();}}catch"),
-        "build_extension_popup_shim_js must patch via non-premature microtask + MutationObserver after NativeExtensionBindingsSystem, provide manifest-validated chrome.permissions with async hydration, preserve nativeTabsQuery across repatches, resolve native tab IDs, forward tabs_mute, and omit synchronous __sgRepatchExtApi()"
+        "build_extension_popup_shim_js must patch after NativeExtensionBindingsSystem with MessageChannel + MutationObserver defense-in-depth, 250ms timeout guards, manifest-validated chrome.permissions, offscreen.createDocument CDP nudge, nativeTabsQuery preservation, native tabId resolution, and tabs_mute"
     );
 
     // 5. Worker shim: records Chromium's real positive sender.tab.id (using top-level sender.tab.url)
     //    into sgToNativeTabId BEFORE aligning sender.tab.id to Singularity's unified tab ID,
     //    preserves nativeTabsQuery across repatches, resolves native tab IDs on sendMessage/connect/scripting,
-    //    provides manifest-validated permissions with async hydration/desktopCapture/tabs_mute,
-    //    and CDP offscreen dom_js executes TAB_CAPTURE_MEDIA_SHIM_JS before worker shim.
+    //    provides manifest-validated permissions with 250ms timeout guards & offscreen.createDocument nudge,
+    //    and both popup + worker Rust bridges handle ext_offscreen_created.
     let worker_shim_fn = slice_between(
         &cef_src,
         "fn build_extension_worker_shim_js(",
@@ -3017,11 +3083,15 @@ fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
             && worker_shim_fn.contains("let nativeTabsQuery = null;")
             && worker_shim_fn.contains("let permsHydrationPromise = null;")
             && worker_shim_fn.contains("applySavedPermissions")
+            && worker_shim_fn.contains("setTimeout(() => finish(null), 250)")
             && worker_shim_fn.contains("patchObject(ns, 'permissions', permsPatch, true)")
+            && worker_shim_fn.contains("op: 'ext_offscreen_created'")
             && worker_shim_fn.contains("op: 'tabs_mute'")
             && worker_shim_fn.contains("resolveNativeTabIdAsync")
+            && cef_src.contains("\"ext_offscreen_created\" =>")
+            && cef_src.contains("if op == \"ext_offscreen_created\"")
             && cef_src.contains("let dom_js = format!(\"{}\\n{}\", TAB_CAPTURE_MEDIA_SHIM_JS, js);"),
-        "build_extension_worker_shim_js must use top-level sender.tab.url when recording real Chromium sender.tab.id, preserve nativeTabsQuery, hydrate manifest-validated permissions/desktopCapture/tabs_mute, and run TAB_CAPTURE_MEDIA_SHIM_JS before worker shim on offscreen docs"
+        "build_extension_worker_shim_js and both Rust extension bridges must preserve real sender.tab.id, enforce 250ms permissions timeout guards, handle ext_offscreen_created CDP nudge, and run TAB_CAPTURE_MEDIA_SHIM_JS before worker shim on offscreen docs"
     );
 
     // 6. SingularityPermissionHandler fallback (main-frame guarded) & standalone popup PCM helper outside RefCell

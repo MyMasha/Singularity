@@ -3248,11 +3248,17 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
   };
   // Only patch synchronously when invoked standalone via CDP (e.g., MV3 offscreen documents after
   // NativeExtensionBindingsSystem has already bound `chrome`). On CEF-managed extension popups/tabs,
-  // `build_extension_popup_shim_js` orchestrates patching via MutationObserver AFTER lazy bindings.
+  // `SingularityRendererLoadHandler::on_load_start` triggers `__sgRepatchExtApi()` right after
+  // NativeExtensionBindingsSystem finishes and BEFORE HTML parsing begins.
   if (!globalThis.__sgExtPopupShimInstalled) {
+    let chromeRef = null;
     try {
-      if (typeof globalThis.chrome === 'object' && globalThis.chrome) patchCaptureNs(globalThis.chrome);
-      if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) patchCaptureNs(globalThis.browser);
+      chromeRef = globalThis.chrome;
+      if (typeof chromeRef === 'object' && chromeRef) patchCaptureNs(chromeRef);
+    } catch (_) {}
+    try {
+      const browserRef = globalThis.browser;
+      if (typeof browserRef === 'object' && browserRef && browserRef !== chromeRef) patchCaptureNs(browserRef);
     } catch (_) {}
   }
 })();"#;
@@ -4066,12 +4072,13 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     const trimmed = pat.trim();
     if (!trimmed) return null;
     if (trimmed === '<all_urls>') return {{ all: true }};
-    const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/]*)\/(.*)$/i.exec(trimmed);
+    const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/\s@]*)(?:\/(.*))?$/i.exec(trimmed);
     if (!m) return null;
     const scheme = m[1].toLowerCase();
     const host = m[2].toLowerCase();
+    if (scheme === 'file' && m[3] === undefined) return null;
     if (scheme !== 'file' && !host) return null;
-    return {{ scheme, host, path: '/' + m[3] }};
+    return {{ scheme, host, path: '/' + (m[3] || '') }};
   }};
 
   const originPatternCovers = (grantPat, reqPat) => {{
@@ -4181,9 +4188,11 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
         permsHydrated = true;
         permsHydrationPromise = new Promise((resolve) => {{
           let settled = false;
+          let timer = 0;
           const finish = (items) => {{
             if (settled) return;
             settled = true;
+            if (timer) {{ try {{ clearTimeout(timer); }} catch (_) {{}} timer = 0; }}
             try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
             try {{
               const saved = items && items[PERM_STORAGE_KEY];
@@ -4191,6 +4200,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             }} catch (_) {{}}
             resolve();
           }};
+          try {{ timer = setTimeout(() => finish(null), 250); }} catch (_) {{}}
           try {{
             const res = local.get(PERM_STORAGE_KEY, finish);
             if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
@@ -4556,24 +4566,27 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       const mergeWithNative = (base) => {{
         if (!origGetAll) return Promise.resolve(base);
         return new Promise((resolve) => {{
+          let done = false;
+          let timer = 0;
+          const finish = (nativeVal) => {{
+            if (done) return;
+            done = true;
+            if (timer) {{ try {{ clearTimeout(timer); }} catch (_) {{}} timer = 0; }}
+            try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+            const p = new Set(base.permissions);
+            const o = new Set(base.origins);
+            if (nativeVal && typeof nativeVal === 'object') {{
+              if (Array.isArray(nativeVal.permissions)) nativeVal.permissions.forEach((x) => {{ if (typeof x === 'string') p.add(x); }});
+              if (Array.isArray(nativeVal.origins)) nativeVal.origins.forEach((x) => {{ if (typeof x === 'string') o.add(x); }});
+            }}
+            resolve({{ permissions: Array.from(p), origins: Array.from(o) }});
+          }};
+          try {{ timer = setTimeout(() => finish(null), 250); }} catch (_) {{}}
           try {{
-            let done = false;
-            const finish = (nativeVal) => {{
-              if (done) return;
-              done = true;
-              try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
-              const p = new Set(base.permissions);
-              const o = new Set(base.origins);
-              if (nativeVal && typeof nativeVal === 'object') {{
-                if (Array.isArray(nativeVal.permissions)) nativeVal.permissions.forEach((x) => {{ if (typeof x === 'string') p.add(x); }});
-                if (Array.isArray(nativeVal.origins)) nativeVal.origins.forEach((x) => {{ if (typeof x === 'string') o.add(x); }});
-              }}
-              resolve({{ permissions: Array.from(p), origins: Array.from(o) }});
-            }};
             const res = origGetAll(finish);
             if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
           }} catch (_) {{
-            resolve(base);
+            finish(null);
           }}
         }});
       }};
@@ -4693,7 +4706,8 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       patchObject(ns, 'permissions', permsOverrides, createIfMissing);
     }}
 
-    // Ensure MV3 `chrome.offscreen.Reason` enum and non-crashing defaults exist.
+    // Ensure MV3 `chrome.offscreen.Reason` enum, non-crashing defaults, and immediate CDP bridge
+    // nudge on `createDocument` so MV3 offscreen audio docs (Shazam) attach without poll delay.
     let rawOffscreen = null;
     try {{ rawOffscreen = ns.offscreen; }} catch (_) {{}}
     if (rawOffscreen && typeof rawOffscreen === 'object' && rawOffscreen[SHIM_MARK] !== true) {{
@@ -4715,6 +4729,27 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           BATTERY_STATUS: 'BATTERY_STATUS',
           MATCH_MEDIA: 'MATCH_MEDIA',
           GEOLOCATION: 'GEOLOCATION',
+        }};
+      }}
+      const origCreateDoc = typeof rawOffscreen.createDocument === 'function' ? rawOffscreen.createDocument.bind(rawOffscreen) : null;
+      if (origCreateDoc) {{
+        offscreenPatch.createDocument = function(params, cb) {{
+          const nudge = () => {{
+            sendOp({{ op: 'ext_offscreen_created' }});
+            try {{ setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 120); }} catch (_) {{}}
+          }};
+          if (typeof cb === 'function') {{
+            return origCreateDoc(params, function() {{
+              nudge();
+              try {{ cb.apply(this, arguments); }} catch (_) {{}}
+            }});
+          }}
+          const res = origCreateDoc(params);
+          if (res && typeof res.then === 'function') {{
+            return res.then((v) => {{ nudge(); return v; }}, (err) => {{ nudge(); throw err; }});
+          }}
+          nudge();
+          return res;
         }};
       }}
       if (typeof rawOffscreen.hasDocument !== 'function') {{
@@ -4895,9 +4930,14 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   }};
 
   const repatch = (createIfMissing) => {{
+    let chromeRef = null;
     try {{
-      if (typeof globalThis.chrome === 'object' && globalThis.chrome) installOn(globalThis.chrome, createIfMissing);
-      if (typeof globalThis.browser === 'object' && globalThis.browser && globalThis.browser !== globalThis.chrome) installOn(globalThis.browser, createIfMissing);
+      chromeRef = globalThis.chrome;
+      if (typeof chromeRef === 'object' && chromeRef) installOn(chromeRef, createIfMissing);
+    }} catch (_) {{}}
+    try {{
+      const browserRef = globalThis.browser;
+      if (typeof browserRef === 'object' && browserRef && browserRef !== chromeRef) installOn(browserRef, createIfMissing);
     }} catch (_) {{}}
   }};
   try {{ Object.defineProperty(globalThis, '__sgRepatchExtApi', {{ value: () => repatch(true), enumerable: false, configurable: true }}); }} catch (_) {{}}
@@ -4906,13 +4946,22 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   // BEFORE ExtensionsRendererClient::DidCreateScriptContext (NativeExtensionBindingsSystem),
   // and `ExecuteScript` drains microtasks before returning. Therefore:
   // 1) Do NOT create stub properties synchronously during `on_context_created` (which lazy
-  //    bindings would immediately overwrite).
-  // 2) Attach a `MutationObserver` on `document` so the VERY FIRST parsed DOM node (`<html>`/
-  //    `<head>`) triggers `repatch(true)` AFTER `NativeExtensionBindingsSystem` has finished
-  //    binding `chrome.*` and BEFORE any `<script>` tag in the extension page executes!
-  // 3) Re-verify on `setTimeout(0)`, `readystatechange`, `DOMContentLoaded`, `load`, and `on_load_start`.
+  //    bindings would immediately overwrite, and never install accessors on `chrome`/`browser`).
+  // 2) `SingularityRendererLoadHandler::on_load_start` forces `frame.v8_context()` (running both
+  //    observers in order) and IMMEDIATELY invokes `__sgRepatchExtApi()` synchronously in the
+  //    renderer BEFORE Blink parses a single byte of `popup.html` / `offscreen.html` or executes
+  //    line 1 of `<script src="popup.js">`.
+  // 3) Secondary defense-in-depth: `MessageChannel` (0ms unclamped macrotask), `MutationObserver`,
+  //    `setTimeout(0)`, `readystatechange`, `DOMContentLoaded`, `load`, and browser `on_load_start`.
   repatch(false);
   try {{ queueMicrotask(() => repatch(false)); }} catch (_) {{}}
+  try {{
+    if (typeof MessageChannel === 'function') {{
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {{ repatch(true); try {{ ch.port1.close(); ch.port2.close(); }} catch (_) {{}} }};
+      ch.port2.postMessage(0);
+    }}
+  }} catch (_) {{}}
   try {{
     if (typeof MutationObserver === 'function' && typeof document === 'object' && document) {{
       const bindMo = new MutationObserver(() => {{
@@ -5239,13 +5288,13 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
 }})();"#,
     );
     // Run popup bridge setup FIRST (captures `__sg_ext_bridge_post` into `BRIDGE_SYM` and arms
-    // the `MutationObserver` + lifecycle repatchers), then install the shared `tabCapture` +
-    // `desktopCapture` + `getUserMedia` + echo-suppression DOM shim. Do NOT invoke
-    // `__sgRepatchExtApi()` synchronously here because `on_context_created` runs BEFORE
-    // Chromium's `NativeExtensionBindingsSystem::UpdateBindingsForContext`; the `MutationObserver`
-    // fires on the very first parsed DOM node (after lazy bindings are installed and BEFORE any
-    // `<script>` executes), followed by `setTimeout(0)`, `readystatechange`, `DOMContentLoaded`,
-    // `load`, and `on_load_start`.
+    // secondary lifecycle repatchers), then install the shared `tabCapture` + `desktopCapture` +
+    // `getUserMedia` + echo-suppression DOM shim. Do NOT invoke `__sgRepatchExtApi()` synchronously
+    // here because `on_context_created` runs BEFORE Chromium's
+    // `NativeExtensionBindingsSystem::UpdateBindingsForContext`; instead,
+    // `SingularityRendererLoadHandler::on_load_start` forces `frame.v8_context()` (running both
+    // observers in order) and immediately invokes `__sgRepatchExtApi()` synchronously BEFORE Blink
+    // parses byte 0 of `popup.html` / `offscreen.html` or executes line 1 of `<script>`.
     format!("{}\n{}", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)
 }
 
@@ -5797,6 +5846,10 @@ wrap_render_process_handler! {
     struct SingularityRenderProcessHandler;
 
     impl RenderProcessHandler {
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(SingularityRendererLoadHandler::new())
+        }
+
         fn on_browser_created(
             &self,
             browser: Option<&mut Browser>,
@@ -6227,6 +6280,86 @@ wrap_render_process_handler! {
     }
 }
 
+wrap_load_handler! {
+    struct SingularityRendererLoadHandler;
+
+    impl LoadHandler {
+        fn on_load_start(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            let (Some(browser), Some(frame)) = (browser, frame) else {
+                return;
+            };
+            if frame.is_valid() == 0 || frame.is_main() == 0 {
+                return;
+            }
+            let bid = browser.identifier();
+            let is_ui = RENDERER_CONFIGS.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .is_some_and(|map| map.get(&bid).is_some_and(|c| c.is_ui))
+            });
+            if is_ui {
+                return;
+            }
+            let frame_url = cef_str_userfree(frame.url());
+            if !starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
+                return;
+            }
+            // Force V8 main-world context creation synchronously during DidCommitProvisionalLoad
+            // (BEFORE Blink parses byte 0 of popup.html / offscreen.html). Inside `frame.v8_context()`,
+            // Blink invokes ALL RenderFrameObservers in registration order:
+            //   1. CefRenderFrameObserver::DidCreateScriptContext -> our `on_context_created`
+            //      (installs `build_extension_popup_shim_js` + `TAB_CAPTURE_MEDIA_SHIM_JS` and sets
+            //      `context_created_ = true`).
+            //   2. ExtensionFrameHelper::DidCreateScriptContext -> Chromium 150's
+            //      `NativeExtensionBindingsSystem::UpdateBindingsForContext` (installs lazy native
+            //      bindings on BOTH `globalThis.chrome` and `globalThis.browser`).
+            // Once `v8_context()` returns, `context_created_` is ALREADY true and all native bindings
+            // are installed, so `execute_java_script` runs synchronously right here — patching every
+            // extension API BEFORE `<script src="popup.js">` executes line 1!
+            if let Some(v8_ctx) = frame.v8_context() {
+                drop(v8_ctx);
+                let code = CefString::from(
+                    "if (typeof globalThis.__sgRepatchExtApi === 'function') globalThis.__sgRepatchExtApi();",
+                );
+                let src_url = CefString::from("singularity://init/ext_popup_renderer_repatch.js");
+                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+            }
+        }
+    }
+}
+
+/// Enables `extensions.ui.developer_mode = true` through Chromium's live `PrefService` via CEF's
+/// global `RequestContext` so MV3 extensions using `chrome.userScripts` work without ever editing
+/// `Default/Preferences` on disk (which trips Chromium 144+/150 `PrefHashFilter` HMAC protection).
+fn enable_cef_extension_developer_mode_pref() {
+    let Some(ctx) = request_context_get_global_context() else {
+        return;
+    };
+    let Some(mut val) = value_create() else {
+        return;
+    };
+    if val.set_bool(1) == 0 {
+        return;
+    }
+    let name = CefString::from("extensions.ui.developer_mode");
+    let mut err_str = CefString::default();
+    let ok = ctx.set_preference(Some(&name), Some(&mut val), Some(&mut err_str));
+    if ok == 0 {
+        let detail = err_str.to_string();
+        if !detail.is_empty() {
+            eprintln!(
+                "[singularity-cef] set_preference('extensions.ui.developer_mode') skipped: {}",
+                detail
+            );
+        }
+    }
+}
+
 wrap_browser_process_handler! {
     struct SingularityBrowserProcessHandler {
         context_initialized: Arc<AtomicBool>,
@@ -6236,6 +6369,7 @@ wrap_browser_process_handler! {
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
+            enable_cef_extension_developer_mode_pref();
             self.context_initialized.store(true, Ordering::Release);
         }
 
@@ -6606,7 +6740,6 @@ impl CefRuntimeGuard {
     ) -> Result<Self, String> {
         let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
         let _ = std::fs::create_dir_all(profile_dir);
-        let _ = crate::drm_webview::ensure_cef_preferences_extension_compat(profile_dir);
 
         let effective_widevine_drm = enable_widevine_drm
             && std::env::var("SINGULARITY_DISABLE_WIDEVINE")
@@ -11648,6 +11781,9 @@ wrap_client! {
                             crate::wasapi_loopback::stop_wasapi_loopback_capture(session_id);
                         }
                     }
+                    "ext_offscreen_created" => {
+                        nudge_ext_worker_sync_for_offscreen_cef();
+                    }
                     _ => {}
                 }
                 return 1;
@@ -14990,6 +15126,11 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
         return;
     }
 
+    if op == "ext_offscreen_created" {
+        nudge_ext_worker_sync_for_offscreen_cef();
+        return;
+    }
+
     let (bind_port, sink, kill_switch) = {
         let Some(lock) = EXT_WORKER_SINK.get() else {
             return;
@@ -16250,9 +16391,47 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         true,
     );
 
+    // One-time v3.0.48 self-heal: profiles that ran v3.0.47 had `Default/Preferences` edited on
+    // disk before `cef::initialize`, tripping Chromium 150 `PrefHashFilter` and stripping persisted
+    // extension host permissions. Re-running `Extensions.loadUnpacked` in-place runs Chromium's
+    // `PermissionsUpdater::InitializePermissions` + `GrantActivePermissions` without uninstalling
+    // or wiping `chrome.storage.local` (preserving Proton Pass & extension sessions), and restarts
+    // their Service Workers under `Target.setAutoAttach(waitForDebuggerOnStart: true)`.
+    let heal_marker = roaming_root.join("ext_prefs_healed_v3048.marker");
+    let heal_marker_exists = std::fs::symlink_metadata(&heal_marker).is_ok();
+    let needs_pref_heal = !loaded_by_norm.is_empty() && !heal_marker_exists;
+    let mut all_healed_ok = true;
+
     for (norm, (dir_id, dir_path)) in &wanted_by_norm {
         if let Some(rt_id) = loaded_by_norm.get(norm) {
-            crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
+            if !needs_pref_heal {
+                crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
+                continue;
+            }
+            let abs = clean_win_abs_path(dir_path);
+            match cdp_call(
+                "Extensions.loadUnpacked",
+                serde_json::json!({ "path": abs }),
+                std::time::Duration::from_millis(5000),
+                true,
+            ) {
+                Ok(val) => {
+                    let eff_id = val
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(rt_id.as_str());
+                    crate::extensions::save_extension_runtime_id(roaming_root, dir_id, eff_id);
+                }
+                Err(err) => {
+                    all_healed_ok = false;
+                    crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
+                    eprintln!(
+                        "[singularity-cef] One-time v3.0.48 permission heal reload failed for '{}': {}",
+                        dir_id, err
+                    );
+                }
+            }
             continue;
         }
         let abs = clean_win_abs_path(dir_path);
@@ -16268,11 +16447,23 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
                 }
             }
             Err(err) => {
+                all_healed_ok = false;
                 eprintln!(
                     "[singularity-cef] Dynamic startup load failed for '{}': {}",
                     dir_id, err
                 );
             }
+        }
+    }
+
+    if !heal_marker_exists && all_healed_ok {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&heal_marker)
+        {
+            use std::io::Write as _;
+            let _ = f.write_all(b"healed_v3048\n");
         }
     }
 
@@ -16591,12 +16782,13 @@ fn build_extension_worker_shim_js(
       const trimmed = pat.trim();
       if (!trimmed) return null;
       if (trimmed === '<all_urls>') return {{ all: true }};
-      const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/]*)\/(.*)$/i.exec(trimmed);
+      const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/\s@]*)(?:\/(.*))?$/i.exec(trimmed);
       if (!m) return null;
       const scheme = m[1].toLowerCase();
       const host = m[2].toLowerCase();
+      if (scheme === 'file' && m[3] === undefined) return null;
       if (scheme !== 'file' && !host) return null;
-      return {{ scheme, host, path: '/' + m[3] }};
+      return {{ scheme, host, path: '/' + (m[3] || '') }};
     }};
 
     const originPatternCovers = (grantPat, reqPat) => {{
@@ -16706,9 +16898,11 @@ fn build_extension_worker_shim_js(
           permsHydrated = true;
           permsHydrationPromise = new Promise((resolve) => {{
             let settled = false;
+            let timer = 0;
             const finish = (items) => {{
               if (settled) return;
               settled = true;
+              if (timer) {{ try {{ clearTimeout(timer); }} catch (_) {{}} timer = 0; }}
               try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
               try {{
                 const saved = items && items[PERM_STORAGE_KEY];
@@ -16716,6 +16910,7 @@ fn build_extension_worker_shim_js(
               }} catch (_) {{}}
               resolve();
             }};
+            try {{ timer = setTimeout(() => finish(null), 250); }} catch (_) {{}}
             try {{
               const res = local.get(PERM_STORAGE_KEY, finish);
               if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
@@ -17235,24 +17430,27 @@ fn build_extension_worker_shim_js(
         const mergeWithNative = (base) => {{
           if (!origGetAll) return Promise.resolve(base);
           return new Promise((resolve) => {{
+            let done = false;
+            let timer = 0;
+            const finish = (nativeVal) => {{
+              if (done) return;
+              done = true;
+              if (timer) {{ try {{ clearTimeout(timer); }} catch (_) {{}} timer = 0; }}
+              try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+              const p = new Set(base.permissions);
+              const o = new Set(base.origins);
+              if (nativeVal && typeof nativeVal === 'object') {{
+                if (Array.isArray(nativeVal.permissions)) nativeVal.permissions.forEach((x) => {{ if (typeof x === 'string') p.add(x); }});
+                if (Array.isArray(nativeVal.origins)) nativeVal.origins.forEach((x) => {{ if (typeof x === 'string') o.add(x); }});
+              }}
+              resolve({{ permissions: Array.from(p), origins: Array.from(o) }});
+            }};
+            try {{ timer = setTimeout(() => finish(null), 250); }} catch (_) {{}}
             try {{
-              let done = false;
-              const finish = (nativeVal) => {{
-                if (done) return;
-                done = true;
-                try {{ void (ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
-                const p = new Set(base.permissions);
-                const o = new Set(base.origins);
-                if (nativeVal && typeof nativeVal === 'object') {{
-                  if (Array.isArray(nativeVal.permissions)) nativeVal.permissions.forEach((x) => {{ if (typeof x === 'string') p.add(x); }});
-                  if (Array.isArray(nativeVal.origins)) nativeVal.origins.forEach((x) => {{ if (typeof x === 'string') o.add(x); }});
-                }}
-                resolve({{ permissions: Array.from(p), origins: Array.from(o) }});
-              }};
               const res = origGetAll(finish);
               if (res && typeof res.then === 'function') res.then(finish, () => finish(null));
             }} catch (_) {{
-              resolve(base);
+              finish(null);
             }}
           }});
         }};
@@ -17428,6 +17626,27 @@ fn build_extension_worker_shim_js(
             GEOLOCATION: 'GEOLOCATION',
           }};
         }}
+        const origCreateDoc = typeof ns.offscreen.createDocument === 'function' ? ns.offscreen.createDocument.bind(ns.offscreen) : null;
+        if (origCreateDoc) {{
+          offPatch.createDocument = function(params, cb) {{
+            const nudge = () => {{
+              sendSwBridge({{ op: 'ext_offscreen_created' }});
+              try {{ setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 120); }} catch (_) {{}}
+            }};
+            if (typeof cb === 'function') {{
+              return origCreateDoc(params, function() {{
+                nudge();
+                try {{ cb.apply(this, arguments); }} catch (_) {{}}
+              }});
+            }}
+            const res = origCreateDoc(params);
+            if (res && typeof res.then === 'function') {{
+              return res.then((v) => {{ nudge(); return v; }}, (err) => {{ nudge(); throw err; }});
+            }}
+            nudge();
+            return res;
+          }};
+        }}
         if (typeof ns.offscreen.hasDocument !== 'function') {{
           offPatch.hasDocument = (cb) => finishApi(cb, false);
         }}
@@ -17566,9 +17785,14 @@ fn build_extension_worker_shim_js(
     }};
 
     const patchAllNs = () => {{
+      let chromeRef = null;
       try {{
-        if (typeof chrome !== 'undefined') installNs(chrome);
-        if (typeof browser !== 'undefined' && browser !== chrome) installNs(browser);
+        chromeRef = typeof chrome !== 'undefined' ? chrome : globalThis.chrome;
+        if (typeof chromeRef === 'object' && chromeRef) installNs(chromeRef);
+      }} catch (_) {{}}
+      try {{
+        const browserRef = typeof browser !== 'undefined' ? browser : globalThis.browser;
+        if (typeof browserRef === 'object' && browserRef && browserRef !== chromeRef) installNs(browserRef);
       }} catch (_) {{}}
     }};
     try {{ Object.defineProperty(globalThis, '__sgSwRepatch', {{ value: patchAllNs, enumerable: false, configurable: true }}); }} catch (_) {{ globalThis.__sgSwRepatch = patchAllNs; }}
@@ -17930,6 +18154,20 @@ fn nudge_ext_worker_sync_cef(urgent: bool) {
             shared.cvar.notify_one();
         }
     }
+}
+
+fn nudge_ext_worker_sync_for_offscreen_cef() {
+    static LAST_URGENT_MS: AtomicU64 = AtomicU64::new(0);
+    let now = monotonic_millis();
+    let prev = LAST_URGENT_MS.load(Ordering::Relaxed);
+    let urgent = if now.saturating_sub(prev) >= 100 {
+        LAST_URGENT_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    } else {
+        false
+    };
+    nudge_ext_worker_sync_cef(urgent);
 }
 
 fn sync_extension_workers_active_tab_inner(tab_id: u64, url: &str, title: &str, urgent: bool) {
