@@ -1534,19 +1534,26 @@ impl BrowserWindowState {
                 return;
             }
             let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
-            fp.pending_open = None;
+            if fp.ready {
+                fp.pending_open = None;
+            }
             fp.pending_uncloak_deadline = None;
             fp.opened_at = std::time::Instant::now();
+            // Never call `fp.window.set_visible(true)` here: tao rewrites `GWL_STYLE` without
+            // `WS_CLIPCHILDREN` and fires `WM_ERASEBKGND`, painting solid black over the child
+            // Chromium HWND. Show via native Win32, enforce styles BEFORE uncloaking, and ensure
+            // the child CEF HWND is visible, bounded, and invalidated for redraw.
+            show_floating_popover_noactivate(hwnd);
+            enforce_floating_popover_style_win32(hwnd);
+            let (tw, th) = fp.expected_size;
+            if tw > 0 && th > 0 {
+                let _ = fp.browser.set_bounds(0, 0, tw, th);
+            }
+            let _ = fp.browser.set_visible(true);
+            set_win32_window_cloaked(hwnd, false);
             if fp.auto_dismiss {
-                fp.window.set_visible(true);
-                enforce_floating_popover_style_win32(hwnd);
-                set_win32_window_cloaked(hwnd, false);
                 super::win32_native::bring_win32_window_to_front(fp.window.hwnd());
                 fp.browser.focus();
-            } else {
-                show_floating_popover_noactivate(hwnd);
-                enforce_floating_popover_style_win32(hwnd);
-                set_win32_window_cloaked(hwnd, false);
             }
         }
     }

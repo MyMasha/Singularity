@@ -1657,6 +1657,7 @@ pub(super) fn run_windows_frameless_browser(
                 for st in windows.values_mut() {
                     if st.floating_popover.as_ref().is_some_and(|fp| {
                         fp.visible
+                            && (fp.ready || fp.opened_at.elapsed() >= Duration::from_secs(5))
                             && fp
                                 .pending_uncloak_deadline
                                 .is_some_and(|deadline| now >= deadline)
@@ -4246,19 +4247,21 @@ pub(super) fn run_windows_frameless_browser(
                                 if let Some(ref p) = st.ext_popup {
                                     p.browser.send_tab_capture_pcm(&payload);
                                 }
-                                for b in st.tab_browsers.values() {
+                                for (tid, b) in &st.tab_browsers {
                                     if let TabBrowser::Cef(cb) = b {
-                                        if cb.url().is_some_and(|u| {
-                                            u.to_ascii_lowercase()
-                                                .starts_with("chrome-extension://")
-                                        }) {
+                                        let is_ext_tab = st.tab_last_urls.get(tid).is_some_and(|u| {
+                                            u.len() >= 19
+                                                && u.as_bytes()[..19]
+                                                    .eq_ignore_ascii_case(b"chrome-extension://")
+                                        });
+                                        if is_ext_tab {
                                             cb.send_tab_capture_pcm(&payload);
                                         }
                                     }
                                 }
                             }
                             cef_runtime::send_tab_capture_pcm_to_standalone_ext_popups(&payload);
-                            let soon = std::time::Instant::now() + Duration::from_millis(4);
+                            let soon = std::time::Instant::now() + Duration::from_millis(12);
                             if next_cef_pump > soon {
                                 next_cef_pump = soon;
                             }
@@ -4975,7 +4978,7 @@ pub(super) fn run_windows_frameless_browser(
                                             if fp.pending_uncloak_deadline.is_some() {
                                                 fp.pending_uncloak_deadline = Some(
                                                     std::time::Instant::now()
-                                                        + Duration::from_millis(350),
+                                                        + Duration::from_millis(700),
                                                 );
                                             }
                                             dispatch_floating_popover_open(
@@ -5072,7 +5075,7 @@ pub(super) fn run_windows_frameless_browser(
                                     bookmarks_dirty = true;
                                 }
                                 history_dirty = true;
-                                if last_history_disk_flush.elapsed() >= Duration::from_secs(10) {
+                                if last_history_disk_flush.elapsed() >= Duration::from_secs(30) {
                                     shell.roaming.schedule_save_profile();
                                     let _ = shell.save_history_store();
                                     if bookmarks_dirty {
@@ -5194,7 +5197,7 @@ pub(super) fn run_windows_frameless_browser(
                                             }
                                         }
                                         history_dirty = true;
-                                        if last_history_disk_flush.elapsed() >= Duration::from_secs(10)
+                                        if last_history_disk_flush.elapsed() >= Duration::from_secs(30)
                                         {
                                             shell.roaming.schedule_save_profile();
                                             let _ = shell.save_history_store();
@@ -6956,12 +6959,21 @@ pub(super) fn run_windows_frameless_browser(
                                         });
                                         if let Some(u) = exact_url {
                                             if !st.is_private && live_sy >= 40 {
-                                                let _ = crate::tab_snapshot::save_tab_scroll_fallback(
-                                                    &root_dir,
-                                                    &u,
-                                                    preserved_title.as_deref().unwrap_or(""),
-                                                    live_sy,
-                                                );
+                                                let snap_root = root_dir.clone();
+                                                let snap_url = u.clone();
+                                                let snap_title =
+                                                    preserved_title.clone().unwrap_or_default();
+                                                let _ = std::thread::Builder::new()
+                                                    .name("sg-tab-scroll-snap".into())
+                                                    .spawn(move || {
+                                                        let _ =
+                                                            crate::tab_snapshot::save_tab_scroll_fallback(
+                                                                &snap_root,
+                                                                &snap_url,
+                                                                &snap_title,
+                                                                live_sy,
+                                                            );
+                                                    });
                                             }
                                             let canon = canonical_tab_metadata_key(&u);
                                             if let Some(ref pt) = preserved_title {
@@ -9043,7 +9055,7 @@ pub(super) fn run_windows_frameless_browser(
                                         let reveal_seq = fp.reveal_seq;
                                         let _ = fp.browser.set_visible(true);
                                         if !was_visible_same_kind {
-                                            let timeout_ms = if fp.ready { 350 } else { 1200 };
+                                            let timeout_ms = if fp.ready { 700 } else { 3500 };
                                             fp.pending_uncloak_deadline = Some(
                                                 std::time::Instant::now()
                                                     + Duration::from_millis(timeout_ms),

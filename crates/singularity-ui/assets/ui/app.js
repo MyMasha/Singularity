@@ -18091,13 +18091,30 @@
     function notifyPopoverPainted(revealSeq, renderSeq) {
       if (!IS_POPOVER_MODE || !hasNativeIpc()) return;
       const seqNum = Number(revealSeq || 0);
+      let sent = false;
+      let fallbackTimer = 0;
+      const clearFb = () => {
+        if (fallbackTimer) {
+          try { clearTimeout(fallbackTimer); } catch (_) {}
+          fallbackTimer = 0;
+        }
+      };
       const notify = () => {
+        clearFb();
+        if (sent) return;
         if (renderSeq !== undefined && renderSeq !== popoverRenderSeq) return;
+        sent = true;
         sendNativeIpc({ cmd: "popover_painted", seq: seqNum });
       };
       if (typeof requestAnimationFrame === "function") {
+        if (typeof setTimeout === "function") {
+          fallbackTimer = setTimeout(notify, 90);
+        }
         requestAnimationFrame(() => {
-          if (renderSeq !== undefined && renderSeq !== popoverRenderSeq) return;
+          if (renderSeq !== undefined && renderSeq !== popoverRenderSeq) {
+            clearFb();
+            return;
+          }
           requestAnimationFrame(notify);
         });
       } else {

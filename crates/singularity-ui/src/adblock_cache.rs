@@ -443,6 +443,7 @@ pub(crate) fn build_shields_injection_script(
   }}
   var fpMode = {fp_mode};
   if (fpMode === 0) return;
+  try {{ if (window._cf_chl_opt || window.__CF$cv$params) return; }} catch (_) {{}}
   var strict = fpMode === 2;
   var seed = {seed} >>> 0;
   function nextRand() {{
@@ -475,6 +476,7 @@ pub(crate) fn build_shields_injection_script(
     var perturbCanvasClone = function(canvas) {{
       if (typeof origGetImageData !== "function") return null;
       if (!canvas || !canvas.width || !canvas.height || canvas.width > 2048 || canvas.height > 2048) return null;
+      try {{ if (!canvas.getContext || !canvas.getContext("2d")) return null; }} catch (_) {{ return null; }}
       var clone = document.createElement("canvas");
       clone.width = canvas.width;
       clone.height = canvas.height;
@@ -513,7 +515,7 @@ pub(crate) fn build_shields_injection_script(
     }}
   }} catch (_) {{}}
   try {{
-    var patchWebGL = function(proto) {{
+    var patchWebGL = function(proto, isWebGL2) {{
       if (!proto || typeof proto.getParameter !== "function") return;
       var origGetParam = proto.getParameter;
       proto.getParameter = function(param) {{
@@ -522,13 +524,13 @@ pub(crate) fn build_shields_injection_script(
         if (strict) {{
           if (param === 7936) return "WebKit";
           if (param === 7937) return "WebKit WebGL";
-          if (param === 35724) return "WebGL GLSL ES 1.0";
+          if (param === 35724) return isWebGL2 ? "WebGL GLSL ES 3.00" : "WebGL GLSL ES 1.0";
         }}
         return origGetParam.apply(this, arguments);
       }};
     }};
-    if (typeof WebGLRenderingContext !== "undefined") patchWebGL(WebGLRenderingContext.prototype);
-    if (typeof WebGL2RenderingContext !== "undefined") patchWebGL(WebGL2RenderingContext.prototype);
+    if (typeof WebGLRenderingContext !== "undefined") patchWebGL(WebGLRenderingContext.prototype, false);
+    if (typeof WebGL2RenderingContext !== "undefined") patchWebGL(WebGL2RenderingContext.prototype, true);
   }} catch (_) {{}}
   try {{
     if (typeof AudioBuffer !== "undefined" && AudioBuffer.prototype && typeof AudioBuffer.prototype.getChannelData === "function") {{

@@ -334,7 +334,7 @@ pub(crate) fn start_wasapi_loopback_capture(
     }
 
     let sid_thread = session_id.clone();
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name(format!("sg-wasapi-cap-{}", seq))
         .spawn(move || {
             if let Err(err) = run_wasapi_loopback_thread(&stop_flag, &on_chunk) {
@@ -352,7 +352,14 @@ pub(crate) fn start_wasapi_loopback_capture(
                 }
             }
         })
-        .map_err(|e| format!("Failed spawning WASAPI capture thread: {}", e))?;
+    {
+        if let Ok(mut map) = active_captures_map().lock() {
+            if map.get(&session_id).is_some_and(|entry| entry.started_seq == seq) {
+                map.remove(&session_id);
+            }
+        }
+        return Err(format!("Failed spawning WASAPI capture thread: {}", e));
+    }
 
     Ok(())
 }

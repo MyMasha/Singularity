@@ -11179,3 +11179,281 @@ const ORIGINS = ["https://account.proton.me/*", "https://pass.proton.me/*"];
     );
 }
 
+#[test]
+fn test_v3050_tab_cache_shields_webgl2_cf_and_popover_fallback_behavioral() {
+    let cef_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cef_runtime.rs"),
+    )
+    .expect("read cef_runtime.rs")
+    .replace("\r\n", "\n");
+    let app_js = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/app.js"),
+    )
+    .expect("read app.js")
+    .replace("\r\n", "\n");
+
+    let worker_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread()",
+    );
+    let raw_worker_shim = slice_between(worker_fn_src, "r#\"(function(){{", "url_json = url_json,");
+    let raw_worker_shim = raw_worker_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_worker_shim);
+    let raw_worker_shim = raw_worker_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_worker_shim);
+    let worker_shim_tpl = raw_worker_shim.replace("{{", "{").replace("}}", "}");
+
+    let state_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_worker_tab_state_update_js(",
+        "fn build_extension_worker_shim_js(",
+    );
+    let raw_state_js = slice_between(state_fn_src, "r#\"(function(){{", "url_json = url_json,");
+    let raw_state_js = raw_state_js.strip_prefix("r#\"").unwrap_or(raw_state_js);
+    let raw_state_js = raw_state_js
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_state_js);
+    let state_js_tpl = raw_state_js.replace("{{", "{").replace("}}", "}");
+
+    let adblock_src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adblock_cache.rs"),
+    )
+    .expect("read adblock_cache.rs")
+    .replace("\r\n", "\n");
+    let shields_fn_src = slice_between(
+        &adblock_src,
+        "pub(crate) fn build_shields_injection_script(",
+        "/// Evaluates `UBlockNetworkEngine::evaluate_request`",
+    );
+    let raw_shields = slice_between(shields_fn_src, "r#\"(function(){{", "\n    ))\n}");
+    let raw_shields = raw_shields.strip_prefix("r#\"").unwrap_or(raw_shields);
+    let raw_shields = raw_shields
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_shields);
+    let shields_strict_js = raw_shields
+        .replace("{{", "{")
+        .replace("}}", "}")
+        .replace("{css_json}", "\"\"")
+        .replace("{fp_mode}", "2")
+        .replace("{seed}", "12345");
+
+    let notify_fn = slice_between(
+        &app_js,
+        "function notifyPopoverPainted(revealSeq, renderSeq) {",
+        "async function renderPopoverContent(root, kind, payload) {",
+    );
+
+    let probe = format!(
+        r#"
+"use strict";
+const assert = require("assert");
+
+const workerTpl = {worker_tpl_json};
+const stateTpl = {state_tpl_json};
+const shieldsStrictJs = {shields_json};
+
+const renderStateJs = (url, title, tid, tabs) => stateTpl
+  .replace("{{url_json}}", JSON.stringify(url))
+  .replace("{{title_json}}", JSON.stringify(title))
+  .replace("{{tid}}", String(tid))
+  .replace("{{audible_json}}", "false")
+  .replace("{{all_tabs_json}}", JSON.stringify(tabs));
+
+const workerJs = workerTpl
+  .replace("{{url_json}}", JSON.stringify("https://example.com/page1"))
+  .replace("{{title_json}}", JSON.stringify("Page 1"))
+  .replace("{{tid}}", "7")
+  .replace("{{audible_json}}", "false")
+  .replace("{{all_tabs_json}}", JSON.stringify([{{ tab_id: 7, url: "https://example.com/page1", title: "Page 1", active: true, audible: false, pinned: false }}]));
+
+(async () => {{
+  // 1) Worker resolveNativeTabIdAsync 2s TTL cache + in-flight deduplication
+  {{
+    let nativeQueryCalls = 0;
+    let sentTabIds = [];
+    let currentNativeUrl = "https://example.com/page1";
+    const ns = {{
+      runtime: {{ id: "ext1", getManifest: () => ({{ permissions: ["tabs"] }}), onMessage: {{ addListener() {{}} }} }},
+      tabs: {{
+        query(q, cb) {{
+          nativeQueryCalls++;
+          setTimeout(() => cb([{{ id: 707, url: currentNativeUrl, active: true }}]), 10);
+        }},
+        sendMessage(tabId, msg, opts, cb) {{
+          sentTabIds.push(tabId);
+          if (typeof opts === "function") opts({{ ok: true }});
+          else if (typeof cb === "function") cb({{ ok: true }});
+        }},
+      }},
+      storage: {{ local: {{ get(k, cb) {{ cb({{}}); }}, set(v, cb) {{ if (cb) cb(); }} }} }},
+    }};
+    const g = {{ chrome: ns, browser: ns }};
+    new Function("globalThis", "self", workerJs)(g, g);
+    // Reset counter after initial boot refresh settles
+    await new Promise((r) => setTimeout(r, 25));
+    const afterBootCalls = nativeQueryCalls;
+    assert.ok(afterBootCalls <= 1, "boot should run at most 1 native tabs.query");
+
+    // Burst 10 concurrent tabs.sendMessage calls to tab 7 -> must hit 2s TTL cache (0 new native queries!)
+    for (let i = 0; i < 10; i++) {{
+      g.chrome.tabs.sendMessage(7, {{ ping: i }});
+    }}
+    await new Promise((r) => setTimeout(r, 25));
+    assert.strictEqual(nativeQueryCalls, afterBootCalls, "10 cached tabs.sendMessage calls must perform 0 extra native chrome.tabs.query calls");
+    assert.strictEqual(sentTabIds.length, 10);
+    assert.ok(sentTabIds.every((id) => id === 707), "all 10 messages must resolve to native tabId 707");
+
+    // 2) Lightweight 700-byte state-update script updates __sgActiveTab / __sgAllTabs and returns true
+    const okState = new Function("globalThis", "return " + renderStateJs(
+      "https://example.com/page2",
+      "Page 2",
+      7,
+      [{{ tab_id: 7, url: "https://example.com/page2", title: "Page 2", active: true, audible: false, pinned: false }}]
+    ))(g);
+    assert.strictEqual(okState, true, "state-update script must return true on installed session");
+    assert.strictEqual(g.__sgActiveTab.url, "https://example.com/page2");
+
+    // Uninstalled session must return false so sync thread falls back to full install
+    const freshG = {{}};
+    const okFresh = new Function("globalThis", "return " + renderStateJs("https://example.com/", "Home", 1, []))(freshG);
+    assert.strictEqual(okFresh, false, "state-update script must return false on uninstalled context");
+
+    // URL changed -> resolveNativeTabIdAsync detects URL change and refreshes once (deduplicated across 5 concurrent calls)
+    currentNativeUrl = "https://example.com/page2";
+    const beforeNavCalls = nativeQueryCalls;
+    for (let i = 0; i < 5; i++) {{
+      g.chrome.tabs.sendMessage(7, {{ afterNav: i }});
+    }}
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(nativeQueryCalls, beforeNavCalls + 1, "5 concurrent post-navigation messages must deduplicate into 1 native query");
+
+    // 2b) Sync throw on first query must NOT poison nativeTabRefreshPromise permanently
+    let throwFirst = true;
+    let syncThrowCalls = 0;
+    let syncThrowSent = [];
+    const nsThrow = {{
+      runtime: {{ id: "ext2", getManifest: () => ({{ permissions: ["tabs"] }}), onMessage: {{ addListener() {{}} }} }},
+      tabs: {{
+        query(q, cb) {{
+          syncThrowCalls++;
+          if (throwFirst) {{ throwFirst = false; throw new Error("transient boot failure"); }}
+          cb([{{ id: 999, url: "https://example.com/page1", active: true }}]);
+        }},
+        sendMessage(tabId) {{ syncThrowSent.push(tabId); }},
+      }},
+      storage: {{ local: {{ get(k, cb) {{ cb({{}}); }}, set(v, cb) {{ if (cb) cb(); }} }} }},
+    }};
+    const gThrow = {{ chrome: nsThrow, browser: nsThrow }};
+    new Function("globalThis", "self", workerJs)(gThrow, gThrow);
+    gThrow.chrome.tabs.sendMessage(7, {{ retry: true }});
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(syncThrowCalls >= 2, "must re-query after synchronous throw instead of poisoning cache");
+    assert.deepStrictEqual(syncThrowSent, [999]);
+
+    // 2c) Sync callback + navigation + duplicate-URL tabs must route cleanly
+    let dupUrl = "https://example.com/same";
+    let dupSent = [];
+    const nsDup = {{
+      runtime: {{ id: "ext3", getManifest: () => ({{ permissions: ["tabs"] }}), onMessage: {{ addListener() {{}} }} }},
+      tabs: {{
+        query(q, cb) {{
+          cb([
+            {{ id: 1, url: dupUrl, active: false }},
+            {{ id: 2, url: dupUrl, active: true }},
+          ]);
+        }},
+        sendMessage(tabId) {{ dupSent.push(tabId); }},
+      }},
+      storage: {{ local: {{ get(k, cb) {{ cb({{}}); }}, set(v, cb) {{ if (cb) cb(); }} }} }},
+    }};
+    const dupWorkerJs = workerTpl
+      .replace("{{url_json}}", JSON.stringify(dupUrl))
+      .replace("{{title_json}}", JSON.stringify("Same"))
+      .replace("{{tid}}", "2")
+      .replace("{{audible_json}}", "false")
+      .replace("{{all_tabs_json}}", JSON.stringify([
+        {{ tab_id: 1, url: dupUrl, title: "Same", active: false, audible: false, pinned: false }},
+        {{ tab_id: 2, url: dupUrl, title: "Same", active: true, audible: false, pinned: false }},
+      ]));
+    const gDup = {{ chrome: nsDup, browser: nsDup }};
+    new Function("globalThis", "self", dupWorkerJs)(gDup, gDup);
+    gDup.chrome.tabs.sendMessage(2, {{ which: 2 }});
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepStrictEqual(dupSent, [2], "duplicate-URL tab 2 must route to native tab 2, not tab 1");
+  }}
+
+  // 3) shields_guard.js WebGL2 GLSL ES 3.00 vs WebGL1 GLSL ES 1.0 + Cloudflare _cf_chl_opt bailout
+  {{
+    function WebGLRenderingContext() {{}}
+    WebGLRenderingContext.prototype.getParameter = () => "raw";
+    function WebGL2RenderingContext() {{}}
+    WebGL2RenderingContext.prototype.getParameter = () => "raw2";
+    const win = {{ WebGLRenderingContext, WebGL2RenderingContext, navigator: {{ hardwareConcurrency: 16, deviceMemory: 16 }} }};
+    new Function("window", "WebGLRenderingContext", "WebGL2RenderingContext", "navigator", shieldsStrictJs)(
+      win, WebGLRenderingContext, WebGL2RenderingContext, win.navigator
+    );
+    assert.strictEqual(WebGLRenderingContext.prototype.getParameter(35724), "WebGL GLSL ES 1.0");
+    assert.strictEqual(WebGL2RenderingContext.prototype.getParameter(35724), "WebGL GLSL ES 3.00");
+
+    // Cloudflare Managed Challenge runtime bailout (_cf_chl_opt present -> zero WebGL/Navigator tampering!)
+    function CfWGL2() {{}}
+    const origFn = () => "native-unmodified";
+    CfWGL2.prototype.getParameter = origFn;
+    const cfWin = {{ _cf_chl_opt: {{ cRay: "abc" }}, WebGL2RenderingContext: CfWGL2, navigator: {{ hardwareConcurrency: 16 }} }};
+    new Function("window", "WebGL2RenderingContext", "navigator", shieldsStrictJs)(cfWin, CfWGL2, cfWin.navigator);
+    assert.strictEqual(CfWGL2.prototype.getParameter, origFn, "shields_guard.js must bail out without patching WebGL2 when _cf_chl_opt is present");
+  }}
+
+  // 4) notifyPopoverPainted 90ms DWM-cloak fallback fires once if rAF is stalled
+  {{
+    const IS_POPOVER_MODE = true;
+    const hasNativeIpc = () => true;
+    let popoverRenderSeq = 1;
+    const sent = [];
+    const sendNativeIpc = (m) => sent.push(m);
+    const stalledRafs = [];
+    const fakeTimers = [];
+    const requestAnimationFrame = (cb) => stalledRafs.push(cb);
+    const setTimeout = (fn, ms) => {{ fakeTimers.push({{ fn, ms, cleared: false }}); return fakeTimers.length; }};
+    const clearTimeout = (id) => {{ if (fakeTimers[id - 1]) fakeTimers[id - 1].cleared = true; }};
+    const fnRunner = new Function(
+      "IS_POPOVER_MODE", "hasNativeIpc", "sendNativeIpc", "requestAnimationFrame", "setTimeout", "clearTimeout",
+      "let popoverRenderSeq = 1;\n" + {notify_fn_json} + "\nnotifyPopoverPainted(99, 1);"
+    );
+    fnRunner(IS_POPOVER_MODE, hasNativeIpc, sendNativeIpc, requestAnimationFrame, setTimeout, clearTimeout);
+    assert.strictEqual(sent.length, 0);
+    assert.strictEqual(fakeTimers.length, 1);
+    assert.strictEqual(fakeTimers[0].ms, 90);
+    // Simulate DWM-cloaked rAF stall -> 90ms fallback delivers popover_painted once
+    fakeTimers[0].fn();
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].seq, 99);
+    // Late rAF ticks after fallback must NOT send a duplicate IPC
+    while (stalledRafs.length) stalledRafs.shift()();
+    assert.strictEqual(sent.length, 1, "notifyPopoverPainted must send at most once even if both fallback and rAF fire");
+  }}
+
+  console.log("V3050_ALL_BEHAVIORAL_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        worker_tpl_json = serde_json::to_string(&worker_shim_tpl).unwrap(),
+        state_tpl_json = serde_json::to_string(&state_js_tpl).unwrap(),
+        shields_json = serde_json::to_string(&shields_strict_js).unwrap(),
+        notify_fn_json = serde_json::to_string(notify_fn).unwrap(),
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.50 behavioral test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3050_ALL_BEHAVIORAL_OK"),
+        "v3.0.50 Node behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

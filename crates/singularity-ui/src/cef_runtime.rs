@@ -4322,23 +4322,56 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     try {{ return new URL(u).origin; }} catch (_) {{ return ''; }}
   }};
 
-  const refreshNativeTabCache = (origQuery, ns) => {{
+  let cachedNativeTabs = null;
+  let lastNativeTabRefreshAt = 0;
+  let nativeTabRefreshPromise = null;
+  let nativeTabRefreshForced = false;
+  const sgTabUrlAtCache = new Map();
+
+  const refreshNativeTabCache = (origQuery, ns, force) => {{
     if (typeof origQuery !== 'function') return Promise.resolve([]);
-    return new Promise((resolve) => {{
+    const now = Date.now();
+    if (!force && Array.isArray(cachedNativeTabs) && (now - lastNativeTabRefreshAt) < 2000) {{
+      return Promise.resolve(cachedNativeTabs);
+    }}
+    if (nativeTabRefreshPromise && (!force || nativeTabRefreshForced)) {{
+      return nativeTabRefreshPromise;
+    }}
+    let settled = false;
+    let p = null;
+    p = new Promise((resolve) => {{
       try {{
-        let settled = false;
         const done = (tabs) => {{
           if (settled) return;
           settled = true;
+          if (nativeTabRefreshPromise === p) {{
+            nativeTabRefreshPromise = null;
+            nativeTabRefreshForced = false;
+          }}
+          lastNativeTabRefreshAt = Date.now();
           try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
           const list = Array.isArray(tabs) ? tabs : [];
+          cachedNativeTabs = list;
           try {{
             const sgTabs = getAllTabs();
+            const usedNativeIds = new Set();
             for (let i = 0; i < sgTabs.length; i++) {{
               const sg = sgTabs[i];
               if (!sg || typeof sg.url !== 'string' || !sg.url) continue;
-              const match = list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url);
-              if (match) sgToNativeTabId.set(Number(sg.id), match.id);
+              const sgNumId = Number(sg.id);
+              const prevNativeId = sgToNativeTabId.get(sgNumId);
+              const match =
+                list.find((nt) => nt && Number(nt.id) === sgNumId && nt.url === sg.url) ||
+                (prevNativeId !== undefined
+                  ? list.find((nt) => nt && nt.id === prevNativeId && nt.url === sg.url && !usedNativeIds.has(nt.id))
+                  : null) ||
+                list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url && !usedNativeIds.has(nt.id)) ||
+                list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url);
+              if (match) {{
+                usedNativeIds.add(match.id);
+                sgToNativeTabId.set(sgNumId, match.id);
+                sgTabUrlAtCache.set(sgNumId, sg.url);
+              }}
             }}
           }} catch (_) {{}}
           resolve(list);
@@ -4348,29 +4381,54 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           res.then(done, () => done([]));
         }}
       }} catch (_) {{
+        settled = true;
+        if (nativeTabRefreshPromise === p) {{
+          nativeTabRefreshPromise = null;
+          nativeTabRefreshForced = false;
+        }}
         resolve([]);
       }}
     }});
+    if (!settled) {{
+      nativeTabRefreshPromise = p;
+      nativeTabRefreshForced = !!force;
+    }}
+    return p;
   }};
 
   const resolveNativeTabIdAsync = (requestedTabId, origQuery, ns) => {{
     const numId = Number(requestedTabId);
     if (!Number.isFinite(numId)) return Promise.resolve(requestedTabId);
-    if (typeof origQuery !== 'function') {{
-      const cached = sgToNativeTabId.get(numId);
-      return Promise.resolve(cached !== undefined ? cached : requestedTabId);
+    const sgTabsNow = getAllTabs();
+    const sgTabNow = sgTabsNow.find((t) => t && Number(t.id) === numId);
+    const cachedId = sgToNativeTabId.get(numId);
+    if (
+      cachedId !== undefined &&
+      (Date.now() - lastNativeTabRefreshAt) < 2000 &&
+      (!sgTabNow || !sgTabNow.url || sgTabUrlAtCache.get(numId) === sgTabNow.url)
+    ) {{
+      return Promise.resolve(cachedId);
     }}
-    return refreshNativeTabCache(origQuery, ns).then((nativeTabs) => {{
+    if (typeof origQuery !== 'function') {{
+      return Promise.resolve(cachedId !== undefined ? cachedId : requestedTabId);
+    }}
+    const needsForce = !!(sgTabNow && sgTabNow.url && sgTabUrlAtCache.get(numId) !== sgTabNow.url);
+    return refreshNativeTabCache(origQuery, ns, needsForce).then((nativeTabs) => {{
       const list = Array.isArray(nativeTabs) ? nativeTabs : [];
       const sgTabs = getAllTabs();
       const sgTab = sgTabs.find((t) => t && Number(t.id) === numId);
       if (sgTab) {{
         if (typeof sgTab.url === 'string' && sgTab.url) {{
           const sameIdAndUrl = list.find((t) => t && Number(t.id) === numId && t.url === sgTab.url);
-          if (sameIdAndUrl) return numId;
+          if (sameIdAndUrl) {{
+            sgToNativeTabId.set(numId, numId);
+            sgTabUrlAtCache.set(numId, sgTab.url);
+            return numId;
+          }}
           const exact = list.find((t) => t && typeof t.id === 'number' && t.url === sgTab.url);
           if (exact) {{
             sgToNativeTabId.set(numId, exact.id);
+            sgTabUrlAtCache.set(numId, sgTab.url);
             return exact.id;
           }}
           const sgOrigin = getUrlOriginSafe(sgTab.url);
@@ -4378,6 +4436,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             const byOrigin = list.find((t) => t && typeof t.id === 'number' && getUrlOriginSafe(t.url) === sgOrigin);
             if (byOrigin) {{
               sgToNativeTabId.set(numId, byOrigin.id);
+              sgTabUrlAtCache.set(numId, sgTab.url);
               return byOrigin.id;
             }}
           }}
@@ -4386,6 +4445,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           const activeNative = list.find((t) => t && typeof t.id === 'number' && t.active && (!t.url || /^(https?|file):\/\//i.test(t.url)));
           if (activeNative) {{
             sgToNativeTabId.set(numId, activeNative.id);
+            if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
             return activeNative.id;
           }}
         }}
@@ -5594,10 +5654,20 @@ const POWER_SAVER_MEDIA_OPTIMIZER_JS: &str = r#"(function(){
     }
   } catch (_) {}
 
-  globalThis.__sgSetPowerSaver = function(enabled) {
+  const setPowerSaverFn = function(enabled) {
     globalThis.__sgPowerSaverActive = !!enabled;
     syncAmbientCss(!!enabled);
   };
+  try {
+    Object.defineProperty(globalThis, '__sgSetPowerSaver', {
+      value: setPowerSaverFn,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch (_) {
+    globalThis.__sgSetPowerSaver = setPowerSaverFn;
+  }
 
   syncAmbientCss(!!globalThis.__sgPowerSaverActive);
 })();"#;
@@ -6137,24 +6207,30 @@ wrap_render_process_handler! {
 
             // Document-start injection BEFORE page scripts execute (zero autoplay blip!).
             if !cfg.is_ui && !cfg.is_ext_popup {
-                if !cfg.init_script.is_empty() {
+                let frame_url = cef_str_userfree(frame.url());
+                let frame_host = parse_http_host_port(&frame_url).map(|(h, _)| h);
+                let is_antibot_frame = frame_url.contains("/cdn-cgi/challenge-platform")
+                    || frame_host
+                        .as_deref()
+                        .is_some_and(crate::common::is_trusted_antibot_challenge_host);
+                if !is_antibot_frame && !cfg.init_script.is_empty() {
                     let code = CefString::from(cfg.init_script.as_str());
                     let src_url = CefString::from("singularity://init/content.js");
                     frame.execute_java_script(Some(&code), Some(&src_url), 0);
                 }
-                if is_main && !cfg.resume_script.is_empty() {
+                if is_main && !is_antibot_frame && !cfg.resume_script.is_empty() {
                     let code = CefString::from(cfg.resume_script.as_str());
                     let src_url = CefString::from("singularity://init/resume.js");
                     frame.execute_java_script(Some(&code), Some(&src_url), 0);
                 }
                 // Strictly passive password/registration form submit observer on main HTTP(S) web frames only
-                if is_main {
-                    let frame_url = cef_str_userfree(frame.url());
-                    if parse_http_host_port(&frame_url).is_some()
-                        && !is_blocked_local_ipc_url(&frame_url, 0)
-                        && (cfg.ui_port == 0 || !is_blocked_local_ipc_url(&frame_url, cfg.ui_port))
-                    {
-                        if let Some(global) = context.global() {
+                if is_main
+                    && !is_antibot_frame
+                    && frame_host.is_some()
+                    && !is_blocked_local_ipc_url(&frame_url, 0)
+                    && (cfg.ui_port == 0 || !is_blocked_local_ipc_url(&frame_url, cfg.ui_port))
+                {
+                    if let Some(global) = context.global() {
                             let mut handler = SingularityPwFormV8Handler::new();
                             let fn_name = CefString::from("__sg_pw_report");
                             if let Some(mut report_fn) =
@@ -6246,7 +6322,6 @@ wrap_render_process_handler! {
                                 }
                             }
                         }
-                    }
                 }
             }
         }
@@ -7030,19 +7105,23 @@ impl Drop for PumpReentrantReset {
 }
 
 /// Runs re-entrancy-safe iterations of CEF's external message pump on the main UI thread,
-/// draining up to 8 immediate follow-up bursts when Chromium requests re-entrant work.
+/// capped to 4 iterations and an 8 ms time budget so Chromium bursts never starve Win32 input/paint.
 pub fn pump_cef_message_loop() {
     if IN_CEF_PUMP.with(|f| f.get()) {
         PUMP_AGAIN.with(|f| f.set(true));
         return;
     }
-    for _ in 0..8 {
+    let started = std::time::Instant::now();
+    for i in 0..4 {
         PUMP_AGAIN.with(|f| f.set(false));
         IN_CEF_PUMP.with(|f| f.set(true));
         let _reset = PumpReentrantReset;
         do_message_loop_work();
         drop(_reset);
         if !PUMP_AGAIN.with(|f| f.get()) {
+            break;
+        }
+        if i > 0 && started.elapsed() >= std::time::Duration::from_millis(8) {
             break;
         }
     }
@@ -7489,6 +7568,7 @@ struct ClientConfig {
     last_user_gesture_ms: Arc<AtomicU64>,
     restored_session_load: Arc<AtomicBool>,
     has_finished_document_load: Arc<AtomicBool>,
+    cf_challenge_active: Arc<AtomicBool>,
     spawned_at_ms: u64,
     no_gesture_urls: Arc<Mutex<HashMap<String, u64>>>,
     last_drag_files: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>,
@@ -7725,6 +7805,7 @@ impl ClientConfig {
             last_user_gesture_ms: Arc::new(AtomicU64::new(last_user_gesture_ms)),
             restored_session_load: Arc::new(AtomicBool::new(false)),
             has_finished_document_load: Arc::new(AtomicBool::new(false)),
+            cf_challenge_active: Arc::new(AtomicBool::new(false)),
             spawned_at_ms: monotonic_millis(),
             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
             last_drag_files: Arc::new(Mutex::new(None)),
@@ -8622,7 +8703,8 @@ wrap_load_handler! {
             {
                 self.cfg.set_active_local_file_doc(None);
                 let doc_host = parse_http_host_port(&u).map(|(h, _)| h).unwrap_or_default();
-                let is_cf_challenge = u.contains("/cdn-cgi/challenge-platform");
+                let is_cf_challenge = u.contains("/cdn-cgi/challenge-platform")
+                    || self.cfg.cf_challenge_active.load(Ordering::Acquire);
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
                     tab_id: self.cfg.tab_id,
                     url: u,
@@ -8996,6 +9078,7 @@ wrap_resource_request_handler! {
             let rtype = req.resource_type();
             if rtype == ResourceType::MAIN_FRAME {
                 self.cfg.tab_adblocked_count.store(0, Ordering::Release);
+                self.cfg.cf_challenge_active.store(false, Ordering::Release);
                 let mut effective_url = url;
                 let parsed_host = parse_http_host_port(&effective_url).map(|(h, _)| h);
                 let is_local_or_ext = parsed_host.as_deref().map_or(true, |h| {
@@ -9083,13 +9166,11 @@ wrap_resource_request_handler! {
                 }
                 return ReturnValue::CONTINUE;
             }
-            if cached_gpc_enabled(&self.cfg.shared_shell) {
-                req.set_header_by_name(
-                    Some(&CefString::from("Sec-GPC")),
-                    Some(&CefString::from("1")),
-                    1,
-                );
-            }
+            // Note: `Sec-GPC: 1` is intentionally restricted to top-level `MAIN_FRAME` navigations
+            // above. Injecting `Sec-GPC` on subresources in `on_before_resource_load` runs before
+            // Chromium's `CorsURLLoader` and (since CEF does not expose `cors_exempt_headers` and
+            // `sec-gpc` is not CORS-safelisted) triggers failing `OPTIONS` preflights on cross-origin
+            // `fetch`/XHR/Cloudflare Turnstile/Dark Reader stylesheet requests.
             let Some((req_host, _)) = parse_http_host_port(&url) else {
                 return ReturnValue::CONTINUE;
             };
@@ -9209,6 +9290,36 @@ wrap_resource_request_handler! {
                 return ReturnValue::CANCEL;
             }
             ReturnValue::CONTINUE
+        }
+
+        fn on_resource_response(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            response: Option<&mut Response>,
+        ) -> ::std::os::raw::c_int {
+            if self.cfg.is_ui || self.cfg.is_ext_popup {
+                return 0;
+            }
+            if let (Some(req), Some(resp)) = (request, response) {
+                if req.resource_type() == ResourceType::MAIN_FRAME {
+                    let status = resp.status();
+                    let cf_mitigated =
+                        cef_str_userfree(resp.header_by_name(Some(&CefString::from("cf-mitigated"))));
+                    let server =
+                        cef_str_userfree(resp.header_by_name(Some(&CefString::from("server"))));
+                    let is_cf = crate::common::is_cloudflare_challenge_response(
+                        status,
+                        &cf_mitigated,
+                        &server,
+                    );
+                    self.cfg
+                        .cf_challenge_active
+                        .store(is_cf, Ordering::Release);
+                }
+            }
+            0
         }
     }
 }
@@ -9531,12 +9642,24 @@ wrap_request_handler! {
             &self,
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            _request: Option<&mut Request>,
+            request: Option<&mut Request>,
             _is_navigation: ::std::os::raw::c_int,
             _is_download: ::std::os::raw::c_int,
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
+            if !self.cfg.is_ui && !self.cfg.is_ext_popup {
+                if let Some(req) = request {
+                    let url = cef_str_userfree(req.url());
+                    if (starts_with_ignore_ascii_case(&url, "blob:")
+                        || starts_with_ignore_ascii_case(&url, "data:"))
+                        && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
+                        && !is_blocked_local_ipc_url(&url, 0)
+                    {
+                        return None;
+                    }
+                }
+            }
             Some(SingularityResourceRequestHandler::new(self.cfg.clone()))
         }
 
@@ -12865,6 +12988,7 @@ fn spawn_cef_child_browser_inner(
         last_user_gesture_ms: Arc::clone(&last_user_gesture_ms),
         restored_session_load: Arc::clone(&restored_session_load),
         has_finished_document_load,
+        cf_challenge_active: Arc::new(AtomicBool::new(false)),
         spawned_at_ms: monotonic_millis(),
         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
         last_drag_files: Arc::new(Mutex::new(None)),
@@ -15395,6 +15519,25 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        if !starts_with_ignore_ascii_case(&target_url, "chrome-extension://") {
+                            // Fast-path: never stall website Service Workers (YouTube, Gmail,
+                            // Cloudflare, etc.) behind extension sync queue! Resume + detach in <0.1ms.
+                            let resumed = !waiting
+                                || cdp_send_fire_and_forget(
+                                    Some(sid),
+                                    "Runtime.runIfWaitingForDebugger",
+                                    serde_json::json!({}),
+                                );
+                            let detached = resumed
+                                && cdp_send_fire_and_forget(
+                                    None,
+                                    "Target.detachFromTarget",
+                                    serde_json::json!({ "sessionId": sid }),
+                                );
+                            if detached {
+                                return;
+                            }
+                        }
                         enqueue_cdp_attached_target(CdpAttachedEvent {
                             session_id: sid.to_string(),
                             target_id,
@@ -15405,7 +15548,9 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                     }
                 }
             }
-            "Target.targetCreated" | "Target.targetInfoChanged" => {
+            "Target.targetCreated" => {
+                // Only react to brand-new extension targets (never `Target.targetInfoChanged`,
+                // which fires on every title change and attach/detach flip causing a CDP storm).
                 if let Some(info) = val.get("params").and_then(|p| p.get("targetInfo")) {
                     let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -15419,7 +15564,7 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                             || kind == "other")
                         && starts_with_ignore_ascii_case(url, "chrome-extension://")
                     {
-                        nudge_ext_worker_sync_cef(true);
+                        nudge_ext_worker_sync_for_offscreen_cef();
                     }
                 }
             }
@@ -15702,6 +15847,81 @@ fn cdp_pipe_io_arg() -> Option<String> {
     current_cdp_bridge().map(|b| b.chrome_io_arg.clone())
 }
 
+fn cdp_send_fire_and_forget(
+    session_id: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> bool {
+    let Some(bridge) = current_cdp_bridge() else {
+        return false;
+    };
+    if !bridge.alive.load(Ordering::Acquire) {
+        return false;
+    }
+    let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
+    let payload = if let Some(sid) = session_id {
+        serde_json::json!({
+            "id": id,
+            "sessionId": sid,
+            "method": method,
+            "params": params,
+        })
+    } else {
+        serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+    };
+    let Ok(mut bytes) = serde_json::to_vec(&payload) else {
+        return false;
+    };
+    bytes.push(0u8);
+    bridge.write_tx.try_send((id, bytes)).is_ok()
+}
+
+/// Non-destructive Win32 message-queue heartbeat (`PeekMessageW` with `PM_NOREMOVE = 0`).
+/// Updates Windows' internal `THREADINFO::timeLastRead` so DWM never marks Singularity
+/// "Not Responding" while waiting for a brief synchronous CEF/CDP round-trip, leaving
+/// posted/queued `WM_*` messages untouched (Win32 may still deliver pending inter-thread
+/// `SendMessage` calls, which is safe here since callers hold no UI `RefCell` borrows).
+fn win32_ui_heartbeat_peek() {
+    #[repr(C)]
+    struct Win32Msg {
+        hwnd: *mut core::ffi::c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        lprivate: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn PeekMessageW(
+            lp_msg: *mut Win32Msg,
+            hwnd: *mut core::ffi::c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+    }
+    let mut msg = Win32Msg {
+        hwnd: std::ptr::null_mut(),
+        message: 0,
+        wparam: 0,
+        lparam: 0,
+        time: 0,
+        pt_x: 0,
+        pt_y: 0,
+        lprivate: 0,
+    };
+    unsafe {
+        let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0);
+    }
+}
+
 fn cdp_call(
     method: &str,
     params: serde_json::Value,
@@ -15718,6 +15938,12 @@ fn cdp_call_session(
     timeout: std::time::Duration,
     pump_ui: bool,
 ) -> Result<serde_json::Value, String> {
+    if pump_ui && IN_CEF_PUMP.with(|f| f.get()) {
+        return Err(format!(
+            "CDP '{}' refused inside re-entrant CEF pump",
+            method
+        ));
+    }
     let bridge = current_cdp_bridge()
         .ok_or_else(|| "CDP pipe bridge not initialized".to_string())?;
     if !bridge.alive.load(Ordering::Acquire) {
@@ -15779,6 +16005,7 @@ fn cdp_call_session(
 
     if pump_ui {
         let start = std::time::Instant::now();
+        let mut last_peek = start;
         loop {
             match rx.try_recv() {
                 Ok(res) => return res,
@@ -15796,6 +16023,10 @@ fn cdp_call_session(
                     method,
                     timeout.as_millis()
                 ));
+            }
+            if last_peek.elapsed() >= std::time::Duration::from_millis(50) {
+                win32_ui_heartbeat_peek();
+                last_peek = std::time::Instant::now();
             }
             pump_cef_message_loop();
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -16536,7 +16767,6 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
     let heal_marker = roaming_root.join("ext_prefs_healed_v3048.marker");
     let heal_marker_exists = std::fs::symlink_metadata(&heal_marker).is_ok();
     let needs_pref_heal = !loaded_by_norm.is_empty() && !heal_marker_exists;
-    let mut all_healed_ok = true;
 
     for (norm, (dir_id, dir_path)) in &wanted_by_norm {
         if let Some(rt_id) = loaded_by_norm.get(norm) {
@@ -16548,7 +16778,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
             match cdp_call(
                 "Extensions.loadUnpacked",
                 serde_json::json!({ "path": abs }),
-                std::time::Duration::from_millis(5000),
+                std::time::Duration::from_millis(2500),
                 true,
             ) {
                 Ok(val) => {
@@ -16560,7 +16790,6 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
                     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, eff_id);
                 }
                 Err(err) => {
-                    all_healed_ok = false;
                     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
                     eprintln!(
                         "[singularity-cef] One-time v3.0.48 permission heal reload failed for '{}': {}",
@@ -16574,7 +16803,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         match cdp_call(
             "Extensions.loadUnpacked",
             serde_json::json!({ "path": abs }),
-            std::time::Duration::from_millis(5000),
+            std::time::Duration::from_millis(3000),
             true,
         ) {
             Ok(val) => {
@@ -16583,7 +16812,6 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
                 }
             }
             Err(err) => {
-                all_healed_ok = false;
                 eprintln!(
                     "[singularity-cef] Dynamic startup load failed for '{}': {}",
                     dir_id, err
@@ -16592,7 +16820,9 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         }
     }
 
-    if !heal_marker_exists && all_healed_ok {
+    // Write the one-time marker unconditionally once the heal pass has been attempted so a single
+    // failing/broken unpacked extension never causes a multi-second startup stall on every launch.
+    if !heal_marker_exists {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -16624,7 +16854,8 @@ static CDP_AUTO_ATTACH_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn cdp_auto_attach_worker_filter() -> serde_json::Value {
     serde_json::json!([
         { "type": "service_worker", "exclude": false },
-        { "type": "background_page", "exclude": false }
+        { "type": "background_page", "exclude": false },
+        { "exclude": true }
     ])
 }
 
@@ -16675,6 +16906,59 @@ fn enqueue_cdp_paused(ev: CdpPausedEvent) {
         guard.paused_events.push_back(ev);
         shared.cvar.notify_one();
     }
+}
+
+fn build_extension_worker_tab_state_update_js(
+    tab_id: u64,
+    url: &str,
+    title: &str,
+    audible: bool,
+    all_tabs: &[ExtensionTabSnapshot],
+) -> String {
+    let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+    let title_json = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
+    let tid = if tab_id == 0 {
+        1
+    } else {
+        tab_id.min(i32::MAX as u64)
+    };
+    let audible_json = if audible { "true" } else { "false" };
+    let all_tabs_json = serde_json::to_string(all_tabs).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        r#"(function(){{
+  if (!globalThis.__sgSwShimInstalled && !globalThis.__sgExtPopupShimInstalled) return false;
+  const u = {url_json};
+  const ti = {title_json};
+  const tid = {tid};
+  const aud = {audible_json};
+  const all = {all_tabs_json};
+  globalThis.__sgActiveTab = u ? {{
+    id: tid, index: 0, windowId: 1, active: true, highlighted: true,
+    pinned: false, incognito: false, selected: true, status: 'complete',
+    url: u, pendingUrl: '', title: ti || u, audible: !!aud,
+    discarded: false, autoDiscardable: true, mutedInfo: {{ muted: false }},
+    width: 1280, height: 800
+  }} : null;
+  globalThis.__sgAllTabs = Array.isArray(all) && all.length > 0
+    ? all.map((t, idx) => ({{
+        id: (t && t.tab_id) || (idx + 1), index: idx, windowId: 1,
+        active: !!(t && t.active), highlighted: !!(t && t.active),
+        pinned: !!(t && t.pinned), incognito: false, selected: !!(t && t.active),
+        status: 'complete', url: (t && t.url) || '', pendingUrl: '',
+        title: (t && t.title) || (t && t.url) || '', audible: !!(t && t.audible),
+        discarded: false, autoDiscardable: true, mutedInfo: {{ muted: false }},
+        width: 1280, height: 800
+      }}))
+    : (globalThis.__sgActiveTab ? [Object.assign({{}}, globalThis.__sgActiveTab)] : []);
+  try {{ if (typeof globalThis.__sgSwRepatch === 'function') globalThis.__sgSwRepatch(); }} catch (_) {{}}
+  return true;
+}})();"#,
+        url_json = url_json,
+        title_json = title_json,
+        tid = tid,
+        audible_json = audible_json,
+        all_tabs_json = all_tabs_json
+    )
 }
 
 fn build_extension_worker_shim_js(
@@ -17197,16 +17481,36 @@ fn build_extension_worker_shim_js(
       return false;
     }};
 
-    const refreshNativeTabCache = (origQuery, ns) => {{
+    let cachedNativeTabs = null;
+    let lastNativeTabRefreshAt = 0;
+    let nativeTabRefreshPromise = null;
+    let nativeTabRefreshForced = false;
+    const sgTabUrlAtCache = new Map();
+
+    const refreshNativeTabCache = (origQuery, ns, force) => {{
       if (typeof origQuery !== 'function') return Promise.resolve([]);
-      return new Promise((resolve) => {{
+      const now = Date.now();
+      if (!force && Array.isArray(cachedNativeTabs) && (now - lastNativeTabRefreshAt) < 2000) {{
+        return Promise.resolve(cachedNativeTabs);
+      }}
+      if (nativeTabRefreshPromise && (!force || nativeTabRefreshForced)) {{
+        return nativeTabRefreshPromise;
+      }}
+      let settled = false;
+      let p = null;
+      p = new Promise((resolve) => {{
         try {{
-          let settled = false;
           const done = (tabs) => {{
             if (settled) return;
             settled = true;
+            if (nativeTabRefreshPromise === p) {{
+              nativeTabRefreshPromise = null;
+              nativeTabRefreshForced = false;
+            }}
+            lastNativeTabRefreshAt = Date.now();
             try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
             const list = Array.isArray(tabs) ? tabs : [];
+            cachedNativeTabs = list;
             try {{
               const sgTabs = getAllTabs();
               for (let i = 0; i < list.length; i++) {{
@@ -17215,11 +17519,24 @@ fn build_extension_worker_shim_js(
                   realTabIdByUrl.set(nt.url, nt.id);
                 }}
               }}
+              const usedNativeIds = new Set();
               for (let i = 0; i < sgTabs.length; i++) {{
                 const sg = sgTabs[i];
                 if (!sg || typeof sg.url !== 'string' || !sg.url) continue;
-                const match = list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url);
-                if (match) sgToNativeTabId.set(Number(sg.id), match.id);
+                const sgNumId = Number(sg.id);
+                const prevNativeId = sgToNativeTabId.get(sgNumId);
+                const match =
+                  list.find((nt) => nt && Number(nt.id) === sgNumId && nt.url === sg.url) ||
+                  (prevNativeId !== undefined
+                    ? list.find((nt) => nt && nt.id === prevNativeId && nt.url === sg.url && !usedNativeIds.has(nt.id))
+                    : null) ||
+                  list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url && !usedNativeIds.has(nt.id)) ||
+                  list.find((nt) => nt && typeof nt.id === 'number' && nt.url === sg.url);
+                if (match) {{
+                  usedNativeIds.add(match.id);
+                  sgToNativeTabId.set(sgNumId, match.id);
+                  sgTabUrlAtCache.set(sgNumId, sg.url);
+                }}
               }}
             }} catch (_) {{}}
             resolve(list);
@@ -17229,34 +17546,60 @@ fn build_extension_worker_shim_js(
             res.then(done, () => done([]));
           }}
         }} catch (_) {{
+          settled = true;
+          if (nativeTabRefreshPromise === p) {{
+            nativeTabRefreshPromise = null;
+            nativeTabRefreshForced = false;
+          }}
           resolve([]);
         }}
       }});
+      if (!settled) {{
+        nativeTabRefreshPromise = p;
+        nativeTabRefreshForced = !!force;
+      }}
+      return p;
     }};
 
     const resolveNativeTabIdAsync = (requestedTabId, origQuery, ns) => {{
       const numId = Number(requestedTabId);
       if (!Number.isFinite(numId)) return Promise.resolve(requestedTabId);
-      if (typeof origQuery !== 'function') {{
-        const cached = sgToNativeTabId.get(numId);
-        return Promise.resolve(cached !== undefined ? cached : requestedTabId);
+      const sgTabsNow = getAllTabs();
+      const sgTabNow = sgTabsNow.find((t) => t && Number(t.id) === numId);
+      const cachedId = sgToNativeTabId.get(numId);
+      if (
+        cachedId !== undefined &&
+        (Date.now() - lastNativeTabRefreshAt) < 2000 &&
+        (!sgTabNow || !sgTabNow.url || sgTabUrlAtCache.get(numId) === sgTabNow.url)
+      ) {{
+        return Promise.resolve(cachedId);
       }}
-      return refreshNativeTabCache(origQuery, ns).then((nativeTabs) => {{
+      if (typeof origQuery !== 'function') {{
+        return Promise.resolve(cachedId !== undefined ? cachedId : requestedTabId);
+      }}
+      const needsForce = !!(sgTabNow && sgTabNow.url && sgTabUrlAtCache.get(numId) !== sgTabNow.url);
+      return refreshNativeTabCache(origQuery, ns, needsForce).then((nativeTabs) => {{
         const list = Array.isArray(nativeTabs) ? nativeTabs : [];
         const sgTabs = getAllTabs();
         const sgTab = sgTabs.find((t) => t && Number(t.id) === numId);
         if (sgTab) {{
           if (typeof sgTab.url === 'string' && sgTab.url) {{
             const sameIdAndUrl = list.find((t) => t && Number(t.id) === numId && t.url === sgTab.url);
-            if (sameIdAndUrl) return numId;
+            if (sameIdAndUrl) {{
+              sgToNativeTabId.set(numId, numId);
+              sgTabUrlAtCache.set(numId, sgTab.url);
+              return numId;
+            }}
             const exact = list.find((t) => t && typeof t.id === 'number' && t.url === sgTab.url);
             if (exact) {{
               sgToNativeTabId.set(numId, exact.id);
+              sgTabUrlAtCache.set(numId, sgTab.url);
               return exact.id;
             }}
             const mappedByUrl = realTabIdByUrl.get(sgTab.url);
             if (typeof mappedByUrl === 'number' && mappedByUrl > 0) {{
               sgToNativeTabId.set(numId, mappedByUrl);
+              sgTabUrlAtCache.set(numId, sgTab.url);
               return mappedByUrl;
             }}
             const sgOrigin = getUrlOriginSafe(sgTab.url);
@@ -17264,6 +17607,7 @@ fn build_extension_worker_shim_js(
               const byOrigin = list.find((t) => t && typeof t.id === 'number' && getUrlOriginSafe(t.url) === sgOrigin);
               if (byOrigin) {{
                 sgToNativeTabId.set(numId, byOrigin.id);
+                sgTabUrlAtCache.set(numId, sgTab.url);
                 return byOrigin.id;
               }}
             }}
@@ -17272,6 +17616,7 @@ fn build_extension_worker_shim_js(
             const activeNative = list.find((t) => t && typeof t.id === 'number' && t.active && (!t.url || /^(https?|file):\/\//i.test(t.url)));
             if (activeNative) {{
               sgToNativeTabId.set(numId, activeNative.id);
+              if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
               return activeNative.id;
             }}
           }}
@@ -18354,12 +18699,21 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     );
                                 }
                             } else {
-                                if ev.waiting_for_debugger {
+                                if ev.waiting_for_debugger
+                                    && cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        serde_json::json!({}),
+                                        std::time::Duration::from_millis(800),
+                                        false,
+                                    )
+                                    .is_err()
+                                {
                                     let _ = cdp_call_session(
                                         Some(&ev.session_id),
                                         "Runtime.runIfWaitingForDebugger",
                                         serde_json::json!({}),
-                                        std::time::Duration::from_millis(1000),
+                                        std::time::Duration::from_millis(800),
                                         false,
                                     );
                                 }
@@ -18367,7 +18721,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     None,
                                     "Target.detachFromTarget",
                                     serde_json::json!({ "sessionId": ev.session_id }),
-                                    std::time::Duration::from_millis(1000),
+                                    std::time::Duration::from_millis(800),
                                     false,
                                 );
                             }
@@ -18477,14 +18831,17 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         continue;
                     }
 
-                    let js = build_extension_worker_shim_js(
+                    // Lightweight ~700-byte state update for already-shimmed sessions (avoids
+                    // re-sending 60-89 KB shims across the 64 KiB CDP pipe on every title/tab change).
+                    let state_js = build_extension_worker_tab_state_update_js(
                         snap_tab_id,
                         &snap_url,
                         &snap_title,
                         snap_audible,
                         &snap_all_tabs,
                     );
-                    let dom_js = format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js);
+                    let mut full_js: Option<String> = None;
+                    let mut full_dom_js: Option<String> = None;
                     let auto_attach_active = CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire);
                     let mut interrupted_by_urgent = false;
 
@@ -18540,17 +18897,69 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             continue;
                         }
 
-                        if !installed_sessions.contains(&sid) {
-                            let _ = cdp_call_session(
+                        if installed_sessions.contains(&sid) {
+                            match cdp_call_session(
                                 Some(&sid),
-                                "Runtime.addBinding",
-                                serde_json::json!({ "name": "__sgSwBridge" }),
-                                std::time::Duration::from_millis(1000),
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": state_js.as_str(),
+                                    "silent": true,
+                                    "returnByValue": true
+                                }),
+                                std::time::Duration::from_millis(900),
                                 false,
-                            );
+                            ) {
+                                Ok(val)
+                                    if val
+                                        .pointer("/result/value")
+                                        .and_then(|v| v.as_bool())
+                                        == Some(true) =>
+                                {
+                                    continue;
+                                }
+                                Ok(_) => {
+                                    // Target navigated or reset its V8 context; fall through to re-install.
+                                    installed_sessions.remove(&sid);
+                                }
+                                Err(_) => {
+                                    sessions.remove(&tid);
+                                    installed_sessions.remove(&sid);
+                                    armed_breakpoints.remove(&sid);
+                                    if let Ok(mut reg) = ext_worker_sessions_set().lock() {
+                                        reg.remove(&sid);
+                                    }
+                                    stop_cdp_tab_capture_sessions(&sid);
+                                    continue;
+                                }
+                            }
                         }
 
-                        let eval_expr = if is_dom { dom_js.as_str() } else { js.as_str() };
+                        let _ = cdp_call_session(
+                            Some(&sid),
+                            "Runtime.addBinding",
+                            serde_json::json!({ "name": "__sgSwBridge" }),
+                            std::time::Duration::from_millis(1000),
+                            false,
+                        );
+
+                        let js_str = full_js.get_or_insert_with(|| {
+                            build_extension_worker_shim_js(
+                                snap_tab_id,
+                                &snap_url,
+                                &snap_title,
+                                snap_audible,
+                                &snap_all_tabs,
+                            )
+                        });
+                        let eval_expr = if is_dom {
+                            full_dom_js
+                                .get_or_insert_with(|| {
+                                    format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)
+                                })
+                                .as_str()
+                        } else {
+                            js_str.as_str()
+                        };
                         match cdp_call_session(
                             Some(&sid),
                             "Runtime.evaluate",

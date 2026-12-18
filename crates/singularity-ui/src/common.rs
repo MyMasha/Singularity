@@ -397,10 +397,16 @@ pub(crate) fn is_trusted_oauth_identity_host(host: &str) -> bool {
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_trusted_antibot_challenge_host(host: &str) -> bool {
     let norm = normalize_domain_label(host);
+    if norm == "challenges.cloudflare.com"
+        || norm.ends_with(".challenges.cloudflare.com")
+        || norm == "cloudflareinsights.com"
+        || norm.ends_with(".cloudflareinsights.com")
+    {
+        return true;
+    }
     matches!(
         norm.as_ref(),
-        "challenges.cloudflare.com"
-            | "hcaptcha.com"
+        "hcaptcha.com"
             | "newassets.hcaptcha.com"
             | "js.hcaptcha.com"
             | "imgs.hcaptcha.com"
@@ -411,6 +417,21 @@ pub(crate) fn is_trusted_antibot_challenge_host(host: &str) -> bool {
             | "client-api.arkoselabs.com"
             | "cdn.arkoselabs.com"
     )
+}
+
+/// Returns `true` when an HTTP main-frame response is a Cloudflare Managed Challenge / Turnstile
+/// interstitial (which renders on the site's own URL with HTTP 403/503 + `cf-mitigated: challenge`
+/// or `Server: cloudflare`, rather than on `challenges.cloudflare.com`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_cloudflare_challenge_response(
+    status: i32,
+    cf_mitigated: &str,
+    server: &str,
+) -> bool {
+    if cf_mitigated.trim().eq_ignore_ascii_case("challenge") {
+        return true;
+    }
+    (status == 403 || status == 503) && server.to_ascii_lowercase().contains("cloudflare")
 }
 
 /// Returns `true` when an HTTPS subresource request belongs to an embedded OAuth / Sign-In
@@ -1125,4 +1146,23 @@ mod tests {
             "data:text/plain;base64,SGVsbG8="
         ));
     }
+
+    #[test]
+    fn test_v3050_cloudflare_challenge_detection_and_hosts() {
+        assert!(is_trusted_antibot_challenge_host("challenges.cloudflare.com"));
+        assert!(is_trusted_antibot_challenge_host(
+            "turnstile.challenges.cloudflare.com"
+        ));
+        assert!(is_trusted_antibot_challenge_host("cloudflareinsights.com"));
+        assert!(!is_trusted_antibot_challenge_host("evil-cloudflare.com"));
+
+        assert!(is_cloudflare_challenge_response(403, "challenge", ""));
+        assert!(is_cloudflare_challenge_response(200, "CHALLENGE", ""));
+        assert!(is_cloudflare_challenge_response(403, "", "cloudflare"));
+        assert!(is_cloudflare_challenge_response(503, "", "Cloudflare-Nginx"));
+        assert!(!is_cloudflare_challenge_response(200, "", "cloudflare"));
+        assert!(!is_cloudflare_challenge_response(403, "", "nginx"));
+        assert!(!is_cloudflare_challenge_response(404, "", "cloudflare"));
+    }
 }
+

@@ -3090,7 +3090,7 @@ fn test_extension_tab_audio_capture_and_multi_permission_invariants() {
             && worker_shim_fn.contains("resolveNativeTabIdAsync")
             && cef_src.contains("\"ext_offscreen_created\" =>")
             && cef_src.contains("if op == \"ext_offscreen_created\"")
-            && cef_src.contains("let dom_js = format!(\"{}\\n{}\", TAB_CAPTURE_MEDIA_SHIM_JS, js);"),
+            && cef_src.contains("format!(\"{}\\n{}\", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)"),
         "build_extension_worker_shim_js and both Rust extension bridges must preserve real sender.tab.id, enforce 250ms permissions timeout guards, handle ext_offscreen_created CDP nudge, and run TAB_CAPTURE_MEDIA_SHIM_JS before worker shim on offscreen docs"
     );
 
@@ -3223,3 +3223,171 @@ fn v3_0_49_proton_trap_proxy_sw_before_script_and_shazam_tabcapture_invariants()
         "cef_runtime::run_cef_extension_smoke_checks must exist and be wired into windows_loop.rs --smoke-test-cef failure gating"
     );
 }
+
+#[test]
+fn v3_0_50_lag_freeze_black_context_menu_and_cloudflare_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
+    let state_src = read_crate_file("src/server/windows_state.rs").replace("\r\n", "\n");
+    let wasapi_src = read_crate_file("src/wasapi_loopback.rs").replace("\r\n", "\n");
+    let adblock_src = read_crate_file("src/adblock_cache.rs").replace("\r\n", "\n");
+    let common_src = read_crate_file("src/common.rs").replace("\r\n", "\n");
+    let app_js = read_crate_file("assets/ui/app.js").replace("\r\n", "\n");
+
+    // 1. Lag fix: 700-byte state-update fast path for already-installed extension targets,
+    //    no Target.targetInfoChanged storm nudge, instant fire-and-forget non-ext SW resume,
+    //    2s TTL + deduplication on resolveNativeTabIdAsync, and zero cb.url() FFI in PCM broadcast.
+    let dispatch_fn = slice_between(&cef_src, "fn dispatch_cdp_frame(", "struct CdpPipeBridge {");
+    assert!(
+        !dispatch_fn.contains("\"Target.targetInfoChanged\"")
+            && dispatch_fn.contains("\"Target.targetCreated\" =>")
+            && dispatch_fn.contains("cdp_send_fire_and_forget(")
+            && dispatch_fn.contains("nudge_ext_worker_sync_for_offscreen_cef();"),
+        "dispatch_cdp_frame must fast-resume/detach non-extension SWs via cdp_send_fire_and_forget and never trigger CDP storms on Target.targetInfoChanged"
+    );
+    let sync_thread_fn = slice_between(
+        &cef_src,
+        "fn ensure_ext_worker_sync_thread(",
+        "fn nudge_ext_worker_sync_cef(",
+    );
+    assert!(
+        cef_src.contains("fn build_extension_worker_tab_state_update_js(")
+            && sync_thread_fn.contains("let state_js = build_extension_worker_tab_state_update_js(")
+            && sync_thread_fn.contains("if installed_sessions.contains(&sid) {")
+            && sync_thread_fn.contains("let mut full_js: Option<String> = None;"),
+        "ensure_ext_worker_sync_thread must send lightweight state_js to installed sessions and lazily build full shims only for uninstalled targets"
+    );
+    assert!(
+        cef_src.matches("let nativeTabRefreshPromise = null;").count() >= 2
+            && cef_src.matches("const sgTabUrlAtCache = new Map();").count() >= 2,
+        "Both popup and worker shims must cache sgToNativeTabId with TTL and deduplicate concurrent chrome.tabs.query calls"
+    );
+    assert!(
+        wasapi_src.contains("if let Err(e) = std::thread::Builder::new()")
+            && wasapi_src.contains("if map.get(&session_id).is_some_and(|entry| entry.started_seq == seq)"),
+        "wasapi_loopback must remove ACTIVE_CAPTURES entry if spawning the capture thread fails"
+    );
+    let pcm_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::ExtensionTabCapturePcm {",
+        "CefCallbackEvent::SetTabAudioMuted {",
+    );
+    assert!(
+        pcm_arm.contains("st.tab_last_urls.get(tid)")
+            && !pcm_arm.contains("cb.url()")
+            && pcm_arm.contains("Duration::from_millis(12)"),
+        "ExtensionTabCapturePcm must use cached tab_last_urls instead of cb.url() FFI across all tabs and avoid 250Hz 4ms pump clamping"
+    );
+
+    // 2. Anti-freeze ("Not Responding") fixes: 8ms time-budgeted pump_cef_message_loop,
+    //    IN_CEF_PUMP re-entrancy guard + PeekMessageW(PM_NOREMOVE) heartbeat in cdp_call_session,
+    //    unconditional v3.0.48 heal marker write, defensive auto-attach exclude catch-all, and
+    //    off-main-thread UnloadTab scroll snapshot.
+    let pump_fn = slice_between(
+        &cef_src,
+        "pub fn pump_cef_message_loop() {",
+        "pub fn set_cef_nestable_tasks_allowed(",
+    );
+    assert!(
+        pump_fn.contains("for i in 0..4")
+            && pump_fn.contains("Duration::from_millis(8)"),
+        "pump_cef_message_loop must enforce a 4-iteration / 8ms time budget so Chromium cannot starve Win32 input/paint"
+    );
+    let cdp_session_fn = slice_between(&cef_src, "fn cdp_call_session(", "struct FrozenTabEntry {");
+    assert!(
+        cdp_session_fn.contains("if pump_ui && IN_CEF_PUMP.with(|f| f.get())")
+            && cdp_session_fn.contains("win32_ui_heartbeat_peek();")
+            && cef_src.contains("fn win32_ui_heartbeat_peek()")
+            && cef_src.contains("PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0)"),
+        "cdp_call_session must refuse re-entrant pump_ui deadlocks and call PeekMessageW(PM_NOREMOVE) to prevent Windows ghost-window hangs"
+    );
+    let auto_filter = slice_between(
+        &cef_src,
+        "fn cdp_auto_attach_worker_filter()",
+        "struct CdpAttachedEvent {",
+    );
+    assert!(
+        auto_filter.contains("\"exclude\": true"),
+        "cdp_auto_attach_worker_filter must include defensive exclude:true catch-all"
+    );
+    assert!(
+        loop_src.contains(".name(\"sg-tab-scroll-snap\".into())")
+            && loop_src.contains("last_history_disk_flush.elapsed() >= Duration::from_secs(30)"),
+        "windows_loop.rs must offload UnloadTab scroll snapshot I/O and relax main-thread history disk flush interval to 30s"
+    );
+
+    // 3. Solid-black right-click context menu fixes:
+    //    - reveal_floating_popover_now never wipes pending_open when !fp.ready, never calls
+    //      tao fp.window.set_visible(true) (which strips WS_CLIPCHILDREN), and explicitly
+    //      bounds + shows fp.browser before uncloaking.
+    //    - MainEventsCleared never prematurely uncloaks an unready popover at 1200ms.
+    //    - notifyPopoverPainted has a 90ms setTimeout DWM-cloak fallback.
+    let reveal_fn = slice_between(
+        &state_src,
+        "pub(super) fn reveal_floating_popover_now(&mut self) {",
+        "pub(super) fn close_floating_popover(&mut self) {",
+    );
+    assert!(
+        reveal_fn.contains("if fp.ready {\n                fp.pending_open = None;\n            }")
+            && !reveal_fn.contains("fp.window.set_visible(true);")
+            && reveal_fn.contains("show_floating_popover_noactivate(hwnd);")
+            && reveal_fn.contains("enforce_floating_popover_style_win32(hwnd);")
+            && reveal_fn.contains("let _ = fp.browser.set_visible(true);")
+            && reveal_fn.contains("set_win32_window_cloaked(hwnd, false);"),
+        "reveal_floating_popover_now must preserve pending_open while !fp.ready, avoid tao set_visible(true), enforce styles + show child CEF HWND, then uncloak"
+    );
+    assert!(
+        loop_src.contains("(fp.ready || fp.opened_at.elapsed() >= Duration::from_secs(5))")
+            && loop_src.contains("let timeout_ms = if fp.ready { 700 } else { 3500 };"),
+        "windows_loop.rs must not prematurely uncloak an unready floating popover before PageFinished"
+    );
+    let notify_fn = slice_between(
+        &app_js,
+        "function notifyPopoverPainted(revealSeq, renderSeq) {",
+        "async function renderPopoverContent(root, kind, payload) {",
+    );
+    assert!(
+        notify_fn.contains("fallbackTimer = setTimeout(notify, 90);")
+            && notify_fn.contains("clearTimeout(fallbackTimer)"),
+        "notifyPopoverPainted must include a 90ms setTimeout fallback with clearTimeout cleanup"
+    );
+
+    // 4. Cloudflare Turnstile fixes:
+    //    - Sec-GPC restricted strictly to top-level MAIN_FRAME (zero subresource OOR-CORS preflight breakage)
+    //    - on_resource_response + ClientConfig::cf_challenge_active skips shields_guard.js FP overrides
+    //    - resource_request_handler returns None for safe blob:/data: requests
+    //    - on_context_created skips init_script & passive observers on anti-bot challenge frames
+    //    - adblock_cache.rs reports WebGL GLSL ES 3.00 for WebGL2, skips non-2D canvases, and checks _cf_chl_opt
+    let res_req_handler = slice_between(
+        &cef_src,
+        "struct SingularityResourceRequestHandler {",
+        "fn resolve_frame_origin(",
+    );
+    assert!(
+        res_req_handler.matches("\"Sec-GPC\"").count() == 1
+            && res_req_handler.contains("fn on_resource_response(")
+            && res_req_handler.contains("is_cloudflare_challenge_response(")
+            && res_req_handler.contains("cf_challenge_active"),
+        "SingularityResourceRequestHandler must inject Sec-GPC only on MAIN_FRAME and detect Cloudflare Managed Challenge responses via on_resource_response"
+    );
+    let rrh_factory = slice_between(
+        &cef_src,
+        "fn resource_request_handler(",
+        "fn on_certificate_error(",
+    );
+    assert!(
+        rrh_factory.contains("starts_with_ignore_ascii_case(&url, \"blob:\")")
+            && rrh_factory.contains("return None;"),
+        "SingularityRequestHandler::resource_request_handler must bypass CefProxyingURLLoaderFactory for safe blob:/data: requests"
+    );
+    assert!(
+        cef_src.contains("|| self.cfg.cf_challenge_active.load(Ordering::Acquire);")
+            && cef_src.contains("let is_antibot_frame = frame_url.contains(\"/cdn-cgi/challenge-platform\")")
+            && common_src.contains("pub(crate) fn is_cloudflare_challenge_response(")
+            && adblock_src.contains("isWebGL2 ? \"WebGL GLSL ES 3.00\" : \"WebGL GLSL ES 1.0\"")
+            && adblock_src.contains("window._cf_chl_opt || window.__CF$cv$params")
+            && adblock_src.contains("if (!canvas.getContext || !canvas.getContext(\"2d\")) return null;"),
+        "Cloudflare Managed Challenges must be exempted from shields_guard.js & anti-bot frame tampering, and WebGL2 GLSL version / canvas clone must be spec-compliant"
+    );
+}
+
