@@ -9936,7 +9936,8 @@ mod tests {
             ),
             POPUP_CEF_PUMP_MS
         );
-        // Idle visible window drops strictly below 2 Hz (>= 500 ms)
+        // Visible foreground idle stays responsive (<= 50 ms) because mouse/scroll/keyboard input
+        // inside child CEF HWNDs never updates `last_activity_at`, while minimized drops to <= 1 Hz.
         let idle_ms = compute_cef_pump_ceiling_ms(
             false,
             false,
@@ -9948,8 +9949,15 @@ mod tests {
             false,
         );
         assert_eq!(idle_ms, IDLE_CEF_PUMP_MS);
-        assert!(idle_ms >= 500, "idle ceiling must be < 2 Hz (>= 500 ms)");
-        // Power saver mode slows idle pumping to 1000 ms (1 Hz), cools burst faster (350 ms),
+        assert!(
+            idle_ms <= 50,
+            "visible foreground idle ceiling must stay responsive (<= 50 ms)"
+        );
+        assert!(
+            MINIMIZED_CEF_PUMP_MS >= 1000 && POWER_SAVER_MINIMIZED_CEF_PUMP_MS >= 2000,
+            "minimized ceiling must stay <= 1 Hz (>= 1000 ms)"
+        );
+        // Power saver mode relaxes visible idle to 150 ms, cools burst faster (350 ms),
         // caps loading pump to 60 Hz (16 ms), and drops minimized pump to 0.5 Hz (2000 ms).
         assert_eq!(
             compute_cef_pump_ceiling_ms(
