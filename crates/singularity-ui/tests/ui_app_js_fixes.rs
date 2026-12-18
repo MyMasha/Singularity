@@ -11457,3 +11457,109 @@ const workerJs = workerTpl
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn test_v3051_ext_tab_id_cache_and_non_poisoning_behavioral() {
+    let cef_src = common::read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let worker_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread()",
+    );
+    let raw_worker_shim = slice_between(worker_fn_src, "r#\"(function(){{", "url_json = url_json,");
+    let raw_worker_shim = raw_worker_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_worker_shim);
+    let raw_worker_shim = raw_worker_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_worker_shim);
+    let worker_shim_tpl = raw_worker_shim.replace("{{", "{").replace("}}", "}");
+
+    let probe = format!(
+        r#"
+const assert = require("assert");
+const workerTpl = {worker_tpl_json};
+
+const workerJs = workerTpl
+  .replace("{{url_json}}", JSON.stringify("https://cfamobilite.ymag.cloud/planning"))
+  .replace("{{title_json}}", JSON.stringify("NetYParéo"))
+  .replace("{{tid}}", "2")
+  .replace("{{audible_json}}", "false")
+  .replace("{{all_tabs_json}}", JSON.stringify([
+    {{ tab_id: 2, url: "https://cfamobilite.ymag.cloud/planning", title: "NetYParéo", active: true, audible: false, pinned: false }},
+  ]));
+
+(async () => {{
+  let queryCalls = 0;
+  let sentTabIds = [];
+  let messageListener = null;
+  const ns = {{
+    runtime: {{
+      id: "ext-v3051",
+      getManifest: () => ({{ permissions: ["tabs"] }}),
+      onMessage: {{
+        addListener(fn) {{ messageListener = fn; }},
+        removeListener() {{}},
+        hasListener() {{ return false; }},
+      }},
+    }},
+    tabs: {{
+      query(q, cb) {{
+        queryCalls++;
+        // Simulate CEF Alloy returning a different native tab id 505 for tab 2
+        cb([{{ id: 505, url: "https://cfamobilite.ymag.cloud/planning", active: true }}]);
+      }},
+      sendMessage(tabId, msg, opts, cb) {{
+        sentTabIds.push(tabId);
+        if (typeof opts === "function") opts({{ ok: true }});
+        else if (typeof cb === "function") cb({{ ok: true }});
+      }},
+    }},
+    storage: {{ local: {{ get(k, cb) {{ cb({{}}); }}, set(v, cb) {{ if (cb) cb(); }} }} }},
+  }};
+  const g = {{ chrome: ns, browser: ns }};
+  new Function("globalThis", "self", workerJs)(g, g);
+
+  // Register a listener and fire an incoming content-script message with native sender.tab.id = 888
+  let seenAlignedId = null;
+  g.chrome.runtime.onMessage.addListener((msg, sender) => {{
+    seenAlignedId = sender && sender.tab && sender.tab.id;
+  }});
+  assert.strictEqual(typeof messageListener, "function");
+  messageListener(
+    {{ hello: 1 }},
+    {{ url: "https://cfamobilite.ymag.cloud/planning", tab: {{ id: 888, url: "https://cfamobilite.ymag.cloud/planning" }} }},
+    () => {{}}
+  );
+  assert.strictEqual(seenAlignedId, 2, "sender.tab.id should align to Singularity tab 2");
+
+  // Because recordRealSenderTabId populated sgTabUrlAtCache & lastNativeTabRefreshAt,
+  // tabs.sendMessage(2, ...) must hit cache immediately with 0 extra chrome.tabs.query calls!
+  const beforeCalls = queryCalls;
+  g.chrome.tabs.sendMessage(2, {{ reply: true }});
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(queryCalls, beforeCalls, "recordRealSenderTabId must warm sgTabUrlAtCache so tabs.sendMessage hits cache");
+  assert.strictEqual(sentTabIds[0], 888, "must route to learned native tab 888");
+
+  // Unknown native tabId (e.g. 9999 from unshimmed tabs.onUpdated) must NOT be poisoned with firstWeb (505)!
+  g.chrome.tabs.sendMessage(9999, {{ directNative: true }});
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(sentTabIds[1], 9999, "unknown native tabId 9999 must pass through untouched without firstWeb poisoning");
+
+  console.log("V3051_ALL_BEHAVIORAL_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        worker_tpl_json = serde_json::to_string(&worker_shim_tpl).unwrap(),
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.51 behavioral test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3051_ALL_BEHAVIORAL_OK"),
+        "v3.0.51 Node behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+

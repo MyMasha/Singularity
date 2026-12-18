@@ -12,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 #[cfg(target_os = "windows")]
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -243,6 +243,8 @@ struct ActiveCaptureEntry {
 #[cfg(target_os = "windows")]
 static NEXT_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "windows")]
+static ACTIVE_CAPTURE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
 static ACTIVE_CAPTURES: OnceLock<Mutex<HashMap<String, ActiveCaptureEntry>>> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
@@ -250,13 +252,10 @@ fn active_captures_map() -> &'static Mutex<HashMap<String, ActiveCaptureEntry>> 
     ACTIVE_CAPTURES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Returns whether any WASAPI tab-capture session is currently running.
+/// Returns whether any WASAPI tab-capture session is currently running (lock-free hot path).
 #[cfg(target_os = "windows")]
 pub(crate) fn has_active_tab_capture() -> bool {
-    active_captures_map()
-        .lock()
-        .map(|m| !m.is_empty())
-        .unwrap_or(false)
+    ACTIVE_CAPTURE_COUNT.load(Ordering::Acquire) > 0
 }
 
 /// Non-Windows stub returning `false`.
@@ -269,10 +268,11 @@ pub(crate) fn has_active_tab_capture() -> bool {
 /// Stops an active capture session by `session_id`.
 #[cfg(target_os = "windows")]
 pub(crate) fn stop_wasapi_loopback_capture(session_id: &str) {
-    let entry = active_captures_map()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(session_id));
+    let entry = active_captures_map().lock().ok().and_then(|mut m| {
+        let removed = m.remove(session_id);
+        ACTIVE_CAPTURE_COUNT.store(m.len(), Ordering::Release);
+        removed
+    });
     if let Some(e) = entry {
         e.stop_flag.store(true, Ordering::Release);
     }
@@ -284,7 +284,11 @@ pub(crate) fn stop_all_wasapi_loopback_captures() {
     let entries: Vec<ActiveCaptureEntry> = active_captures_map()
         .lock()
         .ok()
-        .map(|mut m| m.drain().map(|(_, e)| e).collect())
+        .map(|mut m| {
+            let drained = m.drain().map(|(_, e)| e).collect();
+            ACTIVE_CAPTURE_COUNT.store(0, Ordering::Release);
+            drained
+        })
         .unwrap_or_default();
     for e in entries {
         e.stop_flag.store(true, Ordering::Release);
@@ -331,6 +335,7 @@ pub(crate) fn start_wasapi_loopback_capture(
                 started_seq: seq,
             },
         );
+        ACTIVE_CAPTURE_COUNT.store(map.len(), Ordering::Release);
     }
 
     let sid_thread = session_id.clone();
@@ -350,6 +355,7 @@ pub(crate) fn start_wasapi_loopback_capture(
                 {
                     map.remove(&sid_thread);
                 }
+                ACTIVE_CAPTURE_COUNT.store(map.len(), Ordering::Release);
             }
         })
     {
@@ -357,6 +363,7 @@ pub(crate) fn start_wasapi_loopback_capture(
             if map.get(&session_id).is_some_and(|entry| entry.started_seq == seq) {
                 map.remove(&session_id);
             }
+            ACTIVE_CAPTURE_COUNT.store(map.len(), Ordering::Release);
         }
         return Err(format!("Failed spawning WASAPI capture thread: {}", e));
     }

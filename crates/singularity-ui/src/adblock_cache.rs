@@ -605,7 +605,7 @@ pub(crate) fn evaluate_request(
     {
         let guard = read_mirror();
         if let Some(ref m) = *guard {
-            if m.shell_key == shell_key && m.generation == gen {
+            if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
                 let decision = m.engine.evaluate_request(
                     request_url,
                     request_host,

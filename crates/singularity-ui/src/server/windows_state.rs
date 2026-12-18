@@ -1057,6 +1057,32 @@ pub(super) fn reconcile_maximized_work_area_win32(hwnd: *mut core::ffi::c_void) 
     if !mismatch {
         return false;
     }
+
+    type ReconcileMemo = (usize, (i32, i32, i32, i32), (i32, i32, i32, i32), u8, std::time::Instant);
+    thread_local! {
+        static LAST_MAX_RECONCILE: std::cell::RefCell<Option<ReconcileMemo>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let key_hwnd = hwnd as usize;
+    let cur_client = (cx, cy, cw, ch);
+    let cur_work = (mx, my, mw, mh);
+    let now = std::time::Instant::now();
+    let prev_attempts = LAST_MAX_RECONCILE.with(|cell| {
+        if let Some((h, cr, wr, attempts, at)) = *cell.borrow() {
+            if h == key_hwnd
+                && cr == cur_client
+                && wr == cur_work
+                && now.saturating_duration_since(at) < Duration::from_millis(1500)
+            {
+                return attempts;
+            }
+        }
+        0
+    });
+    if prev_attempts >= 2 {
+        return false;
+    }
+
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -1069,7 +1095,22 @@ pub(super) fn reconcile_maximized_work_area_win32(hwnd: *mut core::ffi::c_void) 
         );
     }
     ensure_win32_clip_children(hwnd);
-    true
+    let after_client = get_win32_client_screen_rect(hwnd);
+    let changed = after_client.is_some_and(|after| after != cur_client);
+    LAST_MAX_RECONCILE.with(|cell| {
+        if changed {
+            *cell.borrow_mut() = None;
+        } else {
+            *cell.borrow_mut() = Some((
+                key_hwnd,
+                cur_client,
+                cur_work,
+                prev_attempts.saturating_add(1),
+                now,
+            ));
+        }
+    });
+    changed || prev_attempts == 0
 }
 
 /// Atomically moves and sizes a frameless `WS_POPUP` floating popover in physical screen pixels
@@ -1349,6 +1390,10 @@ pub(super) struct BrowserWindowState {
     pub(super) pending_page_html_saves: HashMap<u64, (String, PathBuf)>,
     pub(super) pending_external_protocol: Option<PendingExternalProtocolPrompt>,
     pub(super) last_external_protocol_launch: Option<(String, std::time::Instant)>,
+    pub(super) last_status_message: String,
+    pub(super) last_loading_progress_emitted: Option<(u64, f64, std::time::Instant)>,
+    pub(super) last_adblock_sync_at: Option<std::time::Instant>,
+    pub(super) last_ext_title_sync_at: Option<std::time::Instant>,
 }
 
 pub(super) struct PendingExternalProtocolPrompt {
@@ -1492,10 +1537,14 @@ impl BrowserWindowState {
             p.cloaked = false;
             p.pending_uncloak_deadline = None;
             p.opened_at = std::time::Instant::now();
+            // Never call `p.window.set_visible(true)` here: tao rewrites `GWL_STYLE` without
+            // `WS_CLIPCHILDREN` and fires `WM_ERASEBKGND`, painting solid black over the child
+            // Chromium HWND. Show via native Win32, enforce styles, reveal child CEF HWND, then uncloak.
+            show_floating_popover_noactivate(pop_hwnd);
+            enforce_floating_popover_style_win32(pop_hwnd);
+            let _ = p.browser.set_visible(true);
+            set_win32_window_cloaked(pop_hwnd, false);
             if p.auto_dismiss {
-                p.window.set_visible(true);
-                enforce_floating_popover_style_win32(pop_hwnd);
-                set_win32_window_cloaked(pop_hwnd, false);
                 super::win32_native::bring_win32_window_to_front(p.window.hwnd());
                 p.browser.focus();
             }
@@ -3127,6 +3176,10 @@ pub(super) fn create_browser_window(
         pending_page_html_saves: HashMap::new(),
         pending_external_protocol: None,
         last_external_protocol_launch: None,
+        last_status_message: String::new(),
+        last_loading_progress_emitted: None,
+        last_adblock_sync_at: None,
+        last_ext_title_sync_at: None,
     };
     st.capture_geometry(server_cfg, shared_shell);
     st.sync_layout();

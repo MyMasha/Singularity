@@ -3391,3 +3391,129 @@ fn v3_0_50_lag_freeze_black_context_menu_and_cloudflare_invariants() {
     );
 }
 
+#[test]
+fn v3_0_51_black_viewport_cdp_session_pump_and_perf_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
+    let state_src = read_crate_file("src/server/windows_state.rs").replace("\r\n", "\n");
+    let adblock_src = read_crate_file("src/adblock_cache.rs").replace("\r\n", "\n");
+    let wasapi_src = read_crate_file("src/wasapi_loopback.rs").replace("\r\n", "\n");
+    let app_js = read_crate_file("assets/ui/app.js").replace("\r\n", "\n");
+
+    // 1. CDP page-session preservation & race-free website SW resume/detach (fixes frozen black tabs):
+    //    - dispatch_cdp_frame restricts Target.attachedToTarget strictly to service_worker/background_page
+    //    - defers website SW Target.detachFromTarget until Runtime.runIfWaitingForDebugger replies
+    //    - never detaches empty/about: URLs or manual page sessions
+    //    - enlarged 256 KiB CDP pipes and 256-slot writer queue
+    let dispatch_fn = slice_between(&cef_src, "fn dispatch_cdp_frame(", "struct CdpPipeBridge {");
+    assert!(
+        dispatch_fn.contains("let is_auto_worker =\n                            target_type == \"service_worker\" || target_type == \"background_page\";")
+            && dispatch_fn.contains("if !is_auto_worker {\n                            return;\n                        }")
+            && dispatch_fn.contains("auto_detach.lock()")
+            && dispatch_fn.contains("cdp_send_fire_and_forget_with_id(")
+            && dispatch_fn.contains("let is_definite_web = !target_url.is_empty()")
+            && dispatch_fn.contains("!starts_with_ignore_ascii_case(&target_url, \"about:\")"),
+        "dispatch_cdp_frame must never detach manual page sessions or empty-URL extension SWs, and must defer website SW detach until runIfWaitingForDebugger replies"
+    );
+    assert!(
+        cef_src.contains("const CDP_WRITE_QUEUE_CAPACITY: usize = 256;")
+            && cef_src.matches("262_144,").count() >= 2,
+        "CDP pipes and write queue must be enlarged to 256 KiB / 256 slots"
+    );
+    let ext_filter_fn = slice_between(
+        &cef_src,
+        "fn cdp_extension_target_filter()",
+        "static CDP_AUTO_ATTACH_ACTIVE:",
+    );
+    assert!(
+        ext_filter_fn.contains("\"exclude\": true"),
+        "cdp_extension_target_filter must append exclude:true catch-all"
+    );
+    let sync_thread_fn = slice_between(
+        &cef_src,
+        "fn ensure_ext_worker_sync_thread(",
+        "fn nudge_ext_worker_sync_cef(",
+    );
+    assert!(
+        sync_thread_fn.contains("auto_attach_first_seen")
+            && sync_thread_fn.contains("Duration::from_secs(3)")
+            && sync_thread_fn.contains("} else if ev.waiting_for_debugger"),
+        "ensure_ext_worker_sync_thread must guard fallback detach against manual page sessions and recover orphaned auto-attached SWs after 3s"
+    );
+
+    // 2. CEF external message pump fixes:
+    //    - mark_cef_pump_work_pending drains synchronous zero-delay wakeups in-place
+    //    - take_cef_pump_needs_reschedule re-enqueues WinEvent::CefPump(0) whenever 8ms budget truncates work
+    //    - on_schedule_message_pump_work never overwrites pump_deadline_cb with 0
+    //    - foreground IDLE_CEF_PUMP_MS lowered from 600ms to 50ms
+    assert!(
+        cef_src.contains("pub fn mark_cef_pump_work_pending() -> bool")
+            && cef_src.contains("pub fn take_cef_pump_needs_reschedule() -> bool")
+            && cef_src.contains("PUMP_NEEDS_RESCHEDULE.with(|f| f.set(true));")
+            && loop_src.contains("if cef_runtime::mark_cef_pump_work_pending() {")
+            && !loop_src.contains("pump_deadline_cb.store(0, Ordering::Release);")
+            && loop_src.matches("cef_runtime::take_cef_pump_needs_reschedule()").count() == 3
+            && loop_src.contains("const IDLE_CEF_PUMP_MS: u64 = 50;")
+            && loop_src.contains("const POWER_SAVER_IDLE_CEF_PUMP_MS: u64 = 150;"),
+        "CEF external message pump must drain synchronous zero-delay work in-place, never drop delayed timers or truncated PUMP_AGAIN work, and keep foreground idle ceiling at 50ms"
+    );
+
+    // 3. Performance & freeze elimination:
+    //    - K32EmptyWorkingSet debounced trim strictly gated on ALL_WINDOWS_MINIMIZED_FOR_TRIM
+    //    - unfreeze_tab_via_cdp retries 3 times & freeze_tab_via_cdp stores target_id right after attach
+    //    - adblock_cache::evaluate_request accepts m.shell_key == 0
+    //    - wasapi_loopback::has_active_tab_capture is lock-free via ACTIVE_CAPTURE_COUNT
+    //    - CookieHygieneFinalize::drop offloads shared_shell.lock() + disk sync off Chromium IO thread
+    //    - PageFinished/TitleChanged use async schedule_save_history_store / schedule_save_bookmarks_store
+    //    - CWS install/uninstall/set_enabled CDP calls run off UI thread with pump_ui = false
+    assert!(
+        cef_src.contains("static ALL_WINDOWS_MINIMIZED_FOR_TRIM: AtomicBool")
+            && cef_src.contains("pub fn set_all_windows_minimized_for_trim(minimized: bool)")
+            && cef_src.contains("if !ALL_WINDOWS_MINIMIZED_FOR_TRIM.load(Ordering::Acquire) {")
+            && cef_src.contains("for attempt in 0..3u8 {")
+            && cef_src.contains(".name(\"sg-cookie-hygiene-save\".into())")
+            && adblock_src.contains("if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {")
+            && wasapi_src.contains("static ACTIVE_CAPTURE_COUNT: AtomicUsize = AtomicUsize::new(0);")
+            && wasapi_src.contains("ACTIVE_CAPTURE_COUNT.load(Ordering::Acquire) > 0")
+            && loop_src.contains("cef_runtime::set_all_windows_minimized_for_trim(all_minimized);")
+            && loop_src.contains("shell.schedule_save_history_store();")
+            && loop_src.contains("shell.schedule_save_bookmarks_store();")
+            && loop_src.contains("CefCallbackEvent::ChromeWebStoreOpFinished {")
+            && loop_src.contains("st.last_adblock_sync_at")
+            && loop_src.contains("st.last_status_message != value")
+            && loop_src.contains("st.last_loading_progress_emitted"),
+        "Performance and anti-freeze hardening must gate active working-set trims, retry unfreeze, fix adblock shell_key==0 clone, use lock-free WASAPI check, offload CookieHygiene/CWS/history saves, and coalesce UI IPC floods"
+    );
+
+    // 4. Win32 maximized storm cap, extension popup black-box fix, and UI overlay/progress cleanup
+    let reconcile_fn = slice_between(
+        &state_src,
+        "pub(super) fn reconcile_maximized_work_area_win32(",
+        "pub(super) fn set_floating_popover_bounds_win32(",
+    );
+    assert!(
+        reconcile_fn.contains("if prev_attempts >= 2 {")
+            && reconcile_fn.contains("let after_client = get_win32_client_screen_rect(hwnd);"),
+        "reconcile_maximized_work_area_win32 must enforce retry cap and post-SetWindowPos convergence check"
+    );
+    let reveal_ext_fn = slice_between(
+        &state_src,
+        "pub(super) fn reveal_ext_popup_now(&mut self) {",
+        "pub(super) fn hide_floating_popover(&mut self) {",
+    );
+    assert!(
+        !reveal_ext_fn.contains("p.window.set_visible(true);")
+            && reveal_ext_fn.contains("show_floating_popover_noactivate(pop_hwnd);")
+            && reveal_ext_fn.contains("let _ = p.browser.set_visible(true);"),
+        "reveal_ext_popup_now must not call tao p.window.set_visible(true) and must reveal via Win32 + child browser visibility"
+    );
+    assert!(
+        app_js.contains("window.__sgCloseOmniboxDropdowns = (silent) => {")
+            && app_js.contains("if (window.__sgCloseOmniboxDropdowns(true)) closedAny = true;")
+            && app_js.contains("[\"v3-internal-frame-modal\", \"clear-data-modal\"].forEach(")
+            && app_js.contains("if (msg.is_loading === false && window.__sgMotion && typeof window.__sgMotion.setLoadProgress === \"function\")"),
+        "app.js must cancel pending omnibox timers, close stale modals on tab switch, and reset #v3-load-progress when loading stops"
+    );
+}
+
+

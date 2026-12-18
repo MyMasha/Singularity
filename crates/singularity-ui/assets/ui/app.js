@@ -3938,7 +3938,23 @@
     if (tabCtxMenu && tabCtxMenu.classList.contains("open") && typeof closeHtmlTabContextMenu === "function") {
       closeHtmlTabContextMenu();
     }
+    ["v3-internal-frame-modal", "clear-data-modal"].forEach((modalId) => {
+      const m = document.getElementById(modalId);
+      if (m && m.classList.contains("open")) {
+        m.classList.remove("open");
+        if (modalId === "v3-internal-frame-modal") {
+          const iframe = document.getElementById("v3-internal-iframe");
+          if (iframe) {
+            try { iframe.removeAttribute("srcdoc"); } catch (_) {}
+            try { iframe.src = "about:blank"; } catch (_) {}
+          }
+        }
+      }
+    });
     const tab = getActiveTab();
+    if (window.__sgMotion && typeof window.__sgMotion.setLoadProgress === "function" && (!tab || !tab.isLoading)) {
+      window.__sgMotion.setLoadProgress(0);
+    }
     tab.lastActiveAt = Date.now();
     currentZoomPct = (tab && typeof tab.zoomPct === "number") ? tab.zoomPct : 100;
     activeMuted = !!(tab && tab.audioMuted);
@@ -6961,6 +6977,9 @@
     if (targetTab.id === activeTabId && (typeof msg.can_go_back === "boolean" || typeof msg.can_go_forward === "boolean" || typeof msg.is_loading === "boolean")) {
       updateNavArrowsState(targetTab.canGoBack, targetTab.canGoForward);
       syncReloadStopButton(targetTab);
+      if (msg.is_loading === false && window.__sgMotion && typeof window.__sgMotion.setLoadProgress === "function") {
+        window.__sgMotion.setLoadProgress(0);
+      }
     }
     if (loadingStateChanged) {
       updateSingleTabPill(targetTab);
@@ -12754,6 +12773,9 @@
       const popPanel = byId("v3-popover-panel");
       const popWasOpen = !!(popPanel && popPanel.classList.contains("open"));
       const popKind = popWasOpen && popPanel.dataset ? popPanel.dataset.kind : "";
+      if (typeof window !== "undefined" && typeof window.__sgCloseOmniboxDropdowns === "function") {
+        if (window.__sgCloseOmniboxDropdowns(true)) closedAny = true;
+      }
       ["omnibox-dropdown", "ntp-omnibox-dropdown", "command-palette-modal", "tab-search-modal", "v3-popover-panel"].forEach((id) => {
         const el = byId(id);
         if (el) {
@@ -13201,11 +13223,12 @@
         return true;
       };
 
-      const closeDropdown = () => {
+      const closeDropdown = (silent) => {
         clearTimeout(state.timer);
         state.timer = null;
         abortInFlight();
         abortRemoteInFlight();
+        state.seq++;
         state.remoteSeq++;
         state.pendingRemote = null;
         const wasOpen = dropdownEl.classList.contains("open");
@@ -13215,8 +13238,9 @@
         if (isTopBar) {
           omniIdx = -1;
           omniItems = [];
-          if (wasOpen) syncOverlayState(false);
+          if (wasOpen && !silent) syncOverlayState(false);
         }
+        return wasOpen;
       };
 
       const highlightIdx = (nextIdx) => {
@@ -13594,6 +13618,21 @@
           }
         }, 160);
       });
+
+      if (typeof window !== "undefined") {
+        window.__sgOmniboxClosers = window.__sgOmniboxClosers || [];
+        window.__sgOmniboxClosers.push(closeDropdown);
+        window.__sgCloseOmniboxDropdowns = (silent) => {
+          let closed = false;
+          const list = window.__sgOmniboxClosers || [];
+          for (let i = 0; i < list.length; i++) {
+            try {
+              if (list[i](!!silent)) closed = true;
+            } catch (_) {}
+          }
+          return closed;
+        };
+      }
 
       return { closeDropdown };
     }

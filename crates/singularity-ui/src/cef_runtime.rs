@@ -139,10 +139,21 @@ pub fn trim_process_working_set() {
 }
 
 static LAST_FREEZE_WS_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+static ALL_WINDOWS_MINIMIZED_FOR_TRIM: AtomicBool = AtomicBool::new(false);
 
-/// Debounced working-set trim invoked after Stage-2 tab freezing (at most once every 15s)
-/// so frozen tab pages move out of active RAM into Windows compressed memory without thrashing.
+/// Updates whether all Singularity windows are currently minimized so background tab freezing
+/// only trims the process working set (`K32EmptyWorkingSet`) while hidden, never mid-browsing.
+pub fn set_all_windows_minimized_for_trim(minimized: bool) {
+    ALL_WINDOWS_MINIMIZED_FOR_TRIM.store(minimized, Ordering::Release);
+}
+
+/// Debounced working-set trim invoked after Stage-2 tab freezing (at most once every 15s, strictly
+/// when all windows are minimized) so frozen tab pages move out of RAM without causing active
+/// foreground page-fault storms across `libcef.dll` and the UI shell.
 fn trim_process_working_set_debounced() {
+    if !ALL_WINDOWS_MINIMIZED_FOR_TRIM.load(Ordering::Acquire) {
+        return;
+    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
@@ -408,6 +419,15 @@ pub enum CefCallbackEvent {
         req_id: String,
         ext_id: String,
         result: Result<crate::extensions::ChromeExtensionInfo, String>,
+    },
+    ChromeWebStoreOpFinished {
+        tab_id: u64,
+        req_id: String,
+        op: String,
+        ext_id: String,
+        ext_name: String,
+        enabled: bool,
+        result: Result<(), String>,
     },
     ExtensionTabCapturePcm {
         session_id: String,
@@ -759,6 +779,23 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("tab_id", tab_id)
                 .field("req_id", req_id)
                 .field("ext_id", ext_id)
+                .field("ok", &result.is_ok())
+                .finish(),
+            Self::ChromeWebStoreOpFinished {
+                tab_id,
+                req_id,
+                op,
+                ext_id,
+                enabled,
+                result,
+                ..
+            } => f
+                .debug_struct("ChromeWebStoreOpFinished")
+                .field("tab_id", tab_id)
+                .field("req_id", req_id)
+                .field("op", op)
+                .field("ext_id", ext_id)
+                .field("enabled", enabled)
                 .field("ok", &result.is_ok())
                 .finish(),
             Self::ExtensionTabCapturePcm {
@@ -4450,14 +4487,22 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           }}
         }}
         const cached = sgToNativeTabId.get(numId);
-        if (cached !== undefined) return cached;
-      }} else if (list.some((t) => t && Number(t.id) === numId)) {{
-        return numId;
+        if (cached !== undefined) {{
+          if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+          return cached;
+        }}
+        if (sgTab.active) {{
+          const firstWeb = list.find((t) => t && typeof t.id === 'number' && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
+          if (firstWeb) {{
+            sgToNativeTabId.set(numId, firstWeb.id);
+            if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+            return firstWeb.id;
+          }}
+        }}
+        return requestedTabId;
       }}
-      const firstWeb = list.find((t) => t && typeof t.id === 'number' && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
-      if (firstWeb) {{
-        sgToNativeTabId.set(numId, firstWeb.id);
-        return firstWeb.id;
+      if (list.some((t) => t && Number(t.id) === numId)) {{
+        return numId;
       }}
       const cachedFallback = sgToNativeTabId.get(numId);
       return cachedFallback !== undefined ? cachedFallback : requestedTabId;
@@ -7095,6 +7140,7 @@ impl Drop for CefRuntimeGuard {
 thread_local! {
     static IN_CEF_PUMP: Cell<bool> = const { Cell::new(false) };
     static PUMP_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static PUMP_NEEDS_RESCHEDULE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct PumpReentrantReset;
@@ -7104,6 +7150,25 @@ impl Drop for PumpReentrantReset {
     }
 }
 
+/// Called from `on_schedule_message_pump_work(delay_ms <= 0)`. When invoked synchronously on the
+/// UI thread while already inside `pump_cef_message_loop()`, marks `PUMP_AGAIN` and returns `true`
+/// so the caller skips a redundant Win32 `PostMessageW` / `tao` event-loop round-trip.
+pub fn mark_cef_pump_work_pending() -> bool {
+    if IN_CEF_PUMP.with(|f| f.get()) {
+        PUMP_AGAIN.with(|f| f.set(true));
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns `true` (and clears the flag) if the previous `pump_cef_message_loop()` call exited its
+/// iteration/time budget with more immediate Chromium work still queued, so the event loop MUST
+/// immediately re-post `WinEvent::CefPump(0)` instead of sleeping until the fallback ceiling.
+pub fn take_cef_pump_needs_reschedule() -> bool {
+    PUMP_NEEDS_RESCHEDULE.with(|f| f.replace(false))
+}
+
 /// Runs re-entrancy-safe iterations of CEF's external message pump on the main UI thread,
 /// capped to 4 iterations and an 8 ms time budget so Chromium bursts never starve Win32 input/paint.
 pub fn pump_cef_message_loop() {
@@ -7111,6 +7176,7 @@ pub fn pump_cef_message_loop() {
         PUMP_AGAIN.with(|f| f.set(true));
         return;
     }
+    PUMP_NEEDS_RESCHEDULE.with(|f| f.set(false));
     let started = std::time::Instant::now();
     for i in 0..4 {
         PUMP_AGAIN.with(|f| f.set(false));
@@ -7119,11 +7185,14 @@ pub fn pump_cef_message_loop() {
         do_message_loop_work();
         drop(_reset);
         if !PUMP_AGAIN.with(|f| f.get()) {
-            break;
+            return;
         }
         if i > 0 && started.elapsed() >= std::time::Duration::from_millis(8) {
             break;
         }
+    }
+    if PUMP_AGAIN.with(|f| f.replace(false)) {
+        PUMP_NEEDS_RESCHEDULE.with(|f| f.set(true));
     }
 }
 
@@ -13220,37 +13289,53 @@ struct CookieHygieneFinalize {
 
 impl Drop for CookieHygieneFinalize {
     fn drop(&mut self) {
-        let synced = if self.save_tokens {
-            let visited_any = self.visited_count.load(Ordering::Acquire) > 0;
-            let batch = self
-                .captured
-                .lock()
-                .ok()
-                .map(|mut g| std::mem::take(&mut *g))
-                .unwrap_or_default();
-            if !visited_any && batch.is_empty() {
-                0
-            } else if let Ok(mut shell) = self.shared_shell.lock() {
-                if shell.private_browsing_active {
-                    0
-                } else {
-                    shell
-                        .roaming
-                        .reconcile_cookie_tokens_snapshot(batch, visited_any)
-                        .unwrap_or(0)
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        let visited_any = self.visited_count.load(Ordering::Acquire) > 0;
+        let batch = self
+            .captured
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let (tr, ad, mal) = self.stats.lock().map(|g| *g).unwrap_or((0, 0, 0));
+        let save_tokens = self.save_tokens && (visited_any || !batch.is_empty());
+        let on_done = self.on_done.take();
         if let Some(mgr) = cookie_manager_get_global_manager(None) {
             let _ = mgr.flush_store(None);
         }
-        if let Some(ref cb) = self.on_done {
-            let (tr, ad, mal) = self.stats.lock().map(|g| *g).unwrap_or((0, 0, 0));
-            cb(tr, ad, mal, synced);
+        if !save_tokens {
+            if let Some(cb) = on_done {
+                cb(tr, ad, mal, 0);
+            }
+            return;
+        }
+        // Never hold `shared_shell.lock()` or perform disk/encryption I/O on Chromium's network IO thread.
+        let shared_shell = Arc::clone(&self.shared_shell);
+        let on_done_bg = on_done.clone();
+        if std::thread::Builder::new()
+            .name("sg-cookie-hygiene-save".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let synced = if let Ok(mut shell) = shared_shell.lock() {
+                    if shell.private_browsing_active {
+                        0
+                    } else {
+                        shell
+                            .roaming
+                            .reconcile_cookie_tokens_snapshot(batch, visited_any)
+                            .unwrap_or(0)
+                    }
+                } else {
+                    0
+                };
+                if let Some(cb) = on_done_bg {
+                    cb(tr, ad, mal, synced);
+                }
+            })
+            .is_err()
+        {
+            if let Some(cb) = on_done {
+                cb(tr, ad, mal, 0);
+            }
         }
     }
 }
@@ -15210,7 +15295,7 @@ type CdpPendingMap =
     HashMap<u64, std::sync::mpsc::Sender<Result<serde_json::Value, String>>>;
 
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const CDP_WRITE_QUEUE_CAPACITY: usize = 64;
+const CDP_WRITE_QUEUE_CAPACITY: usize = 256;
 
 /// RAII wrapper for a Win32 `HANDLE` that always invokes `CloseHandle` on `Drop`.
 struct OwnedHandle {
@@ -15435,12 +15520,26 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
     }
 }
 
-fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
+fn dispatch_cdp_frame(
+    body: &[u8],
+    pending: &Arc<Mutex<CdpPendingMap>>,
+    auto_detach: &Arc<Mutex<HashMap<u64, String>>>,
+) {
     if body.is_empty() {
         return;
     }
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
         if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+            // Race-free non-extension SW cleanup: only detach the auto-attached session AFTER
+            // Chromium confirms `Runtime.runIfWaitingForDebugger` has been processed.
+            if let Some(detach_sid) = auto_detach.lock().ok().and_then(|mut m| m.remove(&id)) {
+                let _ = cdp_send_fire_and_forget(
+                    None,
+                    "Target.detachFromTarget",
+                    serde_json::json!({ "sessionId": detach_sid }),
+                );
+                return;
+            }
             let reply = if let Some(err) = val.get("error") {
                 let msg = err
                     .get("message")
@@ -15519,23 +15618,45 @@ fn dispatch_cdp_frame(body: &[u8], pending: &Arc<Mutex<CdpPendingMap>>) {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        // CRITICAL: `Target.attachToTarget` for manual `page` sessions (e.g.
+                        // `freeze_tab_via_cdp`, `unfreeze_tab_via_cdp`, screenshots, cache clear)
+                        // ALSO emits `Target.attachedToTarget` BEFORE returning `{ result: { sessionId } }`.
+                        // Strictly restrict auto-attach handling to `service_worker`/`background_page`
+                        // targets so manual page sessions are NEVER detached out from under callers!
+                        let is_auto_worker =
+                            target_type == "service_worker" || target_type == "background_page";
+                        if !is_auto_worker {
+                            return;
+                        }
                         if !starts_with_ignore_ascii_case(&target_url, "chrome-extension://") {
-                            // Fast-path: never stall website Service Workers (YouTube, Gmail,
-                            // Cloudflare, etc.) behind extension sync queue! Resume + detach in <0.1ms.
-                            let resumed = !waiting
-                                || cdp_send_fire_and_forget(
+                            let is_definite_web = !target_url.is_empty()
+                                && !starts_with_ignore_ascii_case(&target_url, "about:");
+                            if !waiting {
+                                if is_definite_web {
+                                    let _ = cdp_send_fire_and_forget(
+                                        None,
+                                        "Target.detachFromTarget",
+                                        serde_json::json!({ "sessionId": sid }),
+                                    );
+                                }
+                                return;
+                            }
+                            // Only fast-resume definite non-extension website Service Workers (never
+                            // empty/`about:` URLs where an MV3 extension SW may still be committing).
+                            if is_definite_web {
+                                if let Some(req_id) = cdp_send_fire_and_forget_with_id(
                                     Some(sid),
                                     "Runtime.runIfWaitingForDebugger",
                                     serde_json::json!({}),
-                                );
-                            let detached = resumed
-                                && cdp_send_fire_and_forget(
-                                    None,
-                                    "Target.detachFromTarget",
-                                    serde_json::json!({ "sessionId": sid }),
-                                );
-                            if detached {
-                                return;
+                                ) {
+                                    if let Ok(mut map) = auto_detach.lock() {
+                                        if map.len() >= 256 {
+                                            map.clear();
+                                        }
+                                        map.insert(req_id, sid.to_string());
+                                    }
+                                    return;
+                                }
                             }
                         }
                         enqueue_cdp_attached_target(CdpAttachedEvent {
@@ -15590,6 +15711,7 @@ struct CdpPipeBridge {
     write_tx: std::sync::mpsc::SyncSender<(u64, Vec<u8>)>,
     chrome_io_arg: String,
     pending: Arc<Mutex<CdpPendingMap>>,
+    auto_detach_on_reply: Arc<Mutex<HashMap<u64, String>>>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     chrome_read_raw: AtomicUsize,
@@ -15631,6 +15753,9 @@ fn teardown_cdp_pipe_bridge() {
                 let _ = tx.send(Err("CDP pipe bridge torn down".into()));
             }
         }
+        if let Ok(mut map) = bridge.auto_detach_on_reply.lock() {
+            map.clear();
+        }
         let cr = bridge.chrome_read_raw.swap(0, Ordering::AcqRel);
         if cr != 0 && cr != usize::MAX {
             unsafe {
@@ -15661,7 +15786,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
             &mut raw_chrome_read,
             &mut raw_rust_write,
             std::ptr::null(),
-            65536,
+            262_144,
         )
     } == 0
     {
@@ -15677,7 +15802,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
             &mut raw_rust_read,
             &mut raw_chrome_write,
             std::ptr::null(),
-            65536,
+            262_144,
         )
     } == 0
     {
@@ -15694,6 +15819,8 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
     }
 
     let pending: Arc<Mutex<CdpPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let auto_detach_on_reply: Arc<Mutex<HashMap<u64, String>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let alive = Arc::new(AtomicBool::new(true));
     let (write_tx, write_rx) =
         std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(CDP_WRITE_QUEUE_CAPACITY);
@@ -15749,6 +15876,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
     }
 
     let reader_pending = Arc::clone(&pending);
+    let reader_auto_detach = Arc::clone(&auto_detach_on_reply);
     let reader_alive = Arc::clone(&alive);
     if std::thread::Builder::new()
         .name("singularity-cdp-reader".into())
@@ -15790,7 +15918,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
                         let part = &slice[..nul_pos];
                         if acc.len().saturating_add(part.len()) <= MAX_CDP_FRAME_BYTES {
                             acc.extend_from_slice(part);
-                            dispatch_cdp_frame(&acc, &reader_pending);
+                            dispatch_cdp_frame(&acc, &reader_pending, &reader_auto_detach);
                         }
                         acc.clear();
                         slice = &slice[nul_pos + 1..];
@@ -15812,6 +15940,9 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
                     let _ = tx.send(Err("CDP pipe closed".into()));
                 }
             }
+            if let Ok(mut map) = reader_auto_detach.lock() {
+                map.clear();
+            }
             // `read_handle` drops here and calls `CloseHandle`.
         })
         .is_err()
@@ -15831,6 +15962,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
         write_tx,
         chrome_io_arg: format!("{},{}", cr_owned as u32, cw_owned as u32),
         pending,
+        auto_detach_on_reply,
         next_id: AtomicU64::new(1),
         alive,
         chrome_read_raw: AtomicUsize::new(cr_owned),
@@ -15847,16 +15979,14 @@ fn cdp_pipe_io_arg() -> Option<String> {
     current_cdp_bridge().map(|b| b.chrome_io_arg.clone())
 }
 
-fn cdp_send_fire_and_forget(
+fn cdp_send_fire_and_forget_with_id(
     session_id: Option<&str>,
     method: &str,
     params: serde_json::Value,
-) -> bool {
-    let Some(bridge) = current_cdp_bridge() else {
-        return false;
-    };
+) -> Option<u64> {
+    let bridge = current_cdp_bridge()?;
     if !bridge.alive.load(Ordering::Acquire) {
-        return false;
+        return None;
     }
     let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
     let payload = if let Some(sid) = session_id {
@@ -15873,11 +16003,17 @@ fn cdp_send_fire_and_forget(
             "params": params,
         })
     };
-    let Ok(mut bytes) = serde_json::to_vec(&payload) else {
-        return false;
-    };
+    let mut bytes = serde_json::to_vec(&payload).ok()?;
     bytes.push(0u8);
-    bridge.write_tx.try_send((id, bytes)).is_ok()
+    bridge.write_tx.try_send((id, bytes)).ok().map(|()| id)
+}
+
+fn cdp_send_fire_and_forget(
+    session_id: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> bool {
+    cdp_send_fire_and_forget_with_id(session_id, method, params).is_some()
 }
 
 /// Non-destructive Win32 message-queue heartbeat (`PeekMessageW` with `PM_NOREMOVE = 0`).
@@ -16277,6 +16413,15 @@ pub fn freeze_tab_via_cdp(
             else {
                 return;
             };
+            // Store target_id immediately so if the user switches back during snapshot/GC,
+            // `unfreeze_tab_via_cdp` already knows the exact CDP target without URL lookup drift.
+            if let Ok(mut reg) = frozen_tab_registry().lock() {
+                if let Some(entry) = reg.get_mut(&tab_id) {
+                    if entry.gen_id == gen_id {
+                        entry.target_id = Some(target_id.clone());
+                    }
+                }
+            }
 
             // Stage 2 proactive zero-RAM disk snapshot (strictly skipped in private mode):
             // capture scroll offset, non-sensitive form drafts, and a lightweight JPEG preview
@@ -16450,7 +16595,8 @@ pub fn freeze_tab_via_cdp(
 
 /// Instantly resumes a frozen background tab via `Page.setWebLifecycleState({ state: "active" })`
 /// with zero network reload (<15ms wake, DOM/scroll/video state preserved).
-/// Serialized per `tab_id` after any in-flight `freeze_tab_via_cdp` so `"active"` always wins.
+/// Serialized per `tab_id` after any in-flight `freeze_tab_via_cdp` so `"active"` always wins,
+/// and retries up to 3 times across transient CDP backpressure so no tab can stay stuck black.
 pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
     let saved_target_id = frozen_tab_registry()
         .lock()
@@ -16464,57 +16610,68 @@ pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
         .stack_size(256 * 1024)
         .spawn(move || {
             let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let target_id = saved_target_id.or_else(|| {
-                let empty = HashSet::new();
-                cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty, &[], false)
-            });
-            let Some(target_id) = target_id else {
-                return;
-            };
-            let Ok(attached) = cdp_call_session(
-                None,
-                "Target.attachToTarget",
-                serde_json::json!({
-                    "targetId": target_id,
-                    "flatten": true
-                }),
-                std::time::Duration::from_millis(1000),
-                false,
-            ) else {
-                return;
-            };
-            let Some(session_id) = attached
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
-                return;
-            };
-            if cdp_call_session(
-                Some(&session_id),
-                "Page.setWebLifecycleState",
-                serde_json::json!({ "state": "active" }),
-                std::time::Duration::from_millis(2000),
-                false,
-            )
-            .is_err()
-            {
-                let _ = cdp_call_session(
+            let mut candidate_target_id = saved_target_id;
+            for attempt in 0..3u8 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                let target_id = candidate_target_id.clone().or_else(|| {
+                    let empty = HashSet::new();
+                    cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty, &[], false)
+                });
+                let Some(target_id) = target_id else {
+                    continue;
+                };
+                let Ok(attached) = cdp_call_session(
+                    None,
+                    "Target.attachToTarget",
+                    serde_json::json!({
+                        "targetId": target_id,
+                        "flatten": true
+                    }),
+                    std::time::Duration::from_millis(1200),
+                    false,
+                ) else {
+                    candidate_target_id = None;
+                    continue;
+                };
+                let Some(session_id) = attached
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    candidate_target_id = None;
+                    continue;
+                };
+                let active_ok = cdp_call_session(
                     Some(&session_id),
                     "Page.setWebLifecycleState",
                     serde_json::json!({ "state": "active" }),
                     std::time::Duration::from_millis(2000),
                     false,
+                )
+                .is_ok()
+                    || cdp_call_session(
+                        Some(&session_id),
+                        "Page.setWebLifecycleState",
+                        serde_json::json!({ "state": "active" }),
+                        std::time::Duration::from_millis(2000),
+                        false,
+                    )
+                    .is_ok();
+                let _ = cdp_call_session(
+                    None,
+                    "Target.detachFromTarget",
+                    serde_json::json!({ "sessionId": session_id }),
+                    std::time::Duration::from_millis(400),
+                    false,
                 );
+                if active_ok {
+                    return;
+                }
+                candidate_target_id = None;
             }
-            let _ = cdp_call_session(
-                None,
-                "Target.detachFromTarget",
-                serde_json::json!({ "sessionId": session_id }),
-                std::time::Duration::from_millis(400),
-                false,
-            );
         });
 }
 
@@ -16845,7 +17002,8 @@ fn cdp_extension_target_filter() -> serde_json::Value {
         { "type": "background_page", "exclude": false },
         { "type": "worker", "exclude": false },
         { "type": "page", "exclude": false },
-        { "type": "other", "exclude": false }
+        { "type": "other", "exclude": false },
+        { "exclude": true }
     ])
 }
 
@@ -17447,6 +17605,12 @@ fn build_extension_worker_shim_js(
       return allowActiveFallback ? cloneActiveTab() : null;
     }};
 
+    let cachedNativeTabs = null;
+    let lastNativeTabRefreshAt = 0;
+    let nativeTabRefreshPromise = null;
+    let nativeTabRefreshForced = false;
+    const sgTabUrlAtCache = new Map();
+
     const recordRealSenderTabId = (sender, tabs) => {{
       if (!sender || typeof sender !== 'object') return;
       if (typeof sender.url === 'string' && /^chrome-extension:\/\//i.test(sender.url)) return;
@@ -17457,6 +17621,8 @@ fn build_extension_worker_shim_js(
         const sgMatch = findMatchingSgTab(tabUrl, tabs, tabs.length <= 1);
         if (sgMatch && typeof sgMatch.id === 'number') {{
           sgToNativeTabId.set(Number(sgMatch.id), sender.tab.id);
+          sgTabUrlAtCache.set(Number(sgMatch.id), tabUrl);
+          if (lastNativeTabRefreshAt === 0) lastNativeTabRefreshAt = Date.now();
         }}
       }}
     }};
@@ -17480,12 +17646,6 @@ fn build_extension_worker_shim_js(
       }}
       return false;
     }};
-
-    let cachedNativeTabs = null;
-    let lastNativeTabRefreshAt = 0;
-    let nativeTabRefreshPromise = null;
-    let nativeTabRefreshForced = false;
-    const sgTabUrlAtCache = new Map();
 
     const refreshNativeTabCache = (origQuery, ns, force) => {{
       if (typeof origQuery !== 'function') return Promise.resolve([]);
@@ -17621,14 +17781,22 @@ fn build_extension_worker_shim_js(
             }}
           }}
           const cached = sgToNativeTabId.get(numId);
-          if (cached !== undefined) return cached;
-        }} else if (list.some((t) => t && Number(t.id) === numId)) {{
-          return numId;
+          if (cached !== undefined) {{
+            if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+            return cached;
+          }}
+          if (sgTab.active) {{
+            const firstWeb = list.find((t) => t && typeof t.id === 'number' && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
+            if (firstWeb) {{
+              sgToNativeTabId.set(numId, firstWeb.id);
+              if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+              return firstWeb.id;
+            }}
+          }}
+          return requestedTabId;
         }}
-        const firstWeb = list.find((t) => t && typeof t.id === 'number' && typeof t.url === 'string' && /^(https?|file):\/\//i.test(t.url));
-        if (firstWeb) {{
-          sgToNativeTabId.set(numId, firstWeb.id);
-          return firstWeb.id;
+        if (list.some((t) => t && Number(t.id) === numId)) {{
+          return numId;
         }}
         const cachedFallback = sgToNativeTabId.get(numId);
         return cachedFallback !== undefined ? cachedFallback : requestedTabId;
@@ -18412,6 +18580,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 let mut installed_sessions: HashSet<String> = HashSet::new();
                 let mut armed_breakpoints: HashMap<String, (Option<String>, std::time::Instant)> =
                     HashMap::new();
+                let mut auto_attach_first_seen: HashMap<String, std::time::Instant> =
+                    HashMap::new();
                 let mut last_seq = 0u64;
                 let mark_seq_done = |seq: u64| {
                     if let Ok(mut g) = worker_shared.state.lock() {
@@ -18698,7 +18868,10 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                         false,
                                     );
                                 }
-                            } else {
+                            } else if ev.waiting_for_debugger
+                                || ev.target_type == "service_worker"
+                                || ev.target_type == "background_page"
+                            {
                                 if ev.waiting_for_debugger
                                     && cdp_call_session(
                                         Some(&ev.session_id),
@@ -18779,6 +18952,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             .iter()
                             .map(|(tid, _, _)| tid.as_str())
                             .collect();
+                        auto_attach_first_seen.retain(|tid, _| live_set.contains(tid.as_str()));
                         sessions.retain(|tid, sid| {
                             let keep = live_set.contains(tid.as_str());
                             if !keep {
@@ -18858,12 +19032,19 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             break;
                         }
                         let sid = if let Some(existing) = sessions.get(&tid) {
+                            auto_attach_first_seen.remove(&tid);
                             existing.clone()
-                        } else if is_auto_attached && auto_attach_active {
-                            // Owned by `Target.setAutoAttach(waitForDebuggerOnStart: true)`: never
-                            // manually attach a duplicate session to a newly spawned Service Worker,
-                            // which would block for 2.2s on `Runtime.addBinding`/`Runtime.evaluate`
-                            // while the worker is still paused at `waitingForDebugger`.
+                        } else if is_auto_attached && auto_attach_active
+                            && auto_attach_first_seen
+                                .entry(tid.clone())
+                                .or_insert_with(std::time::Instant::now)
+                                .elapsed()
+                                < std::time::Duration::from_secs(3)
+                        {
+                            // Owned by `Target.setAutoAttach(waitForDebuggerOnStart: true)`: give
+                            // brand-new Service Workers up to 3s to complete their auto-attach
+                            // handshake without spawning a duplicate manual session, while still
+                            // recovering any worker orphaned by a transient timeout afterwards.
                             continue;
                         } else {
                             let Ok(attached) = cdp_call_session(
@@ -18889,6 +19070,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                 reg.insert(new_sid.clone());
                             }
+                            auto_attach_first_seen.remove(&tid);
                             sessions.insert(tid.clone(), new_sid.clone());
                             new_sid
                         };
