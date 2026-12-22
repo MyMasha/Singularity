@@ -11675,21 +11675,51 @@ const makeStream = (tracks) => ({{
       }}
       close() {{ this.state = "closed"; return Promise.resolve(); }}
     }}
+    const readyMsgs = [];
+    const tabBcBus = new Map();
+    class TabFakeBC {{
+      constructor(name) {{
+        this.name = name;
+        this.onmessage = null;
+        if (!tabBcBus.has(name)) tabBcBus.set(name, new Set());
+        tabBcBus.get(name).add(this);
+      }}
+      postMessage(data) {{
+        const peers = tabBcBus.get(this.name);
+        if (!peers) return;
+        for (const ch of peers) {{
+          if (ch !== this && typeof ch.onmessage === "function") ch.onmessage({{ data }});
+        }}
+      }}
+      close() {{
+        const peers = tabBcBus.get(this.name);
+        if (peers) peers.delete(this);
+      }}
+    }}
+    const readyProbe = new TabFakeBC("__sg_ext_offscreen_ready_v1");
+    readyProbe.onmessage = (ev) => readyMsgs.push(ev.data);
     const g = {{
       location: {{ href: "chrome-extension://abcdefabcdefabcdefabcdefabcdefab/offscreen.html" }},
       MediaDevices,
       navigator: {{ mediaDevices: md }},
       AudioContext: FakeAudioContext,
+      BroadcastChannel: TabFakeBC,
       __sgSwBridge: (raw) => ops.push(JSON.parse(raw)),
       setTimeout,
       clearTimeout,
       queueMicrotask,
     }};
-    new Function("globalThis", "navigator", "AudioContext", "MediaDevices", tabCapJs)(
-      g, g.navigator, FakeAudioContext, MediaDevices
+    new Function("globalThis", "navigator", "AudioContext", "MediaDevices", "BroadcastChannel", tabCapJs)(
+      g, g.navigator, FakeAudioContext, MediaDevices, TabFakeBC
     );
     assert.strictEqual(g.__sgTabCaptureMediaInstalled, true);
     assert.strictEqual(MediaDevices.prototype.__sgTabCaptureGumWrapped, true);
+    assert.strictEqual(readyMsgs.length, 1, "tabCapture shim must announce ready on BroadcastChannel");
+    assert.strictEqual(readyMsgs[0].type, "ready");
+    assert.ok(readyMsgs[0].href.endsWith("/offscreen.html"));
+    readyProbe.postMessage({{ type: "ping" }});
+    assert.strictEqual(readyMsgs.length, 2, "tabCapture shim must re-announce ready on ping");
+    readyProbe.close();
 
     // 2a) mandatory constraint
     const s1 = await MediaDevices.prototype.getUserMedia.call(md, {{
@@ -11962,6 +11992,25 @@ const makeStream = (tracks) => ({{
     const preLen = bridgeOps.length;
     recordedTimers.filter((t) => t.ms === 25 || t.ms === 90 || t.ms === 250).forEach((t) => t.fn());
     assert.strictEqual(bridgeOps.length, preLen + 3, kind + ": delayed pre-commit timers must send ext_offscreen_created");
+
+    // Readiness barrier: createDocument callback MUST wait for matching offscreen.html ready ACK (ignoring popup.html)
+    {{
+      let cbFired = false;
+      const offReadySender = new FakeBroadcastChannel("__sg_ext_offscreen_ready_v1");
+      g.chrome.offscreen.createDocument(
+        {{ url: "offscreen.html", reasons: ["USER_MEDIA"], justification: "DSP" }},
+        () => {{ cbFired = true; }}
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(cbFired, false, kind + ": createDocument must wait for ready ACK");
+      offReadySender.postMessage({{ type: "ready", href: "chrome-extension://ext/popup.html" }});
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(cbFired, false, kind + ": createDocument must ignore mismatched popup.html ready ACK");
+      offReadySender.postMessage({{ type: "ready", href: "chrome-extension://ext/offscreen.html" }});
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(cbFired, true, kind + ": createDocument must resolve once matching offscreen.html ready ACK arrives");
+      offReadySender.close();
+    }}
 
     // Worker async tabCapture.getMediaStreamId
     if (kind === "worker") {{

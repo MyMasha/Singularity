@@ -3442,6 +3442,24 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       if (typeof browserRef === 'object' && browserRef && browserRef !== chromeRef) patchCaptureNs(browserRef);
     } catch (_) {}
   }
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      const rbc = new BroadcastChannel('__sg_ext_offscreen_ready_v1');
+      if (typeof rbc.unref === 'function') rbc.unref();
+      const announce = () => {
+        try {
+          rbc.postMessage({
+            type: 'ready',
+            href: String((globalThis.location && globalThis.location.href) || '')
+          });
+        } catch (_) {}
+      };
+      rbc.onmessage = (ev) => {
+        if (ev && ev.data && ev.data.type === 'ping') announce();
+      };
+      announce();
+    }
+  } catch (_) {}
 })();"#;
 
 /// Native 1-Click Chrome Web Store bridge injected strictly on `https://chromewebstore.google.com/*`
@@ -5222,11 +5240,99 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
               setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 250);
             }} catch (_) {{}}
           }};
+          let targetPath = '';
+          try {{
+            const rawUrl = params && typeof params.url === 'string' ? params.url.trim() : '';
+            if (rawUrl) {{
+              const fullUrl = rawUrl.toLowerCase().startsWith('chrome-extension://')
+                ? rawUrl
+                : (ns && ns.runtime && typeof ns.runtime.getURL === 'function' ? ns.runtime.getURL(rawUrl) : rawUrl);
+              targetPath = new URL(fullUrl).pathname || '';
+            }}
+          }} catch (_) {{}}
+          let rbc = null;
+          let isReady = false;
+          const readyWaiters = [];
+          const closeRbc = () => {{
+            if (rbc) {{
+              try {{ rbc.close(); }} catch (_) {{}}
+              rbc = null;
+            }}
+          }};
+          const markReady = () => {{
+            if (isReady) return;
+            isReady = true;
+            while (readyWaiters.length > 0) {{
+              const fn = readyWaiters.shift();
+              try {{ fn(); }} catch (_) {{}}
+            }}
+          }};
+          try {{
+            if (typeof BroadcastChannel === 'function') {{
+              rbc = new BroadcastChannel('__sg_ext_offscreen_ready_v1');
+              if (typeof rbc.unref === 'function') rbc.unref();
+              rbc.onmessage = (ev) => {{
+                const d = ev && ev.data;
+                if (!d || d.type !== 'ready') return;
+                if (!targetPath) {{ markReady(); return; }}
+                try {{
+                  const evPath = d.href ? (new URL(String(d.href)).pathname || '') : '';
+                  if (evPath === targetPath) markReady();
+                }} catch (_) {{}}
+              }};
+            }}
+          }} catch (_) {{ closeRbc(); }}
+          const cancelReady = () => {{
+            closeRbc();
+            markReady();
+          }};
+          const awaitReady = () => {{
+            if (!rbc || isReady) {{
+              closeRbc();
+              return Promise.resolve();
+            }}
+            return new Promise((resolve) => {{
+              let settled = false;
+              let timer800 = 0;
+              let timer60 = 0;
+              const finish = () => {{
+                if (settled) return;
+                settled = true;
+                if (timer800) {{ try {{ clearTimeout(timer800); }} catch (_) {{}} timer800 = 0; }}
+                if (timer60) {{ try {{ clearTimeout(timer60); }} catch (_) {{}} timer60 = 0; }}
+                closeRbc();
+                resolve();
+              }};
+              readyWaiters.push(finish);
+              try {{ if (rbc) rbc.postMessage({{ type: 'ping' }}); }} catch (_) {{}}
+              try {{
+                timer60 = setTimeout(() => {{
+                  if (!isReady) {{
+                    sendOp({{ op: 'ext_offscreen_created' }});
+                    try {{ if (rbc) rbc.postMessage({{ type: 'ping' }}); }} catch (_) {{}}
+                  }}
+                }}, 60);
+              }} catch (_) {{}}
+              try {{ timer800 = setTimeout(finish, 800); }} catch (_) {{}}
+            }});
+          }};
           sendOp({{ op: 'ext_offscreen_created' }});
           if (typeof cb === 'function') {{
             const ret = origCreateDoc(params, function() {{
+              const selfThis = this;
+              const args = arguments;
+              let hasErr = false;
+              try {{ hasErr = !!(ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+              if (hasErr) {{
+                cancelReady();
+                nudge();
+                try {{ cb.apply(selfThis, args); }} catch (_) {{}}
+                return;
+              }}
               nudge();
-              try {{ cb.apply(this, arguments); }} catch (_) {{}}
+              awaitReady().then(() => {{
+                try {{ cb.apply(selfThis, args); }} catch (_) {{}}
+              }});
             }});
             schedulePreCommitNudges();
             return ret;
@@ -5234,7 +5340,10 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           const res = origCreateDoc(params);
           schedulePreCommitNudges();
           if (res && typeof res.then === 'function') {{
-            return res.then((v) => {{ nudge(); return v; }}, (err) => {{ nudge(); throw err; }});
+            return res.then(
+              (v) => {{ nudge(); return awaitReady().then(() => v); }},
+              (err) => {{ cancelReady(); nudge(); throw err; }}
+            );
           }}
           nudge();
           return res;
@@ -17509,6 +17618,7 @@ struct ExtWorkerActiveTabState {
     seq: u64,
     done_seq: u64,
     urgent: bool,
+    offscreen_watch_until: Option<std::time::Instant>,
     attached_events: VecDeque<CdpAttachedEvent>,
     paused_events: VecDeque<CdpPausedEvent>,
 }
@@ -19023,11 +19133,99 @@ fn build_extension_worker_shim_js(
                 setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 250);
               }} catch (_) {{}}
             }};
+            let targetPath = '';
+            try {{
+              const rawUrl = params && typeof params.url === 'string' ? params.url.trim() : '';
+              if (rawUrl) {{
+                const fullUrl = rawUrl.toLowerCase().startsWith('chrome-extension://')
+                  ? rawUrl
+                  : (ns && ns.runtime && typeof ns.runtime.getURL === 'function' ? ns.runtime.getURL(rawUrl) : rawUrl);
+                targetPath = new URL(fullUrl).pathname || '';
+              }}
+            }} catch (_) {{}}
+            let rbc = null;
+            let isReady = false;
+            const readyWaiters = [];
+            const closeRbc = () => {{
+              if (rbc) {{
+                try {{ rbc.close(); }} catch (_) {{}}
+                rbc = null;
+              }}
+            }};
+            const markReady = () => {{
+              if (isReady) return;
+              isReady = true;
+              while (readyWaiters.length > 0) {{
+                const fn = readyWaiters.shift();
+                try {{ fn(); }} catch (_) {{}}
+              }}
+            }};
+            try {{
+              if (typeof BroadcastChannel === 'function') {{
+                rbc = new BroadcastChannel('__sg_ext_offscreen_ready_v1');
+                if (typeof rbc.unref === 'function') rbc.unref();
+                rbc.onmessage = (ev) => {{
+                  const d = ev && ev.data;
+                  if (!d || d.type !== 'ready') return;
+                  if (!targetPath) {{ markReady(); return; }}
+                  try {{
+                    const evPath = d.href ? (new URL(String(d.href)).pathname || '') : '';
+                    if (evPath === targetPath) markReady();
+                  }} catch (_) {{}}
+                }};
+              }}
+            }} catch (_) {{ closeRbc(); }}
+            const cancelReady = () => {{
+              closeRbc();
+              markReady();
+            }};
+            const awaitReady = () => {{
+              if (!rbc || isReady) {{
+                closeRbc();
+                return Promise.resolve();
+              }}
+              return new Promise((resolve) => {{
+                let settled = false;
+                let timer800 = 0;
+                let timer60 = 0;
+                const finish = () => {{
+                  if (settled) return;
+                  settled = true;
+                  if (timer800) {{ try {{ clearTimeout(timer800); }} catch (_) {{}} timer800 = 0; }}
+                  if (timer60) {{ try {{ clearTimeout(timer60); }} catch (_) {{}} timer60 = 0; }}
+                  closeRbc();
+                  resolve();
+                }};
+                readyWaiters.push(finish);
+                try {{ if (rbc) rbc.postMessage({{ type: 'ping' }}); }} catch (_) {{}}
+                try {{
+                  timer60 = setTimeout(() => {{
+                    if (!isReady) {{
+                      sendSwBridge({{ op: 'ext_offscreen_created' }});
+                      try {{ if (rbc) rbc.postMessage({{ type: 'ping' }}); }} catch (_) {{}}
+                    }}
+                  }}, 60);
+                }} catch (_) {{}}
+                try {{ timer800 = setTimeout(finish, 800); }} catch (_) {{}}
+              }});
+            }};
             sendSwBridge({{ op: 'ext_offscreen_created' }});
             if (typeof cb === 'function') {{
               const ret = origCreateDoc(params, function() {{
+                const selfThis = this;
+                const args = arguments;
+                let hasErr = false;
+                try {{ hasErr = !!(ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
+                if (hasErr) {{
+                  cancelReady();
+                  nudge();
+                  try {{ cb.apply(selfThis, args); }} catch (_) {{}}
+                  return;
+                }}
                 nudge();
-                try {{ cb.apply(this, arguments); }} catch (_) {{}}
+                awaitReady().then(() => {{
+                  try {{ cb.apply(selfThis, args); }} catch (_) {{}}
+                }});
               }});
               schedulePreCommitNudges();
               return ret;
@@ -19035,7 +19233,10 @@ fn build_extension_worker_shim_js(
             const res = origCreateDoc(params);
             schedulePreCommitNudges();
             if (res && typeof res.then === 'function') {{
-              return res.then((v) => {{ nudge(); return v; }}, (err) => {{ nudge(); throw err; }});
+              return res.then(
+                (v) => {{ nudge(); return awaitReady().then(() => v); }},
+                (err) => {{ cancelReady(); nudge(); throw err; }}
+              );
             }}
             nudge();
             return res;
@@ -19229,6 +19430,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                 seq: 0,
                 done_seq: 0,
                 urgent: false,
+                offscreen_watch_until: None,
                 attached_events: VecDeque::new(),
                 paused_events: VecDeque::new(),
             }),
@@ -19321,6 +19523,38 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     guard.audible,
                                     guard.all_tabs.clone(),
                                 ));
+                            }
+                            if let Some(deadline) = guard.offscreen_watch_until {
+                                let now = std::time::Instant::now();
+                                if now < deadline {
+                                    let wait_dur = (deadline - now)
+                                        .min(std::time::Duration::from_millis(40));
+                                    match worker_shared.cvar.wait_timeout(guard, wait_dur) {
+                                        Ok((g, timeout_res)) => {
+                                            guard = g;
+                                            if timeout_res.timed_out()
+                                                && guard.paused_events.is_empty()
+                                                && guard.attached_events.is_empty()
+                                                && guard.seq == last_seq
+                                            {
+                                                if std::time::Instant::now() >= deadline {
+                                                    guard.offscreen_watch_until = None;
+                                                }
+                                                break Some((
+                                                    guard.tab_id,
+                                                    guard.url.clone(),
+                                                    guard.title.clone(),
+                                                    guard.audible,
+                                                    guard.all_tabs.clone(),
+                                                ));
+                                            }
+                                            continue;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                } else {
+                                    guard.offscreen_watch_until = None;
+                                }
                             }
                             match worker_shared.cvar.wait(guard) {
                                 Ok(g) => guard = g,
@@ -19492,7 +19726,6 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                             &snap_all_tabs,
                                         )
                                     });
-                                    let mut added_on_new_doc = false;
                                     let eval_expr = if is_ext_dom {
                                         let dom_expr = cached_dom_js
                                             .get_or_insert_with(|| {
@@ -19509,14 +19742,13 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                             "Page.enable",
                                             serde_json::json!({}),
                                         );
-                                        added_on_new_doc = cdp_call_session(
+                                        let _ = cdp_call_session(
                                             Some(&ev.session_id),
                                             "Page.addScriptToEvaluateOnNewDocument",
                                             serde_json::json!({ "source": dom_expr }),
                                             std::time::Duration::from_millis(3500),
                                             false,
-                                        )
-                                        .is_ok();
+                                        );
                                         if ev.waiting_for_debugger {
                                             let _ = cdp_call_session(
                                                 Some(&ev.session_id),
@@ -19543,7 +19775,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                         false,
                                     )
                                     .is_ok();
-                                    if added_on_new_doc || eval_ok {
+                                    if eval_ok {
                                         installed_sessions.insert(ev.session_id.clone());
                                     }
                                 }
@@ -19734,6 +19966,8 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     let mut full_dom_js: Option<String> = None;
                     let auto_attach_active = CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire);
                     let mut interrupted_by_urgent = false;
+                    let mut installed_new_dom = false;
+                    let mut all_dom_installed = true;
 
                     for (tid, is_dom, is_auto_attached) in live_ext_targets {
                         // Never stall a newly arrived `Debugger.paused` or `Target.attachedToTarget`
@@ -19773,6 +20007,9 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 std::time::Duration::from_millis(1200),
                                 false,
                             ) else {
+                                if is_dom {
+                                    all_dom_installed = false;
+                                }
                                 continue;
                             };
                             let Some(new_sid) = attached
@@ -19781,6 +20018,9 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                             else {
+                                if is_dom {
+                                    all_dom_installed = false;
+                                }
                                 continue;
                             };
                             if let Ok(mut reg) = ext_worker_sessions_set().lock() {
@@ -19820,6 +20060,9 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     installed_sessions.remove(&sid);
                                 }
                                 Err(_) => {
+                                    if is_dom {
+                                        all_dom_installed = false;
+                                    }
                                     sessions.remove(&tid);
                                     installed_sessions.remove(&sid);
                                     armed_breakpoints.remove(&sid);
@@ -19890,11 +20133,23 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                         ) {
                             Ok(_) => {
                                 installed_sessions.insert(sid);
+                                if is_dom {
+                                    installed_new_dom = true;
+                                }
                             }
                             Err(_) if added_on_new_doc => {
-                                installed_sessions.insert(sid);
+                                // `Page.addScriptToEvaluateOnNewDocument` is armed, but
+                                // `Runtime.evaluate` timed out (e.g. during CEF GetNewBrowserInfo).
+                                // Do NOT mark installed so the next 40ms watch tick retries
+                                // `Runtime.evaluate` directly on the already-attached session.
+                                if is_dom {
+                                    all_dom_installed = false;
+                                }
                             }
                             Err(_) => {
+                                if is_dom {
+                                    all_dom_installed = false;
+                                }
                                 sessions.remove(&tid);
                                 installed_sessions.remove(&sid);
                                 armed_breakpoints.remove(&sid);
@@ -19903,6 +20158,11 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 }
                                 stop_cdp_tab_capture_sessions(&sid);
                             }
+                        }
+                    }
+                    if installed_new_dom && all_dom_installed && !interrupted_by_urgent {
+                        if let Ok(mut g) = worker_shared.state.lock() {
+                            g.offscreen_watch_until = None;
                         }
                     }
                     if interrupted_by_urgent {
@@ -19943,7 +20203,16 @@ fn nudge_ext_worker_sync_for_offscreen_cef() {
 }
 
 fn nudge_ext_worker_sync_for_offscreen_immediate_cef() {
-    nudge_ext_worker_sync_cef(true);
+    let shared = ensure_ext_worker_sync_thread();
+    if let Ok(mut guard) = shared.state.lock() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2600);
+        if guard.offscreen_watch_until.is_none_or(|cur| deadline > cur) {
+            guard.offscreen_watch_until = Some(deadline);
+        }
+        guard.urgent = true;
+        guard.seq = guard.seq.wrapping_add(1);
+        shared.cvar.notify_one();
+    }
 }
 
 fn sync_extension_workers_active_tab_inner(tab_id: u64, url: &str, title: &str, urgent: bool) {
@@ -20765,7 +21034,8 @@ globalThis.__sgOffscreenBgCheck = async () => JSON.stringify({
 globalThis.__sgOffscreenResultPromise = null;
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || msg.type !== 'start_capture') return;
-  const out = { shimAtLine1, hasStream: false, srcIsGain: false, error: '', procCalls: 0, sumAbs: 0 };
+  const shimAtCapture = !!globalThis.__sgTabCaptureMediaInstalled;
+  const out = { shimAtLine1, shimAtCapture, hasStream: false, srcIsGain: false, error: '', procCalls: 0, sumAbs: 0 };
   globalThis.__sgOffscreenResultPromise = (async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -20988,7 +21258,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                 "globalThis.__sgOffscreenResultPromise || JSON.stringify({ error: 'capture_never_started' })",
             ) {
                 Ok(v) => {
-                    let ok = v.pointer("/shimAtLine1").and_then(|x| x.as_bool()) == Some(true)
+                    let ok = v.pointer("/shimAtCapture").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/hasStream").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/srcIsGain").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/error").and_then(|x| x.as_str()) == Some("")
