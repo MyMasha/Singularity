@@ -4518,8 +4518,10 @@ fn dispatch_vault_and_misc_routes(
                 return Some(r);
             }
             if crate::offline_debug::is_offline_debug_mode() {
-                let mut progress = crate::updater::UpdateProgressSnapshot::default();
-                progress.message = "Self-update disabled in offline debug mode.".into();
+                let progress = crate::updater::UpdateProgressSnapshot {
+                    message: "Self-update disabled in offline debug mode.".into(),
+                    ..Default::default()
+                };
                 return Some(HttpResponse::json(
                     "200 OK",
                     &serde_json::json!({
