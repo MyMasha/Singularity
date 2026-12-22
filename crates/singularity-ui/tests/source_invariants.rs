@@ -3414,4 +3414,54 @@ fn test_tab_titles_json_persistence_and_youtube_placeholder_protection() {
     let _ = std::fs::remove_dir_all(&test_dir);
 }
 
+#[test]
+fn test_v3053_offline_debug_mode_and_local_tooling_invariants() {
+    let main = main_src();
+    assert!(main.contains("--debug-offline"));
+    assert!(main.contains("--roaming-dir"));
+    assert!(main.contains("--cef-log"));
+    assert!(main.contains("--help"));
+    assert!(main.contains("validate_offline_roaming_dir_arg"));
+    assert!(main.contains("bootstrap_missing_cef_runtime"));
+    assert!(main.contains("is_smoke_test_cef_allowed"));
+    assert!(main.contains("register_default_browser_capabilities"));
 
+    let routes = read_repo_file("src/server/routes.rs");
+    assert!(routes.contains("/api/debug/offline-status"));
+    assert!(routes.contains("offline_debug_disabled"));
+    assert!(routes.contains("crate::offline_debug::is_offline_debug_mode()"));
+
+    let windows_loop = read_repo_file("src/server/windows_loop.rs");
+    assert!(windows_loop.contains("crate::offline_debug::cef_log_path_override()"));
+    assert!(windows_loop.contains("crate::offline_debug::is_offline_debug_mode()"));
+
+    for rel in [
+        "../../scripts/prepare-local-offline.ps1",
+        "../../scripts/prepare-local-offline.sh",
+        "../../scripts/debug-offline.ps1",
+        "../../scripts/debug-offline.sh",
+        "../../scripts/offline-test-server.py",
+        "../../.agent/LOCAL_OFFLINE_DEBUG.md",
+    ] {
+        let content = read_repo_file(rel);
+        assert!(!content.trim().is_empty(), "expected non-empty {rel}");
+    }
+
+    let lab_py = read_repo_file("../../scripts/offline-test-server.py");
+    assert!(lab_py.contains("LOOPBACK_HOSTS"));
+    assert!(lab_py.contains("Refusing non-loopback host"));
+    assert!(lab_py.contains("/tone.wav"));
+    assert!(lab_py.contains("/audio"));
+    assert!(lab_py.contains("/permissions"));
+    assert!(lab_py.contains("/forms"));
+    assert!(lab_py.contains("/download"));
+
+    let ps_dbg = read_repo_file("../../scripts/debug-offline.ps1");
+    assert!(ps_dbg.contains("--offline"));
+    assert!(ps_dbg.contains("no symlinks"));
+    assert!(ps_dbg.contains("SINGULARITY_ALLOW_SMOKE_TEST_CEF"));
+
+    let gitignore = read_repo_file("../../.gitignore");
+    assert!(gitignore.contains("/.debug-offline/"));
+    assert!(gitignore.contains("/dist/debug-offline/"));
+}

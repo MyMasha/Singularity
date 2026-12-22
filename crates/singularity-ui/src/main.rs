@@ -46,6 +46,27 @@ fn main() {
         return;
     }
 
+    if has_cli_flag(&args, "--help") || has_cli_flag(&args, "-h") {
+        println!(
+            "Singularity Browser v{}\n\
+             Usage: singularity [OPTIONS] [-- URL...]\n\n\
+             Options:\n\
+               -V, --version                Print version and exit\n\
+               -h, --help                   Print this help and exit\n\
+                   --verify-only            Validate engine boot without consuming session files\n\
+                   --debug-offline          Offline debug mode (no GitHub updater/bootstrap, verbose CEF log)\n\
+                   --roaming-dir <PATH>     Isolated absolute roaming directory (no '..', UNC, or symlink)\n\
+                   --cef-log <PATH>         Explicit cef.log path (no symlink)\n\
+                   --private, --incognito   Launch in private browsing mode\n\
+                   --new-window             Open a new browser window\n\
+                   --smoke-test-cef         Run automated CEF smoke test (release requires env opt-in)\n\
+                   --update                 Check for and install the latest verified release\n\
+                   --uninstall              Uninstall Singularity Browser",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
+
     if has_cli_flag(&args, "--uninstall") {
         if let Err(err) = execute_uninstall() {
             eprintln!("Uninstall error: {}", err);
@@ -87,11 +108,47 @@ fn main() {
         }
     }
 
+    let offline_debug =
+        has_cli_flag(&args, "--debug-offline") || singularity_ui::is_offline_debug_mode();
+    if offline_debug {
+        singularity_ui::set_offline_debug_mode(true);
+        std::env::set_var("SINGULARITY_OFFLINE_DEBUG", "1");
+        std::env::set_var("SINGULARITY_CEF_VERBOSE", "1");
+    }
+
+    if let Some(raw_roaming) = cli_flag_value(&args, "--roaming-dir") {
+        let validated = match validate_offline_roaming_dir_arg(raw_roaming) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Refused unsafe --roaming-dir path: {}", err);
+                std::process::exit(2);
+            }
+        };
+        std::env::set_var("SINGULARITY_ROAMING_DIR", &validated);
+    }
+
+    if let Some(raw_cef_log) = cli_flag_value(&args, "--cef-log") {
+        let validated = match validate_smoke_path(&std::path::PathBuf::from(raw_cef_log), false) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Refused unsafe --cef-log path: {}", err);
+                std::process::exit(2);
+            }
+        };
+        singularity_ui::offline_debug::set_cef_log_path_override(Some(validated));
+    }
+
     // 1. In-binary maintenance: initialize `%APPDATA%\.singularity` and clean up `.old` backup
     perform_startup_maintenance();
 
     // 2. Embedded 1-Click updater command line flag
     if has_cli_flag(&args, "--update") {
+        if offline_debug {
+            eprintln!(
+                "Refusing --update while offline debug mode is active (--debug-offline / SINGULARITY_OFFLINE_DEBUG=1)."
+            );
+            std::process::exit(2);
+        }
         println!("Singularity — Checking for and installing the latest release...");
         match execute_self_update() {
             Ok(msg) => println!("{}", msg),
@@ -130,6 +187,14 @@ fn main() {
                     shell.core.settings.len(),
                     shell.roaming.root_dir().display()
                 );
+                if offline_debug {
+                    println!(
+                        "Offline debug mode: active (verbose CEF log: {})",
+                        singularity_ui::offline_debug::cef_log_path_override()
+                            .unwrap_or_else(|| shell.roaming.root_dir().join("cef.log"))
+                            .display()
+                    );
+                }
             }
             Err(e) => {
                 eprintln!("Failed to boot Singularity Browser Engine: {}", e);
@@ -149,6 +214,16 @@ fn main() {
                 eprintln!("Smoke test failed: missing local CEF runtime alongside singularity.exe");
                 std::process::exit(1);
             }
+            if offline_debug {
+                eprintln!(
+                    "Offline debug mode: missing local CEF runtime alongside singularity.exe (online bootstrap skipped).\n\
+                     Stage the local CEF 150 SDK offline with:\n\
+                       .\\scripts\\debug-offline.ps1 -Mode stage\n\
+                     or launch directly with:\n\
+                       .\\scripts\\debug-offline.ps1 -Mode launch"
+                );
+                std::process::exit(1);
+            }
             if let Err(err) = singularity_ui::updater::bootstrap_missing_cef_runtime() {
                 singularity_ui::updater::show_missing_cef_error_dialog(&err);
             }
@@ -164,7 +239,7 @@ fn main() {
             &singularity_ui::resolve_roaming_singularity_dir(),
         );
         #[cfg(target_os = "windows")]
-        {
+        if !offline_debug {
             let _ = singularity_ui::default_browser::register_default_browser_capabilities();
         }
     }
@@ -384,6 +459,11 @@ fn validate_smoke_path(path: &std::path::Path, expect_dir: bool) -> Result<std::
     Ok(path.to_path_buf())
 }
 
+fn validate_offline_roaming_dir_arg(raw: &str) -> Result<std::path::PathBuf, String> {
+    let syntax_ok = singularity_ui::offline_debug::validate_offline_roaming_dir_syntax(raw)?;
+    validate_smoke_path(&syntax_ok, true)
+}
+
 /// Creates a private, unpredictable smoke-test profile directory inside `<roaming>/smoke-profiles/`
 /// using exclusive directory creation (`create_dir` fails if squatted) and `0o700` permissions on Unix.
 fn create_private_smoke_profile_dir(roaming_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -570,5 +650,84 @@ mod tests {
         ]);
         assert_eq!(cli_flag_value(&legit, "--detach-handoff"), Some("abc123"));
         assert_eq!(cli_flag_value(&legit, "--wait-pid"), Some("4242"));
+    }
+
+    #[test]
+    fn test_offline_debug_flags_roaming_dir_and_url_extraction() {
+        let mk = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+
+        #[cfg(not(target_os = "windows"))]
+        let abs_dir = "/tmp/singularity-offline-unit-profile";
+        #[cfg(target_os = "windows")]
+        let abs_dir = r"C:\Temp\singularity-offline-unit-profile";
+
+        #[cfg(not(target_os = "windows"))]
+        let abs_log = "/tmp/singularity-offline-unit-cef.log";
+        #[cfg(target_os = "windows")]
+        let abs_log = r"C:\Temp\singularity-offline-unit-cef.log";
+
+        let argv = mk(&[
+            "singularity",
+            "--debug-offline",
+            "--roaming-dir",
+            abs_dir,
+            "--cef-log",
+            abs_log,
+            "--",
+            "http://127.0.0.1:4173/audio",
+        ]);
+        assert!(has_cli_flag(&argv, "--debug-offline"));
+        assert_eq!(cli_flag_value(&argv, "--roaming-dir"), Some(abs_dir));
+        assert_eq!(cli_flag_value(&argv, "--cef-log"), Some(abs_log));
+
+        let (_, _, urls) = parse_cli_launch_options(&argv);
+        assert_eq!(urls, vec!["http://127.0.0.1:4173/audio"]);
+
+        // Without `--`, `--roaming-dir` and `--cef-log` values must still not be parsed as URLs.
+        let argv_no_sep = mk(&[
+            "singularity",
+            "--roaming-dir",
+            abs_dir,
+            "--cef-log",
+            abs_log,
+            "http://127.0.0.1:4173/",
+        ]);
+        let (_, _, urls_no_sep) = parse_cli_launch_options(&argv_no_sep);
+        assert_eq!(urls_no_sep, vec!["http://127.0.0.1:4173/"]);
+
+        // Reject unsafe roaming dir overrides.
+        assert!(validate_offline_roaming_dir_arg("relative/path").is_err());
+        assert!(validate_offline_roaming_dir_arg("/tmp/../escape").is_err());
+        assert!(validate_offline_roaming_dir_arg(r"\\server\share\dir").is_err());
+        assert!(validate_offline_roaming_dir_arg("").is_err());
+
+        // Synthetic offline update check info never claims an update is available.
+        let offline_info = singularity_ui::updater::offline_update_check_info();
+        assert_eq!(offline_info.current_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            offline_info.latest_version,
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!offline_info.update_available);
+        assert!(offline_info.release_url.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let mut rnd = [0u8; 6];
+            rand_core::OsRng.fill_bytes(&mut rnd);
+            let root = std::env::temp_dir().join(format!(
+                "singularity-offline-symlink-test-{}-{}",
+                std::process::id(),
+                hex::encode(rnd)
+            ));
+            let real_dir = root.join("real");
+            let link_dir = root.join("link");
+            std::fs::create_dir_all(&real_dir).expect("create real dir");
+            symlink(&real_dir, &link_dir).expect("create symlink");
+            assert!(validate_offline_roaming_dir_arg(&link_dir.to_string_lossy()).is_err());
+            assert!(validate_offline_roaming_dir_arg(&real_dir.to_string_lossy()).is_ok());
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

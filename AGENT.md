@@ -14,19 +14,23 @@ Ce fichier définit les règles opérationnelles obligatoires pour tout agent tr
 
 ### 1.2 Tester le navigateur en local dès que possible
 Avant de considérer un changement terminé, tester le plus près possible des conditions réelles :
-- **Sur Windows (environnement local avec CEF 150)** :
-  1. Compiler et lancer réellement le navigateur :
+- **Sur Windows (environnement local avec CEF 150 — mode debug offline recommandé)** :
+  1. Préparer une seule fois le cache offline (CEF 150 + `cargo fetch --locked`) :
      ```powershell
-     python scripts/prepare-cef-win64.py
-     cargo build --release --locked --bin singularity
-     .\target\release\singularity.exe
+     .\scripts\prepare-local-offline.ps1
      ```
-  2. Vérifier visuellement les zones touchées : fenêtres principales, menus contextuels (`page_context_menu`, `tab_context_menu`), popovers flottants, popups d'extensions, barre d'onglets, téléchargements et permissions.
-  3. Exécuter le smoke test CEF automatisé si disponible et vérifier l'absence de tout rapport `crash-*.txt` ou d'erreur critique dans `cef.log`.
+  2. Boucle debug/test/patch 100 % hors-ligne (profil isolé dans `.debug-offline/`, registre Windows & `%APPDATA%\.singularity` intacts, voir [`.agent/LOCAL_OFFLINE_DEBUG.md`](.agent/LOCAL_OFFLINE_DEBUG.md)) :
+     ```powershell
+     .\scripts\debug-offline.ps1 -Mode test
+     .\scripts\debug-offline.ps1 -Mode smoke
+     .\scripts\debug-offline.ps1 -Mode launch
+     ```
+  3. Vérifier visuellement les zones touchées : fenêtres principales, menus contextuels (`page_context_menu`, `tab_context_menu`), popovers flottants, popups d'extensions, barre d'onglets, téléchargements et permissions (avec le test lab loopback `http://127.0.0.1:4173/`).
+  4. Vérifier l'absence de tout rapport `crash-*.txt` dans `.debug-offline\profile\crashes\` et inspecter `.debug-offline\cef.log`.
 - **Sur Linux / VM distante (sans GUI Windows)** :
-  1. Exécuter la suite complète : `cargo test --workspace --locked`.
+  1. Exécuter la suite complète : `./scripts/debug-offline.sh test` (ou `cargo test --workspace --locked --offline`).
   2. Compiler le binaire release : `cargo build --release --locked --bin singularity`.
-  3. Valider le serveur/binaire localement (ex. lancement court/healthcheck loopback si applicable) et valider la syntaxe JS (`node --check crates/singularity-ui/assets/ui/app.js`) ainsi que le parsing Rust des fichiers Windows-only (`rustfmt --edition 2021 --emit stdout crates/singularity-ui/src/cef_runtime.rs crates/singularity-ui/src/server/windows_state.rs crates/singularity-ui/src/server/windows_loop.rs >/dev/null`).
+  3. Valider le boot moteur isolé (`./scripts/debug-offline.sh verify`), le serveur test lab local (`python3 scripts/offline-test-server.py`), la syntaxe JS (`node --check crates/singularity-ui/assets/ui/app.js`) ainsi que le parsing Rust des fichiers Windows-only (`rustfmt --edition 2021 --emit stdout crates/singularity-ui/src/cef_runtime.rs crates/singularity-ui/src/server/windows_state.rs crates/singularity-ui/src/server/windows_loop.rs >/dev/null`).
   4. S'appuyer sur le job `build-windows` de GitHub Actions qui exécute de vrais smoke tests CEF Windows end-to-end.
 
 ### 1.3 Toujours Release après validation

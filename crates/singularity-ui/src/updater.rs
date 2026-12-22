@@ -1380,8 +1380,21 @@ pub fn verify_sha256sums_ed25519(
         .map_err(|_| "Ed25519 signature verification failed for SHA256SUMS.txt.".to_string())
 }
 
+/// Returns a synthetic no-update response when running in offline debug mode.
+pub fn offline_update_check_info() -> UpdateCheckInfo {
+    UpdateCheckInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: format!("v{}", CURRENT_VERSION),
+        update_available: false,
+        release_url: String::new(),
+    }
+}
+
 /// Checks public GitHub Releases (`https://github.com/MyMasha/Singularity`) for a newer version.
 pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
+    if crate::offline_debug::is_offline_debug_mode() {
+        return Ok(offline_update_check_info());
+    }
     if !is_allowed_update_https_url(RELEASES_API_URL) {
         return Err("Update metadata URL failed strict GitHub host allowlist.".into());
     }

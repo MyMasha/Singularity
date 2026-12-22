@@ -36,3 +36,7 @@ __pycache__/
 *.pdb
 .sccache/
 cargo-timing*.html
+
+# Local offline debug runtime, isolated profiles, and logs
+/.debug-offline/
+/dist/debug-offline/

@@ -9,6 +9,7 @@ pub mod default_browser;
 pub mod drm_webview;
 pub mod extensions;
 pub mod mullvad_cli;
+pub mod offline_debug;
 pub mod prism;
 pub mod roaming_store;
 pub mod server;
@@ -67,6 +68,7 @@ pub use roaming_store::{
 pub use server::{
     run_interactive_browser_app, run_interactive_browser_app_with_smoke, CefSmokeTestOptions,
 };
+pub use offline_debug::{is_offline_debug_mode, set_offline_debug_mode};
 pub use shaders::{BLACK_HOLE_LENSING_WGSL_SHADER, CURSOR_ACCRETION_TRAIL_WGSL_SHADER};
 pub use shell::SingularityBrowserShell;
 pub use theme::{

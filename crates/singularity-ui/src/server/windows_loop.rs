@@ -988,8 +988,9 @@ pub(super) fn run_windows_frameless_browser(
     } else {
         (
             cef_profile_dir,
-            None,
-            std::env::var_os("SINGULARITY_CEF_VERBOSE").is_some(),
+            crate::offline_debug::cef_log_path_override(),
+            std::env::var_os("SINGULARITY_CEF_VERBOSE").is_some()
+                || crate::offline_debug::is_offline_debug_mode(),
         )
     };
     let _ = std::fs::create_dir_all(&cef_profile_dir);

@@ -4486,6 +4486,18 @@ fn dispatch_vault_and_misc_routes(
             if let Err(r) = require_get(req) {
                 return Some(r);
             }
+            if crate::offline_debug::is_offline_debug_mode() {
+                return Some(HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({
+                        "current_version": env!("CARGO_PKG_VERSION"),
+                        "latest_version": format!("v{}", env!("CARGO_PKG_VERSION")),
+                        "update_available": false,
+                        "release_url": "",
+                        "offline_debug": true
+                    }),
+                ));
+            }
             match crate::updater::check_for_updates() {
                 Ok(info) => HttpResponse::json_serialize("200 OK", &info),
                 Err(err) => HttpResponse::json(
@@ -4505,12 +4517,64 @@ fn dispatch_vault_and_misc_routes(
             if let Err(r) = require_post_json(req) {
                 return Some(r);
             }
+            if crate::offline_debug::is_offline_debug_mode() {
+                let mut progress = crate::updater::UpdateProgressSnapshot::default();
+                progress.message = "Self-update disabled in offline debug mode.".into();
+                return Some(HttpResponse::json(
+                    "200 OK",
+                    &serde_json::json!({
+                        "status": "offline_debug_disabled",
+                        "offline_debug": true,
+                        "progress": progress
+                    }),
+                ));
+            }
             let snap = crate::updater::start_self_update_async();
             HttpResponse::json(
                 "200 OK",
                 &serde_json::json!({
                     "status": "started",
                     "progress": snap
+                }),
+            )
+        }
+        "/api/debug/offline-status" => {
+            if let Err(r) = require_get(req) {
+                return Some(r);
+            }
+            let offline_debug = crate::offline_debug::is_offline_debug_mode();
+            let cef_verbose =
+                std::env::var_os("SINGULARITY_CEF_VERBOSE").is_some() || offline_debug;
+            let (roaming_dir, chromium_profile_dir, extensions_dir, installed_extensions_count, saved_tabs_count) = {
+                let shell = lock_recover(shell_mutex);
+                let roaming_root = shell.roaming.root_dir().to_path_buf();
+                let ext_count = crate::extensions::list_extensions(
+                    &roaming_root,
+                    &shell.roaming.profile.pinned_extensions,
+                )
+                .len();
+                (
+                    roaming_root,
+                    shell.roaming.chromium_profile_dir(),
+                    shell.roaming.extensions_dir(),
+                    ext_count,
+                    shell.roaming.profile.saved_tabs.len(),
+                )
+            };
+            let cef_log_path = crate::offline_debug::cef_log_path_override()
+                .unwrap_or_else(|| roaming_dir.join("cef.log"));
+            HttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "offline_debug": offline_debug,
+                    "roaming_dir": roaming_dir.to_string_lossy(),
+                    "chromium_profile_dir": chromium_profile_dir.to_string_lossy(),
+                    "extensions_dir": extensions_dir.to_string_lossy(),
+                    "cef_log_path": cef_log_path.to_string_lossy(),
+                    "cef_verbose": cef_verbose,
+                    "installed_extensions_count": installed_extensions_count,
+                    "saved_tabs_count": saved_tabs_count
                 }),
             )
         }

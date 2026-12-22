@@ -667,6 +667,8 @@ pub fn extract_positional_launch_urls_with_cwd(
         "--smoke-log",
         "--smoke-cef-log",
         "--smoke-profile",
+        "--roaming-dir",
+        "--cef-log",
         "--type",
         "--user-data-dir",
         "--lang",
