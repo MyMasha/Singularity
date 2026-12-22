@@ -4259,6 +4259,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   }};
 
   const PERM_STORAGE_KEY = '__sg_ext_granted_permissions_v1';
+  const PERM_BC_NAME = '__sg_ext_perms_sync_v1';
   const permAddedListeners = new Set();
   const permRemovedListeners = new Set();
   const grantedOptPerms = new Set();
@@ -4266,6 +4267,8 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   let permsHydrated = false;
   let permsHydrationPromise = null;
   let permsChangeHooked = false;
+  let permsBc = null;
+  let permsBcHooked = false;
   let cachedManifestPerms = null;
   let nativeTabsQuery = null;
   const sgToNativeTabId = new Map();
@@ -4446,7 +4449,31 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }}
   }};
 
+  const ensurePermsBc = (ns) => {{
+    try {{
+      if (typeof BroadcastChannel !== 'function') return null;
+      if (!permsBc) permsBc = new BroadcastChannel(PERM_BC_NAME);
+      if (permsBc && typeof permsBc.unref === 'function') permsBc.unref();
+      if (!permsBcHooked && permsBc) {{
+        permsBcHooked = true;
+        permsBc.onmessage = (ev) => {{
+          try {{
+            const data = ev && ev.data;
+            if (data && typeof data === 'object') {{
+              applySavedPermissions(ns, data, true, true);
+            }}
+          }} catch (_) {{}}
+        }};
+      }}
+      return permsBc;
+    }} catch (_) {{
+      permsBc = null;
+      return null;
+    }}
+  }};
+
   const hydrateGrantedPermissions = (ns) => {{
+    ensurePermsBc(ns);
     try {{
       const onChanged = ns && ns.storage && ns.storage.onChanged;
       if (!permsChangeHooked && onChanged && typeof onChanged.addListener === 'function') {{
@@ -4496,16 +4523,21 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
   }};
 
   const persistGrantedPermissions = (ns) => {{
+    const snapshot = {{
+      permissions: Array.from(grantedOptPerms),
+      origins: Array.from(grantedOptOrigins),
+    }};
     try {{
       const local = ns && ns.storage && ns.storage.local;
       if (local && typeof local.set === 'function') {{
         const payload = {{}};
-        payload[PERM_STORAGE_KEY] = {{
-          permissions: Array.from(grantedOptPerms),
-          origins: Array.from(grantedOptOrigins),
-        }};
+        payload[PERM_STORAGE_KEY] = snapshot;
         local.set(payload);
       }}
+    }} catch (_) {{}}
+    try {{
+      const bc = ensurePermsBc(ns);
+      if (bc && typeof bc.postMessage === 'function') bc.postMessage(snapshot);
     }} catch (_) {{}}
   }};
 
@@ -5183,14 +5215,24 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             sendOp({{ op: 'ext_offscreen_created' }});
             try {{ setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 120); }} catch (_) {{}}
           }};
+          const schedulePreCommitNudges = () => {{
+            try {{
+              setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 25);
+              setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 90);
+              setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 250);
+            }} catch (_) {{}}
+          }};
           sendOp({{ op: 'ext_offscreen_created' }});
           if (typeof cb === 'function') {{
-            return origCreateDoc(params, function() {{
+            const ret = origCreateDoc(params, function() {{
               nudge();
               try {{ cb.apply(this, arguments); }} catch (_) {{}}
             }});
+            schedulePreCommitNudges();
+            return ret;
           }}
           const res = origCreateDoc(params);
+          schedulePreCommitNudges();
           if (res && typeof res.then === 'function') {{
             return res.then((v) => {{ nudge(); return v; }}, (err) => {{ nudge(); throw err; }});
           }}
@@ -15999,7 +16041,10 @@ fn dispatch_cdp_frame(
                     if kind == "other" && is_extension_script_or_worklet_url(url) {
                         return;
                     }
+                    let is_ambiguous_bg_page = kind == "background_page"
+                        && (url.is_empty() || starts_with_ignore_ascii_case(url, "about:"));
                     let auto_owned = (kind == "service_worker" || kind == "background_page")
+                        && !is_ambiguous_bg_page
                         && CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire);
                     if !auto_owned
                         && (kind == "service_worker"
@@ -16007,7 +16052,8 @@ fn dispatch_cdp_frame(
                             || kind == "worker"
                             || kind == "page"
                             || kind == "other")
-                        && starts_with_ignore_ascii_case(url, "chrome-extension://")
+                        && (starts_with_ignore_ascii_case(url, "chrome-extension://")
+                            || is_ambiguous_bg_page)
                     {
                         nudge_ext_worker_sync_for_offscreen_cef();
                     }
@@ -17815,6 +17861,7 @@ fn build_extension_worker_shim_js(
     const TAB_CAP_API_SYM = Symbol.for('singularity.tab_capture_api');
     const DESKTOP_CAP_API_SYM = Symbol.for('singularity.desktop_capture_api');
     const PERM_STORAGE_KEY = '__sg_ext_granted_permissions_v1';
+    const PERM_BC_NAME = '__sg_ext_perms_sync_v1';
     const permAddedListeners = new Set();
     const permRemovedListeners = new Set();
     const statusListeners = new Set();
@@ -17823,6 +17870,8 @@ fn build_extension_worker_shim_js(
     let permsHydrated = false;
     let permsHydrationPromise = null;
     let permsChangeHooked = false;
+    let permsBc = null;
+    let permsBcHooked = false;
     let cachedManifestPerms = null;
     let nativeTabsQuery = null;
     const realTabIdByUrl = new Map();
@@ -18004,7 +18053,31 @@ fn build_extension_worker_shim_js(
       }}
     }};
 
+    const ensurePermsBc = (ns) => {{
+      try {{
+        if (typeof BroadcastChannel !== 'function') return null;
+        if (!permsBc) permsBc = new BroadcastChannel(PERM_BC_NAME);
+        if (permsBc && typeof permsBc.unref === 'function') permsBc.unref();
+        if (!permsBcHooked && permsBc) {{
+          permsBcHooked = true;
+          permsBc.onmessage = (ev) => {{
+            try {{
+              const data = ev && ev.data;
+              if (data && typeof data === 'object') {{
+                applySavedPermissions(ns, data, true, true);
+              }}
+            }} catch (_) {{}}
+          }};
+        }}
+        return permsBc;
+      }} catch (_) {{
+        permsBc = null;
+        return null;
+      }}
+    }};
+
     const hydrateGrantedPermissions = (ns) => {{
+      ensurePermsBc(ns);
       try {{
         const onChanged = ns && ns.storage && ns.storage.onChanged;
         if (!permsChangeHooked && onChanged && typeof onChanged.addListener === 'function') {{
@@ -18054,16 +18127,21 @@ fn build_extension_worker_shim_js(
     }};
 
     const persistGrantedPermissions = (ns) => {{
+      const snapshot = {{
+        permissions: Array.from(grantedOptPerms),
+        origins: Array.from(grantedOptOrigins),
+      }};
       try {{
         const local = ns && ns.storage && ns.storage.local;
         if (local && typeof local.set === 'function') {{
           const payload = {{}};
-          payload[PERM_STORAGE_KEY] = {{
-            permissions: Array.from(grantedOptPerms),
-            origins: Array.from(grantedOptOrigins),
-          }};
+          payload[PERM_STORAGE_KEY] = snapshot;
           local.set(payload);
         }}
+      }} catch (_) {{}}
+      try {{
+        const bc = ensurePermsBc(ns);
+        if (bc && typeof bc.postMessage === 'function') bc.postMessage(snapshot);
       }} catch (_) {{}}
     }};
 
@@ -18938,14 +19016,24 @@ fn build_extension_worker_shim_js(
               sendSwBridge({{ op: 'ext_offscreen_created' }});
               try {{ setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 120); }} catch (_) {{}}
             }};
+            const schedulePreCommitNudges = () => {{
+              try {{
+                setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 25);
+                setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 90);
+                setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 250);
+              }} catch (_) {{}}
+            }};
             sendSwBridge({{ op: 'ext_offscreen_created' }});
             if (typeof cb === 'function') {{
-              return origCreateDoc(params, function() {{
+              const ret = origCreateDoc(params, function() {{
                 nudge();
                 try {{ cb.apply(this, arguments); }} catch (_) {{}}
               }});
+              schedulePreCommitNudges();
+              return ret;
             }}
             const res = origCreateDoc(params);
+            schedulePreCommitNudges();
             if (res && typeof res.then === 'function') {{
               return res.then((v) => {{ nudge(); return v; }}, (err) => {{ nudge(); throw err; }});
             }}
@@ -19326,19 +19414,26 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                         "chrome-extension://",
                                     ));
                             if is_ext_worker || is_ext_dom {
+                                if !ev.waiting_for_debugger
+                                    && installed_sessions.contains(&ev.session_id)
+                                {
+                                    continue;
+                                }
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.insert(ev.session_id.clone());
                                 }
                                 if !ev.target_id.is_empty() {
                                     sessions.insert(ev.target_id.clone(), ev.session_id.clone());
                                 }
-                                let _ = cdp_call_session(
-                                    Some(&ev.session_id),
-                                    "Runtime.addBinding",
-                                    serde_json::json!({ "name": "__sgSwBridge" }),
-                                    std::time::Duration::from_millis(1000),
-                                    false,
-                                );
+                                if !is_ext_dom {
+                                    let _ = cdp_call_session(
+                                        Some(&ev.session_id),
+                                        "Runtime.addBinding",
+                                        serde_json::json!({ "name": "__sgSwBridge" }),
+                                        std::time::Duration::from_millis(1000),
+                                        false,
+                                    );
+                                }
                                 // For extension Service Workers paused at `waitingForDebugger == true`,
                                 // Chromium has not yet invoked `WillEvaluateServiceWorkerOnWorkerThread`
                                 // (native `chrome.*`/`browser.*` bindings do not exist yet). Arm V8's
@@ -19386,6 +19481,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                         }
                                     }
                                 }
+                                let mut resumed_early = false;
                                 if !armed_ok {
                                     let js_str = cached_js.get_or_insert_with(|| {
                                         build_extension_worker_shim_js(
@@ -19403,21 +19499,34 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                                 format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)
                                             })
                                             .as_str();
-                                        let _ = cdp_call_session(
+                                        let _ = cdp_send_fire_and_forget(
+                                            Some(&ev.session_id),
+                                            "Runtime.addBinding",
+                                            serde_json::json!({ "name": "__sgSwBridge" }),
+                                        );
+                                        let _ = cdp_send_fire_and_forget(
                                             Some(&ev.session_id),
                                             "Page.enable",
                                             serde_json::json!({}),
-                                            std::time::Duration::from_millis(1000),
-                                            false,
                                         );
                                         added_on_new_doc = cdp_call_session(
                                             Some(&ev.session_id),
                                             "Page.addScriptToEvaluateOnNewDocument",
                                             serde_json::json!({ "source": dom_expr }),
-                                            std::time::Duration::from_millis(1200),
+                                            std::time::Duration::from_millis(3500),
                                             false,
                                         )
                                         .is_ok();
+                                        if ev.waiting_for_debugger {
+                                            let _ = cdp_call_session(
+                                                Some(&ev.session_id),
+                                                "Runtime.runIfWaitingForDebugger",
+                                                serde_json::json!({}),
+                                                std::time::Duration::from_millis(1000),
+                                                false,
+                                            );
+                                            resumed_early = true;
+                                        }
                                         dom_expr
                                     } else {
                                         js_str.as_str()
@@ -19434,14 +19543,12 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                         false,
                                     )
                                     .is_ok();
-                                    if (!ev.waiting_for_debugger && eval_ok)
-                                        || (is_ext_dom && added_on_new_doc)
-                                        || (!is_ext_dom && eval_ok)
-                                    {
+                                    if added_on_new_doc || eval_ok {
                                         installed_sessions.insert(ev.session_id.clone());
                                     }
                                 }
                                 if ev.waiting_for_debugger
+                                    && !resumed_early
                                     && cdp_call_session(
                                         Some(&ev.session_id),
                                         "Runtime.runIfWaitingForDebugger",
@@ -19725,14 +19832,6 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             }
                         }
 
-                        let _ = cdp_call_session(
-                            Some(&sid),
-                            "Runtime.addBinding",
-                            serde_json::json!({ "name": "__sgSwBridge" }),
-                            std::time::Duration::from_millis(1000),
-                            false,
-                        );
-
                         let js_str = full_js.get_or_insert_with(|| {
                             build_extension_worker_shim_js(
                                 snap_tab_id,
@@ -19742,28 +19841,40 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 &snap_all_tabs,
                             )
                         });
+                        let mut added_on_new_doc = false;
                         let eval_expr = if is_dom {
                             let dom_expr = full_dom_js
                                 .get_or_insert_with(|| {
                                     format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)
                                 })
                                 .as_str();
-                            let _ = cdp_call_session(
+                            let _ = cdp_send_fire_and_forget(
+                                Some(&sid),
+                                "Runtime.addBinding",
+                                serde_json::json!({ "name": "__sgSwBridge" }),
+                            );
+                            let _ = cdp_send_fire_and_forget(
                                 Some(&sid),
                                 "Page.enable",
                                 serde_json::json!({}),
-                                std::time::Duration::from_millis(1000),
-                                false,
                             );
-                            let _ = cdp_call_session(
+                            added_on_new_doc = cdp_call_session(
                                 Some(&sid),
                                 "Page.addScriptToEvaluateOnNewDocument",
                                 serde_json::json!({ "source": dom_expr }),
-                                std::time::Duration::from_millis(1200),
+                                std::time::Duration::from_millis(3500),
                                 false,
-                            );
+                            )
+                            .is_ok();
                             dom_expr
                         } else {
+                            let _ = cdp_call_session(
+                                Some(&sid),
+                                "Runtime.addBinding",
+                                serde_json::json!({ "name": "__sgSwBridge" }),
+                                std::time::Duration::from_millis(1000),
+                                false,
+                            );
                             js_str.as_str()
                         };
                         match cdp_call_session(
@@ -19778,6 +19889,9 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             false,
                         ) {
                             Ok(_) => {
+                                installed_sessions.insert(sid);
+                            }
+                            Err(_) if added_on_new_doc => {
                                 installed_sessions.insert(sid);
                             }
                             Err(_) => {
@@ -20625,9 +20739,18 @@ try {
     if (p && Array.isArray(p.permissions)) addedPerms.push(...p.permissions);
   });
 } catch (_) {}
+try {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === 'ping_bg') {
+      try { sendResponse({ ok: true }); } catch (_) {}
+      return true;
+    }
+  });
+} catch (_) {}
 globalThis.__sgOffscreenBgCheck = async () => JSON.stringify({
   compositeAll: await chrome.permissions.contains({ origins: ['*://*/*'] }),
   csWithPort: await chrome.permissions.contains({ origins: ['https://example.com:8443/watch'] }),
+  hasClipboard: await chrome.permissions.contains({ permissions: ['clipboardRead'] }),
   addedPerms
 });
 "#,
@@ -20688,11 +20811,27 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     let _ = std::fs::write(
         off_dir.join("popup.js"),
         r#"globalThis.__sgOffscreenPopupPromise = (async () => {
-  const out = { granted: false, streamId: '', created: false, msgSent: false, error: '' };
+  const out = { swReady: false, granted: false, streamId: '', created: false, msgSent: false, error: '' };
   try {
+    for (let attempt = 0; attempt < 10 && !out.swReady; attempt++) {
+      out.swReady = await new Promise((resolve) => {
+        let done = false;
+        const finish = (v) => { if (!done) { done = true; clearTimeout(t); resolve(!!v); } };
+        const t = setTimeout(() => finish(false), 150);
+        try {
+          chrome.runtime.sendMessage({ type: 'ping_bg' }, (res) => {
+            try { void (chrome.runtime && chrome.runtime.lastError); } catch (_) {}
+            finish(res && res.ok);
+          });
+        } catch (_) {
+          finish(false);
+        }
+      });
+    }
     out.granted = await new Promise((resolve) => {
       chrome.permissions.request({ permissions: ['clipboardRead'] }, (ok) => resolve(!!ok));
     });
+    await new Promise((r) => setTimeout(r, 50));
     out.streamId = await new Promise((resolve) => {
       chrome.tabCapture.getMediaStreamId({ targetTabId: 42 }, (id) => resolve(String(id || '')));
     });
@@ -20874,12 +21013,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             ) {
                 Ok(v) => {
                     let has_clipboard = v
+                        .pointer("/hasClipboard")
+                        .and_then(|x| x.as_bool())
+                        == Some(true);
+                    let added_clipboard = v
                         .pointer("/addedPerms")
                         .and_then(|x| x.as_array())
                         .is_some_and(|arr| arr.iter().any(|p| p.as_str() == Some("clipboardRead")));
                     let ok = v.pointer("/compositeAll").and_then(|x| x.as_bool()) == Some(true)
                         && v.pointer("/csWithPort").and_then(|x| x.as_bool()) == Some(true)
-                        && has_clipboard;
+                        && has_clipboard
+                        && added_clipboard;
                     logs.push(format!("Extension smoke (Offscreen BG perms): ok={} detail={}", ok, v));
                     if !ok {
                         fails.push(format!(

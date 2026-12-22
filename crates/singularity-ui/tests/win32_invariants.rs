@@ -3542,6 +3542,8 @@ fn v3_0_52_offscreen_tabcapture_and_extension_permissions_invariants() {
         "read_cef_extension_prefs_map",
         "extension_prefs_need_permission_heal",
         "smoke_offscreen_tabcap_ext",
+        "__sg_ext_perms_sync_v1",
+        "BroadcastChannel",
     ] {
         assert!(
             cef_src.contains(needle),

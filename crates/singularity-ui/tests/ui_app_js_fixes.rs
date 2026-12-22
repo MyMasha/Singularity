@@ -11793,6 +11793,7 @@ const makeStream = (tracks) => ({{
       optional_permissions: ["clipboardRead", "https://opt.example/"],
       content_scripts: [{{ matches: ["https://cs.example.com/*"], js: ["cs.js"] }}],
     }};
+    let createDocPending = false;
     const ns = {{
       runtime: {{
         id: "ext-" + kind,
@@ -11833,6 +11834,7 @@ const makeStream = (tracks) => ({{
       offscreen: {{
         createDocument: (params, cb) => {{
           bridgeOps.push({{ op: "orig_create_doc", url: params && params.url }});
+          if (createDocPending) return new Promise(() => {{}});
           if (cb) cb();
         }},
       }},
@@ -11843,6 +11845,35 @@ const makeStream = (tracks) => ({{
       }},
     }};
 
+    const bcChannels = new Map();
+    class FakeBroadcastChannel {{
+      constructor(name) {{
+        this.name = name;
+        this.onmessage = null;
+        if (!bcChannels.has(name)) bcChannels.set(name, new Set());
+        bcChannels.get(name).add(this);
+      }}
+      postMessage(data) {{
+        const peers = bcChannels.get(this.name);
+        if (!peers) return;
+        for (const ch of peers) {{
+          if (ch !== this && typeof ch.onmessage === "function") {{
+            ch.onmessage({{ data }});
+          }}
+        }}
+      }}
+      close() {{
+        const peers = bcChannels.get(this.name);
+        if (peers) peers.delete(this);
+      }}
+    }}
+    const recordedTimers = [];
+    let captureTimers = false;
+    const wrappedSetTimeout = (fn, ms) => {{
+      if (captureTimers) recordedTimers.push({{ fn, ms }});
+      return setTimeout(fn, ms);
+    }};
+
     const script = kind === "popup"
       ? fillPopup({{ url: "https://active.example/c", title: "Active", tid: 30, audible: false, allTabs }})
       : fillWorker({{ url: "https://active.example/c", title: "Active", tid: 30, audible: false, allTabs }});
@@ -11850,13 +11881,16 @@ const makeStream = (tracks) => ({{
       chrome: ns,
       browser: ns,
       location: {{ href: "chrome-extension://ext/" + kind + ".html" }},
+      BroadcastChannel: FakeBroadcastChannel,
       __sg_ext_bridge_post: (raw) => bridgeOps.push(JSON.parse(raw)),
       __sgSwBridge: (raw) => bridgeOps.push(JSON.parse(raw)),
-      setTimeout,
+      setTimeout: wrappedSetTimeout,
       clearTimeout,
       queueMicrotask,
     }};
-    new Function("globalThis", "self", "location", script)(g, g, g.location);
+    new Function("globalThis", "self", "location", "BroadcastChannel", "setTimeout", script)(
+      g, g, g.location, FakeBroadcastChannel, wrappedSetTimeout
+    );
 
     g.chrome.permissions.onAdded.addListener((p) => addedEvents.push(p));
     g.chrome.permissions.onRemoved.addListener((p) => removedEvents.push(p));
@@ -11888,14 +11922,17 @@ const makeStream = (tracks) => ({{
     assert.strictEqual(removedEvents.length, 1, kind + ": same-context remove emits onRemoved once");
     assert.deepStrictEqual(removedEvents[0].origins, ["https://opt.example/"]);
 
-    // Cross-context storage.onChanged diff emits onAdded / onRemoved
+    // Cross-context BroadcastChannel + storage.onChanged diff emits onAdded ONCE (no duplicate!)
     const key = Object.keys(storageData)[0];
     assert.ok(key, kind + ": permission storage key written");
+    const peerBc = new FakeBroadcastChannel("__sg_ext_perms_sync_v1");
+    peerBc.postMessage({{ permissions: ["clipboardRead"], origins: ["https://opt.example/*"] }});
     storageListeners.forEach((fn) => fn({{ [key]: {{ newValue: {{ permissions: ["clipboardRead"], origins: ["https://opt.example/*"] }} }} }}, "local"));
-    assert.strictEqual(addedEvents.length, 2, kind + ": cross-context storage.onChanged must emit onAdded");
+    assert.strictEqual(addedEvents.length, 2, kind + ": BroadcastChannel + storage.onChanged must emit onAdded ONCE");
     assert.deepStrictEqual(addedEvents[1].origins, ["https://opt.example/*"]);
     storageListeners.forEach((fn) => fn({{ [key]: {{ newValue: {{ permissions: [], origins: [] }} }} }}, "local"));
     assert.strictEqual(removedEvents.length, 2, kind + ": cross-context storage.onChanged must emit onRemoved");
+    peerBc.close();
 
     // q.muted filter + tabs.update({{ muted }})
     assert.deepStrictEqual((await g.chrome.tabs.query({{ muted: true }})).map((t) => t.id), []);
@@ -11909,12 +11946,22 @@ const makeStream = (tracks) => ({{
     assert.strictEqual(execCalls[0].tabId, 202, kind + ": audible tab 20 maps to audible native 202 without url");
     assert.strictEqual(execCalls[1].tabId, 101, kind + ": positional tab 10 maps to native 101 without url");
 
-    // Pre-origCreateDoc ext_offscreen_created nudge order
+    // Pre-origCreateDoc ext_offscreen_created nudge order + pending 25/90/250ms pre-commit nudges
     bridgeOps.length = 0;
+    recordedTimers.length = 0;
+    captureTimers = true;
+    createDocPending = true;
     g.chrome.offscreen.createDocument({{ url: "offscreen.html", reasons: ["USER_MEDIA"], justification: "DSP" }});
+    createDocPending = false;
+    captureTimers = false;
     const nudgeIdx = bridgeOps.findIndex((o) => o.op === "ext_offscreen_created");
     const origIdx = bridgeOps.findIndex((o) => o.op === "orig_create_doc");
     assert.ok(nudgeIdx >= 0 && origIdx > nudgeIdx, kind + ": ext_offscreen_created must fire BEFORE origCreateDoc");
+    const delays = recordedTimers.map((t) => t.ms);
+    assert.ok(delays.includes(25) && delays.includes(90) && delays.includes(250), kind + ": pre-commit 25/90/250ms nudges must be scheduled while pending, got " + JSON.stringify(delays));
+    const preLen = bridgeOps.length;
+    recordedTimers.filter((t) => t.ms === 25 || t.ms === 90 || t.ms === 250).forEach((t) => t.fn());
+    assert.strictEqual(bridgeOps.length, preLen + 3, kind + ": delayed pre-commit timers must send ext_offscreen_created");
 
     // Worker async tabCapture.getMediaStreamId
     if (kind === "worker") {{
