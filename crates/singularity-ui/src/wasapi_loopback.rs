@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Safety ceiling for any single capture session (90 seconds) so forgotten streams never leak CPU.
+/// Safety ceiling for any single capture session (4 hours) so continuous audio DSP/equalizer
+/// extensions keep running uninterrupted while forgotten streams never leak CPU forever.
 #[cfg(target_os = "windows")]
-const MAX_CAPTURE_DURATION_SECS: u64 = 90;
+const MAX_CAPTURE_DURATION_SECS: u64 = 14_400;
 /// Target PCM chunk duration (~40ms) sent to the extension `AudioContext` scheduler.
 #[cfg(target_os = "windows")]
 const TARGET_CHUNK_MS: u32 = 40;

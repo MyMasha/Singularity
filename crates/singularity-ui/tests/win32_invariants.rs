@@ -3516,4 +3516,46 @@ fn v3_0_51_black_viewport_cdp_session_pump_and_perf_invariants() {
     );
 }
 
+#[test]
+fn v3_0_52_offscreen_tabcapture_and_extension_permissions_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let wasapi_src = read_crate_file("src/wasapi_loopback.rs").replace("\r\n", "\n");
+
+    for needle in [
+        "Page.enable",
+        "Page.addScriptToEvaluateOnNewDocument",
+        "is_ext_bg_page",
+        "is_ambiguous_bg",
+        "is_extension_script_or_worklet_url",
+        "nudge_ext_worker_sync_for_offscreen_immediate_cef",
+        "extractFromTrackSpec",
+        "MediaDevices.prototype",
+        "ms.clone",
+        "track.clone",
+        "originsSetCovers",
+        "normalizeOriginPattern",
+        "stripHostPort",
+        "manifest.content_scripts",
+        "emitDiff",
+        "executeScript",
+        "LOADED_EXTENSION_RUNTIME_IDS",
+        "read_cef_extension_prefs_map",
+        "extension_prefs_need_permission_heal",
+        "smoke_offscreen_tabcap_ext",
+    ] {
+        assert!(
+            cef_src.contains(needle),
+            "cef_runtime.rs missing required v3.0.52 extension/offscreen invariant: {}",
+            needle
+        );
+    }
+
+    assert!(
+        wasapi_src.contains("MAX_CAPTURE_DURATION_SECS: u64 = 14_400")
+            && !wasapi_src.contains("MAX_CAPTURE_DURATION_SECS: u64 = 90;"),
+        "wasapi_loopback.rs must raise MAX_CAPTURE_DURATION_SECS to 14_400 (4 hours)"
+    );
+}
+
+
 

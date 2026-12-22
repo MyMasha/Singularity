@@ -3012,62 +3012,167 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       nextTime: 0,
       stopped: false,
       directSinks: new Set(),
+      liveTracks: new Set(),
     };
-    TAB_CAPTURE_STREAMS.add(stream);
-    STREAM_TO_SESSION.set(stream, sess);
-    activeCaptures.set(sessionId, sess);
-
-    try {
-      const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : [];
-      for (let i = 0; i < tracks.length; i++) {
-        const track = tracks[i];
-        if (!track) continue;
-        TAB_CAPTURE_TRACKS.add(track);
-        TRACK_TO_SESSION.set(track, sess);
-        if (typeof track.stop !== 'function') continue;
+    const WRAPPED_STREAMS = new WeakSet();
+    const WRAPPED_TRACKS = new WeakSet();
+    const registerTrack = (track, isPrimary) => {
+      if (!track || typeof track !== 'object') return;
+      TAB_CAPTURE_TRACKS.add(track);
+      TRACK_TO_SESSION.set(track, sess);
+      sess.liveTracks.add(track);
+      if (WRAPPED_TRACKS.has(track)) return;
+      WRAPPED_TRACKS.add(track);
+      if (typeof track.stop === 'function') {
         const origStop = track.stop.bind(track);
         track.stop = function() {
-          stopSession(sessionId);
+          sess.liveTracks.delete(track);
+          if (isPrimary || sess.liveTracks.size === 0) {
+            stopSession(sessionId);
+          }
           return origStop();
         };
       }
-    } catch (_) {}
+      if (typeof track.clone === 'function') {
+        const origClone = track.clone.bind(track);
+        track.clone = function() {
+          const cloned = origClone();
+          try { registerTrack(cloned, false); } catch (_) {}
+          return cloned;
+        };
+      }
+    };
+    const registerStream = (ms, isPrimary) => {
+      if (!ms || typeof ms !== 'object') return;
+      TAB_CAPTURE_STREAMS.add(ms);
+      STREAM_TO_SESSION.set(ms, sess);
+      try {
+        const tracks = typeof ms.getTracks === 'function' ? ms.getTracks() : [];
+        for (let i = 0; i < tracks.length; i++) {
+          registerTrack(tracks[i], isPrimary);
+        }
+      } catch (_) {}
+      if (WRAPPED_STREAMS.has(ms)) return;
+      WRAPPED_STREAMS.add(ms);
+      if (typeof ms.clone === 'function') {
+        const origStreamClone = ms.clone.bind(ms);
+        ms.clone = function() {
+          const clonedStream = origStreamClone();
+          try { registerStream(clonedStream, false); } catch (_) {}
+          return clonedStream;
+        };
+      }
+    };
+    activeCaptures.set(sessionId, sess);
+    registerStream(stream, true);
 
     sendTabCaptureOp({ op: 'tab_capture_start', sessionId });
     emitTabCaptureStatus('active');
     return stream;
   };
 
-  const extractTabCaptureRequest = (constraints) => {
-    if (!constraints || typeof constraints !== 'object') return null;
-    const audio = constraints.audio;
-    if (!audio || typeof audio !== 'object') return null;
-    const mandatory = audio.mandatory && typeof audio.mandatory === 'object' ? audio.mandatory : null;
-    if (mandatory) {
-      const src = String(mandatory.chromeMediaSource || '').toLowerCase();
-      const mid = typeof mandatory.chromeMediaSourceId === 'string' ? mandatory.chromeMediaSourceId : '';
+  const extractFromTrackSpec = (spec) => {
+    if (!spec || typeof spec !== 'object') return null;
+    const checkObj = (obj) => {
+      if (!obj || typeof obj !== 'object') return null;
+      const src = String(obj.chromeMediaSource || '').toLowerCase();
+      const mid = typeof obj.chromeMediaSourceId === 'string' ? obj.chromeMediaSourceId : '';
       if (src === 'tab' || mid.startsWith('sg_tab_capture_')) {
         return { id: mid };
       }
+      if ((src === 'desktop' || src === 'system') && mid.startsWith('sg_tab_capture_')) {
+        return { id: mid };
+      }
+      return null;
+    };
+    const fromMandatory = checkObj(spec.mandatory);
+    if (fromMandatory) return fromMandatory;
+    const fromDirect = checkObj(spec);
+    if (fromDirect) return fromDirect;
+    if (Array.isArray(spec.optional)) {
+      let optSrc = '';
+      let optMid = '';
+      for (let i = 0; i < spec.optional.length; i++) {
+        const item = spec.optional[i];
+        const fromOpt = checkObj(item);
+        if (fromOpt && fromOpt.id) return fromOpt;
+        if (item && typeof item === 'object') {
+          if (!optSrc && typeof item.chromeMediaSource === 'string' && item.chromeMediaSource) {
+            optSrc = item.chromeMediaSource.toLowerCase();
+          }
+          if (!optMid && typeof item.chromeMediaSourceId === 'string' && item.chromeMediaSourceId) {
+            optMid = item.chromeMediaSourceId;
+          }
+        }
+      }
+      if (optSrc === 'tab' || optMid.startsWith('sg_tab_capture_') || ((optSrc === 'desktop' || optSrc === 'system') && optMid.startsWith('sg_tab_capture_'))) {
+        return { id: optMid };
+      }
     }
-    const directSrc = String(audio.chromeMediaSource || '').toLowerCase();
-    const directId = typeof audio.chromeMediaSourceId === 'string' ? audio.chromeMediaSourceId : '';
-    if (directSrc === 'tab' || directId.startsWith('sg_tab_capture_')) {
-      return { id: directId };
+    if (typeof spec.deviceId === 'string' && spec.deviceId.startsWith('sg_tab_capture_')) {
+      return { id: spec.deviceId };
     }
-    if (typeof audio.deviceId === 'string' && audio.deviceId.startsWith('sg_tab_capture_')) {
-      return { id: audio.deviceId };
-    }
-    if (audio.deviceId && typeof audio.deviceId === 'object') {
-      const dev = String(audio.deviceId.exact || audio.deviceId.ideal || '');
+    if (spec.deviceId && typeof spec.deviceId === 'object') {
+      const dev = String(spec.deviceId.exact || spec.deviceId.ideal || '');
       if (dev.startsWith('sg_tab_capture_')) return { id: dev };
     }
     return null;
   };
 
+  const extractTabCaptureRequest = (constraints) => {
+    if (!constraints || typeof constraints !== 'object') return null;
+    return extractFromTrackSpec(constraints.audio) || extractFromTrackSpec(constraints.video);
+  };
+
   try {
+    let protoGumWrapped = null;
+    let protoGdmWrapped = null;
+    const mdProto = typeof globalThis.MediaDevices === 'function' ? globalThis.MediaDevices.prototype : null;
+    if (mdProto) {
+      if (typeof mdProto.getUserMedia === 'function' && !mdProto.__sgTabCaptureGumWrapped) {
+        const origProtoGum = mdProto.getUserMedia;
+        const wrappedProtoGum = function(constraints) {
+          const req = extractTabCaptureRequest(constraints);
+          if (req) {
+            try {
+              return Promise.resolve(makeTabCaptureStream(req.id));
+            } catch (err) {
+              return Promise.reject(err);
+            }
+          }
+          return origProtoGum.call(this, constraints);
+        };
+        try {
+          Object.defineProperty(mdProto, 'getUserMedia', { value: wrappedProtoGum, writable: true, configurable: true, enumerable: true });
+          Object.defineProperty(mdProto, '__sgTabCaptureGumWrapped', { value: true, configurable: false });
+          protoGumWrapped = wrappedProtoGum;
+        } catch (_) {}
+      } else if (mdProto.__sgTabCaptureGumWrapped) {
+        protoGumWrapped = mdProto.getUserMedia;
+      }
+      if (typeof mdProto.getDisplayMedia === 'function' && !mdProto.__sgTabCaptureGdmWrapped) {
+        const origProtoGdm = mdProto.getDisplayMedia;
+        const wrappedProtoGdm = function(constraints) {
+          if (constraints && typeof constraints === 'object' && constraints.audio && !constraints.video) {
+            try {
+              return Promise.resolve(makeTabCaptureStream(null));
+            } catch (err) {
+              return Promise.reject(err);
+            }
+          }
+          return origProtoGdm.call(this, constraints);
+        };
+        try {
+          Object.defineProperty(mdProto, 'getDisplayMedia', { value: wrappedProtoGdm, writable: true, configurable: true, enumerable: true });
+          Object.defineProperty(mdProto, '__sgTabCaptureGdmWrapped', { value: true, configurable: false });
+          protoGdmWrapped = wrappedProtoGdm;
+        } catch (_) {}
+      } else if (mdProto.__sgTabCaptureGdmWrapped) {
+        protoGdmWrapped = mdProto.getDisplayMedia;
+      }
+    }
     const md = globalThis.navigator && globalThis.navigator.mediaDevices;
-    if (md && typeof md.getUserMedia === 'function' && !md.__sgTabCaptureGumWrapped) {
+    if (md && typeof md.getUserMedia === 'function' && !md.__sgTabCaptureGumWrapped && (!protoGumWrapped || md.getUserMedia !== protoGumWrapped)) {
       const origGum = md.getUserMedia.bind(md);
       md.getUserMedia = function(constraints) {
         const req = extractTabCaptureRequest(constraints);
@@ -3082,7 +3187,7 @@ const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#"(function(){
       };
       try { Object.defineProperty(md, '__sgTabCaptureGumWrapped', { value: true, configurable: false }); } catch (_) {}
     }
-    if (md && typeof md.getDisplayMedia === 'function' && !md.__sgTabCaptureGdmWrapped) {
+    if (md && typeof md.getDisplayMedia === 'function' && !md.__sgTabCaptureGdmWrapped && (!protoGdmWrapped || md.getDisplayMedia !== protoGdmWrapped)) {
       const origGdm = md.getDisplayMedia.bind(md);
       md.getDisplayMedia = function(constraints) {
         if (constraints && typeof constraints === 'object' && constraints.audio && !constraints.video) {
@@ -4013,6 +4118,8 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
       if (q.active === false && t.active) return false;
       if (q.audible === true && !t.audible) return false;
       if (q.audible === false && t.audible) return false;
+      if (q.muted === true && !(t.mutedInfo && t.mutedInfo.muted)) return false;
+      if (q.muted === false && (t.mutedInfo && t.mutedInfo.muted)) return false;
       if (q.pinned === true && !t.pinned) return false;
       if (q.pinned === false && t.pinned) return false;
       if (q.url && !matchesUrlPattern(t.url, q.url)) return false;
@@ -4165,6 +4272,15 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
 
   const isOriginPattern = (s) => typeof s === 'string' && (s === '<all_urls>' || /^(?:\*|https?|file|ftp|ws|wss):\/\//i.test(s));
 
+  const stripHostPort = (rawHost) => {{
+    if (typeof rawHost !== 'string' || !rawHost) return '';
+    if (rawHost.startsWith('[')) {{
+      const closeIdx = rawHost.indexOf(']');
+      return closeIdx >= 0 ? rawHost.slice(0, closeIdx + 1) : rawHost;
+    }}
+    return rawHost.replace(/:\d+$/, '');
+  }};
+
   const parseMatchPattern = (pat) => {{
     if (typeof pat !== 'string') return null;
     const trimmed = pat.trim();
@@ -4173,10 +4289,20 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/\s@]*)(?:\/(.*))?$/i.exec(trimmed);
     if (!m) return null;
     const scheme = m[1].toLowerCase();
-    const host = m[2].toLowerCase();
+    const rawHost = m[2].toLowerCase();
+    const host = scheme === 'file' ? rawHost : stripHostPort(rawHost);
     if (scheme === 'file' && m[3] === undefined) return null;
     if (scheme !== 'file' && !host) return null;
     return {{ scheme, host, path: '/' + (m[3] || '') }};
+  }};
+
+  const normalizeOriginPattern = (pat) => {{
+    const p = parseMatchPattern(pat);
+    if (!p) return String(pat || '').trim();
+    if (p.all) return '<all_urls>';
+    if (p.scheme === 'file') return 'file://' + p.path;
+    const effPath = (!p.path || p.path === '/') ? '/*' : p.path;
+    return p.scheme + '://' + p.host + effPath;
   }};
 
   const originPatternCovers = (grantPat, reqPat) => {{
@@ -4200,6 +4326,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
         return false;
       }}
     }}
+    if (g.scheme !== 'file' && g.path === '/') return true;
     if (g.path === '/*' || g.path === r.path) return true;
     try {{
       const esc = g.path.replace(/[.+?^${{}}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*');
@@ -4207,6 +4334,20 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }} catch (_) {{
       return false;
     }}
+  }};
+
+  const originsSetCovers = (grantedList, reqPat) => {{
+    if (!Array.isArray(grantedList) || !reqPat) return false;
+    if (grantedList.some((g) => originPatternCovers(g, reqPat))) return true;
+    const r = parseMatchPattern(reqPat);
+    if (!r || r.all) return false;
+    if (r.scheme === '*') {{
+      const httpVar = 'http://' + r.host + r.path;
+      const httpsVar = 'https://' + r.host + r.path;
+      return grantedList.some((g) => originPatternCovers(g, httpVar))
+        && grantedList.some((g) => originPatternCovers(g, httpsVar));
+    }}
+    return false;
   }};
 
   const readManifestPermissions = (ns) => {{
@@ -4246,6 +4387,19 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     addList(manifest.host_permissions, reqPerms, reqOrigins);
     addList(manifest.optional_permissions, optPerms, optOrigins);
     addList(manifest.optional_host_permissions, optPerms, optOrigins);
+    if (Array.isArray(manifest.content_scripts)) {{
+      for (let i = 0; i < manifest.content_scripts.length; i++) {{
+        const cs = manifest.content_scripts[i];
+        if (cs && Array.isArray(cs.matches)) {{
+          for (let j = 0; j < cs.matches.length; j++) {{
+            const m = cs.matches[j];
+            if (typeof m === 'string' && m.trim() && isOriginPattern(m.trim())) {{
+              reqOrigins.add(m.trim());
+            }}
+          }}
+        }}
+      }}
+    }}
     cachedManifestPerms = {{
       reqPerms: new Set(reqPerms),
       reqOrigins: new Set(reqOrigins),
@@ -4255,11 +4409,13 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     return {{ hasManifest: true, reqPerms, reqOrigins, optPerms, optOrigins }};
   }};
 
-  const applySavedPermissions = (ns, saved, replaceAll) => {{
+  const applySavedPermissions = (ns, saved, replaceAll, emitDiff) => {{
     if (!saved || typeof saved !== 'object') return;
     const mf = readManifestPermissions(ns);
     if (!mf.hasManifest) return;
     const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
+    const prevPerms = emitDiff ? new Set(grantedOptPerms) : null;
+    const prevOrigins = emitDiff ? new Set(grantedOptOrigins) : null;
     if (replaceAll) {{
       grantedOptPerms.clear();
       grantedOptOrigins.clear();
@@ -4271,10 +4427,22 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     }}
     if (Array.isArray(saved.origins)) {{
       saved.origins.forEach((o) => {{
-        if (typeof o === 'string' && o && declaredOrigins.some((d) => originPatternCovers(d, o))) {{
+        if (typeof o === 'string' && o && originsSetCovers(declaredOrigins, o)) {{
           grantedOptOrigins.add(o);
         }}
       }});
+    }}
+    if (emitDiff && prevPerms && prevOrigins) {{
+      const addedP = [...grantedOptPerms].filter((p) => !prevPerms.has(p));
+      const addedO = [...grantedOptOrigins].filter((o) => !prevOrigins.has(o));
+      const removedP = [...prevPerms].filter((p) => !grantedOptPerms.has(p));
+      const removedO = [...prevOrigins].filter((o) => !grantedOptOrigins.has(o));
+      if (addedP.length > 0 || addedO.length > 0) {{
+        emitToListeners(permAddedListeners, {{ permissions: addedP, origins: addedO }});
+      }}
+      if (removedP.length > 0 || removedO.length > 0) {{
+        emitToListeners(permRemovedListeners, {{ permissions: removedP, origins: removedO }});
+      }}
     }}
   }};
 
@@ -4287,7 +4455,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           try {{
             if (areaName && areaName !== 'local') return;
             if (changes && changes[PERM_STORAGE_KEY]) {{
-              applySavedPermissions(ns, changes[PERM_STORAGE_KEY].newValue || {{ permissions: [], origins: [] }}, true);
+              applySavedPermissions(ns, changes[PERM_STORAGE_KEY].newValue || {{ permissions: [], origins: [] }}, true, true);
             }}
           }} catch (_) {{}}
         }});
@@ -4309,7 +4477,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
             try {{
               const saved = items && items[PERM_STORAGE_KEY];
-              if (saved) applySavedPermissions(ns, saved, false);
+              if (saved) applySavedPermissions(ns, saved, false, false);
             }} catch (_) {{}}
             resolve();
           }};
@@ -4478,6 +4646,14 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             }}
           }}
         }}
+        if (sgTab.audible === true) {{
+          const audibleNative = list.find((t) => t && typeof t.id === 'number' && t.audible === true && (!t.url || /^(https?|file):\/\//i.test(t.url)));
+          if (audibleNative) {{
+            sgToNativeTabId.set(numId, audibleNative.id);
+            if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+            return audibleNative.id;
+          }}
+        }}
         if (sgTab.active) {{
           const activeNative = list.find((t) => t && typeof t.id === 'number' && t.active && (!t.url || /^(https?|file):\/\//i.test(t.url)));
           if (activeNative) {{
@@ -4485,6 +4661,13 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
             return activeNative.id;
           }}
+        }}
+        const webNative = list.filter((t) => t && typeof t.id === 'number' && (!t.url || /^(https?|file):\/\//i.test(t.url)));
+        const sgWebIdx = sgTabs.filter((t) => t && (!t.url || /^(https?|file):\/\//i.test(t.url))).findIndex((t) => Number(t.id) === numId);
+        if (sgWebIdx >= 0 && sgWebIdx < webNative.length && (!webNative[sgWebIdx].url || !sgTab.url)) {{
+          sgToNativeTabId.set(numId, webNative[sgWebIdx].id);
+          if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+          return webNative[sgWebIdx].id;
         }}
         const cached = sgToNativeTabId.get(numId);
         if (cached !== undefined) {{
@@ -4634,6 +4817,20 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           }}
           if (props && typeof props.muted === 'boolean') {{
             sendOp({{ op: 'tabs_mute', tabId: targetTabId, muted: props.muted }});
+            const mutedObj = {{ muted: props.muted }};
+            const matchId = targetTabId > 0 ? targetTabId : (globalThis.__sgActiveTab ? Number(globalThis.__sgActiveTab.id) : 0);
+            if (globalThis.__sgActiveTab && (targetTabId === 0 || Number(globalThis.__sgActiveTab.id) === matchId)) {{
+              globalThis.__sgActiveTab.mutedInfo = Object.assign({{}}, mutedObj);
+            }}
+            if (Array.isArray(globalThis.__sgAllTabs)) {{
+              for (let i = 0; i < globalThis.__sgAllTabs.length; i++) {{
+                const item = globalThis.__sgAllTabs[i];
+                if (!item) continue;
+                if (targetTabId > 0 ? Number(item.id) === targetTabId : !!item.active) {{
+                  item.mutedInfo = Object.assign({{}}, mutedObj);
+                }}
+              }}
+            }}
           }}
           const tab = makeActiveTab();
           if (url) tab.url = url;
@@ -4665,6 +4862,34 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
           return settle(undefined, cb);
         }},
       }};
+
+      if (isNativeTabs) {{
+        for (const mv2Fn of ['executeScript', 'insertCSS', 'removeCSS']) {{
+          if (typeof rawTabs[mv2Fn] !== 'function') continue;
+          const origMv2 = rawTabs[mv2Fn].bind(rawTabs);
+          tabsOverrides[mv2Fn] = function(tabIdOrDetails, detailsOrCb, maybeCb) {{
+            if (typeof tabIdOrDetails !== 'number') {{
+              return maybeCb !== undefined ? origMv2(tabIdOrDetails, detailsOrCb, maybeCb)
+                : (detailsOrCb !== undefined ? origMv2(tabIdOrDetails, detailsOrCb) : origMv2(tabIdOrDetails));
+            }}
+            const cb = typeof maybeCb === 'function' ? maybeCb : (typeof detailsOrCb === 'function' ? detailsOrCb : null);
+            const hasDetails = detailsOrCb !== undefined && typeof detailsOrCb !== 'function';
+            const invokeMv2 = (realId) => {{
+              if (cb) {{
+                return hasDetails ? origMv2(realId, detailsOrCb, cb) : origMv2(realId, cb);
+              }}
+              return hasDetails ? origMv2(realId, detailsOrCb) : origMv2(realId);
+            }};
+            if (cb) {{
+              resolveNativeTabIdAsync(tabIdOrDetails, nativeTabsQuery, ns).then((realId) => {{
+                try {{ invokeMv2(realId); }} catch (_) {{ try {{ cb(mv2Fn === 'executeScript' ? [] : undefined); }} catch (__) {{}} }}
+              }});
+              return undefined;
+            }}
+            return resolveNativeTabIdAsync(tabIdOrDetails, nativeTabsQuery, ns).then((realId) => invokeMv2(realId));
+          }};
+        }}
+      }}
 
       if (origSendMessage) {{
         tabsOverrides.sendMessage = function(tabId, message, optionsOrCb, maybeCb) {{
@@ -4802,7 +5027,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
         }}
         for (let i = 0; i < qOrigins.length; i++) {{
           const reqO = qOrigins[i];
-          if (!all.origins.some((g) => originPatternCovers(g, reqO))) return false;
+          if (!originsSetCovers(all.origins, reqO)) return false;
         }}
         return true;
       }};
@@ -4840,8 +5065,10 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             }}
             const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
             for (let i = 0; i < reqO.length; i++) {{
-              if (!declaredOrigins.some((d) => originPatternCovers(d, reqO[i]))) return false;
+              if (!originsSetCovers(declaredOrigins, reqO[i])) return false;
             }}
+            const mfReqNorm = new Set([...mf.reqOrigins].map(normalizeOriginPattern));
+            const grantedNorm = new Set([...grantedOptOrigins].map(normalizeOriginPattern));
             const addedP = [];
             const addedO = [];
             for (let i = 0; i < reqP.length; i++) {{
@@ -4853,8 +5080,10 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             }}
             for (let i = 0; i < reqO.length; i++) {{
               const orig = reqO[i];
-              if (!mf.reqOrigins.has(orig) && !grantedOptOrigins.has(orig)) {{
+              const normOrig = normalizeOriginPattern(orig);
+              if (!mf.reqOrigins.has(orig) && !mfReqNorm.has(normOrig) && !grantedOptOrigins.has(orig) && !grantedNorm.has(normOrig)) {{
                 grantedOptOrigins.add(orig);
+                grantedNorm.add(normOrig);
                 addedO.push(orig);
               }}
             }}
@@ -4876,11 +5105,12 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             const remP = Array.isArray(q.permissions) ? q.permissions.filter((x) => typeof x === 'string') : [];
             const remO = Array.isArray(q.origins) ? q.origins.filter((x) => typeof x === 'string') : [];
             const mf = readManifestPermissions(ns);
+            const mfReqNorm = new Set([...mf.reqOrigins].map(normalizeOriginPattern));
             for (let i = 0; i < remP.length; i++) {{
               if (mf.reqPerms.has(remP[i])) return false;
             }}
             for (let i = 0; i < remO.length; i++) {{
-              if (mf.reqOrigins.has(remO[i])) return false;
+              if (mf.reqOrigins.has(remO[i]) || mfReqNorm.has(normalizeOriginPattern(remO[i]))) return false;
             }}
             const removedP = [];
             const removedO = [];
@@ -4888,7 +5118,14 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
               if (grantedOptPerms.delete(remP[i])) removedP.push(remP[i]);
             }}
             for (let i = 0; i < remO.length; i++) {{
-              if (grantedOptOrigins.delete(remO[i])) removedO.push(remO[i]);
+              const orig = remO[i];
+              const normOrig = normalizeOriginPattern(orig);
+              for (const existing of Array.from(grantedOptOrigins)) {{
+                if (existing === orig || normalizeOriginPattern(existing) === normOrig) {{
+                  grantedOptOrigins.delete(existing);
+                  removedO.push(existing);
+                }}
+              }}
             }}
             if (removedP.length > 0 || removedO.length > 0) {{
               persistGrantedPermissions(ns);
@@ -4946,6 +5183,7 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
             sendOp({{ op: 'ext_offscreen_created' }});
             try {{ setTimeout(() => sendOp({{ op: 'ext_offscreen_created' }}), 120); }} catch (_) {{}}
           }};
+          sendOp({{ op: 'ext_offscreen_created' }});
           if (typeof cb === 'function') {{
             return origCreateDoc(params, function() {{
               nudge();
@@ -11401,8 +11639,52 @@ pub fn cef_cancel_tab_permission_prompts(tab_id: u64) {
     dismiss_permission_prompts_unlocked(to_dismiss);
 }
 
+static LOADED_EXTENSION_RUNTIME_IDS: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+
+fn register_loaded_extension_runtime_id(rt_id: &str) {
+    let lower = rt_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    let set = LOADED_EXTENSION_RUNTIME_IDS.get_or_init(|| RwLock::new(HashSet::new()));
+    if let Ok(mut guard) = set.write() {
+        guard.insert(lower);
+    }
+}
+
+fn unregister_loaded_extension_runtime_id(rt_id: &str) {
+    let lower = rt_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    if let Some(set) = LOADED_EXTENSION_RUNTIME_IDS.get() {
+        if let Ok(mut guard) = set.write() {
+            guard.remove(&lower);
+        }
+    }
+}
+
+fn replace_loaded_extension_runtime_ids(ids: HashSet<String>) {
+    let set = LOADED_EXTENSION_RUNTIME_IDS.get_or_init(|| RwLock::new(HashSet::new()));
+    if let Ok(mut guard) = set.write() {
+        *guard = ids;
+    }
+}
+
+fn is_loaded_extension_runtime_id(rt_id: &str) -> bool {
+    let lower = rt_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    LOADED_EXTENSION_RUNTIME_IDS
+        .get()
+        .and_then(|set| set.read().ok())
+        .is_some_and(|guard| guard.contains(&lower))
+}
+
 /// Returns `true` only when `raw_origin` is a `chrome-extension://<id>` origin belonging to an
-/// installed and currently enabled Singularity extension (checked by directory ID or runtime ID).
+/// installed and currently enabled Singularity extension (checked by live runtime ID registry,
+/// directory ID, cached extension metadata, manifest `"key"`-derived ID, or CEF profile lookup).
 fn is_installed_chrome_extension_origin(raw_origin: &str, roaming_root: &Path) -> bool {
     let trimmed = raw_origin.trim();
     let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "chrome-extension://") else {
@@ -11413,20 +11695,44 @@ fn is_installed_chrome_extension_origin(raw_origin: &str, roaming_root: &Path) -
         return false;
     }
     let host_lower = host.to_ascii_lowercase();
+    if is_loaded_extension_runtime_id(&host_lower) {
+        return true;
+    }
     if crate::extensions::enabled_extensions_dir(roaming_root)
         .join(&host_lower)
         .is_dir()
     {
         return true;
     }
-    crate::extensions::list_extensions(roaming_root, &[])
+    crate::extensions::list_extensions_cached(roaming_root, &[])
         .iter()
         .any(|e| {
-            e.enabled
-                && (e.id.eq_ignore_ascii_case(host)
-                    || e.runtime_id
-                        .as_deref()
-                        .is_some_and(|r| r.eq_ignore_ascii_case(host)))
+            if !e.enabled {
+                return false;
+            }
+            if e.id.eq_ignore_ascii_case(host)
+                || e.runtime_id
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(host))
+            {
+                return true;
+            }
+            let ext_path = Path::new(&e.install_path);
+            if let Ok(raw) = std::fs::read_to_string(ext_path.join("manifest.json")) {
+                if let Ok(m) =
+                    serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+                {
+                    if m.get("key")
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::extensions::chromium_id_from_public_key_b64)
+                        .is_some_and(|derived| derived.eq_ignore_ascii_case(host))
+                    {
+                        return true;
+                    }
+                }
+            }
+            crate::extensions::find_runtime_extension_id(roaming_root, ext_path, &e.id, &e.name)
+                .is_some_and(|rt| rt.eq_ignore_ascii_case(host))
         })
 }
 
@@ -12091,7 +12397,7 @@ wrap_client! {
                         }
                     }
                     "ext_offscreen_created" => {
-                        nudge_ext_worker_sync_for_offscreen_cef();
+                        nudge_ext_worker_sync_for_offscreen_immediate_cef();
                     }
                     _ => {}
                 }
@@ -15453,7 +15759,7 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
     }
 
     if op == "ext_offscreen_created" {
-        nudge_ext_worker_sync_for_offscreen_cef();
+        nudge_ext_worker_sync_for_offscreen_immediate_cef();
         return;
     }
 
@@ -15518,6 +15824,16 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
         }
         _ => {}
     }
+}
+
+fn is_extension_script_or_worklet_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed).as_bytes();
+    let ends_ci = |suffix: &[u8]| {
+        base.len() >= suffix.len()
+            && base[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    ends_ci(b".js") || ends_ci(b".mjs") || ends_ci(b".cjs") || ends_ci(b".wasm")
 }
 
 fn dispatch_cdp_frame(
@@ -15629,33 +15945,38 @@ fn dispatch_cdp_frame(
                             return;
                         }
                         if !starts_with_ignore_ascii_case(&target_url, "chrome-extension://") {
-                            let is_definite_web = !target_url.is_empty()
-                                && !starts_with_ignore_ascii_case(&target_url, "about:");
-                            if !waiting {
-                                if is_definite_web {
-                                    let _ = cdp_send_fire_and_forget(
-                                        None,
-                                        "Target.detachFromTarget",
-                                        serde_json::json!({ "sessionId": sid }),
-                                    );
-                                }
-                                return;
-                            }
-                            // Only fast-resume definite non-extension website Service Workers (never
-                            // empty/`about:` URLs where an MV3 extension SW may still be committing).
-                            if is_definite_web {
-                                if let Some(req_id) = cdp_send_fire_and_forget_with_id(
-                                    Some(sid),
-                                    "Runtime.runIfWaitingForDebugger",
-                                    serde_json::json!({}),
-                                ) {
-                                    if let Ok(mut map) = auto_detach.lock() {
-                                        if map.len() >= 256 {
-                                            map.clear();
-                                        }
-                                        map.insert(req_id, sid.to_string());
+                            let is_ambiguous_bg_page = target_type == "background_page"
+                                && (target_url.is_empty()
+                                    || starts_with_ignore_ascii_case(&target_url, "about:"));
+                            if !is_ambiguous_bg_page {
+                                let is_definite_web = !target_url.is_empty()
+                                    && !starts_with_ignore_ascii_case(&target_url, "about:");
+                                if !waiting {
+                                    if is_definite_web {
+                                        let _ = cdp_send_fire_and_forget(
+                                            None,
+                                            "Target.detachFromTarget",
+                                            serde_json::json!({ "sessionId": sid }),
+                                        );
                                     }
                                     return;
+                                }
+                                // Only fast-resume definite non-extension website Service Workers (never
+                                // empty/`about:` URLs where an MV3 extension SW may still be committing).
+                                if is_definite_web {
+                                    if let Some(req_id) = cdp_send_fire_and_forget_with_id(
+                                        Some(sid),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        serde_json::json!({}),
+                                    ) {
+                                        if let Ok(mut map) = auto_detach.lock() {
+                                            if map.len() >= 256 {
+                                                map.clear();
+                                            }
+                                            map.insert(req_id, sid.to_string());
+                                        }
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -15675,6 +15996,9 @@ fn dispatch_cdp_frame(
                 if let Some(info) = val.get("params").and_then(|p| p.get("targetInfo")) {
                     let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "other" && is_extension_script_or_worklet_url(url) {
+                        return;
+                    }
                     let auto_owned = (kind == "service_worker" || kind == "background_page")
                         && CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire);
                     if !auto_owned
@@ -16814,6 +17138,98 @@ pub fn is_dynamic_extensions_active() -> bool {
     DYNAMIC_EXTENSIONS_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Reads `/extensions/settings` from CEF's profile Preferences strictly read-only (never writes
+/// to disk, avoiding Chromium 150 `PrefHashFilter` HMAC tampering).
+fn read_cef_extension_prefs_map(
+    roaming_root: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let candidates = [
+        roaming_root.join("cef-profile").join("Default").join("Preferences"),
+        roaming_root
+            .join("cef-profile")
+            .join("Default")
+            .join("Secure Preferences"),
+        roaming_root.join("cef-profile").join("Preferences"),
+        roaming_root.join("cef-profile").join("Secure Preferences"),
+    ];
+    let mut merged = serde_json::Map::new();
+    for path in &candidates {
+        let Ok(raw) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(settings) = val
+            .get("extensions")
+            .and_then(|e| e.get("settings"))
+            .and_then(|s| s.as_object())
+        else {
+            continue;
+        };
+        for (k, v) in settings {
+            merged.entry(k.to_ascii_lowercase()).or_insert_with(|| v.clone());
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+/// Returns `true` when Chromium's persisted extension preferences (read-only) show that an
+/// unpacked extension has withheld permissions or lost its manifest host permissions (`explicit_host`
+/// empty/missing), indicating an in-place `Extensions.loadUnpacked` re-grant is needed.
+fn extension_prefs_need_permission_heal(
+    prefs_settings: Option<&serde_json::Map<String, serde_json::Value>>,
+    rt_id: &str,
+    ext_dir: &Path,
+) -> bool {
+    let rt_lower = rt_id.trim().to_ascii_lowercase();
+    let Some(entry) = prefs_settings.and_then(|m| m.get(&rt_lower)) else {
+        return false;
+    };
+    if entry
+        .get("withholding_permissions")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(ext_dir.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    let has_host_perms = manifest
+        .get("host_permissions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| !s.trim().is_empty())
+        })
+        || manifest
+            .get("permissions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().filter_map(|v| v.as_str()).any(|s| {
+                    let t = s.trim();
+                    t == "<all_urls>" || t.contains("://")
+                })
+            });
+    if !has_host_perms {
+        return false;
+    }
+    entry
+        .pointer("/active_permissions/explicit_host")
+        .and_then(|v| v.as_array())
+        .is_none_or(|arr| arr.is_empty())
+}
+
 /// Connects to Chromium's private anonymous CDP pipe immediately after CEF initialization
 /// and reconciles `%APPDATA%\.singularity\extensions\` live via `Extensions.loadUnpacked` and
 /// `Extensions.uninstall` so extensions can be installed, reloaded, toggled, and removed at
@@ -16924,10 +17340,15 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
     let heal_marker = roaming_root.join("ext_prefs_healed_v3048.marker");
     let heal_marker_exists = std::fs::symlink_metadata(&heal_marker).is_ok();
     let needs_pref_heal = !loaded_by_norm.is_empty() && !heal_marker_exists;
+    let prefs_settings = read_cef_extension_prefs_map(roaming_root);
+    let mut active_rt_ids: HashSet<String> = HashSet::new();
 
     for (norm, (dir_id, dir_path)) in &wanted_by_norm {
         if let Some(rt_id) = loaded_by_norm.get(norm) {
-            if !needs_pref_heal {
+            let ext_needs_heal = needs_pref_heal
+                || extension_prefs_need_permission_heal(prefs_settings.as_ref(), rt_id, dir_path);
+            if !ext_needs_heal {
+                active_rt_ids.insert(rt_id.to_ascii_lowercase());
                 crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
                 continue;
             }
@@ -16944,12 +17365,14 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(rt_id.as_str());
+                    active_rt_ids.insert(eff_id.to_ascii_lowercase());
                     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, eff_id);
                 }
                 Err(err) => {
+                    active_rt_ids.insert(rt_id.to_ascii_lowercase());
                     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
                     eprintln!(
-                        "[singularity-cef] One-time v3.0.48 permission heal reload failed for '{}': {}",
+                        "[singularity-cef] Permission heal reload failed for '{}': {}",
                         dir_id, err
                     );
                 }
@@ -16965,6 +17388,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         ) {
             Ok(val) => {
                 if let Some(rt_id) = val.get("id").and_then(|v| v.as_str()) {
+                    active_rt_ids.insert(rt_id.to_ascii_lowercase());
                     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, rt_id);
                 }
             }
@@ -16990,6 +17414,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         }
     }
 
+    replace_loaded_extension_runtime_ids(active_rt_ids);
     invalidate_extension_host_domains_cache();
     DYNAMIC_EXTENSIONS_ACTIVE.store(true, Ordering::Release);
     nudge_ext_worker_sync_cef(true);
@@ -17108,6 +17533,17 @@ fn build_extension_worker_tab_state_update_js(
         width: 1280, height: 800
       }}))
     : (globalThis.__sgActiveTab ? [Object.assign({{}}, globalThis.__sgActiveTab)] : []);
+  if (
+    !globalThis.__sgHasCefExtBridge &&
+    typeof globalThis.__sgSwBridge === 'function' &&
+    Array.isArray(globalThis.__sgPendingBridgeOps) &&
+    globalThis.__sgPendingBridgeOps.length > 0
+  ) {{
+    const queued = globalThis.__sgPendingBridgeOps.splice(0, globalThis.__sgPendingBridgeOps.length);
+    for (let i = 0; i < queued.length; i++) {{
+      try {{ globalThis.__sgSwBridge(queued[i]); }} catch (_) {{}}
+    }}
+  }}
   try {{ if (typeof globalThis.__sgSwRepatch === 'function') globalThis.__sgSwRepatch(); }} catch (_) {{}}
   return true;
 }})();"#,
@@ -17266,6 +17702,8 @@ fn build_extension_worker_shim_js(
         if (q.active === false && t.active) return false;
         if (q.audible === true && !t.audible) return false;
         if (q.audible === false && t.audible) return false;
+        if (q.muted === true && !(t.mutedInfo && t.mutedInfo.muted)) return false;
+        if (q.muted === false && (t.mutedInfo && t.mutedInfo.muted)) return false;
         if (q.pinned === true && !t.pinned) return false;
         if (q.pinned === false && t.pinned) return false;
         if (q.url && !matchesUrlPattern(t.url, q.url)) return false;
@@ -17392,6 +17830,15 @@ fn build_extension_worker_shim_js(
 
     const isOriginPattern = (s) => typeof s === 'string' && (s === '<all_urls>' || /^(?:\*|https?|file|ftp|ws|wss):\/\//i.test(s));
 
+    const stripHostPort = (rawHost) => {{
+      if (typeof rawHost !== 'string' || !rawHost) return '';
+      if (rawHost.startsWith('[')) {{
+        const closeIdx = rawHost.indexOf(']');
+        return closeIdx >= 0 ? rawHost.slice(0, closeIdx + 1) : rawHost;
+      }}
+      return rawHost.replace(/:\d+$/, '');
+    }};
+
     const parseMatchPattern = (pat) => {{
       if (typeof pat !== 'string') return null;
       const trimmed = pat.trim();
@@ -17400,10 +17847,20 @@ fn build_extension_worker_shim_js(
       const m = /^(\*|https?|file|ftp|ws|wss):\/\/([^\/\s@]*)(?:\/(.*))?$/i.exec(trimmed);
       if (!m) return null;
       const scheme = m[1].toLowerCase();
-      const host = m[2].toLowerCase();
+      const rawHost = m[2].toLowerCase();
+      const host = scheme === 'file' ? rawHost : stripHostPort(rawHost);
       if (scheme === 'file' && m[3] === undefined) return null;
       if (scheme !== 'file' && !host) return null;
       return {{ scheme, host, path: '/' + (m[3] || '') }};
+    }};
+
+    const normalizeOriginPattern = (pat) => {{
+      const p = parseMatchPattern(pat);
+      if (!p) return String(pat || '').trim();
+      if (p.all) return '<all_urls>';
+      if (p.scheme === 'file') return 'file://' + p.path;
+      const effPath = (!p.path || p.path === '/') ? '/*' : p.path;
+      return p.scheme + '://' + p.host + effPath;
     }};
 
     const originPatternCovers = (grantPat, reqPat) => {{
@@ -17427,6 +17884,7 @@ fn build_extension_worker_shim_js(
           return false;
         }}
       }}
+      if (g.scheme !== 'file' && g.path === '/') return true;
       if (g.path === '/*' || g.path === r.path) return true;
       try {{
         const esc = g.path.replace(/[.+?^${{}}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*');
@@ -17434,6 +17892,20 @@ fn build_extension_worker_shim_js(
       }} catch (_) {{
         return false;
       }}
+    }};
+
+    const originsSetCovers = (grantedList, reqPat) => {{
+      if (!Array.isArray(grantedList) || !reqPat) return false;
+      if (grantedList.some((g) => originPatternCovers(g, reqPat))) return true;
+      const r = parseMatchPattern(reqPat);
+      if (!r || r.all) return false;
+      if (r.scheme === '*') {{
+        const httpVar = 'http://' + r.host + r.path;
+        const httpsVar = 'https://' + r.host + r.path;
+        return grantedList.some((g) => originPatternCovers(g, httpVar))
+          && grantedList.some((g) => originPatternCovers(g, httpsVar));
+      }}
+      return false;
     }};
 
     const readManifestPermissions = (ns) => {{
@@ -17473,6 +17945,19 @@ fn build_extension_worker_shim_js(
       addList(manifest.host_permissions, reqPerms, reqOrigins);
       addList(manifest.optional_permissions, optPerms, optOrigins);
       addList(manifest.optional_host_permissions, optPerms, optOrigins);
+      if (Array.isArray(manifest.content_scripts)) {{
+        for (let i = 0; i < manifest.content_scripts.length; i++) {{
+          const cs = manifest.content_scripts[i];
+          if (cs && Array.isArray(cs.matches)) {{
+            for (let j = 0; j < cs.matches.length; j++) {{
+              const m = cs.matches[j];
+              if (typeof m === 'string' && m.trim() && isOriginPattern(m.trim())) {{
+                reqOrigins.add(m.trim());
+              }}
+            }}
+          }}
+        }}
+      }}
       cachedManifestPerms = {{
         reqPerms: new Set(reqPerms),
         reqOrigins: new Set(reqOrigins),
@@ -17482,11 +17967,13 @@ fn build_extension_worker_shim_js(
       return {{ hasManifest: true, reqPerms, reqOrigins, optPerms, optOrigins }};
     }};
 
-    const applySavedPermissions = (ns, saved, replaceAll) => {{
+    const applySavedPermissions = (ns, saved, replaceAll, emitDiff) => {{
       if (!saved || typeof saved !== 'object') return;
       const mf = readManifestPermissions(ns);
       if (!mf.hasManifest) return;
       const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
+      const prevPerms = emitDiff ? new Set(grantedOptPerms) : null;
+      const prevOrigins = emitDiff ? new Set(grantedOptOrigins) : null;
       if (replaceAll) {{
         grantedOptPerms.clear();
         grantedOptOrigins.clear();
@@ -17498,10 +17985,22 @@ fn build_extension_worker_shim_js(
       }}
       if (Array.isArray(saved.origins)) {{
         saved.origins.forEach((o) => {{
-          if (typeof o === 'string' && o && declaredOrigins.some((d) => originPatternCovers(d, o))) {{
+          if (typeof o === 'string' && o && originsSetCovers(declaredOrigins, o)) {{
             grantedOptOrigins.add(o);
           }}
         }});
+      }}
+      if (emitDiff && prevPerms && prevOrigins) {{
+        const addedP = [...grantedOptPerms].filter((p) => !prevPerms.has(p));
+        const addedO = [...grantedOptOrigins].filter((o) => !prevOrigins.has(o));
+        const removedP = [...prevPerms].filter((p) => !grantedOptPerms.has(p));
+        const removedO = [...prevOrigins].filter((o) => !grantedOptOrigins.has(o));
+        if (addedP.length > 0 || addedO.length > 0) {{
+          emitToListeners(permAddedListeners, {{ permissions: addedP, origins: addedO }});
+        }}
+        if (removedP.length > 0 || removedO.length > 0) {{
+          emitToListeners(permRemovedListeners, {{ permissions: removedP, origins: removedO }});
+        }}
       }}
     }};
 
@@ -17514,7 +18013,7 @@ fn build_extension_worker_shim_js(
             try {{
               if (areaName && areaName !== 'local') return;
               if (changes && changes[PERM_STORAGE_KEY]) {{
-                applySavedPermissions(ns, changes[PERM_STORAGE_KEY].newValue || {{ permissions: [], origins: [] }}, true);
+                applySavedPermissions(ns, changes[PERM_STORAGE_KEY].newValue || {{ permissions: [], origins: [] }}, true, true);
               }}
             }} catch (_) {{}}
           }});
@@ -17536,7 +18035,7 @@ fn build_extension_worker_shim_js(
               try {{ void (ns && ns.runtime && ns.runtime.lastError); }} catch (_) {{}}
               try {{
                 const saved = items && items[PERM_STORAGE_KEY];
-                if (saved) applySavedPermissions(ns, saved, false);
+                if (saved) applySavedPermissions(ns, saved, false, false);
               }} catch (_) {{}}
               resolve();
             }};
@@ -17772,6 +18271,14 @@ fn build_extension_worker_shim_js(
               }}
             }}
           }}
+          if (sgTab.audible === true) {{
+            const audibleNative = list.find((t) => t && typeof t.id === 'number' && t.audible === true && (!t.url || /^(https?|file):\/\//i.test(t.url)));
+            if (audibleNative) {{
+              sgToNativeTabId.set(numId, audibleNative.id);
+              if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+              return audibleNative.id;
+            }}
+          }}
           if (sgTab.active) {{
             const activeNative = list.find((t) => t && typeof t.id === 'number' && t.active && (!t.url || /^(https?|file):\/\//i.test(t.url)));
             if (activeNative) {{
@@ -17779,6 +18286,13 @@ fn build_extension_worker_shim_js(
               if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
               return activeNative.id;
             }}
+          }}
+          const webNative = list.filter((t) => t && typeof t.id === 'number' && (!t.url || /^(https?|file):\/\//i.test(t.url)));
+          const sgWebIdx = sgTabs.filter((t) => t && (!t.url || /^(https?|file):\/\//i.test(t.url))).findIndex((t) => Number(t.id) === numId);
+          if (sgWebIdx >= 0 && sgWebIdx < webNative.length && (!webNative[sgWebIdx].url || !sgTab.url)) {{
+            sgToNativeTabId.set(numId, webNative[sgWebIdx].id);
+            if (sgTab.url) sgTabUrlAtCache.set(numId, sgTab.url);
+            return webNative[sgWebIdx].id;
           }}
           const cached = sgToNativeTabId.get(numId);
           if (cached !== undefined) {{
@@ -17969,6 +18483,20 @@ fn build_extension_worker_shim_js(
             if (resolved) sendSwBridge({{ op: 'tabs_update', url: resolved, active: true }});
             if (realProps && typeof realProps.muted === 'boolean') {{
               sendSwBridge({{ op: 'tabs_mute', tabId: targetTabId, muted: realProps.muted }});
+              const mutedObj = {{ muted: realProps.muted }};
+              const matchId = targetTabId > 0 ? targetTabId : (globalThis.__sgActiveTab ? Number(globalThis.__sgActiveTab.id) : 0);
+              if (globalThis.__sgActiveTab && (targetTabId === 0 || Number(globalThis.__sgActiveTab.id) === matchId)) {{
+                globalThis.__sgActiveTab.mutedInfo = Object.assign({{}}, mutedObj);
+              }}
+              if (Array.isArray(globalThis.__sgAllTabs)) {{
+                for (let i = 0; i < globalThis.__sgAllTabs.length; i++) {{
+                  const item = globalThis.__sgAllTabs[i];
+                  if (!item) continue;
+                  if (targetTabId > 0 ? Number(item.id) === targetTabId : !!item.active) {{
+                    item.mutedInfo = Object.assign({{}}, mutedObj);
+                  }}
+                }}
+              }}
             }}
             const t = cloneActiveTab() || {{ id: 1, windowId: 1, active: true, status: 'complete' }};
             if (resolved) t.url = resolved;
@@ -18014,6 +18542,31 @@ fn build_extension_worker_shim_js(
             return finishApi(realCb, undefined);
           }}
         }};
+        for (const mv2Fn of ['executeScript', 'insertCSS', 'removeCSS']) {{
+          if (typeof origTabs[mv2Fn] !== 'function') continue;
+          const origMv2 = origTabs[mv2Fn].bind(origTabs);
+          tabsPatch[mv2Fn] = function(tabIdOrDetails, detailsOrCb, maybeCb) {{
+            if (typeof tabIdOrDetails !== 'number') {{
+              return maybeCb !== undefined ? origMv2(tabIdOrDetails, detailsOrCb, maybeCb)
+                : (detailsOrCb !== undefined ? origMv2(tabIdOrDetails, detailsOrCb) : origMv2(tabIdOrDetails));
+            }}
+            const cb = typeof maybeCb === 'function' ? maybeCb : (typeof detailsOrCb === 'function' ? detailsOrCb : null);
+            const hasDetails = detailsOrCb !== undefined && typeof detailsOrCb !== 'function';
+            const invokeMv2 = (realId) => {{
+              if (cb) {{
+                return hasDetails ? origMv2(realId, detailsOrCb, cb) : origMv2(realId, cb);
+              }}
+              return hasDetails ? origMv2(realId, detailsOrCb) : origMv2(realId);
+            }};
+            if (cb) {{
+              resolveNativeTabIdAsync(tabIdOrDetails, nativeTabsQuery, ns).then((realId) => {{
+                try {{ invokeMv2(realId); }} catch (_) {{ try {{ cb(mv2Fn === 'executeScript' ? [] : undefined); }} catch (__) {{}} }}
+              }});
+              return undefined;
+            }}
+            return resolveNativeTabIdAsync(tabIdOrDetails, nativeTabsQuery, ns).then((realId) => invokeMv2(realId));
+          }};
+        }}
         if (origSendMessage) {{
           tabsPatch.sendMessage = function(tabId, message, optionsOrCb, maybeCb) {{
             const hasOpts = typeof optionsOrCb === 'object' && optionsOrCb !== null;
@@ -18189,7 +18742,7 @@ fn build_extension_worker_shim_js(
           }}
           for (let i = 0; i < qOrigins.length; i++) {{
             const reqO = qOrigins[i];
-            if (!all.origins.some((g) => originPatternCovers(g, reqO))) return false;
+            if (!originsSetCovers(all.origins, reqO)) return false;
           }}
           return true;
         }};
@@ -18227,8 +18780,10 @@ fn build_extension_worker_shim_js(
               }}
               const declaredOrigins = [...mf.reqOrigins, ...mf.optOrigins];
               for (let i = 0; i < reqO.length; i++) {{
-                if (!declaredOrigins.some((d) => originPatternCovers(d, reqO[i]))) return false;
+                if (!originsSetCovers(declaredOrigins, reqO[i])) return false;
               }}
+              const mfReqNorm = new Set([...mf.reqOrigins].map(normalizeOriginPattern));
+              const grantedNorm = new Set([...grantedOptOrigins].map(normalizeOriginPattern));
               const addedP = [];
               const addedO = [];
               for (let i = 0; i < reqP.length; i++) {{
@@ -18240,8 +18795,10 @@ fn build_extension_worker_shim_js(
               }}
               for (let i = 0; i < reqO.length; i++) {{
                 const orig = reqO[i];
-                if (!mf.reqOrigins.has(orig) && !grantedOptOrigins.has(orig)) {{
+                const normOrig = normalizeOriginPattern(orig);
+                if (!mf.reqOrigins.has(orig) && !mfReqNorm.has(normOrig) && !grantedOptOrigins.has(orig) && !grantedNorm.has(normOrig)) {{
                   grantedOptOrigins.add(orig);
+                  grantedNorm.add(normOrig);
                   addedO.push(orig);
                 }}
               }}
@@ -18263,11 +18820,12 @@ fn build_extension_worker_shim_js(
               const remP = Array.isArray(q.permissions) ? q.permissions.filter((x) => typeof x === 'string') : [];
               const remO = Array.isArray(q.origins) ? q.origins.filter((x) => typeof x === 'string') : [];
               const mf = readManifestPermissions(ns);
+              const mfReqNorm = new Set([...mf.reqOrigins].map(normalizeOriginPattern));
               for (let i = 0; i < remP.length; i++) {{
                 if (mf.reqPerms.has(remP[i])) return false;
               }}
               for (let i = 0; i < remO.length; i++) {{
-                if (mf.reqOrigins.has(remO[i])) return false;
+                if (mf.reqOrigins.has(remO[i]) || mfReqNorm.has(normalizeOriginPattern(remO[i]))) return false;
               }}
               const removedP = [];
               const removedO = [];
@@ -18275,7 +18833,14 @@ fn build_extension_worker_shim_js(
                 if (grantedOptPerms.delete(remP[i])) removedP.push(remP[i]);
               }}
               for (let i = 0; i < remO.length; i++) {{
-                if (grantedOptOrigins.delete(remO[i])) removedO.push(remO[i]);
+                const orig = remO[i];
+                const normOrig = normalizeOriginPattern(orig);
+                for (const existing of Array.from(grantedOptOrigins)) {{
+                  if (existing === orig || normalizeOriginPattern(existing) === normOrig) {{
+                    grantedOptOrigins.delete(existing);
+                    removedO.push(existing);
+                  }}
+                }}
               }}
               if (removedP.length > 0 || removedO.length > 0) {{
                 persistGrantedPermissions(ns);
@@ -18301,19 +18866,28 @@ fn build_extension_worker_shim_js(
         patchObject(ns, 'permissions', permsPatch, true);
       }}
 
+      const finishApiAsync = (cb, value) => {{
+        if (typeof cb === 'function') {{
+          try {{ queueMicrotask(() => {{ try {{ cb(value); }} catch (_) {{}} }}); }}
+          catch (_) {{ setTimeout(() => {{ try {{ cb(value); }} catch (_) {{}} }}, 0); }}
+          return undefined;
+        }}
+        return Promise.resolve(value);
+      }};
+
       const domTabCapApi = globalThis[TAB_CAP_API_SYM];
       const tabCapturePatch = domTabCapApi || {{
         getMediaStreamId(optionsOrCb, maybeCb) {{
           const cb = typeof optionsOrCb === 'function' ? optionsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
           const streamId = 'sg_tab_capture_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
-          return finishApi(cb, streamId);
+          return finishApiAsync(cb, streamId);
         }},
         getCapturedTabs(cb) {{
           const activeId = (globalThis.__sgActiveTab && globalThis.__sgActiveTab.id) || 1;
           const list = globalThis.__sgTabCaptureActive
             ? [{{ tabId: activeId, status: 'active', fullscreen: false }}]
             : [];
-          return finishApi(cb, list);
+          return finishApiAsync(cb, list);
         }},
         onStatusChanged: makeEventEmitter(statusListeners),
       }};
@@ -18364,6 +18938,7 @@ fn build_extension_worker_shim_js(
               sendSwBridge({{ op: 'ext_offscreen_created' }});
               try {{ setTimeout(() => sendSwBridge({{ op: 'ext_offscreen_created' }}), 120); }} catch (_) {{}}
             }};
+            sendSwBridge({{ op: 'ext_offscreen_created' }});
             if (typeof cb === 'function') {{
               return origCreateDoc(params, function() {{
                 nudge();
@@ -18738,10 +19313,18 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             let is_ext_worker = (ev.target_type == "service_worker"
                                 || ev.target_type == "worker")
                                 && starts_with_ignore_ascii_case(&ev.url, "chrome-extension://");
-                            let is_ext_dom = (ev.target_type == "background_page"
-                                || ev.target_type == "page"
-                                || ev.target_type == "other")
-                                && starts_with_ignore_ascii_case(&ev.url, "chrome-extension://");
+                            let is_ext_bg_page = ev.target_type == "background_page"
+                                && (starts_with_ignore_ascii_case(&ev.url, "chrome-extension://")
+                                    || ev.url.is_empty()
+                                    || starts_with_ignore_ascii_case(&ev.url, "about:"));
+                            let is_ext_dom = is_ext_bg_page
+                                || ((ev.target_type == "page"
+                                    || (ev.target_type == "other"
+                                        && !is_extension_script_or_worklet_url(&ev.url)))
+                                    && starts_with_ignore_ascii_case(
+                                        &ev.url,
+                                        "chrome-extension://",
+                                    ));
                             if is_ext_worker || is_ext_dom {
                                 if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                                     reg.insert(ev.session_id.clone());
@@ -18813,16 +19396,33 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                             &snap_all_tabs,
                                         )
                                     });
+                                    let mut added_on_new_doc = false;
                                     let eval_expr = if is_ext_dom {
-                                        cached_dom_js
+                                        let dom_expr = cached_dom_js
                                             .get_or_insert_with(|| {
                                                 format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)
                                             })
-                                            .as_str()
+                                            .as_str();
+                                        let _ = cdp_call_session(
+                                            Some(&ev.session_id),
+                                            "Page.enable",
+                                            serde_json::json!({}),
+                                            std::time::Duration::from_millis(1000),
+                                            false,
+                                        );
+                                        added_on_new_doc = cdp_call_session(
+                                            Some(&ev.session_id),
+                                            "Page.addScriptToEvaluateOnNewDocument",
+                                            serde_json::json!({ "source": dom_expr }),
+                                            std::time::Duration::from_millis(1200),
+                                            false,
+                                        )
+                                        .is_ok();
+                                        dom_expr
                                     } else {
                                         js_str.as_str()
                                     };
-                                    if cdp_call_session(
+                                    let eval_ok = cdp_call_session(
                                         Some(&ev.session_id),
                                         "Runtime.evaluate",
                                         serde_json::json!({
@@ -18833,7 +19433,10 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                         std::time::Duration::from_millis(1200),
                                         false,
                                     )
-                                    .is_ok()
+                                    .is_ok();
+                                    if (!ev.waiting_for_debugger && eval_ok)
+                                        || (is_ext_dom && added_on_new_doc)
+                                        || (!is_ext_dom && eval_ok)
                                     {
                                         installed_sessions.insert(ev.session_id.clone());
                                     }
@@ -18927,15 +19530,21 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                     let mut live_ext_targets: Vec<(String, bool, bool)> = Vec::new();
                     for info in infos {
                         let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        if kind == "other" && is_extension_script_or_worklet_url(url) {
+                            continue;
+                        }
                         let is_dom =
                             kind == "background_page" || kind == "page" || kind == "other";
-                        let is_auto_attached =
-                            kind == "service_worker" || kind == "background_page";
+                        let is_auto_attached = kind == "service_worker";
                         if kind != "service_worker" && kind != "worker" && !is_dom {
                             continue;
                         }
-                        let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                        if !starts_with_ignore_ascii_case(url, "chrome-extension://") {
+                        let is_ambiguous_bg = kind == "background_page"
+                            && (url.is_empty() || starts_with_ignore_ascii_case(url, "about:"));
+                        if !starts_with_ignore_ascii_case(url, "chrome-extension://")
+                            && !is_ambiguous_bg
+                        {
                             continue;
                         }
                         if let Some(tid) = info
@@ -19134,11 +19743,26 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                             )
                         });
                         let eval_expr = if is_dom {
-                            full_dom_js
+                            let dom_expr = full_dom_js
                                 .get_or_insert_with(|| {
                                     format!("{}\n{}", TAB_CAPTURE_MEDIA_SHIM_JS, js_str)
                                 })
-                                .as_str()
+                                .as_str();
+                            let _ = cdp_call_session(
+                                Some(&sid),
+                                "Page.enable",
+                                serde_json::json!({}),
+                                std::time::Duration::from_millis(1000),
+                                false,
+                            );
+                            let _ = cdp_call_session(
+                                Some(&sid),
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                serde_json::json!({ "source": dom_expr }),
+                                std::time::Duration::from_millis(1200),
+                                false,
+                            );
+                            dom_expr
                         } else {
                             js_str.as_str()
                         };
@@ -19202,6 +19826,10 @@ fn nudge_ext_worker_sync_for_offscreen_cef() {
         false
     };
     nudge_ext_worker_sync_cef(urgent);
+}
+
+fn nudge_ext_worker_sync_for_offscreen_immediate_cef() {
+    nudge_ext_worker_sync_cef(true);
 }
 
 fn sync_extension_workers_active_tab_inner(tab_id: u64, url: &str, title: &str, urgent: bool) {
@@ -19344,6 +19972,7 @@ pub fn dynamic_load_extension_cef(
         .and_then(|v| v.as_str())
         .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| "Chromium did not return an extension ID from Extensions.loadUnpacked".to_string())?;
+    register_loaded_extension_runtime_id(&rt_id);
     crate::extensions::save_extension_runtime_id(roaming_root, dir_id, &rt_id);
     invalidate_extension_host_domains_cache();
     nudge_ext_worker_sync_cef(true);
@@ -19417,6 +20046,7 @@ pub fn dynamic_unload_extension_cef(
     );
     match res {
         Ok(_) => {
+            unregister_loaded_extension_runtime_id(&rt_id);
             invalidate_extension_host_domains_cache();
             // Brief settle so Windows releases any file handle inside the unpacked directory.
             std::thread::sleep(std::time::Duration::from_millis(80));
@@ -19429,6 +20059,7 @@ pub fn dynamic_unload_extension_cef(
                 || low.contains("no extension")
                 || low.contains("cannot find")
             {
+                unregister_loaded_extension_runtime_id(&rt_id);
                 Ok(())
             } else {
                 Err(msg)
@@ -19456,6 +20087,10 @@ pub fn dynamic_reload_extension_cef(
 /// 2. `chrome.tabCapture.capture` ~220ms async delivery surviving Shazam 2.7.0's React mount
 ///    `stopRecording` re-render burst, direct same-context `GainNode` PCM delivery into
 ///    `ScriptProcessorNode`, and extension Web Worker execution.
+/// 3. MV3 offscreen document `tabCapture` (`Page.addScriptToEvaluateOnNewDocument` pre-line-1
+///    injection, `getMediaStreamId` -> immediate `createDocument` -> `getUserMedia` -> CDP PCM),
+///    composite `*://*/*` and `content_scripts[].matches` port-stripped `chrome.permissions`,
+///    and cross-context `permissions.onAdded` sync.
 pub fn run_cef_extension_smoke_checks(
     parent_hwnd_isize: isize,
     roaming_root: &Path,
@@ -19955,6 +20590,320 @@ globalThis.__sgShazamPopupPromise = (async () => {
         Err(e) => fails.push(format!("smoke_shazam_ext loadUnpacked failed: {}", e)),
     }
     let _ = std::fs::remove_dir_all(&shazam_dir);
+
+    // 3. MV3 offscreen tabCapture + chrome.permissions parity check
+    let off_dir = roaming_root
+        .join("extensions")
+        .join("smoke_offscreen_tabcap_ext");
+    let _ = std::fs::remove_dir_all(&off_dir);
+    let _ = std::fs::create_dir_all(&off_dir);
+    let _ = std::fs::write(
+        off_dir.join("manifest.json"),
+        r#"{
+  "manifest_version": 3,
+  "name": "Smoke Offscreen TabCapture Parity",
+  "version": "1.0.0",
+  "background": { "service_worker": "bg.js" },
+  "action": { "default_popup": "popup.html" },
+  "permissions": ["tabCapture", "offscreen", "activeTab", "storage", "scripting"],
+  "optional_permissions": ["clipboardRead"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*"],
+      "js": ["cs.js"]
+    }
+  ]
+}"#,
+    );
+    let _ = std::fs::write(off_dir.join("cs.js"), "// noop");
+    let _ = std::fs::write(
+        off_dir.join("bg.js"),
+        r#"const addedPerms = [];
+try {
+  chrome.permissions.onAdded.addListener((p) => {
+    if (p && Array.isArray(p.permissions)) addedPerms.push(...p.permissions);
+  });
+} catch (_) {}
+globalThis.__sgOffscreenBgCheck = async () => JSON.stringify({
+  compositeAll: await chrome.permissions.contains({ origins: ['*://*/*'] }),
+  csWithPort: await chrome.permissions.contains({ origins: ['https://example.com:8443/watch'] }),
+  addedPerms
+});
+"#,
+    );
+    let _ = std::fs::write(
+        off_dir.join("offscreen.html"),
+        r#"<!doctype html><html><body><script src="offscreen.js"></script></body></html>"#,
+    );
+    let _ = std::fs::write(
+        off_dir.join("offscreen.js"),
+        r#"const shimAtLine1 = !!globalThis.__sgTabCaptureMediaInstalled;
+globalThis.__sgOffscreenResultPromise = null;
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || msg.type !== 'start_capture') return;
+  const out = { shimAtLine1, hasStream: false, srcIsGain: false, error: '', procCalls: 0, sumAbs: 0 };
+  globalThis.__sgOffscreenResultPromise = (async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: msg.streamId } },
+        video: false
+      });
+      out.hasStream = !!stream;
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      out.srcIsGain = (typeof GainNode === 'function') && (src instanceof GainNode);
+      const input = ctx.createGain();
+      src.connect(input);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      let procCalls = 0;
+      let sumAbs = 0;
+      proc.onaudioprocess = (ev) => {
+        procCalls++;
+        const ch = ev.inputBuffer.getChannelData(0);
+        for (let i = 0; i < ch.length; i++) sumAbs += Math.abs(ch[i]);
+      };
+      input.connect(proc);
+      proc.connect(ctx.destination);
+      src.connect(ctx.destination);
+      await new Promise((r) => setTimeout(r, 700));
+      out.procCalls = procCalls;
+      out.sumAbs = Number(sumAbs.toFixed(2));
+      try { stream.getAudioTracks()[0].stop(); } catch (_) {}
+      try { if (ctx.state !== 'closed') await ctx.close(); } catch (_) {}
+    } catch (err) {
+      out.error = String((err && err.message) || err || 'unknown');
+    }
+    return JSON.stringify(out);
+  })();
+  try { sendResponse({ started: true }); } catch (_) {}
+  return true;
+});
+"#,
+    );
+    let _ = std::fs::write(
+        off_dir.join("popup.html"),
+        r#"<!doctype html><html><body><div id="app">OffscreenSmoke</div><script src="popup.js"></script></body></html>"#,
+    );
+    let _ = std::fs::write(
+        off_dir.join("popup.js"),
+        r#"globalThis.__sgOffscreenPopupPromise = (async () => {
+  const out = { granted: false, streamId: '', created: false, msgSent: false, error: '' };
+  try {
+    out.granted = await new Promise((resolve) => {
+      chrome.permissions.request({ permissions: ['clipboardRead'] }, (ok) => resolve(!!ok));
+    });
+    out.streamId = await new Promise((resolve) => {
+      chrome.tabCapture.getMediaStreamId({ targetTabId: 42 }, (id) => resolve(String(id || '')));
+    });
+    await chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['USER_MEDIA'],
+      justification: 'Audio DSP'
+    });
+    out.created = true;
+    chrome.runtime.sendMessage({ type: 'start_capture', streamId: out.streamId });
+    out.msgSent = true;
+  } catch (err) {
+    out.error = String((err && err.message) || err || 'unknown');
+  }
+  return JSON.stringify(out);
+})();
+"#,
+    );
+
+    match dynamic_load_extension_cef(roaming_root, "smoke_offscreen_tabcap_ext", &off_dir, true) {
+        Ok(rt_id) => {
+            pump_for(350);
+            let popup_url = format!("chrome-extension://{}/popup.html", rt_id);
+            let noop_sink: CefEventSink = Arc::new(|_| {});
+            let popup_handle = create_cef_extension_popup_browser(
+                parent_hwnd_isize,
+                10,
+                10,
+                360,
+                420,
+                &popup_url,
+                bind_port,
+                sample_active_meta(),
+                false,
+                None,
+                noop_sink,
+                Arc::clone(&shared_shell),
+                Arc::clone(&download_resolver),
+            );
+            let mut pcm_bytes = Vec::with_capacity(1920 * 4);
+            for i in 0..1920usize {
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48000.0;
+                let sample = (phase.sin() * 16000.0) as i16;
+                pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+                pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            let synth_b64 = base64::engine::general_purpose::STANDARD.encode(&pcm_bytes);
+            let off_url_substr = format!("{}/offscreen.html", rt_id);
+            let mut logged_off_type = false;
+            let mut last_type_probe: Option<std::time::Instant> = None;
+            let mut injected_synth = 0usize;
+            let mut first_sid_seen: Option<std::time::Instant> = None;
+            let mut last_synth_sent: Option<std::time::Instant> = None;
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(5000) {
+                pump_cef_message_loop();
+                if !logged_off_type
+                    && last_type_probe
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(120))
+                {
+                    last_type_probe = Some(std::time::Instant::now());
+                    if let Ok(targets_val) = cdp_call_session(
+                        None,
+                        "Target.getTargets",
+                        serde_json::json!({ "filter": cdp_extension_target_filter() }),
+                        std::time::Duration::from_millis(800),
+                        true,
+                    ) {
+                        if let Some(infos) =
+                            targets_val.get("targetInfos").and_then(|v| v.as_array())
+                        {
+                            for info in infos {
+                                let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                if url.contains(&off_url_substr) {
+                                    let kind = info
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("unknown");
+                                    logs.push(format!(
+                                        "Extension smoke (Offscreen targetInfo): type={} url={}",
+                                        kind, url
+                                    ));
+                                    logged_off_type = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let cdp_cap_opt = CDP_TAB_CAPTURE_SESSIONS
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|g| {
+                        g.iter()
+                            .find_map(|(k, v)| v.iter().next().map(|s| (k.clone(), s.clone())))
+                    });
+                if let Some((cdp_sid, tab_cap_sid)) = cdp_cap_opt {
+                    let seen_at = *first_sid_seen.get_or_insert_with(std::time::Instant::now);
+                    if injected_synth < 40
+                        && last_synth_sent
+                            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(35))
+                    {
+                        if let Ok(payload_str) = serde_json::to_string(&serde_json::json!({
+                            "sessionId": tab_cap_sid,
+                            "sampleRate": 48000,
+                            "channels": 2,
+                            "pcm": synth_b64.as_str()
+                        })) {
+                            if let Ok(json_lit) = serde_json::to_string(&payload_str) {
+                                let expr = format!(
+                                    "try{{globalThis.__sgTabCaptureOnPcm&&globalThis.__sgTabCaptureOnPcm({})}}catch(_){{}}",
+                                    json_lit
+                                );
+                                let _ = cdp_call_session(
+                                    Some(&cdp_sid),
+                                    "Runtime.evaluate",
+                                    serde_json::json!({
+                                        "expression": expr,
+                                        "silent": true,
+                                        "returnByValue": false
+                                    }),
+                                    std::time::Duration::from_millis(500),
+                                    true,
+                                );
+                                injected_synth += 1;
+                                last_synth_sent = Some(std::time::Instant::now());
+                            }
+                        }
+                    }
+                    if injected_synth >= 32
+                        && seen_at.elapsed() >= std::time::Duration::from_millis(1200)
+                    {
+                        break;
+                    }
+                }
+                if first_sid_seen
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(1500))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            match eval_target_json(
+                &format!("{}/popup.html", rt_id),
+                "globalThis.__sgOffscreenPopupPromise",
+            ) {
+                Ok(v) => {
+                    logs.push(format!("Extension smoke (Offscreen Popup): detail={}", v));
+                }
+                Err(e) => logs.push(format!("Extension smoke (Offscreen Popup eval): {}", e)),
+            }
+            match eval_target_json(
+                &off_url_substr,
+                "globalThis.__sgOffscreenResultPromise || JSON.stringify({ error: 'capture_never_started' })",
+            ) {
+                Ok(v) => {
+                    let ok = v.pointer("/shimAtLine1").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/hasStream").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/srcIsGain").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/error").and_then(|x| x.as_str()) == Some("")
+                        && v.pointer("/procCalls").and_then(|x| x.as_i64()).unwrap_or(0) > 0
+                        && v.pointer("/sumAbs").and_then(|x| x.as_f64()).unwrap_or(0.0) > 100.0;
+                    logs.push(format!(
+                        "Extension smoke (Offscreen tabCapture): ok={} injected={} detail={}",
+                        ok, injected_synth, v
+                    ));
+                    if !ok {
+                        fails.push(format!(
+                            "Offscreen tabCapture parity check failed: {}",
+                            v
+                        ));
+                    }
+                }
+                Err(e) => fails.push(format!("Offscreen tabCapture eval failed: {}", e)),
+            }
+            match eval_target_json(
+                &format!("{}/bg.js", rt_id),
+                "globalThis.__sgOffscreenBgCheck()",
+            ) {
+                Ok(v) => {
+                    let has_clipboard = v
+                        .pointer("/addedPerms")
+                        .and_then(|x| x.as_array())
+                        .is_some_and(|arr| arr.iter().any(|p| p.as_str() == Some("clipboardRead")));
+                    let ok = v.pointer("/compositeAll").and_then(|x| x.as_bool()) == Some(true)
+                        && v.pointer("/csWithPort").and_then(|x| x.as_bool()) == Some(true)
+                        && has_clipboard;
+                    logs.push(format!("Extension smoke (Offscreen BG perms): ok={} detail={}", ok, v));
+                    if !ok {
+                        fails.push(format!(
+                            "Offscreen BG permissions parity check failed: {}",
+                            v
+                        ));
+                    }
+                }
+                Err(e) => fails.push(format!("Offscreen BG permissions eval failed: {}", e)),
+            }
+            if let Ok(h) = popup_handle {
+                h.close_force();
+                pump_for(200);
+            }
+            let _ = dynamic_unload_extension_cef(
+                roaming_root,
+                "smoke_offscreen_tabcap_ext",
+                &off_dir,
+                true,
+            );
+        }
+        Err(e) => fails.push(format!("smoke_offscreen_tabcap_ext loadUnpacked failed: {}", e)),
+    }
+    let _ = std::fs::remove_dir_all(&off_dir);
 
     (logs, fails)
 }

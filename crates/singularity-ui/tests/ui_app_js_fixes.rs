@@ -11563,3 +11563,392 @@ const workerJs = workerTpl
     );
 }
 
+#[test]
+fn test_v3052_offscreen_tabcapture_and_permissions_behavioral() {
+    let cef_src = common::read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+
+    let raw_tabcap = slice_between(
+        &cef_src,
+        "const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#\"",
+        "const CHROME_WEB_STORE_BRIDGE_JS:",
+    );
+    let raw_tabcap = raw_tabcap
+        .strip_prefix("const TAB_CAPTURE_MEDIA_SHIM_JS: &str = r#\"")
+        .unwrap_or(raw_tabcap);
+    let tabcap_js = raw_tabcap
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_tabcap)
+        .to_string();
+
+    let popup_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_popup_shim_js(",
+        "fn enable_cef_extension_developer_mode_pref(",
+    );
+    let raw_popup_shim = slice_between(
+        popup_fn_src,
+        "r#\"(function(){{",
+        "format!(\"{}\\n{}\", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)",
+    );
+    let raw_popup_shim = raw_popup_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_popup_shim);
+    let raw_popup_shim = raw_popup_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_popup_shim);
+    let popup_shim_tpl = raw_popup_shim.replace("{{", "{").replace("}}", "}");
+
+    let worker_fn_src = slice_between(
+        &cef_src,
+        "fn build_extension_worker_shim_js(",
+        "fn ensure_ext_worker_sync_thread()",
+    );
+    let raw_worker_shim = slice_between(worker_fn_src, "r#\"(function(){{", "url_json = url_json,");
+    let raw_worker_shim = raw_worker_shim
+        .strip_prefix("r#\"")
+        .unwrap_or(raw_worker_shim);
+    let raw_worker_shim = raw_worker_shim
+        .rsplit_once("\"#")
+        .map(|(head, _)| head)
+        .unwrap_or(raw_worker_shim);
+    let worker_shim_tpl = raw_worker_shim.replace("{{", "{").replace("}}", "}");
+
+    let probe = format!(
+        r#"
+const assert = require("assert");
+const tabCapJs = {tabcap_json};
+const popupTpl = {popup_tpl_json};
+const workerTpl = {worker_tpl_json};
+
+const fillPopup = (opts) => popupTpl
+  .replace("{{enable_auto_resize_json}}", "false")
+  .replace("{{tab_url_json}}", JSON.stringify(opts.url))
+  .replace("{{tab_title_json}}", JSON.stringify(opts.title))
+  .replace("{{tab_id_json}}", String(opts.tid))
+  .replace("{{tab_audible_json}}", opts.audible ? "true" : "false")
+  .replace("{{all_tabs_json}}", JSON.stringify(opts.allTabs));
+
+const fillWorker = (opts) => workerTpl
+  .replace("{{url_json}}", JSON.stringify(opts.url))
+  .replace("{{title_json}}", JSON.stringify(opts.title))
+  .replace("{{tid}}", String(opts.tid))
+  .replace("{{audible_json}}", opts.audible ? "true" : "false")
+  .replace("{{all_tabs_json}}", JSON.stringify(opts.allTabs));
+
+// 1) Syntax check all 3 generated scripts
+new Function(tabCapJs);
+new Function(fillPopup({{ url: "https://example.com/", title: "Ex", tid: 1, audible: false, allTabs: [] }}));
+new Function(fillWorker({{ url: "https://example.com/", title: "Ex", tid: 1, audible: false, allTabs: [] }}));
+
+const makeTrack = (label) => {{
+  const tr = {{
+    label,
+    stopped: false,
+    stop() {{ this.stopped = true; }},
+    clone() {{ return makeTrack(label + ":clone"); }},
+  }};
+  return tr;
+}};
+const makeStream = (tracks) => ({{
+  getTracks: () => tracks,
+  getAudioTracks: () => tracks,
+  clone() {{ return makeStream(tracks.map((t) => t.clone())); }},
+}});
+
+(async () => {{
+  // 2) TAB_CAPTURE_MEDIA_SHIM_JS behavioral checks
+  {{
+    const ops = [];
+    let origGumCalls = 0;
+    function MediaDevices() {{}}
+    MediaDevices.prototype.getUserMedia = async function() {{
+      origGumCalls++;
+      return {{ passthrough: true }};
+    }};
+    const md = Object.create(MediaDevices.prototype);
+    class FakeAudioContext {{
+      constructor() {{ this.state = "running"; this.sampleRate = 48000; this.destination = {{}}; }}
+      createMediaStreamDestination() {{
+        return {{ stream: makeStream([makeTrack("primary")]) }};
+      }}
+      close() {{ this.state = "closed"; return Promise.resolve(); }}
+    }}
+    const g = {{
+      location: {{ href: "chrome-extension://abcdefabcdefabcdefabcdefabcdefab/offscreen.html" }},
+      MediaDevices,
+      navigator: {{ mediaDevices: md }},
+      AudioContext: FakeAudioContext,
+      __sgSwBridge: (raw) => ops.push(JSON.parse(raw)),
+      setTimeout,
+      clearTimeout,
+      queueMicrotask,
+    }};
+    new Function("globalThis", "navigator", "AudioContext", "MediaDevices", tabCapJs)(
+      g, g.navigator, FakeAudioContext, MediaDevices
+    );
+    assert.strictEqual(g.__sgTabCaptureMediaInstalled, true);
+    assert.strictEqual(MediaDevices.prototype.__sgTabCaptureGumWrapped, true);
+
+    // 2a) mandatory constraint
+    const s1 = await MediaDevices.prototype.getUserMedia.call(md, {{
+      audio: {{ mandatory: {{ chromeMediaSource: "tab", chromeMediaSourceId: "sg_tab_capture_mand1" }} }},
+      video: false,
+    }});
+    assert.ok(s1.getAudioTracks().length === 1);
+    assert.ok(ops.some((o) => o.op === "tab_capture_start" && o.sessionId === "sg_tab_capture_mand1"));
+
+    // 2b) direct constraint
+    ops.length = 0;
+    await md.getUserMedia({{ audio: {{ chromeMediaSource: "tab", chromeMediaSourceId: "sg_tab_capture_dir1" }} }});
+    assert.ok(ops.some((o) => o.op === "tab_capture_start" && o.sessionId === "sg_tab_capture_dir1"));
+
+    // 2c) split optional constraint array preserving streamId
+    ops.length = 0;
+    await md.getUserMedia({{
+      audio: {{ optional: [{{ chromeMediaSource: "tab" }}, {{ chromeMediaSourceId: "sg_tab_capture_opt1" }}] }},
+    }});
+    assert.ok(ops.some((o) => o.op === "tab_capture_start" && o.sessionId === "sg_tab_capture_opt1"));
+
+    // 2d) video track spec
+    ops.length = 0;
+    await md.getUserMedia({{
+      video: {{ mandatory: {{ chromeMediaSource: "tab", chromeMediaSourceId: "sg_tab_capture_vid1" }} }},
+    }});
+    assert.ok(ops.some((o) => o.op === "tab_capture_start" && o.sessionId === "sg_tab_capture_vid1"));
+
+    // 2e) deviceId string & object.exact
+    ops.length = 0;
+    await md.getUserMedia({{ audio: {{ deviceId: "sg_tab_capture_devstr1" }} }});
+    assert.ok(ops.some((o) => o.op === "tab_capture_start" && o.sessionId === "sg_tab_capture_devstr1"));
+    ops.length = 0;
+    await md.getUserMedia({{ audio: {{ deviceId: {{ exact: "sg_tab_capture_devobj1" }} }} }});
+    assert.ok(ops.some((o) => o.op === "tab_capture_start" && o.sessionId === "sg_tab_capture_devobj1"));
+
+    // 2f) non-tabCapture falls through to original getUserMedia
+    const pt = await md.getUserMedia({{ audio: true }});
+    assert.strictEqual(pt.passthrough, true);
+    assert.strictEqual(origGumCalls, 1);
+
+    // 2g) stream/track clone stopping rules
+    ops.length = 0;
+    const sCloneTest = await md.getUserMedia({{
+      audio: {{ mandatory: {{ chromeMediaSource: "tab", chromeMediaSourceId: "sg_tab_capture_cloneA" }} }},
+    }});
+    const clonedStream = sCloneTest.clone();
+    const clonedTrack = sCloneTest.getAudioTracks()[0].clone();
+    clonedStream.getAudioTracks()[0].stop();
+    clonedTrack.stop();
+    assert.strictEqual(
+      ops.some((o) => o.op === "tab_capture_stop" && o.sessionId === "sg_tab_capture_cloneA"),
+      false,
+      "stopping cloned stream/track must NOT stop session while primary track is live"
+    );
+    sCloneTest.getAudioTracks()[0].stop();
+    assert.strictEqual(
+      ops.some((o) => o.op === "tab_capture_stop" && o.sessionId === "sg_tab_capture_cloneA"),
+      true,
+      "stopping primary track must stop session and emit tab_capture_stop"
+    );
+
+    // 2h) stopping last remaining track stops session
+    ops.length = 0;
+    const sLastTest = await md.getUserMedia({{
+      audio: {{ mandatory: {{ chromeMediaSource: "tab", chromeMediaSourceId: "sg_tab_capture_cloneB" }} }},
+    }});
+    sLastTest.getAudioTracks()[0].stop();
+    assert.strictEqual(
+      ops.filter((o) => o.op === "tab_capture_stop" && o.sessionId === "sg_tab_capture_cloneB").length,
+      1
+    );
+  }}
+
+  // 3) Shared permissions + tabs + offscreen tests across BOTH popup and worker shims
+  for (const kind of ["popup", "worker"]) {{
+    const bridgeOps = [];
+    const storageData = {{}};
+    const storageListeners = [];
+    const execCalls = [];
+    const addedEvents = [];
+    const removedEvents = [];
+    const makeEvt = (list) => ({{
+      addListener: (fn) => list.push(fn),
+      removeListener: (fn) => {{ const i = list.indexOf(fn); if (i >= 0) list.splice(i, 1); }},
+      hasListener: (fn) => list.includes(fn),
+    }});
+    const nativeTabs = [
+      {{ id: 101, url: "", active: false, audible: false, pinned: false }},
+      {{ id: 202, url: "", active: false, audible: true, pinned: false }},
+      {{ id: 303, url: "", active: true, audible: false, pinned: false }},
+    ];
+    const allTabs = [
+      {{ tab_id: 10, url: "https://silent.example/a", title: "Silent", active: false, audible: false, pinned: false }},
+      {{ tab_id: 20, url: "https://music.example/b", title: "Music", active: false, audible: true, pinned: false }},
+      {{ tab_id: 30, url: "https://active.example/c", title: "Active", active: true, audible: false, pinned: false }},
+    ];
+    const manifest = {{
+      permissions: ["tabs", "storage", "tabCapture", "offscreen"],
+      host_permissions: ["http://*/*", "https://*/*"],
+      optional_permissions: ["clipboardRead", "https://opt.example/"],
+      content_scripts: [{{ matches: ["https://cs.example.com/*"], js: ["cs.js"] }}],
+    }};
+    const ns = {{
+      runtime: {{
+        id: "ext-" + kind,
+        lastError: null,
+        getManifest: () => manifest,
+        getURL: (p) => "chrome-extension://ext/" + p,
+      }},
+      storage: {{
+        local: {{
+          get: (k, cb) => cb(Object.assign({{}}, storageData)),
+          set: (obj, cb) => {{
+            const changes = {{}};
+            for (const key of Object.keys(obj)) {{
+              changes[key] = {{ oldValue: storageData[key], newValue: obj[key] }};
+              storageData[key] = obj[key];
+            }}
+            if (cb) cb();
+            storageListeners.forEach((fn) => fn(changes, "local"));
+          }},
+        }},
+        onChanged: makeEvt(storageListeners),
+      }},
+      tabs: {{
+        query: (_q, cb) => cb(nativeTabs.map((t) => Object.assign({{}}, t))),
+        executeScript: (tabId, details, cb) => {{
+          execCalls.push({{ tabId, details }});
+          if (cb) cb([{{ ok: true }}]);
+        }},
+      }},
+      permissions: {{
+        contains: (_q, cb) => cb(false),
+        getAll: (cb) => cb({{ permissions: [], origins: [] }}),
+        request: (_q, cb) => cb(false),
+        remove: (_q, cb) => cb(false),
+        onAdded: makeEvt([]),
+        onRemoved: makeEvt([]),
+      }},
+      offscreen: {{
+        createDocument: (params, cb) => {{
+          bridgeOps.push({{ op: "orig_create_doc", url: params && params.url }});
+          if (cb) cb();
+        }},
+      }},
+      tabCapture: {{
+        getMediaStreamId: (_opts, cb) => cb("native_unused"),
+        getCapturedTabs: (cb) => cb([]),
+        onStatusChanged: makeEvt([]),
+      }},
+    }};
+
+    const script = kind === "popup"
+      ? fillPopup({{ url: "https://active.example/c", title: "Active", tid: 30, audible: false, allTabs }})
+      : fillWorker({{ url: "https://active.example/c", title: "Active", tid: 30, audible: false, allTabs }});
+    const g = {{
+      chrome: ns,
+      browser: ns,
+      location: {{ href: "chrome-extension://ext/" + kind + ".html" }},
+      __sg_ext_bridge_post: (raw) => bridgeOps.push(JSON.parse(raw)),
+      __sgSwBridge: (raw) => bridgeOps.push(JSON.parse(raw)),
+      setTimeout,
+      clearTimeout,
+      queueMicrotask,
+    }};
+    new Function("globalThis", "self", "location", script)(g, g, g.location);
+
+    g.chrome.permissions.onAdded.addListener((p) => addedEvents.push(p));
+    g.chrome.permissions.onRemoved.addListener((p) => removedEvents.push(p));
+
+    // Port stripping (domain & IPv6), trailing '/' normalization, composite *://, content_scripts[].matches
+    assert.strictEqual(await g.chrome.permissions.contains({{ origins: ["*://*/*"] }}), true, kind + ": *://*/* covered by http+https");
+    assert.strictEqual(await g.chrome.permissions.contains({{ origins: ["https://cs.example.com:8443/watch"] }}), true, kind + ": content_scripts + port");
+    assert.strictEqual(await g.chrome.permissions.contains({{ origins: ["https://[::1]:8080/api"] }}), true, kind + ": IPv6 port stripping");
+
+    // Request optional origin with trailing slash -> store -> normalized remove
+    const reqOk = await g.chrome.permissions.request({{ permissions: ["clipboardRead"], origins: ["https://opt.example/"] }});
+    assert.strictEqual(reqOk, true, kind + ": optional request succeeds");
+    assert.strictEqual(addedEvents.length, 1, kind + ": same-context request must emit onAdded ONCE (no storage.onChanged double-emit)");
+    assert.deepStrictEqual(addedEvents[0].permissions, ["clipboardRead"]);
+    assert.deepStrictEqual(addedEvents[0].origins, ["https://opt.example/"]);
+
+    // Duplicate normalized request does not re-emit
+    const reqDup = await g.chrome.permissions.request({{ origins: ["https://opt.example/*"] }});
+    assert.strictEqual(reqDup, true, kind + ": normalized dup request returns true");
+    assert.strictEqual(addedEvents.length, 1, kind + ": normalized dup request must not re-emit onAdded");
+
+    // Cannot remove required content_scripts origin (with alternate trailing slash form)
+    const remReq = await g.chrome.permissions.remove({{ origins: ["https://cs.example.com/"] }});
+    assert.strictEqual(remReq, false, kind + ": required origin removal rejected");
+
+    // Remove optional origin using normalized '/*' spelling
+    const remOpt = await g.chrome.permissions.remove({{ origins: ["https://opt.example/*"] }});
+    assert.strictEqual(remOpt, true, kind + ": normalized optional origin removal succeeds");
+    assert.strictEqual(removedEvents.length, 1, kind + ": same-context remove emits onRemoved once");
+    assert.deepStrictEqual(removedEvents[0].origins, ["https://opt.example/"]);
+
+    // Cross-context storage.onChanged diff emits onAdded / onRemoved
+    const key = Object.keys(storageData)[0];
+    assert.ok(key, kind + ": permission storage key written");
+    storageListeners.forEach((fn) => fn({{ [key]: {{ newValue: {{ permissions: ["clipboardRead"], origins: ["https://opt.example/*"] }} }} }}, "local"));
+    assert.strictEqual(addedEvents.length, 2, kind + ": cross-context storage.onChanged must emit onAdded");
+    assert.deepStrictEqual(addedEvents[1].origins, ["https://opt.example/*"]);
+    storageListeners.forEach((fn) => fn({{ [key]: {{ newValue: {{ permissions: [], origins: [] }} }} }}, "local"));
+    assert.strictEqual(removedEvents.length, 2, kind + ": cross-context storage.onChanged must emit onRemoved");
+
+    // q.muted filter + tabs.update({{ muted }})
+    assert.deepStrictEqual((await g.chrome.tabs.query({{ muted: true }})).map((t) => t.id), []);
+    await new Promise((r) => g.chrome.tabs.update(20, {{ muted: true }}, r));
+    assert.deepStrictEqual((await g.chrome.tabs.query({{ muted: true }})).map((t) => t.id), [20], kind + ": q.muted=true");
+    assert.deepStrictEqual((await g.chrome.tabs.query({{ muted: false }})).map((t) => t.id), [10, 30], kind + ": q.muted=false");
+
+    // Audible + positional no-url resolveNativeTabIdAsync via MV2 tabs.executeScript
+    await new Promise((r) => g.chrome.tabs.executeScript(20, {{ code: "1" }}, r));
+    await new Promise((r) => g.chrome.tabs.executeScript(10, {{ code: "2" }}, r));
+    assert.strictEqual(execCalls[0].tabId, 202, kind + ": audible tab 20 maps to audible native 202 without url");
+    assert.strictEqual(execCalls[1].tabId, 101, kind + ": positional tab 10 maps to native 101 without url");
+
+    // Pre-origCreateDoc ext_offscreen_created nudge order
+    bridgeOps.length = 0;
+    g.chrome.offscreen.createDocument({{ url: "offscreen.html", reasons: ["USER_MEDIA"], justification: "DSP" }});
+    const nudgeIdx = bridgeOps.findIndex((o) => o.op === "ext_offscreen_created");
+    const origIdx = bridgeOps.findIndex((o) => o.op === "orig_create_doc");
+    assert.ok(nudgeIdx >= 0 && origIdx > nudgeIdx, kind + ": ext_offscreen_created must fire BEFORE origCreateDoc");
+
+    // Worker async tabCapture.getMediaStreamId
+    if (kind === "worker") {{
+      let syncFired = false;
+      let gotId = "";
+      const p = new Promise((r) => {{
+        g.chrome.tabCapture.getMediaStreamId({{ targetTabId: 20 }}, (id) => {{
+          gotId = id;
+          r();
+        }});
+        syncFired = gotId !== "";
+      }});
+      assert.strictEqual(syncFired, false, "worker tabCapture.getMediaStreamId callback must be async");
+      await p;
+      assert.ok(gotId.startsWith("sg_tab_capture_"), "worker tabCapture.getMediaStreamId must return sg_tab_capture_ id");
+    }}
+  }}
+
+  console.log("V3052_ALL_BEHAVIORAL_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        tabcap_json = serde_json::to_string(&tabcap_js).unwrap(),
+        popup_tpl_json = serde_json::to_string(&popup_shim_tpl).unwrap(),
+        worker_tpl_json = serde_json::to_string(&worker_shim_tpl).unwrap(),
+    );
+
+    let out = run_node_script(&probe).expect("node execution for v3.0.52 behavioral test");
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("V3052_ALL_BEHAVIORAL_OK"),
+        "v3.0.52 Node behavioral test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+
