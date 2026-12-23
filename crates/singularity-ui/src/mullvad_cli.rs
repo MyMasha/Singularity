@@ -1226,13 +1226,38 @@ pub fn run_mullvad_direct_proxy_helper(allowlist_path: PathBuf, parent_pid: u32)
     println!("READY {port}");
     let _ = std::io::stdout().flush();
 
+    const MAX_DIRECT_PROXY_CONNS: usize = 256;
+    struct ProxyConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ProxyConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
     let allowlist = Arc::new(Mutex::new(CachedAllowlist::new(allowlist_path)));
-    for stream in listener.incoming().flatten() {
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for mut stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let prev = active_conns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev >= MAX_DIRECT_PROXY_CONNS {
+            active_conns.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = stream.set_nonblocking(true);
+            let _ = stream.write(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
         let al = Arc::clone(&allowlist);
+        let guard = ProxyConnGuard(Arc::clone(&active_conns));
         let _ = std::thread::Builder::new()
             .name("sg-mv-conn".into())
             .stack_size(256 * 1024)
-            .spawn(move || handle_proxy_client(stream, al));
+            .spawn(move || {
+                let _conn_guard = guard;
+                handle_proxy_client(stream, al);
+            });
     }
     std::process::exit(0);
 }

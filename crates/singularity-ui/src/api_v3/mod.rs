@@ -116,9 +116,42 @@ pub trait CefCookieControlHook: Send + Sync {
 static CEF_COOKIE_CONTROL_HOOK: OnceLock<std::sync::RwLock<Option<Arc<dyn CefCookieControlHook>>>> =
     OnceLock::new();
 
-static CERT_BYPASS_EXCEPTIONS: OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+const MAX_SECURITY_EXCEPTIONS: usize = 512;
+const SECURITY_EXCEPTION_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[derive(Default)]
+struct BoundedSecurityExceptionSet {
+    entries: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl BoundedSecurityExceptionSet {
+    fn insert(&mut self, key: String) {
+        let now = std::time::Instant::now();
+        self.entries
+            .retain(|_, ts| now.saturating_duration_since(*ts) < SECURITY_EXCEPTION_TTL);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_SECURITY_EXCEPTIONS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, now);
+    }
+
+    fn contains_fresh(&self, key: &str) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|ts| ts.elapsed() < SECURITY_EXCEPTION_TTL)
+    }
+}
+
+static CERT_BYPASS_EXCEPTIONS: OnceLock<std::sync::RwLock<BoundedSecurityExceptionSet>> =
     OnceLock::new();
-static HTTP_ALLOW_EXCEPTIONS: OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+static HTTP_ALLOW_EXCEPTIONS: OnceLock<std::sync::RwLock<BoundedSecurityExceptionSet>> =
     OnceLock::new();
 
 fn normalize_security_exception_token(raw: &str) -> String {
@@ -172,12 +205,12 @@ pub(crate) fn record_allow_http_once_exception(indicator: &str) {
 }
 
 fn matches_security_exception_set(
-    set: &std::collections::HashSet<String>,
+    set: &BoundedSecurityExceptionSet,
     host_norm: &str,
     url_lower: &str,
 ) -> bool {
-    (!host_norm.is_empty() && set.contains(host_norm))
-        || (!url_lower.is_empty() && set.contains(url_lower))
+    (!host_norm.is_empty() && set.contains_fresh(host_norm))
+        || (!url_lower.is_empty() && set.contains_fresh(url_lower))
 }
 
 fn threat_guard_has_exception(

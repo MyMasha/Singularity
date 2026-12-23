@@ -1081,6 +1081,81 @@ pub struct LanDiscoveryBeacon {
     pub x25519_pubkey_hex: String,
 }
 
+/// Waits until `listener` becomes readable (pending incoming TCP connection) or `timeout` expires,
+/// using OS-level `WSAPoll` / `poll` instead of busy-sleep polling.
+fn wait_listener_readable(listener: &TcpListener, timeout: Duration) -> std::io::Result<bool> {
+    let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, RawSocket};
+        #[repr(C)]
+        struct WsaPollFd {
+            fd: RawSocket,
+            events: i16,
+            revents: i16,
+        }
+        const POLLRDNORM: i16 = 0x0100;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+        }
+        let mut pfd = WsaPollFd {
+            fd: listener.as_raw_socket(),
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid, initialized mutable `WsaPollFd` alive for the call duration.
+        let rc = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        Ok(rc > 0)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::{AsRawFd, RawFd};
+        #[cfg(target_os = "macos")]
+        type NfdsT = u32;
+        #[cfg(not(target_os = "macos"))]
+        type NfdsT = usize;
+        #[repr(C)]
+        struct PollFd {
+            fd: RawFd,
+            events: i16,
+            revents: i16,
+        }
+        const POLLIN: i16 = 0x0001;
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+        }
+        let mut pfd = PollFd {
+            fd: listener.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid, initialized mutable `PollFd` alive for the call duration.
+        let rc = unsafe { poll(&mut pfd, 1 as NfdsT, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        Ok(rc > 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (listener, timeout_ms);
+        std::thread::sleep(Duration::from_millis(10).min(timeout));
+        Ok(true)
+    }
+}
+
 /// Pure-Rust UDP discovery and framed TCP exchange transport for local P2P synchronization.
 ///
 /// Strictly honors `respect_mullvad_killswitch`: when enabled and the kill-switch is engaged,
@@ -1408,7 +1483,12 @@ impl LanSyncTransport {
                         )));
                     }
                     let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(Duration::from_millis(10).min(remaining));
+                    if !wait_listener_readable(listener, remaining)? {
+                        return Err(TransportError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Timed out waiting for LAN TCP peer connection",
+                        )));
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(TransportError::Io(e)),

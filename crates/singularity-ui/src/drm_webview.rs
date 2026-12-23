@@ -1328,7 +1328,7 @@ mod windows_drm {
                 })
                 .with_visible(false)
                 .with_focused(false)
-                .with_background_color((255, 255, 255, 255))
+                .with_background_color((12, 13, 18, 255))
                 .with_theme(wry::Theme::Dark)
                 .with_autoplay(true)
                 .with_incognito(is_private)

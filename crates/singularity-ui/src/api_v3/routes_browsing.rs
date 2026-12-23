@@ -217,33 +217,39 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let raw_id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 64));
             let is_private = jbool(&body, "private", false);
-            let mut shell = ctx.lock_shell();
-            let resolved_id = if shell.omnibox.search_engines.get_engine(raw_id).is_none()
-                && raw_id.eq_ignore_ascii_case("ddg")
-                && shell.omnibox.search_engines.get_engine("duckduckgo").is_some()
-            {
-                "duckduckgo"
-            } else {
-                raw_id
+            let res = {
+                let mut shell = ctx.lock_shell();
+                let resolved_id = if shell.omnibox.search_engines.get_engine(raw_id).is_none()
+                    && raw_id.eq_ignore_ascii_case("ddg")
+                    && shell.omnibox.search_engines.get_engine("duckduckgo").is_some()
+                {
+                    "duckduckgo"
+                } else {
+                    raw_id
+                };
+                shell
+                    .omnibox
+                    .search_engines
+                    .set_default_engine(resolved_id, is_private)
+                    .map(|()| {
+                        let save_se = shell.take_search_engines_saver();
+                        let profile_eng = if resolved_id == "duckduckgo" {
+                            "ddg".to_string()
+                        } else {
+                            resolved_id.to_string()
+                        };
+                        if is_private {
+                            shell.roaming.profile.private_search_engine = profile_eng;
+                        } else {
+                            shell.roaming.profile.default_search_engine = profile_eng;
+                        }
+                        let _ = shell.roaming.save_profile();
+                        save_se
+                    })
             };
-            match shell
-                .omnibox
-                .search_engines
-                .set_default_engine(resolved_id, is_private)
-            {
-                Ok(()) => {
-                    let _ = shell.save_search_engines();
-                    let profile_eng = if resolved_id == "duckduckgo" {
-                        "ddg".to_string()
-                    } else {
-                        resolved_id.to_string()
-                    };
-                    if is_private {
-                        shell.roaming.profile.private_search_engine = profile_eng;
-                    } else {
-                        shell.roaming.profile.default_search_engine = profile_eng;
-                    }
-                    let _ = shell.roaming.save_profile();
+            match res {
+                Ok(save_se) => {
+                    save_se();
                     ok_true()
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -411,10 +417,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     "Missing delete selector ('domain', 'since_unix'+'until_unix', or 'visit_ids')",
                 ));
             };
-            let _ = shell.save_history_store();
+            let save_hist = shell.take_history_store_saver();
             if shell.roaming.profile.history.len() < prof_before {
                 let _ = shell.roaming.save_profile();
             }
+            drop(shell);
+            save_hist();
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/history/delete_range" => {
@@ -432,10 +440,10 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ));
             }
             let cutoff = unix_now().saturating_sub(minutes.saturating_mul(60));
-            let removed = {
+            let (removed, save_hist) = {
                 let mut shell = ctx.lock_shell();
                 let removed = shell.history_store.delete_since(cutoff);
-                let _ = shell.save_history_store();
+                let save_hist = shell.take_history_store_saver();
                 let prof_before = shell.roaming.profile.history.len();
                 shell
                     .roaming
@@ -443,10 +451,11 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     .history
                     .retain(|h| h.visited_unix < cutoff);
                 if shell.roaming.profile.history.len() < prof_before {
-                    let _ = shell.roaming.save_profile();
+                    shell.roaming.schedule_save_profile();
                 }
-                removed
+                (removed, save_hist)
             };
+            save_hist();
             ok_json(&serde_json::json!({
                 "ok": true,
                 "minutes": minutes,
@@ -467,10 +476,10 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .map(String::from)
                 .collect();
             let requested = urls.len();
-            let removed = {
+            let (removed, save_hist) = {
                 let mut shell = ctx.lock_shell();
                 let removed = shell.history_store.delete_by_urls(&urls);
-                let _ = shell.save_history_store();
+                let save_hist = shell.take_history_store_saver();
                 if !urls.is_empty() {
                     let url_set: HashSet<&str> = urls.iter().map(String::as_str).collect();
                     let prof_before = shell.roaming.profile.history.len();
@@ -480,11 +489,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         .history
                         .retain(|h| !url_set.contains(h.url.as_str()));
                     if shell.roaming.profile.history.len() < prof_before {
-                        let _ = shell.roaming.save_profile();
+                        shell.roaming.schedule_save_profile();
                     }
                 }
-                removed
+                (removed, save_hist)
             };
+            save_hist();
             ok_json(&serde_json::json!({
                 "ok": true,
                 "removed": removed,
@@ -638,18 +648,21 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let mut shell = ctx.lock_shell();
             match shell.bookmarks_store.add_node(input, unix_now()) {
                 Ok(node_id) => {
-                    let _ = shell.save_bookmarks_store();
+                    let save_bm = shell.take_bookmarks_store_saver();
                     if kind == BookmarkNodeKind::Url {
                         sync_roaming_bookmarks_from_store(&mut shell);
                     }
-                    ok_json(&serde_json::json!({
+                    let resp = ok_json(&serde_json::json!({
                         "ok": true,
                         "id": node_id,
                         "node": shell.bookmarks_store.get_node(&node_id),
                         "bookmarks": shell.roaming.profile.bookmarks,
                         "can_undo": shell.bookmarks_store.can_undo(),
                         "can_redo": shell.bookmarks_store.can_redo(),
-                    }))
+                    }));
+                    drop(shell);
+                    save_bm();
+                    resp
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -687,7 +700,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .and_then(|n| n.url.clone());
             match shell.bookmarks_store.update_node(&id, update, unix_now()) {
                 Ok(()) => {
-                    let _ = shell.save_bookmarks_store();
+                    let save_bm = shell.take_bookmarks_store_saver();
                     if let Some(updated) = shell.bookmarks_store.get_node(&id).cloned() {
                         if updated.kind == BookmarkNodeKind::Url {
                             let mut profile_changed = false;
@@ -706,11 +719,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                             }
                         }
                     }
-                    ok_json(&serde_json::json!({
+                    let resp = ok_json(&serde_json::json!({
                         "ok": true,
                         "can_undo": shell.bookmarks_store.can_undo(),
                         "can_redo": shell.bookmarks_store.can_redo(),
-                    }))
+                    }));
+                    drop(shell);
+                    save_bm();
+                    resp
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -731,13 +747,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .move_node(id, new_parent, pos, unix_now())
             {
                 Ok(()) => {
-                    let _ = shell.save_bookmarks_store();
+                    let save_bm = shell.take_bookmarks_store_saver();
                     sync_roaming_bookmarks_from_store(&mut shell);
-                    ok_json(&serde_json::json!({
+                    let resp = ok_json(&serde_json::json!({
                         "ok": true,
                         "can_undo": shell.bookmarks_store.can_undo(),
                         "can_redo": shell.bookmarks_store.can_redo(),
-                    }))
+                    }));
+                    drop(shell);
+                    save_bm();
+                    resp
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -750,16 +769,24 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             } else {
                 shell.bookmarks_store.redo()
             };
-            if ok {
-                let _ = shell.save_bookmarks_store();
+            let save_bm = if ok {
+                let saver = shell.take_bookmarks_store_saver();
                 sync_roaming_bookmarks_from_store(&mut shell);
-            }
-            ok_json(&serde_json::json!({
+                Some(saver)
+            } else {
+                None
+            };
+            let resp = ok_json(&serde_json::json!({
                 "ok": ok,
                 "bookmarks": shell.roaming.profile.bookmarks,
                 "can_undo": shell.bookmarks_store.can_undo(),
                 "can_redo": shell.bookmarks_store.can_redo(),
-            }))
+            }));
+            drop(shell);
+            if let Some(s) = save_bm {
+                s();
+            }
+            resp
         }
         "/api/bookmarks/duplicates" => {
             let shell = ctx.lock_shell();
@@ -771,17 +798,25 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             try_resp!(ctx.require_post());
             let mut shell = ctx.lock_shell();
             let merged = shell.bookmarks_store.merge_duplicates(unix_now());
-            if merged > 0 {
-                let _ = shell.save_bookmarks_store();
+            let save_bm = if merged > 0 {
+                let saver = shell.take_bookmarks_store_saver();
                 sync_roaming_bookmarks_from_store(&mut shell);
-            }
-            ok_json(&serde_json::json!({
+                Some(saver)
+            } else {
+                None
+            };
+            let resp = ok_json(&serde_json::json!({
                 "ok": true,
                 "merged": merged,
                 "bookmarks": shell.roaming.profile.bookmarks,
                 "can_undo": shell.bookmarks_store.can_undo(),
                 "can_redo": shell.bookmarks_store.can_redo(),
-            }))
+            }));
+            drop(shell);
+            if let Some(s) = save_bm {
+                s();
+            }
+            resp
         }
         "/api/bookmarks/bookmark_all_tabs" => {
             let body = try_resp!(ctx.post_json());
@@ -843,7 +878,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .bookmark_all_tabs(folder_name, ROOT_BOOKMARK_BAR, &tabs, unix_now())
             {
                 Ok(fid) => {
-                    let _ = shell.save_bookmarks_store();
+                    let save_bm = shell.take_bookmarks_store_saver();
                     let created_children: Vec<(String, String, String)> = shell
                         .bookmarks_store
                         .children_of(&fid)
@@ -881,6 +916,8 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     if profile_changed {
                         shell.roaming.schedule_save_profile();
                     }
+                    drop(shell);
+                    save_bm();
                     ok_json(&serde_json::json!({
                         "ok": true,
                         "folder_id": fid,
@@ -979,16 +1016,19 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
                 }
             }
-            let _ = shell.save_bookmarks_store();
+            let save_bm = shell.take_bookmarks_store_saver();
             sync_roaming_bookmarks_from_store(&mut shell);
-            ok_json(&serde_json::json!({
+            let resp = ok_json(&serde_json::json!({
                 "ok": true,
                 "imported": total_imported,
                 "rejected_urls": rejected_urls,
                 "bookmarks": shell.roaming.profile.bookmarks,
                 "can_undo": shell.bookmarks_store.can_undo(),
                 "can_redo": shell.bookmarks_store.can_redo(),
-            }))
+            }));
+            drop(shell);
+            save_bm();
+            resp
         }
 
         _ => return None,

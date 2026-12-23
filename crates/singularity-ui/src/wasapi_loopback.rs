@@ -1155,6 +1155,13 @@ fn run_wasapi_loopback_thread(
                     if pcm_i16_stereo_has_signal(&pcm_accum) {
                         last_signal_at = std::time::Instant::now();
                     }
+                    // Backpressure: drop stale PCM chunks when the CDP pipe write queue is >50% full
+                    // so audio capture never starves critical extension/tab lifecycle RPCs.
+                    if crate::cef_runtime::is_cdp_write_queue_over_half() {
+                        pcm_accum.clear();
+                        last_emit = std::time::Instant::now();
+                        continue;
+                    }
                     let b64 = BASE64.encode(&pcm_accum);
                     pcm_accum.clear();
                     last_emit = std::time::Instant::now();

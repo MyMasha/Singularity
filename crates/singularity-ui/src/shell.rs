@@ -176,6 +176,7 @@ impl SingularityBrowserShell {
             userscripts,
             pwas,
             search_engines,
+            adblock_disk_data,
         ) = {
             let roaming_ref = &roaming;
             let root_ref = root_dir.as_path();
@@ -187,6 +188,8 @@ impl SingularityBrowserShell {
                         .unwrap_or_else(|_| BookmarksStore::new());
                     (history_store, bookmarks_store)
                 });
+
+                let h_adblock_disk = s.spawn(move || read_persisted_adblock_disk_data(root_ref));
 
                 let h_cfg_net = s.spawn(move || {
                     let saved_toml = roaming_ref.load_settings_toml();
@@ -290,6 +293,9 @@ impl SingularityBrowserShell {
                 ) = h_aux_stores
                     .join()
                     .map_err(|_| "Aux stores boot thread panicked".to_string())??;
+                let adblock_disk_data = h_adblock_disk
+                    .join()
+                    .map_err(|_| "Adblock disk boot thread panicked".to_string())?;
 
                 Ok((
                     core,
@@ -313,6 +319,7 @@ impl SingularityBrowserShell {
                     userscripts,
                     pwas,
                     search_engines,
+                    adblock_disk_data,
                 ))
             })?
         };
@@ -672,7 +679,7 @@ impl SingularityBrowserShell {
             vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
             settings_sync_hooks: Vec::new(),
         };
-        shell.load_persisted_adblock_lists_and_rules();
+        apply_persisted_adblock_disk_data(&mut shell.core.adblocker, adblock_disk_data);
         shell.sync_runtime_from_settings();
         shell.sync_power_saver_runtime();
         #[cfg(not(test))]
@@ -925,59 +932,42 @@ impl SingularityBrowserShell {
     /// downloads, and `.singularity/custom_adblock_rules.txt` into `core.adblocker`.
     pub fn load_persisted_adblock_lists_and_rules(&mut self) {
         let root = self.roaming.root_dir().to_path_buf();
-        let lists_dir = root.join("filter_lists");
+        let data = read_persisted_adblock_disk_data(&root);
+        apply_persisted_adblock_disk_data(&mut self.core.adblocker, data);
+    }
 
-        // 1. Restore enabled/disabled flags for built-in subscriptions if persisted (bounded 256 KiB)
-        let state_path = lists_dir.join("subscriptions_state.json");
-        if let Some((raw, _)) = read_regular_file_bytes_bounded(&state_path, 256 * 1024) {
-            if let Ok(map) = serde_json::from_slice::<std::collections::HashMap<String, bool>>(&raw)
-            {
-                for (id, enabled) in map {
-                    let _ = self.core.adblocker.set_subscription_enabled(&id, enabled);
-                }
-            }
+    /// Snapshots everything needed to rebuild `core.adblocker` from disk completely off `shell_mutex`.
+    pub fn snapshot_adblocker_rebuild(&self) -> AdblockRebuildSnapshot {
+        AdblockRebuildSnapshot {
+            root: self.roaming.root_dir().to_path_buf(),
+            global_policy: self.core.adblocker.global_policy().clone(),
+            https_upgrade_mode: self.core.adblocker.https_upgrade_mode().to_string(),
+            site_policies: self
+                .core
+                .adblocker
+                .site_policies()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            logger_enabled: self.core.adblocker.is_logger_enabled(),
+            prev_subs: self.core.adblocker.subscriptions().to_vec(),
         }
+    }
 
-        // 2. Load cached filter lists for enabled subscriptions (bounded to 12 MiB per regular file)
-        let enabled_ids: Vec<String> = self
-            .core
-            .adblocker
-            .subscriptions()
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.id.clone())
-            .collect();
-        for id in enabled_ids {
-            if !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                continue;
-            }
-            let file_path = lists_dir.join(format!("{}.txt", id));
-            if let Some((raw, meta)) = read_regular_file_bytes_bounded(&file_path, 12 * 1024 * 1024)
-            {
-                if let Ok(content) = String::from_utf8(raw) {
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let _ = self.core.adblocker.update_subscription_content(
-                        &id, &content, None, None, mtime,
-                    );
-                }
-            }
+    /// Installs a freshly built `UBlockNetworkEngine` while re-applying any live policy,
+    /// logger, HTTPS upgrade, and subscription-toggle updates that raced during off-lock rebuild.
+    pub fn swap_rebuilt_adblocker(&mut self, mut fresh: singularity_core::UBlockNetworkEngine) {
+        fresh.set_global_policy(self.core.adblocker.global_policy().clone());
+        fresh.set_https_upgrade_mode(self.core.adblocker.https_upgrade_mode().to_string());
+        for (site, pol) in self.core.adblocker.site_policies() {
+            fresh.set_site_policy(site, pol.clone());
         }
-
-        // 3. Load user custom adblock & cosmetic rules (bounded to 512 KiB)
-        let custom_path = root.join("custom_adblock_rules.txt");
-        if let Some((raw, _)) = read_regular_file_bytes_bounded(&custom_path, 512 * 1024) {
-            if let Ok(content) = String::from_utf8(raw) {
-                let _ = self.core.adblocker.ingest_filter_list(&content);
-            }
+        fresh.set_logger_enabled(self.core.adblocker.is_logger_enabled());
+        for sub in self.core.adblocker.subscriptions() {
+            let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
         }
+        self.core.adblocker = fresh;
+        crate::adblock_cache::invalidate();
     }
 
     /// Rebuilds `core.adblocker` from scratch while preserving live global/per-site shields
@@ -985,34 +975,9 @@ impl SingularityBrowserShell {
     /// enabled cached filter lists and `custom_adblock_rules.txt` so deleted custom rules or
     /// disabled filter lists take effect immediately.
     pub fn rebuild_adblocker_from_disk(&mut self) {
-        let global_policy = self.core.adblocker.global_policy().clone();
-        let https_upgrade_mode = self.core.adblocker.https_upgrade_mode().to_string();
-        let site_policies: Vec<(String, singularity_core::SiteShieldsPolicy)> = self
-            .core
-            .adblocker
-            .site_policies()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let logger_enabled = self.core.adblocker.is_logger_enabled();
-        let prev_subs: Vec<singularity_core::FilterListSubscription> =
-            self.core.adblocker.subscriptions().to_vec();
-
-        let mut fresh = singularity_core::UBlockNetworkEngine::default();
-        fresh.set_global_policy(global_policy);
-        fresh.set_https_upgrade_mode(https_upgrade_mode);
-        for (site, pol) in site_policies {
-            fresh.set_site_policy(&site, pol);
-        }
-        fresh.set_logger_enabled(logger_enabled);
-        for sub in prev_subs {
-            if !fresh.set_subscription_enabled(&sub.id, sub.enabled) {
-                fresh.add_custom_subscription(&sub.id, &sub.name, &sub.source_url);
-                let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
-            }
-        }
+        let snapshot = self.snapshot_adblocker_rebuild();
+        let fresh = rebuild_adblocker_from_snapshot(snapshot);
         self.core.adblocker = fresh;
-        self.load_persisted_adblock_lists_and_rules();
         crate::adblock_cache::sync_from_engine(&self.core.adblocker);
     }
 
@@ -1220,6 +1185,25 @@ impl SingularityBrowserShell {
             .map_err(|e| e.to_string())
     }
 
+    /// Snapshots `history_store` under `shell_mutex` and returns a strictly ordered off-lock
+    /// synchronous saver closure so `f.sync_all()` never blocks `shell_mutex`.
+    pub(crate) fn take_history_store_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = self.roaming.root_dir().to_path_buf();
+        let path = root.join(crate::history_store::HISTORY_STORE_FILENAME);
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.history_store.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_dir(&root);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     /// Coalesced off-lock persistence for `history_store.json` + `.bak` (drained on shutdown
     /// and cancelled automatically before synchronous deletes via `save_history_store()`).
     pub fn schedule_save_history_store(&self) {
@@ -1249,6 +1233,25 @@ impl SingularityBrowserShell {
             .map_err(|e| e.to_string())
     }
 
+    /// Snapshots `bookmarks_store` under `shell_mutex` and returns a strictly ordered off-lock
+    /// synchronous saver closure so `f.sync_all()` never blocks `shell_mutex`.
+    pub(crate) fn take_bookmarks_store_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = self.roaming.root_dir().to_path_buf();
+        let path = root.join(crate::bookmarks_store::BOOKMARKS_STORE_FILENAME);
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.bookmarks_store.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_dir(&root);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     /// Coalesced off-lock persistence for `bookmarks_store.json` + `.bak` (drained on shutdown
     /// and cancelled automatically before synchronous writes via `save_bookmarks_store()`).
     pub fn schedule_save_bookmarks_store(&self) {
@@ -1272,16 +1275,64 @@ impl SingularityBrowserShell {
             .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn take_collections_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("collections.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.collections.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_path(&path);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     pub fn save_notes(&self) -> Result<(), String> {
         self.notes
             .save_to_path(&self.roaming_file_path("notes.json"))
             .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn take_notes_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("notes.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.notes.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_path(&path);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     pub fn save_reading_list(&self) -> Result<(), String> {
         self.reading_list
             .save_to_path(&self.roaming_file_path("reading_list.json"))
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn take_reading_list_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("reading_list.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.reading_list.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_path(&path);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     pub fn save_keybinds(&self) -> Result<(), String> {
@@ -1300,6 +1351,24 @@ impl SingularityBrowserShell {
         let bytes = serde_json::to_vec_pretty(&self.omnibox.search_engines)
             .map_err(|e| format!("Failed to serialize search_engines.json: {e}"))?;
         atomic_write_file(&path, &bytes)
+    }
+
+    pub(crate) fn take_search_engines_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("search_engines.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.omnibox.search_engines.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
+                    let _ = atomic_write_file(&path, &bytes);
+                }
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     pub fn load_search_engines(&mut self) -> Result<(), String> {
@@ -1335,10 +1404,42 @@ impl SingularityBrowserShell {
             .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn take_profiles_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("profiles.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.profiles.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_path(&path);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     pub fn save_containers(&self) -> Result<(), String> {
         self.containers
             .save_to_path(&self.roaming_file_path("containers.json"))
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn take_containers_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("containers.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.containers.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_path(&path);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     pub fn save_workspaces(&self) -> Result<(), String> {
@@ -1351,6 +1452,22 @@ impl SingularityBrowserShell {
         self.permissions
             .save_to_path(&self.roaming_file_path("permissions.json"))
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn take_permissions_saver(&self) -> impl FnOnce() + Send + 'static {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = self.roaming_file_path("permissions.json");
+        self.roaming.invalidate_atomic_file_write(&path);
+        let snap = self.permissions.clone();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        move || {
+            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = snap.save_to_path(&path);
+                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     pub fn save_customization(&self) -> Result<(), String> {
@@ -1372,6 +1489,130 @@ impl SingularityBrowserShell {
     pub fn verified_vault_master_bytes(&self) -> Option<&[u8]> {
         self.verified_vault_master.as_deref().map(|v| v.as_slice())
     }
+}
+
+fn off_lock_store_save_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+struct PersistedAdblockDiskData {
+    states: Option<HashMap<String, bool>>,
+    lists: Vec<(String, String, u64)>,
+    custom_rules: Option<String>,
+}
+
+/// Snapshot of `core.adblocker` configuration used to rebuild filter engines off `shell_mutex`.
+pub struct AdblockRebuildSnapshot {
+    root: std::path::PathBuf,
+    global_policy: singularity_core::SiteShieldsPolicy,
+    https_upgrade_mode: String,
+    site_policies: Vec<(String, singularity_core::SiteShieldsPolicy)>,
+    logger_enabled: bool,
+    prev_subs: Vec<singularity_core::FilterListSubscription>,
+}
+
+fn read_persisted_adblock_disk_data(root: &std::path::Path) -> PersistedAdblockDiskData {
+    let lists_dir = root.join("filter_lists");
+    let state_path = lists_dir.join("subscriptions_state.json");
+    let states = read_regular_file_bytes_bounded(&state_path, 256 * 1024)
+        .and_then(|(raw, _)| serde_json::from_slice::<HashMap<String, bool>>(&raw).ok());
+
+    let mut lists = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&lists_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.is_empty()
+                || !stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                continue;
+            }
+            if states
+                .as_ref()
+                .and_then(|m| m.get(stem))
+                .copied()
+                == Some(false)
+            {
+                continue;
+            }
+            if let Some((raw, meta)) = read_regular_file_bytes_bounded(&path, 12 * 1024 * 1024) {
+                if let Ok(content) = String::from_utf8(raw) {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    lists.push((stem.to_string(), content, mtime));
+                }
+            }
+        }
+    }
+
+    let custom_path = root.join("custom_adblock_rules.txt");
+    let custom_rules = read_regular_file_bytes_bounded(&custom_path, 512 * 1024)
+        .and_then(|(raw, _)| String::from_utf8(raw).ok());
+
+    PersistedAdblockDiskData {
+        states,
+        lists,
+        custom_rules,
+    }
+}
+
+fn apply_persisted_adblock_disk_data(
+    adblocker: &mut singularity_core::UBlockNetworkEngine,
+    data: PersistedAdblockDiskData,
+) {
+    if let Some(map) = data.states {
+        for (id, enabled) in map {
+            let _ = adblocker.set_subscription_enabled(&id, enabled);
+        }
+    }
+    let enabled_ids: HashSet<String> = adblocker
+        .subscriptions()
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id.clone())
+        .collect();
+    for (id, content, mtime) in data.lists {
+        if enabled_ids.contains(&id) {
+            let _ = adblocker.update_subscription_content(&id, &content, None, None, mtime);
+        }
+    }
+    if let Some(content) = data.custom_rules {
+        let _ = adblocker.ingest_filter_list(&content);
+    }
+}
+
+/// Builds a fresh `UBlockNetworkEngine` from persisted filter lists and custom rules completely off-lock.
+pub fn rebuild_adblocker_from_snapshot(
+    snapshot: AdblockRebuildSnapshot,
+) -> singularity_core::UBlockNetworkEngine {
+    let mut fresh = singularity_core::UBlockNetworkEngine::default();
+    fresh.set_global_policy(snapshot.global_policy);
+    fresh.set_https_upgrade_mode(snapshot.https_upgrade_mode);
+    for (site, pol) in snapshot.site_policies {
+        fresh.set_site_policy(&site, pol);
+    }
+    fresh.set_logger_enabled(snapshot.logger_enabled);
+    for sub in snapshot.prev_subs {
+        if !fresh.set_subscription_enabled(&sub.id, sub.enabled) {
+            fresh.add_custom_subscription(&sub.id, &sub.name, &sub.source_url);
+            let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
+        }
+    }
+    let data = read_persisted_adblock_disk_data(&snapshot.root);
+    apply_persisted_adblock_disk_data(&mut fresh, data);
+    fresh
 }
 
 fn load_search_engines_or_default(path: &std::path::Path) -> SearchEngineRegistry {

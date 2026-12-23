@@ -70,6 +70,17 @@ pub(super) enum WinEvent {
         path: String,
     },
     ApplyCefProxyConfig(crate::mullvad_cli::CefProxySpec),
+    TabUnfreezeResult {
+        wid: WindowId,
+        tab_id: u64,
+        ok: bool,
+    },
+    RecoverGoogleCookieMismatch {
+        wid: WindowId,
+        tab_id: u64,
+        recovery_url: String,
+        escalate: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -557,6 +568,18 @@ pub(super) const FLOATING_POPOVER_RESIZE_TOLERANCE_PX: u32 = 2;
 /// constraints (`SM_CXMINTRACK`) can never trigger an infinite 100% CPU resize loop.
 pub(super) const FLOATING_POPOVER_MAX_RESIZE_CORRECTIONS: u8 = 3;
 
+static NEXT_BROWSER_WINDOW_KEY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone)]
+pub(super) struct FloatingPopoverOpenSpec {
+    pub(super) kind: String,
+    pub(super) payload: serde_json::Value,
+    pub(super) pos: (i32, i32),
+    pub(super) size: (u32, u32),
+    pub(super) auto_dismiss: bool,
+}
+
 pub(super) struct ExtPopupState {
     pub(super) ext_id: String,
     pub(super) window_id: WindowId,
@@ -564,6 +587,7 @@ pub(super) struct ExtPopupState {
     pub(super) anchor_x: Option<f64>,
     pub(super) anchor_bottom: Option<f64>,
     pub(super) viewport_w: Option<f64>,
+    pub(super) expected_size: (u32, u32),
     pub(super) opened_at: std::time::Instant,
     pub(super) cloaked: bool,
     pub(super) pending_uncloak_deadline: Option<std::time::Instant>,
@@ -584,6 +608,10 @@ pub(super) struct FloatingPopoverState {
     pub(super) expected_size: (u32, u32),
     pub(super) expected_pos: (i32, i32),
     pub(super) resize_correction_attempts: u8,
+    pub(super) consecutive_paint_timeouts: u8,
+    pub(super) non2xx_respawn_attempted: bool,
+    pub(super) paint_timeout_respawn_attempted: bool,
+    pub(super) last_open_spec: Option<FloatingPopoverOpenSpec>,
     pub(super) pending_open: Option<(String, serde_json::Value)>,
     // Drop order: close & release child CEF browser BEFORE destroying parent popup Window!
     pub(super) browser: CefBrowserHandle,
@@ -1152,6 +1180,40 @@ pub(super) fn set_floating_popover_bounds_win32(
     }
 }
 
+pub(super) fn force_swp_framechanged_noactivate(hwnd: *mut core::ffi::c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: *mut core::ffi::c_void,
+            hwnd_insert_after: *mut core::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uflags: u32,
+        ) -> i32;
+    }
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 pub(super) fn dispatch_floating_popover_open(
     browser: &CefBrowserHandle,
     kind: &str,
@@ -1333,6 +1395,7 @@ pub(super) struct SiteSecurityInfo {
 
 pub(super) struct BrowserWindowState {
     pub(super) session_id: String,
+    pub(super) window_key: u64,
     // Drop order matters on Windows: child browsers & owned popups (`ui_browser`, `tab_browsers`,
     // `ext_popup`, `floating_popover`, `toast_overlay`) MUST be closed and released BEFORE the
     // parent `tao::Window` destroys the top-level HWND, preventing use-after-destroy crashes!
@@ -1346,6 +1409,7 @@ pub(super) struct BrowserWindowState {
     pub(super) tab_drm_opted_out: HashSet<u64>,
     pub(super) loading_tabs: HashSet<u64>,
     pub(super) tab_is_loading: HashMap<u64, bool>,
+    pub(super) tab_audio_muted: HashMap<u64, bool>,
     pub(super) tab_last_urls: HashMap<u64, String>,
     pub(super) tab_last_titles: HashMap<u64, String>,
     pub(super) tab_last_title_urls: HashMap<u64, String>,
@@ -1544,6 +1608,12 @@ impl BrowserWindowState {
             enforce_floating_popover_style_win32(pop_hwnd);
             let _ = p.browser.set_visible(true);
             set_win32_window_cloaked(pop_hwnd, false);
+            let (ew, eh) = p.expected_size;
+            if ew > 0 && eh > 0 {
+                let _ = p.browser.set_bounds(0, 0, ew, eh);
+            }
+            let _ = p.browser.force_post_uncloak_present();
+            force_swp_framechanged_noactivate(pop_hwnd);
             if p.auto_dismiss {
                 super::win32_native::bring_win32_window_to_front(p.window.hwnd());
                 p.browser.focus();
@@ -1568,7 +1638,6 @@ impl BrowserWindowState {
                 fp.browser
                     .evaluate_script("window.__sgClosePopover && window.__sgClosePopover();");
                 let _ = fp.browser.set_visible(false);
-                fp.window.set_visible(false);
                 hide_floating_popover_win32(hwnd);
             }
         }
@@ -1600,6 +1669,11 @@ impl BrowserWindowState {
             }
             let _ = fp.browser.set_visible(true);
             set_win32_window_cloaked(hwnd, false);
+            if tw > 0 && th > 0 {
+                let _ = fp.browser.set_bounds(0, 0, tw, th);
+            }
+            let _ = fp.browser.force_post_uncloak_present();
+            force_swp_framechanged_noactivate(hwnd);
             if fp.auto_dismiss {
                 super::win32_native::bring_win32_window_to_front(fp.window.hwnd());
                 fp.browser.focus();
@@ -2423,23 +2497,6 @@ if (player && typeof player.setVolume === "function") {{
     ))
 }
 
-pub(super) fn build_resume_init_script(
-    target_url: &str,
-    resume_time_sec: Option<u64>,
-    resume_scroll_y: Option<u32>,
-    start_paused: bool,
-) -> Option<String> {
-    let resume_ms = resume_time_sec.filter(|&s| s >= 1).map(|s| s.saturating_mul(1000));
-    build_resume_init_script_exact(
-        target_url,
-        resume_ms,
-        resume_scroll_y,
-        start_paused,
-        false,
-        None,
-    )
-}
-
 pub(super) fn build_resume_init_script_exact(
     target_url: &str,
     resume_time_ms: Option<u64>,
@@ -3116,6 +3173,7 @@ pub(super) fn create_browser_window(
 
     let mut st = BrowserWindowState {
         session_id,
+        window_key: NEXT_BROWSER_WINDOW_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         window,
         ui_browser,
         tab_browsers: HashMap::new(),
@@ -3123,6 +3181,7 @@ pub(super) fn create_browser_window(
         tab_drm_opted_out: HashSet::new(),
         loading_tabs: HashSet::new(),
         tab_is_loading: HashMap::new(),
+        tab_audio_muted: HashMap::new(),
         tab_last_urls: HashMap::new(),
         tab_last_titles: HashMap::new(),
         tab_last_title_urls: HashMap::new(),

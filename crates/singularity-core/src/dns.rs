@@ -1707,6 +1707,9 @@ const PRELOADED_HSTS_DOMAINS: &[(&str, bool)] = &[
     ("bank", true),
 ];
 
+/// Maximum number of dynamic HSTS entries retained across all partitions.
+pub const MAX_HSTS_DYNAMIC_RECORDS: usize = 4_096;
+
 /// Privacy-preserving HSTS store partitioning dynamic Strict-Transport-Security state
 /// by `first_party_etld` (eliminating HSTS supercookie cross-site tracking) alongside
 /// a built-in preloaded HSTS list.
@@ -1714,6 +1717,8 @@ const PRELOADED_HSTS_DOMAINS: &[(&str, bool)] = &[
 pub struct PartitionedHstsStore {
     preloaded: HashMap<String, bool>,
     dynamic_records: HashMap<String, HashMap<String, HstsEntry>>,
+    #[serde(skip)]
+    lru_order: VecDeque<(String, String)>,
 }
 
 impl Default for PartitionedHstsStore {
@@ -1731,6 +1736,7 @@ impl PartitionedHstsStore {
         Self {
             preloaded,
             dynamic_records: HashMap::new(),
+            lru_order: VecDeque::new(),
         }
     }
 
@@ -1815,8 +1821,61 @@ impl PartitionedHstsStore {
             || self.find_preloaded_match(hierarchy).is_some()
     }
 
+    /// Purges all expired dynamic HSTS records (`expires_at_unix <= now_unix`) and drops empty partitions.
+    pub fn purge_expired(&mut self, now_unix: u64) -> usize {
+        let mut removed = 0usize;
+        self.dynamic_records.retain(|_, partition_map| {
+            let before = partition_map.len();
+            partition_map.retain(|_, entry| entry.expires_at_unix > now_unix);
+            removed += before - partition_map.len();
+            !partition_map.is_empty()
+        });
+        if removed > 0 {
+            self.lru_order.retain(|(p, h)| {
+                self.dynamic_records
+                    .get(p)
+                    .is_some_and(|m| m.contains_key(h))
+            });
+        }
+        removed
+    }
+
+    fn evict_one_dynamic(&mut self) -> bool {
+        while let Some((p, h)) = self.lru_order.pop_front() {
+            let mut removed = false;
+            let mut remove_partition = false;
+            if let Some(m) = self.dynamic_records.get_mut(&p) {
+                removed = m.remove(&h).is_some();
+                remove_partition = m.is_empty();
+            }
+            if remove_partition {
+                self.dynamic_records.remove(&p);
+            }
+            if removed {
+                return true;
+            }
+        }
+        let fallback = self
+            .dynamic_records
+            .iter()
+            .find_map(|(p, m)| m.keys().next().map(|h| (p.clone(), h.clone())));
+        if let Some((p, h)) = fallback {
+            let mut remove_partition = false;
+            if let Some(m) = self.dynamic_records.get_mut(&p) {
+                m.remove(&h);
+                remove_partition = m.is_empty();
+            }
+            if remove_partition {
+                self.dynamic_records.remove(&p);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Records a dynamic HSTS pin isolated to `first_party_etld`.
     /// Per RFC 6797 §6.1.1, `max_age_seconds == 0` removes any existing dynamic pin for that host.
+    /// Bounded to [`MAX_HSTS_DYNAMIC_RECORDS`] via expired sweep + LRU eviction.
     pub fn add(
         &mut self,
         first_party_etld: &str,
@@ -1835,6 +1894,18 @@ impl PartitionedHstsStore {
         if partition.is_empty() || norm_host.is_empty() {
             return;
         }
+        let already_present = self
+            .dynamic_records
+            .get(partition)
+            .is_some_and(|m| m.contains_key(norm_host.as_ref()));
+        if !already_present && self.dynamic_len() >= MAX_HSTS_DYNAMIC_RECORDS {
+            self.purge_expired(now_unix);
+            while self.dynamic_len() >= MAX_HSTS_DYNAMIC_RECORDS {
+                if !self.evict_one_dynamic() {
+                    break;
+                }
+            }
+        }
         let expires_at_unix = now_unix.saturating_add(max_age_seconds);
         let partition_owned = partition.to_string();
         let host_owned = norm_host.into_owned();
@@ -1846,11 +1917,24 @@ impl PartitionedHstsStore {
             preloaded: false,
         };
         if let Some(partition_map) = self.dynamic_records.get_mut(partition) {
-            partition_map.insert(host_owned, entry);
+            partition_map.insert(host_owned.clone(), entry);
         } else {
             let mut partition_map = HashMap::with_capacity(4);
-            partition_map.insert(host_owned, entry);
-            self.dynamic_records.insert(partition_owned, partition_map);
+            partition_map.insert(host_owned.clone(), entry);
+            self.dynamic_records
+                .insert(partition_owned.clone(), partition_map);
+        }
+        if already_present {
+            self.lru_order
+                .retain(|(p, h)| !(p == partition && h == &host_owned));
+        }
+        self.lru_order.push_back((partition_owned, host_owned));
+        if self.lru_order.len() > MAX_HSTS_DYNAMIC_RECORDS.saturating_mul(2) {
+            self.lru_order.retain(|(p, h)| {
+                self.dynamic_records
+                    .get(p)
+                    .is_some_and(|m| m.contains_key(h))
+            });
         }
     }
 
@@ -1870,21 +1954,31 @@ impl PartitionedHstsStore {
         if remove_partition {
             self.dynamic_records.remove(partition);
         }
+        if removed {
+            self.lru_order
+                .retain(|(p, h)| !(p == partition && h == norm_host.as_ref()));
+        }
         removed
     }
 
     pub fn purge_partition(&mut self, first_party_etld: &str) -> usize {
         let fp_norm = normalize_host_cow(first_party_etld);
         let partition = registrable_suffix(&fp_norm);
-        self.dynamic_records
+        let removed = self
+            .dynamic_records
             .remove(partition)
-            .map_or(0, |m| m.len())
+            .map_or(0, |m| m.len());
+        if removed > 0 {
+            self.lru_order.retain(|(p, _)| p != partition);
+        }
+        removed
     }
 
     /// Purges all dynamic HSTS records while preserving the static preload list.
     pub fn purge_all(&mut self) -> usize {
         let n = self.dynamic_len();
         self.dynamic_records.clear();
+        self.lru_order.clear();
         n
     }
 
@@ -2207,7 +2301,7 @@ $stream.Close()
 $resp.Close()
 [BitConverter]::ToString($ms.ToArray()).Replace('-', '')
 "#;
-    let mut child = Command::new(&ps_bin)
+    let mut child = Command::new(ps_bin)
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .env("SINGULARITY_DOH_URL", doh_url)

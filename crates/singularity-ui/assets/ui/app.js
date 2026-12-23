@@ -72,6 +72,7 @@
 
   (function installUiShellExtensionStyleGuard() {
     purgeExtensionInjectedUiStyles(typeof document !== "undefined" ? document : null);
+    if (IS_POPOVER_MODE) return;
     try {
       if (typeof MutationObserver !== "function" || typeof document === "undefined") return;
       const onChildList = (mutations) => {
@@ -1089,6 +1090,72 @@
     }
     faviconLoadCache.set(key, status);
   }
+  const FAVICON_MAX_CONCURRENT = 4;
+  let faviconInFlightCount = 0;
+  const faviconPendingQueue = [];
+  function drainFaviconQueue() {
+    while (faviconInFlightCount < FAVICON_MAX_CONCURRENT && faviconPendingQueue.length > 0) {
+      const job = faviconPendingQueue.shift();
+      if (!job || !job.img) continue;
+      const cached = faviconLoadCache.get(job.src);
+      if (cached === "err") {
+        try { job.img.remove(); } catch (_) {}
+        if (job.fb) job.fb.style.opacity = "1";
+        continue;
+      }
+      if (cached === "ok") {
+        job.img.classList.add("loaded");
+        if (job.fb) job.fb.style.opacity = "0";
+        job.img.src = job.src;
+        continue;
+      }
+      faviconInFlightCount++;
+      let released = false;
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        faviconInFlightCount = Math.max(0, faviconInFlightCount - 1);
+        drainFaviconQueue();
+      };
+      job.img.addEventListener("load", () => {
+        const ok = job.img.naturalWidth > 0;
+        setFaviconLoadCache(job.src, ok ? "ok" : "err");
+        if (ok) {
+          job.img.classList.add("loaded");
+          if (job.fb) job.fb.style.opacity = "0";
+        } else {
+          try { job.img.remove(); } catch (_) {}
+          if (job.fb) job.fb.style.opacity = "1";
+        }
+        releaseSlot();
+      }, { once: true });
+      job.img.addEventListener("error", () => {
+        setFaviconLoadCache(job.src, "err");
+        try { job.img.remove(); } catch (_) {}
+        if (job.fb) job.fb.style.opacity = "1";
+        releaseSlot();
+      }, { once: true });
+      setTimeout(releaseSlot, 8000);
+      job.img.src = job.src;
+    }
+  }
+  function scheduleFaviconLoad(img, fb, src) {
+    if (!img || !src) return;
+    const cached = faviconLoadCache.get(src);
+    if (cached === "err") {
+      try { img.remove(); } catch (_) {}
+      if (fb) fb.style.opacity = "1";
+      return;
+    }
+    if (cached === "ok") {
+      img.classList.add("loaded");
+      if (fb) fb.style.opacity = "0";
+      img.src = src;
+      return;
+    }
+    faviconPendingQueue.push({ img, fb, src });
+    drainFaviconQueue();
+  }
   let powerSaverMode = false;
   let powerSaverPolicy = "below_20";
   let livePowerTelemetry = null;
@@ -1862,24 +1929,8 @@
           img.alt = "";
           img.loading = "lazy";
           img.decoding = "async";
-          if (cached === "ok") {
-            img.classList.add("loaded");
-            fb.style.opacity = "0";
-          }
-          img.addEventListener("load", () => {
-            if (img.naturalWidth > 0) {
-              setFaviconLoadCache(src, "ok");
-              img.classList.add("loaded");
-              fb.style.opacity = "0";
-            }
-          });
-          img.addEventListener("error", () => {
-            setFaviconLoadCache(src, "err");
-            img.remove();
-            fb.style.opacity = "1";
-          });
-          img.src = src;
           wrap.appendChild(img);
+          scheduleFaviconLoad(img, fb, src);
         }
       }
     }
@@ -1949,6 +2000,16 @@
     const strip = document.getElementById(stripId);
     const overflowBtn = document.getElementById(overflowBtnId);
     if (!strip || !overflowBtn) return [];
+    const isChromeStrip = stripId === "chrome-bookmarks-strip";
+    const isBarOnly = !!(document.body && document.body.classList && document.body.classList.contains("bar-only"));
+    if ((isChromeStrip && !isBarOnly) || (!isChromeStrip && isBarOnly)) {
+      overflowBtn.style.display = "none";
+      return [];
+    }
+    if (strip.parentElement && strip.parentElement.style && strip.parentElement.style.display === "none") {
+      overflowBtn.style.display = "none";
+      return [];
+    }
     const children = [];
     for (let i = 0; i < strip.children.length; i++) {
       const ch = strip.children[i];
@@ -2109,20 +2170,65 @@
     const links = nodes.filter(n => n && n.kind !== "folder" && n.kind !== "separator" && n.url);
     const ordered = folders.concat(links);
 
-    if (strip) {
-      const frag = document.createDocumentFragment();
-      for (const node of ordered) {
-        frag.appendChild(buildBookmarkBarButton(node));
+    const bookmarkNodeKey = (node) => node.id
+      ? String(node.id)
+      : `${node.kind || "url"}:${node.url || node.title || ""}`;
+    const bookmarkNodeSig = (node) => {
+      if (node.kind === "folder") {
+        const ch = Array.isArray(node.children) ? node.children : [];
+        let cs = "";
+        for (let i = 0; i < ch.length; i++) {
+          const c = ch[i];
+          if (c) cs += `${c.id || ""}|${c.title || ""}|${c.url || ""};`;
+        }
+        return `folder|${node.title || ""}|${ch.length}|${cs}`;
       }
-      strip.replaceChildren(frag);
-    }
-    if (chromeStrip) {
-      const chromeFrag = document.createDocumentFragment();
-      for (const node of ordered) {
-        chromeFrag.appendChild(buildBookmarkBarButton(node));
+      return `url|${node.title || ""}|${node.url || ""}`;
+    };
+    const reconcileStrip = (targetStrip) => {
+      if (!targetStrip) return;
+      const existingByKey = new Map();
+      for (let i = 0; i < targetStrip.children.length; i++) {
+        const ch = targetStrip.children[i];
+        if (ch && ch.__bmKey) existingByKey.set(ch.__bmKey, ch);
       }
-      chromeStrip.replaceChildren(chromeFrag);
-    }
+      const nextNodes = new Array(ordered.length);
+      for (let i = 0; i < ordered.length; i++) {
+        const node = ordered[i];
+        const key = bookmarkNodeKey(node);
+        const sig = bookmarkNodeSig(node);
+        let btn = existingByKey.get(key);
+        if (btn && btn.__bmSig === sig) {
+          btn.__bmNode = node;
+        } else {
+          btn = buildBookmarkBarButton(node);
+          btn.__bmKey = key;
+          btn.__bmSig = sig;
+        }
+        nextNodes[i] = btn;
+      }
+      if (typeof targetStrip.insertBefore === "function") {
+        const nextSet = new Set(nextNodes);
+        for (let i = targetStrip.children.length - 1; i >= 0; i--) {
+          if (!nextSet.has(targetStrip.children[i])) {
+            targetStrip.children[i].remove();
+          }
+        }
+        for (let i = 0; i < nextNodes.length; i++) {
+          const n = nextNodes[i];
+          if (targetStrip.children[i] !== n) {
+            targetStrip.insertBefore(n, targetStrip.children[i] || null);
+          }
+        }
+      } else {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < nextNodes.length; i++) frag.appendChild(nextNodes[i]);
+        targetStrip.replaceChildren(frag);
+      }
+    };
+
+    reconcileStrip(strip);
+    reconcileStrip(chromeStrip);
     scheduleBookmarksBarOverflow();
     updateBookmarkStarState();
   }
@@ -2596,21 +2702,8 @@
           img.alt = "";
           img.loading = "lazy";
           img.decoding = "async";
-          if (cached === "ok") fb.style.opacity = "0";
-          img.addEventListener("load", () => {
-            if (img.naturalWidth > 0) {
-              setFaviconLoadCache(src, "ok");
-              img.classList.add("loaded");
-              fb.style.opacity = "0";
-            }
-          });
-          img.addEventListener("error", () => {
-            setFaviconLoadCache(src, "err");
-            img.remove();
-            fb.style.opacity = "1";
-          });
-          img.src = src;
           wrap.appendChild(img);
+          scheduleFaviconLoad(img, fb, src);
         }
       }
     }
@@ -3590,6 +3683,20 @@
   }
 
   let tabScrollIntoViewRafId = 0;
+  let lastRenderedActiveTabId = 0;
+  function computeTabsStructureSig() {
+    let s = "";
+    for (let i = 0; i < tabs.length; i++) {
+      const t = tabs[i];
+      s += t.id + ":" + (t.groupId || "") + ":" + (t.pinned ? 1 : 0) + ",";
+    }
+    s += "|";
+    for (let i = 0; i < tabGroups.length; i++) {
+      const g = tabGroups[i];
+      s += g.id + ":" + (g.collapsed ? 1 : 0) + ":" + (g.title || "") + ":" + (g.color || "") + ",";
+    }
+    return s;
+  }
 
   // Keyed incremental DOM reconciliation: reuses existing `.tab-pill` elements & cached favicons
   // so 38+ open tabs never suffer full DOM destruction/rebuild jank!
@@ -3760,6 +3867,8 @@
     }
 
     syncOmnibarLayout(bootInitialized);
+    lastRenderedActiveTabId = activeTabId;
+    if (strip.dataset) strip.dataset.sgTabsSig = computeTabsStructureSig();
     if (scrollActiveIntoView && activePill) {
       if (tabScrollIntoViewRafId) {
         cancelAnimationFrame(tabScrollIntoViewRafId);
@@ -3809,7 +3918,7 @@
         clearTimeout(bhReleaseTimer);
         bhReleaseTimer = null;
       }
-      const releaseDelayMs = (typeof powerSaverMode !== "undefined" && powerSaverMode) ? 2000 : 8000;
+      const releaseDelayMs = (typeof powerSaverMode !== "undefined" && powerSaverMode) ? 1000 : 1500;
       bhReleaseTimer = setTimeout(() => {
         bhReleaseTimer = null;
         if (!bhSuspended) return;
@@ -3998,7 +4107,56 @@
 
     const omni = document.getElementById("omnibar-input");
     omni.value = tab.url || "";
-    renderTabs(true);
+    let didFastTabSwap = false;
+    if (actionMode === "activate" && !(grp && grp.collapsed)) {
+      const strip = document.getElementById("tabs-strip");
+      if (strip && strip.dataset && strip.children && strip.children.length > 0 && strip.dataset.sgTabsSig === computeTabsStructureSig()) {
+        const prevActive = lastRenderedActiveTabId;
+        if (prevActive !== tab.id) {
+          for (let i = 0; i < strip.children.length; i++) {
+            const ch = strip.children[i];
+            if (!ch.dataset || !ch.dataset.tabId) continue;
+            const tid = Number(ch.dataset.tabId);
+            if (tid === prevActive) {
+              ch.classList.remove("active");
+            } else if (tid === tab.id) {
+              ch.classList.add("active");
+              ch.classList.remove("sleeping", "frozen");
+            }
+          }
+          lastRenderedActiveTabId = tab.id;
+          if (tabScrollIntoViewRafId) cancelAnimationFrame(tabScrollIntoViewRafId);
+          tabScrollIntoViewRafId = requestAnimationFrame(() => {
+            tabScrollIntoViewRafId = 0;
+            if (!strip.isConnected || strip.scrollWidth <= strip.clientWidth + 4) return;
+            let activeEl = null;
+            for (let i = 0; i < strip.children.length; i++) {
+              const ch = strip.children[i];
+              if (ch.dataset && Number(ch.dataset.tabId) === activeTabId) { activeEl = ch; break; }
+            }
+            if (!activeEl) return;
+            const sRect = strip.getBoundingClientRect();
+            const pRect = activeEl.getBoundingClientRect();
+            if (pRect.left < sRect.left - 1) {
+              strip.scrollTo({ left: Math.max(0, strip.scrollLeft - (sRect.left - pRect.left) - 6), behavior: "smooth" });
+            } else if (pRect.right > sRect.right + 1) {
+              strip.scrollTo({ left: strip.scrollLeft + (pRect.right - sRect.right) + 6, behavior: "smooth" });
+            }
+          });
+          if (window.__v3 && window.__v3.renderVerticalRail && document.body.classList.contains("vertical-tabs")) {
+            window.__v3.renderVerticalRail();
+          }
+          if (window.__v3 && window.__v3.syncSplitBarTabs) {
+            window.__v3.syncSplitBarTabs();
+          }
+          updateRamStatusUI();
+          didFastTabSwap = true;
+        }
+      }
+    }
+    if (!didFastTabSwap) {
+      renderTabs(true);
+    }
     updateBookmarkStarState();
     updateDrmBadge(tab);
     updateNavArrowsState(tab.canGoBack, tab.canGoForward);
@@ -11232,7 +11390,9 @@
         hydrateSearchEnginesFromApi();
         syncStartupModeUI();
         syncAppearanceLiveToggles();
-        hydrateVisualRegistrySettings(false, true);
+        setTimeout(() => {
+          hydrateVisualRegistrySettings(false, true);
+        }, 350);
         renderBookmarksStrip();
         if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
         if (!IS_POPOVER_MODE && typeof window.__sgScheduleStartupUpdateCheck === "function") {
@@ -12556,14 +12716,19 @@
       }
       sweepInactiveTabsForRam();
     }, 30000);
-  } else {
-    // Lightweight state hydration for ?popover=1 (theme, language, surface mode)
-    apiFetch("/api/state").then(r => r.json()).then(st => {
-      if (st && st.language && st.language !== currentLang) applyLanguage(st.language);
-      if (st && st.surface_mode) applySurfaceMode(st.surface_mode);
-      if (st && st.theme_id) applyCosmicTheme(st.theme_id);
-      if (st && st.private_browsing) applyPrivateWindowChrome(true);
-    }).catch(() => {});
+  } else if (IS_POPOVER_MODE) {
+    // Lightweight state hydration for ?popover=1 only when pending payload lacks theme/language/surface_mode
+    const pendPayload = window.__sgPendingPopover && window.__sgPendingPopover.payload;
+    const hasSeededChrome = !!(pendPayload && pendPayload.lang && pendPayload.surface_mode && pendPayload.theme_id);
+    if (!hasSeededChrome) {
+      apiFetch("/api/state").then(r => r.json()).then(st => {
+        if (currentPopoverPayload && currentPopoverPayload.lang && currentPopoverPayload.theme_id) return;
+        if (st && st.language && st.language !== currentLang) applyLanguage(st.language);
+        if (st && st.surface_mode) applySurfaceMode(st.surface_mode);
+        if (st && st.theme_id) applyCosmicTheme(st.theme_id);
+        if (st && st.private_browsing) applyPrivateWindowChrome(true);
+      }).catch(() => {});
+    }
   }
   /* ============================================================================
    * SINGULARITY v3.0 PARITY CONTROLLER (ALL 10 DOMAINS LIVE API WIRING)
@@ -16389,6 +16554,7 @@
    * SINGULARITY SATISFYING MOTION ENGINE (RIPPLES, SPRING MICRO-INTERACTIONS)
    * ============================================================================ */
   (function initSingularitySatisfyingMotion() {
+    if (IS_POPOVER_MODE) return;
     const RIPPLE_SEL = ".btn-primary, .btn-subtle, .v3-chip-btn, .toggle-pill, .sheet-tab-btn, .v3-sb-tab, .eng-choice, .ntp-bm-action-btn, .theme-card";
     let loadFadeTimer = null;
     let statusHideTimer = null;
@@ -17134,7 +17300,37 @@
     const passwordPromptByTab = new Map(); // tabId -> promptObj
     const autofillMatchesByTab = new Map(); // tabId -> { url, safe, locked, matches: [] }
     const securityInfoByTab = new Map(); // tabId -> { status, scheme, is_secure, cert_status_bits, tls_version, subject, issuer, valid_start_unix, valid_expiry_unix, origin, url }
+    const ACTIVE_DOWNLOADS_MAX = 64;
     const activeDownloadsMap = new Map(); // id/cefId -> rec
+    function isTerminalDownloadRecord(rec) {
+      if (!rec) return true;
+      if (rec.is_complete || rec.is_canceled) return true;
+      const st = String(rec.state || "").toLowerCase();
+      return st === "completed" || st === "canceled" || st === "cancelled" || st === "failed";
+    }
+    function setActiveDownloadRecord(key, upd) {
+      if (activeDownloadsMap.has(key)) {
+        activeDownloadsMap.delete(key);
+      } else if (activeDownloadsMap.size >= ACTIVE_DOWNLOADS_MAX) {
+        for (const [k, v] of activeDownloadsMap.entries()) {
+          if (isTerminalDownloadRecord(v)) {
+            activeDownloadsMap.delete(k);
+            break;
+          }
+        }
+        if (activeDownloadsMap.size >= ACTIVE_DOWNLOADS_MAX) {
+          const oldest = activeDownloadsMap.keys().next().value;
+          if (oldest !== undefined) activeDownloadsMap.delete(oldest);
+        }
+      }
+      activeDownloadsMap.set(key, upd);
+      if (activeDownloadsMap.size > 32 && isTerminalDownloadRecord(upd)) {
+        for (const [k, v] of activeDownloadsMap.entries()) {
+          if (activeDownloadsMap.size <= 32) break;
+          if (k !== key && isTerminalDownloadRecord(v)) activeDownloadsMap.delete(k);
+        }
+      }
+    }
     let currentPopoverKind = "";
     let currentPopoverPayload = null;
     let lastMainMenuPopoverPayload = null;
@@ -17742,7 +17938,7 @@
     window.__sgOnDownloadUpdate = (upd) => {
       if (upd) {
         const key = String(upd.id || upd.cef_download_id || upd.filename || "dl");
-        activeDownloadsMap.set(key, upd);
+        setActiveDownloadRecord(key, upd);
         syncDownloadsRing();
         if (window.__v3 && typeof window.__v3.onDownloadUpdate === "function") {
           window.__v3.onDownloadUpdate(upd);
@@ -18015,6 +18211,16 @@
       if (typeof fn === "function") popoverCleanupFns.push(fn);
     }
     function flushPopoverCleanups() {
+      if (typeof window !== "undefined" && typeof window.__sgCloseCustomSelectMenus === "function") {
+        window.__sgCloseCustomSelectMenus();
+      }
+      const popRoot = byId("floating-popover-root");
+      if (popRoot && typeof popRoot.querySelectorAll === "function") {
+        popRoot.querySelectorAll("select.sg-select-native").forEach((sel) => {
+          sel._sgSelectMenu = null;
+          sel.__sgSelectUi = null;
+        });
+      }
       if (!popoverCleanupFns.length) return;
       const fns = popoverCleanupFns;
       popoverCleanupFns = [];
@@ -18280,6 +18486,17 @@
       let hasFooter = false;
 
       const closeBtn = mkBtn("sg-dl-act", "✕", closePopoverNow);
+      const mountLoadingShell = (titleText, subText) => {
+        const lShell = el("div", "sg-pop-shell");
+        const lHead = el("div", "sg-pop-header");
+        lHead.append(el("div", "sg-pop-title", titleText), mkBtn("sg-dl-act", "✕", closePopoverNow));
+        const lBody = el("div", "sg-pop-body");
+        lBody.appendChild(el("div", "sg-pop-sub", subText || L("Loading...", "Chargement...")));
+        lShell.append(lHead, lBody);
+        closeAllCustomSelectMenus();
+        root.replaceChildren(lShell);
+        notifyPopoverPainted(p.__reveal_seq, mySeq);
+      };
       const addCtxRow = (label, shortcut, onClick, opts) => {
         const o = opts || {};
         const btn = mkBtn(
@@ -18752,6 +18969,12 @@
       else if (kind === "extensions") {
         header.append(el("div", "sg-pop-title", L("Extensions", "Extensions")), closeBtn);
         const seedList = Array.isArray(p.installed) ? p.installed : [];
+        mountLoadingShell(
+          L("Extensions", "Extensions"),
+          seedList.length > 0
+            ? L(`Loading ${seedList.length} extension(s)...`, `Chargement de ${seedList.length} extension(s)...`)
+            : L("Loading extensions...", "Chargement des extensions...")
+        );
         const resp = await apiFetch("/api/extensions/list").then(r => r.json()).catch(() => ({ installed: [] }));
         if (mySeq !== popoverRenderSeq) return;
         const fetched = Array.isArray(resp.installed) ? resp.installed : (Array.isArray(resp.extensions) ? resp.extensions : []);
@@ -18877,6 +19100,7 @@
 
         headRight.append(openPrismBtn, openDirBtn, clrBtn, closeBtn);
         header.appendChild(headRight);
+        mountLoadingShell(L("Downloads", "Téléchargements"), L("Loading downloads...", "Chargement des téléchargements..."));
 
         const r = await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => ({ records: [] }));
         if (mySeq !== popoverRenderSeq) return;
@@ -19049,6 +19273,7 @@
       // --- POPOVER 7: MEDIA HUB (ONLY TABS WITH AUDIO/VIDEO) ---
       else if (kind === "media") {
         header.append(el("div", "sg-pop-title", L("Media Hub", "Hub Média")), closeBtn);
+        mountLoadingShell(L("Media Hub", "Hub Média"), L("Loading active media...", "Chargement des médias actifs..."));
         const ms = await apiFetch("/api/media/sessions").then(r => r.json()).catch(() => ({ sessions: [] }));
         if (mySeq !== popoverRenderSeq) return;
         const mediaTabs = [];
@@ -19160,6 +19385,7 @@
       // --- POPOVER 8: MULLVAD VPN & SPLIT-TUNNEL EXCEPTIONS ---
       else if (kind === "mullvad") {
         header.append(el("div", "sg-pop-title", L("Mullvad VPN & Split-Tunnel", "Mullvad VPN & Exceptions")), closeBtn);
+        mountLoadingShell(L("Mullvad VPN & Split-Tunnel", "Mullvad VPN & Exceptions"), L("Checking Mullvad VPN status...", "Vérification de Mullvad VPN..."));
         const [det, st] = await Promise.all([
           apiFetch("/api/mullvad/detect_local").then(r => r.json()).catch(() => ({})),
           apiFetch("/api/state").then(r => r.json()).catch(() => ({}))
@@ -19597,6 +19823,7 @@
       else if (kind === "qr") {
         header.append(el("div", "sg-pop-title", L("Create QR code for this page", "Créer un QR code pour cette page")), closeBtn);
         const url = String(p.url || "https://singularity.browser");
+        mountLoadingShell(L("Create QR code for this page", "Créer un QR code pour cette page"), L("Generating QR code...", "Génération du QR code..."));
         const r = await apiFetch("/api/omnibox/qr?data=" + encodeURIComponent(url)).then(x => x.json()).catch(() => ({}));
         if (mySeq !== popoverRenderSeq) return;
         const urlEl = el("div", "sg-pop-sub", url);
@@ -19805,6 +20032,7 @@
       // --- POPOVER 12: CAST ---
       else if (kind === "cast_page") {
         header.append(el("div", "sg-pop-title", L("Cast", "Caster")), closeBtn);
+        mountLoadingShell(L("Cast", "Caster"), L("Checking Cast status...", "Vérification du statut Cast..."));
         const st = await apiFetch("/api/cast/status").then(x => x.json()).catch(() => ({ active_sockets: 0 }));
         if (mySeq !== popoverRenderSeq) return;
         const statusLine = el("div", "sg-pop-sub", L(`Active discovery sockets: ${st.active_sockets || 0}`, `Sockets de découverte actifs : ${st.active_sockets || 0}`));
@@ -19957,6 +20185,12 @@
             { kind: "autoplay", label: L("Autoplay", "Autoplay"), def: "deny" }
           ];
           let grantsMap = {};
+          if (typeof shell !== "undefined" && typeof root !== "undefined") {
+            shell.append(header, body);
+            if (typeof closeAllCustomSelectMenus === "function") closeAllCustomSelectMenus();
+            root.replaceChildren(shell);
+            if (typeof notifyPopoverPainted === "function") notifyPopoverPainted(p.__reveal_seq, mySeq);
+          }
           try {
             const resp = await apiFetch("/api/permissions/list?origin=" + encodeURIComponent(origin)).then((x) => x.json()).catch(() => ({}));
             if (mySeq !== popoverRenderSeq) return;
@@ -20484,7 +20718,24 @@
           return;
         }
       }
-      renderPopoverContent(root, kind, p);
+      Promise.resolve(renderPopoverContent(root, kind, p)).catch((err) => {
+        try { console.error("[popover] render error:", kind, err); } catch (_) {}
+        if (!root.isConnected) return;
+        const fb = el("div", "sg-pop-shell");
+        const fh = el("div", "sg-pop-header");
+        const closeFallback = el("button", "sg-dl-act", "✕");
+        closeFallback.type = "button";
+        closeFallback.addEventListener("click", () => {
+          if (IS_POPOVER_MODE && hasNativeIpc()) sendNativeIpc({ cmd: "close_floating_popover" });
+          else if (window.__v3 && window.__v3.closeAllV3Popups) window.__v3.closeAllV3Popups(false);
+        });
+        fh.append(el("div", "sg-pop-title", L("Menu unavailable", "Menu indisponible")), closeFallback);
+        const fbBody = el("div", "sg-pop-body");
+        fbBody.appendChild(el("div", "sg-pop-sub", L("Could not load this menu. Please try again.", "Impossible de charger ce menu. Veuillez réessayer.")));
+        fb.append(fh, fbBody);
+        root.replaceChildren(fb);
+        notifyPopoverPainted(p.__reveal_seq, popoverRenderSeq);
+      });
     };
 
     window.__sgClosePopover = () => {
@@ -22741,7 +22992,7 @@
       upgradeAllNativeSelects(document);
     }
     const ENABLE_GLOBAL_SELECT_OBSERVER = false;
-    if (ENABLE_GLOBAL_SELECT_OBSERVER && typeof MutationObserver === "function") {
+    if (!IS_POPOVER_MODE && ENABLE_GLOBAL_SELECT_OBSERVER && typeof MutationObserver === "function") {
       const selObs = new MutationObserver((muts) => {
         for (const m of muts) {
           if (m.type === "childList") {
@@ -22764,5 +23015,7 @@
     }
   })();
 
-  sendNativeIpc({ cmd: "ui_ready" });
+  if (!IS_POPOVER_MODE) {
+    sendNativeIpc({ cmd: "ui_ready" });
+  }
 })();

@@ -6624,6 +6624,7 @@ function makeNode(tag, className) {{
     setAttribute(k, v) {{ attrs[k] = String(v); }},
     getAttribute(k) {{ return attrs[k]; }},
     appendChild(child) {{ this.childNodes.push(child); return child; }},
+    append(...items) {{ items.forEach((it) => this.childNodes.push(it)); }},
     replaceChildren(...items) {{ this.childNodes = items.slice(); }},
     addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
     async dispatch(ev) {{
@@ -6750,14 +6751,25 @@ const sendPopoverAction = (action, payload, close) => popoverActions.push({{ act
     host: "secure.example.org",
     security_info: securityInfoByTab.get(2)
   }};
+  const shell = el("div", "sg-pop-shell");
+  const root = el("div", "");
   const header = el("div", "sg-pop-header");
   const body = el("div", "sg-pop-body");
   const footer = el("div", "sg-pop-footer");
   const closeBtn = el("button", "sg-dl-act", "✕");
+  const closeAllCustomSelectMenus = () => {{}};
+  let popoverPaintedCount = 0;
+  const notifyPopoverPainted = () => {{ popoverPaintedCount++; }};
+  const popoverRenderSeq = 1;
+  const mySeq = 1;
   let hasFooter = false;
 
   if (false) {{
   }} {site_info_branch}
+
+  if (popoverPaintedCount < 1) {{
+    throw new Error("Expected site_info popover to call notifyPopoverPainted synchronously before async permission fetch");
+  }}
 
   if (!fetchedUrls.includes("/api/permissions/list?origin=https%3A%2F%2Fsecure.example.org")) {{
     throw new Error("Expected GET /api/permissions/list for origin, got: " + JSON.stringify(fetchedUrls));
@@ -9978,7 +9990,7 @@ function initBlackHoleRenderer() {{ initCalls++; bhRendererActive = true; }}
 setBlackHoleSuspended(true);
 assert.strictEqual(fakeCanvas.width, 1);
 assert.strictEqual(fakeCanvas.height, 1);
-assert.strictEqual(scheduledDelay, 2000, "Power Saver must schedule 2s WebGL2 release");
+assert.strictEqual(scheduledDelay, 1000, "Power Saver must schedule 1s WebGL2 release");
 assert.strictEqual(typeof scheduledFn, "function");
 scheduledFn();
 assert.strictEqual(releaseCalls, 1, "idle timer must release WebGL2 context");
@@ -12044,6 +12056,104 @@ const makeStream = (tracks) => ({{
         "v3.0.52 Node behavioral test failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
+    let js = app_js().replace("\r\n", "\n");
+    let css = read_ui_asset("assets/ui/styles.css").replace("\r\n", "\n");
+
+    // 1. IS_POPOVER_MODE guards cmd: "ui_ready" and global select upgrades/observers
+    assert!(
+        js.contains("if (!IS_POPOVER_MODE) {\n    sendNativeIpc({ cmd: \"ui_ready\" });\n  }")
+            && js.contains("if (!IS_POPOVER_MODE) {\n      upgradeAllNativeSelects(document);\n    }")
+            && js.contains("if (!IS_POPOVER_MODE && ENABLE_GLOBAL_SELECT_OBSERVER && typeof MutationObserver === \"function\")"),
+        "app.js must guard ui_ready IPC and global MutationObserver behind !IS_POPOVER_MODE"
+    );
+
+    // 2. Async popovers mount synchronous loading shell before await apiFetch, and
+    //    window.__sgOpenPopover catches errors and calls notifyPopoverPainted.
+    for (needle, fetch_needle) in [
+        ("if (kind === \"extensions\")", "await apiFetch(\"/api/extensions/list\")"),
+        ("else if (kind === \"downloads\")", "await apiFetch(\"/api/downloads/list\")"),
+        ("else if (kind === \"media_hub\")", "await apiFetch(\"/api/media/sessions\")"),
+        ("else if (kind === \"qr_code\")", "await apiFetch(\"/api/omnibox/qr?data=\""),
+        ("else if (kind === \"cast\")", "await apiFetch(\"/api/cast/status\")"),
+    ] {
+        let Some(pos) = js.find(fetch_needle) else {
+            panic!("missing async popover fetch `{fetch_needle}` (for {needle})");
+        };
+        let window_start = pos.saturating_sub(600);
+        let ctx = &js[window_start..pos];
+        assert!(
+            ctx.contains("mountLoadingShell("),
+            "async popover fetch `{fetch_needle}` must call mountLoadingShell(...) synchronously before awaiting"
+        );
+    }
+    let open_pop_fn = slice_between(
+        &js,
+        "window.__sgOpenPopover = (kind, payload) => {",
+        "window.__sgClosePopover = () => {",
+    );
+    assert!(
+        open_pop_fn.contains(".catch((err) => {")
+            && open_pop_fn.contains("notifyPopoverPainted(p.__reveal_seq, popoverRenderSeq);"),
+        "window.__sgOpenPopover must catch render errors and call notifyPopoverPainted"
+    );
+
+    // 3. syncViewportToActiveTab has O(1) active-pill fast-path swap
+    let sync_fn = slice_between(
+        &js,
+        "function syncViewportToActiveTab(actionMode, opts) {",
+        "if (!didFastTabSwap) {",
+    );
+    assert!(
+        sync_fn.contains("let didFastTabSwap = false;")
+            && sync_fn.contains("strip.dataset.sgTabsSig === computeTabsStructureSig()")
+            && sync_fn.contains("lastRenderedActiveTabId = tab.id;")
+            && sync_fn.contains("didFastTabSwap = true;"),
+        "syncViewportToActiveTab must preserve O(1) active-pill fast-path swap"
+    );
+
+    // 4. /api/favicon?host= uses bounded concurrency queue (FAVICON_MAX_CONCURRENT)
+    assert!(
+        js.contains("const FAVICON_MAX_CONCURRENT = 4;")
+            && js.contains("const faviconPendingQueue = [];")
+            && js.contains("while (faviconInFlightCount < FAVICON_MAX_CONCURRENT && faviconPendingQueue.length > 0)")
+            && js.contains("faviconPendingQueue.push({ img, fb, src });")
+            && js.contains("/api/favicon?host="),
+        "app.js must throttle /api/favicon?host= requests via FAVICON_MAX_CONCURRENT queue"
+    );
+
+    // 5. activeDownloadsMap is capped via ACTIVE_DOWNLOADS_MAX + setActiveDownloadRecord
+    let dl_map_block = slice_between(
+        &js,
+        "const ACTIVE_DOWNLOADS_MAX = 64;",
+        "let currentPopoverKind = \"\";",
+    );
+    assert!(
+        dl_map_block.contains("const activeDownloadsMap = new Map();")
+            && dl_map_block.contains("activeDownloadsMap.size >= ACTIVE_DOWNLOADS_MAX")
+            && dl_map_block.contains("function setActiveDownloadRecord("),
+        "activeDownloadsMap must be bounded by ACTIVE_DOWNLOADS_MAX"
+    );
+
+    // 6. styles.css keeps will-change scoped to .tab-pill.is-loading .tab-loading-spinner
+    let base_spinner = slice_between(
+        &css,
+        ".tab-loading-spinner {",
+        ".tab-pill.is-loading .tab-loading-spinner {",
+    );
+    let active_spinner = slice_between(
+        &css,
+        ".tab-pill.is-loading .tab-loading-spinner {",
+        "}",
+    );
+    assert!(
+        !base_spinner.contains("will-change")
+            && active_spinner.contains("will-change: transform;"),
+        "styles.css must scope will-change: transform to .tab-pill.is-loading .tab-loading-spinner (not unconditionally on .tab-loading-spinner)"
     );
 }
 

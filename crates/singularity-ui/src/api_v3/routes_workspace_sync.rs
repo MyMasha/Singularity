@@ -113,13 +113,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let theme = jstr_opt(&body, "theme_id")
                 .filter(|t| is_valid_theme_id(t))
                 .unwrap_or("singularity");
-            let mut shell = ctx.lock_shell();
-            match shell
-                .profiles
-                .create_profile(id, name, avatar, color, theme)
-            {
-                Ok(prof) => {
-                    let _ = shell.save_profiles();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .profiles
+                    .create_profile(id, name, avatar, color, theme)
+                    .map(|prof| (prof, shell.take_profiles_saver()))
+            };
+            match res {
+                Ok((prof, save_fn)) => {
+                    save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "profile": prof }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -132,10 +135,17 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "id",
                 64
             ));
-            let mut shell = ctx.lock_shell();
-            match shell.profiles.switch_profile(id).cloned() {
-                Ok(prof) => {
-                    let _ = shell.save_profiles();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .profiles
+                    .switch_profile(id)
+                    .cloned()
+                    .map(|prof| (prof, shell.take_profiles_saver()))
+            };
+            match res {
+                Ok((prof, save_fn)) => {
+                    save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "profile": prof }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -147,10 +157,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let container: ContainerTabProfile =
                 try_resp!(deserialize_json(body, "Invalid ContainerTabProfile"));
             try_resp!(validate_nonempty_str(&container.id, "id", 128));
-            let mut shell = ctx.lock_shell();
-            match shell.containers.upsert_custom(container) {
-                Ok(()) => {
-                    let _ = shell.save_containers();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .containers
+                    .upsert_custom(container)
+                    .map(|()| shell.take_containers_saver())
+            };
+            match res {
+                Ok(save_fn) => {
+                    save_fn();
                     ok_true()
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -675,7 +691,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     .unwrap_or_else(|e| e.into_inner())
                     .prefs_mut() = prefs.clone();
                 shell.roaming.profile.translate_prefs = Some(prefs);
-                let _ = shell.roaming.save_profile();
+                shell.roaming.schedule_save_profile();
                 ok_true()
             } else {
                 let translate_engine = {

@@ -10,6 +10,151 @@ impl Drop for ConnGuard {
     }
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+fn write_panic_500(stream: &mut TcpStream) {
+    const ERR_BODY: &str = "Internal Server Error";
+    const _: () = assert!(ERR_BODY.len() == 21);
+    const ERR_500: &[u8] = concat!(
+        "HTTP/1.1 500 Internal Server Error\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Length: 21\r\n",
+        "Cache-Control: no-store\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "Connection: close\r\n\r\n",
+        "Internal Server Error"
+    )
+    .as_bytes();
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write(ERR_500);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+fn write_busy_503(stream: &mut TcpStream) {
+    const BUSY_BODY: &str = "Too many concurrent requests";
+    const _: () = assert!(BUSY_BODY.len() == 28);
+    const BUSY_503: &[u8] = concat!(
+        "HTTP/1.1 503 Service Unavailable\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Length: 28\r\n",
+        "Cache-Control: no-store\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "Connection: close\r\n\r\n",
+        "Too many concurrent requests"
+    )
+    .as_bytes();
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write(BUSY_503);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+fn is_slow_io_endpoint(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/web_proxy"
+            | "/api/favicon"
+            | "/api/shields/filter_lists/update"
+            | "/api/omnibox/remote_suggest"
+            | "/api/page/screenshot"
+            | "/api/privacy/cookies"
+    ) || path.starts_with("/api/mullvad/")
+        || path.starts_with("/api/privacy/cookies/")
+}
+
+struct SlowIoJob {
+    stream: TcpStream,
+    req: ParsedHttpRequest,
+    _conn_guard: Option<ConnGuard>,
+}
+
+/// Bounded secondary worker pool for slow blocking outbound/CLI routes so `/`, `/api/state`,
+/// `/api/extensions/list`, and popovers never starve behind remote HTTP or daemon calls.
+pub(super) struct SlowIoThreadPool {
+    queue: Arc<(Mutex<VecDeque<SlowIoJob>>, Condvar)>,
+}
+
+impl SlowIoThreadPool {
+    fn new(
+        workers: usize,
+        shell: Arc<Mutex<SingularityBrowserShell>>,
+        cfg: ServerConfig,
+    ) -> Self {
+        let queue: Arc<(Mutex<VecDeque<SlowIoJob>>, Condvar)> =
+            Arc::new((Mutex::new(VecDeque::with_capacity(MAX_SLOW_IO_QUEUE)), Condvar::new()));
+        for idx in 0..workers.max(2) {
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&shell);
+            let c = cfg.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("singularity-slow-io-{}", idx))
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || loop {
+                    let job = {
+                        let (lock, cvar) = &*q;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(SlowIoJob {
+                        stream,
+                        req,
+                        _conn_guard,
+                    }) = job
+                    {
+                        let mut stream_slot = Some(stream);
+                        let shell_clone = Arc::clone(&s);
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let resp = dispatch_http_request(&req, &c, &shell_clone);
+                            if let Some(s) = stream_slot.as_mut() {
+                                let _ = write_http_response(s, &resp, false);
+                            }
+                        }));
+                        if let Err(payload) = res {
+                            eprintln!(
+                                "[singularity-slow-io] request handler panicked: {}",
+                                panic_payload_message(&payload)
+                            );
+                            if let Some(mut s) = stream_slot.take() {
+                                write_panic_500(&mut s);
+                            }
+                        }
+                        drop(_conn_guard);
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn try_submit(&self, mut stream: TcpStream, req: ParsedHttpRequest, conn_guard: Option<ConnGuard>) {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_SLOW_IO_QUEUE {
+            drop(guard);
+            write_busy_503(&mut stream);
+            drop(conn_guard);
+            return;
+        }
+        guard.push_back(SlowIoJob {
+            stream,
+            req,
+            _conn_guard: conn_guard,
+        });
+        cvar.notify_one();
+    }
+}
+
 /// Fixed-size warm Rust worker pool for loopback HTTP/IPC requests — eliminates per-request
 /// Windows OS thread creation overhead (`CreateThread` + DLL_THREAD_ATTACH) while providing
 /// a safe 2 MiB stack for JSON, TLS, and crypto operations.
@@ -24,6 +169,11 @@ impl HttpThreadPool {
         cfg: ServerConfig,
         active_conns: Arc<AtomicUsize>,
     ) -> Self {
+        let slow_pool = Arc::new(SlowIoThreadPool::new(
+            SLOW_IO_WORKER_THREADS,
+            Arc::clone(&shell),
+            cfg.clone(),
+        ));
         let queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)> =
             Arc::new((Mutex::new(VecDeque::with_capacity(MAX_CONCURRENT_CONNECTIONS)), Condvar::new()));
         for idx in 0..workers.max(2) {
@@ -31,6 +181,7 @@ impl HttpThreadPool {
             let s = Arc::clone(&shell);
             let c = cfg.clone();
             let conns = Arc::clone(&active_conns);
+            let slow = Arc::clone(&slow_pool);
             let _ = std::thread::Builder::new()
                 .name(format!("singularity-http-{}", idx))
                 .stack_size(2 * 1024 * 1024)
@@ -44,13 +195,31 @@ impl HttpThreadPool {
                         guard.pop_front()
                     };
                     if let Some(stream) = stream {
-                        let _guard = ConnGuard {
+                        let mut stream_slot = Some(stream);
+                        let mut guard_slot = Some(ConnGuard {
                             counter: Arc::clone(&conns),
-                        };
+                        });
                         let shell_clone = Arc::clone(&s);
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _ = handle_ipc_connection(stream, shell_clone, &c, &conns);
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = handle_ipc_connection(
+                                &mut stream_slot,
+                                &mut guard_slot,
+                                shell_clone,
+                                &c,
+                                &conns,
+                                &slow,
+                            );
                         }));
+                        if let Err(payload) = res {
+                            eprintln!(
+                                "[singularity-http] request handler panicked: {}",
+                                panic_payload_message(&payload)
+                            );
+                            if let Some(mut s) = stream_slot.take() {
+                                write_panic_500(&mut s);
+                            }
+                        }
+                        drop(guard_slot);
                     }
                 });
         }
@@ -64,23 +233,8 @@ impl HttpThreadPool {
             active_conns.fetch_sub(1, Ordering::AcqRel);
             // Non-blocking best-effort 503 rejection so a stalled local peer can never block
             // the single `singularity-http-accept` thread under connection saturation.
-            const BUSY_BODY: &str = "Too many concurrent requests";
-            const _: () = assert!(BUSY_BODY.len() == 28);
-            const BUSY_503: &[u8] = concat!(
-                "HTTP/1.1 503 Service Unavailable\r\n",
-                "Content-Type: text/plain; charset=utf-8\r\n",
-                "Content-Length: 28\r\n",
-                "Cache-Control: no-store\r\n",
-                "X-Content-Type-Options: nosniff\r\n",
-                "Referrer-Policy: no-referrer\r\n",
-                "Connection: close\r\n\r\n",
-                "Too many concurrent requests"
-            )
-            .as_bytes();
             let mut s = stream;
-            let _ = s.set_nonblocking(true);
-            let _ = s.write(BUSY_503);
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            write_busy_503(&mut s);
             return;
         }
         let (lock, cvar) = &*self.queue;
@@ -560,21 +714,37 @@ pub(super) fn read_http_request(
 }
 
 pub(super) fn handle_ipc_connection(
-    mut stream: TcpStream,
+    stream_slot: &mut Option<TcpStream>,
+    guard_slot: &mut Option<ConnGuard>,
     shell_mutex: Arc<Mutex<SingularityBrowserShell>>,
     cfg: &ServerConfig,
     active_conns: &AtomicUsize,
+    slow_pool: &Arc<SlowIoThreadPool>,
 ) -> std::io::Result<()> {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    if let Some(s) = stream_slot.as_mut() {
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    }
     let mut residual = Zeroizing::new(Vec::new());
     for req_idx in 0..MAX_KEEPALIVE_REQUESTS_PER_CONN {
+        // Strictly greater than advertised `Keep-Alive: timeout=2, max=64` to avoid RST races.
         let timeout = if req_idx == 0 {
             Duration::from_secs(3)
         } else {
-            Duration::from_millis(350)
+            Duration::from_millis(2500)
         };
-        match read_http_request(&mut stream, timeout, cfg, &mut residual) {
+        let read_res = match stream_slot.as_mut() {
+            Some(stream) => read_http_request(stream, timeout, cfg, &mut residual),
+            None => break,
+        };
+        match read_res {
             Ok(Some(req)) => {
+                if is_slow_io_endpoint(&req.path) {
+                    if let Some(stream) = stream_slot.take() {
+                        let guard = guard_slot.take();
+                        slow_pool.try_submit(stream, req, guard);
+                    }
+                    break;
+                }
                 let client_wants_close = req
                     .headers
                     .get("connection")
@@ -589,14 +759,18 @@ pub(super) fn handle_ipc_connection(
                     && pool_has_headroom
                     && (req_idx + 1 < MAX_KEEPALIVE_REQUESTS_PER_CONN);
                 let resp = dispatch_http_request(&req, cfg, &shell_mutex);
-                write_http_response(&mut stream, &resp, keep_alive)?;
+                if let Some(stream) = stream_slot.as_mut() {
+                    write_http_response(stream, &resp, keep_alive)?;
+                }
                 if !keep_alive {
                     break;
                 }
             }
             Ok(None) => break,
             Err(err_resp) => {
-                let _ = write_http_response(&mut stream, &err_resp, false);
+                if let Some(stream) = stream_slot.as_mut() {
+                    let _ = write_http_response(stream, &err_resp, false);
+                }
                 break;
             }
         }

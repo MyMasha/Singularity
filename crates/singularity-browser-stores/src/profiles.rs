@@ -5,19 +5,28 @@
 //! 100% pure Rust, atomic JSON persistence, zero external network dependencies.
 
 use crate::common::{
-    atomic_write_json as common_atomic_write_json,
+    atomic_write_with_backup as common_atomic_write_with_backup, backup_path_for,
     domain_matches_ascii_ci as host_matches_domain_ascii_ci, unix_now, AtomicJsonWriteError,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Maximum retained entries in [`ClosedSessionStack`].
 pub const MAX_CLOSED_SESSION_ENTRIES: usize = 100;
+/// Maximum persisted JSON bytes accepted when loading profile/permission/customization stores (16 MiB).
+pub const MAX_PROFILE_STORE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum origins retained in [`SitePermissionsStore::grants`].
+pub const MAX_SITE_PERMISSION_ORIGINS: usize = 2_048;
+/// Maximum origins retained in [`PerOriginZoomStore::per_origin`].
+pub const MAX_ZOOM_ORIGINS: usize = 2_048;
+/// Maximum domains retained in [`CustomizationStore::per_domain_dark_mode`].
+pub const MAX_DARK_MODE_DOMAINS: usize = 2_048;
 
 /// Errors returned by profile, container, workspace, permission, and customization stores.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -184,10 +193,44 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
-    common_atomic_write_json(path, value, true).map_err(|e| match e {
+    common_atomic_write_with_backup(path, value, true).map_err(|e| match e {
         AtomicJsonWriteError::Io(err) => ProfileError::Io(err.to_string()),
         AtomicJsonWriteError::Json(err) => ProfileError::Serialization(err.to_string()),
     })
+}
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ProfileError> {
+    let file = File::open(path).map_err(|e| ProfileError::Io(e.to_string()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| ProfileError::Io(e.to_string()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(ProfileError::Io(format!(
+            "file exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(buf)
+}
+
+fn load_json_bounded_with_backup<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<T, ProfileError> {
+    let primary_res = read_file_bounded(path, MAX_PROFILE_STORE_BYTES).and_then(|bytes| {
+        serde_json::from_slice(&bytes).map_err(|e| ProfileError::Serialization(e.to_string()))
+    });
+    match primary_res {
+        Ok(val) => Ok(val),
+        Err(primary_err) => {
+            let bak = backup_path_for(path);
+            if let Ok(bytes) = read_file_bounded(&bak, MAX_PROFILE_STORE_BYTES) {
+                if let Ok(val) = serde_json::from_slice(&bytes) {
+                    return Ok(val);
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 fn sanitize_desktop_field(input: &str) -> String {
@@ -534,8 +577,7 @@ impl ProfileRegistry {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
-        let raw = fs::read_to_string(path).map_err(|e| ProfileError::Io(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| ProfileError::Serialization(e.to_string()))
+        load_json_bounded_with_backup(path)
     }
 }
 
@@ -729,8 +771,7 @@ impl ContainerRegistry {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
-        let raw = fs::read_to_string(path).map_err(|e| ProfileError::Io(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| ProfileError::Serialization(e.to_string()))
+        load_json_bounded_with_backup(path)
     }
 }
 
@@ -1105,8 +1146,7 @@ impl WorkspaceSessionStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
-        let raw = fs::read_to_string(path).map_err(|e| ProfileError::Io(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| ProfileError::Serialization(e.to_string()))
+        load_json_bounded_with_backup(path)
     }
 }
 
@@ -1304,6 +1344,22 @@ impl SitePermissionsStore {
         now_unix: u64,
     ) {
         let key = Self::normalize_origin(origin).into_owned();
+        if !self.grants.contains_key(&key) && self.grants.len() >= MAX_SITE_PERMISSION_ORIGINS {
+            self.purge_expired(now_unix);
+            while self.grants.len() >= MAX_SITE_PERMISSION_ORIGINS {
+                let oldest = self
+                    .grants
+                    .iter()
+                    .min_by_key(|(_, m)| m.values().map(|g| g.updated_unix).max().unwrap_or(0))
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        self.grants.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
         self.grants.entry(key).or_default().insert(
             kind,
             SitePermissionGrant {
@@ -1388,8 +1444,19 @@ impl SitePermissionsStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
-        let raw = fs::read_to_string(path).map_err(|e| ProfileError::Io(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| ProfileError::Serialization(e.to_string()))
+        let mut store: Self = load_json_bounded_with_backup(path)?;
+        while store.grants.len() > MAX_SITE_PERMISSION_ORIGINS {
+            let Some(oldest) = store
+                .grants
+                .iter()
+                .min_by_key(|(_, m)| m.values().map(|g| g.updated_unix).max().unwrap_or(0))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            store.grants.remove(&oldest);
+        }
+        Ok(store)
     }
 }
 
@@ -2003,6 +2070,12 @@ impl PerOriginZoomStore {
         } else if let Some(slot) = self.per_origin.get_mut(key.as_ref()) {
             *slot = clamped;
         } else {
+            while self.per_origin.len() >= MAX_ZOOM_ORIGINS {
+                let Some(evict) = self.per_origin.keys().next().cloned() else {
+                    break;
+                };
+                self.per_origin.remove(&evict);
+            }
             self.per_origin.insert(key.into_owned(), clamped);
         }
         clamped
@@ -2133,13 +2206,42 @@ impl CustomizationStore {
         }
     }
 
+    /// Sets a per-domain OLED Dark Reader override, bounded to [`MAX_DARK_MODE_DOMAINS`].
+    pub fn set_domain_dark_mode(&mut self, domain_pattern: &str, policy: SiteDarkModePolicy) {
+        let key = domain_pattern.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if !self.per_domain_dark_mode.contains_key(&key) {
+            while self.per_domain_dark_mode.len() >= MAX_DARK_MODE_DOMAINS {
+                let Some(evict) = self.per_domain_dark_mode.keys().next().cloned() else {
+                    break;
+                };
+                self.per_domain_dark_mode.remove(&evict);
+            }
+        }
+        self.per_domain_dark_mode.insert(key, policy);
+    }
+
     pub fn save_to_path(&self, path: &Path) -> Result<(), ProfileError> {
         atomic_write_json(path, self)
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
-        let raw = fs::read_to_string(path).map_err(|e| ProfileError::Io(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| ProfileError::Serialization(e.to_string()))
+        let mut store: Self = load_json_bounded_with_backup(path)?;
+        while store.per_domain_dark_mode.len() > MAX_DARK_MODE_DOMAINS {
+            let Some(evict) = store.per_domain_dark_mode.keys().next().cloned() else {
+                break;
+            };
+            store.per_domain_dark_mode.remove(&evict);
+        }
+        while store.zoom.per_origin.len() > MAX_ZOOM_ORIGINS {
+            let Some(evict) = store.zoom.per_origin.keys().next().cloned() else {
+                break;
+            };
+            store.zoom.per_origin.remove(&evict);
+        }
+        Ok(store)
     }
 }
 

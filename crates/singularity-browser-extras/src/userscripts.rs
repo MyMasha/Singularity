@@ -17,6 +17,12 @@ use std::path::{Path, PathBuf};
 
 /// Maximum single userscript size accepted on import (4 MiB).
 pub const MAX_USERSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of entries allowed per userscript in `kv_storage`.
+pub const MAX_KV_KEYS_PER_SCRIPT: usize = 512;
+/// Maximum cumulative key+value bytes allowed per userscript in `kv_storage` (4 MiB).
+pub const MAX_KV_TOTAL_BYTES_PER_SCRIPT: usize = 4 * 1024 * 1024;
+const INDEX_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Maximum number of entries accepted from a userscript ZIP backup.
 const MAX_ZIP_IMPORT_ENTRIES: usize = 256;
 /// Maximum cumulative decompressed bytes accepted from a userscript ZIP backup (16 MiB).
@@ -1501,6 +1507,50 @@ struct UserscriptExportBundleRef<'a> {
 pub struct UserscriptManager {
     root_dir: PathBuf,
     scripts: BTreeMap<String, UserScriptRecord>,
+    index_dirty: bool,
+    last_kv_save: Option<std::time::Instant>,
+}
+
+impl Drop for UserscriptManager {
+    fn drop(&mut self) {
+        if self.index_dirty {
+            let _ = self.flush_index();
+        }
+    }
+}
+
+fn kv_total_bytes(kv: &BTreeMap<String, String>) -> usize {
+    kv.iter()
+        .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()))
+}
+
+fn insert_kv_bounded(
+    kv: &mut BTreeMap<String, String>,
+    key: &str,
+    value: String,
+) -> Result<(), String> {
+    let cur_bytes = kv_total_bytes(kv);
+    let (next_keys, next_bytes) = if let Some(prev) = kv.get(key) {
+        let adjusted = cur_bytes
+            .saturating_sub(prev.len())
+            .saturating_add(value.len());
+        (kv.len(), adjusted)
+    } else {
+        let added = key.len().saturating_add(value.len());
+        (kv.len().saturating_add(1), cur_bytes.saturating_add(added))
+    };
+    if next_keys > MAX_KV_KEYS_PER_SCRIPT {
+        return Err(format!(
+            "Userscript KV storage key limit exceeded (max {MAX_KV_KEYS_PER_SCRIPT})"
+        ));
+    }
+    if next_bytes > MAX_KV_TOTAL_BYTES_PER_SCRIPT {
+        return Err(format!(
+            "Userscript KV storage byte limit exceeded (max {MAX_KV_TOTAL_BYTES_PER_SCRIPT} bytes)"
+        ));
+    }
+    kv.insert(key.to_string(), value);
+    Ok(())
 }
 
 fn is_valid_userscript_id(id: &str) -> bool {
@@ -1516,6 +1566,8 @@ impl UserscriptManager {
         let mut mgr = Self {
             root_dir: dir,
             scripts: BTreeMap::new(),
+            index_dirty: false,
+            last_kv_save: None,
         };
         let index_path = mgr.root_dir.join("index.json");
         if index_path.is_file() {
@@ -1649,14 +1701,14 @@ impl UserscriptManager {
             .map(|s| s.as_str())
     }
 
-    /// Persistent `GM_setValue` backend.
+    /// Persistent `GM_setValue` backend (bounded to 512 keys / 4 MiB per script).
     pub fn kv_set(&mut self, script_id: &str, key: &str, value: String) -> Result<(), String> {
         let rec = self
             .scripts
             .get_mut(script_id)
             .ok_or_else(|| format!("Userscript '{}' not found", script_id))?;
-        rec.kv_storage.insert(key.to_string(), value);
-        self.save_index()
+        insert_kv_bounded(&mut rec.kv_storage, key, value)?;
+        self.maybe_save_index()
     }
 
     /// Persistent `GM_deleteValue` backend.
@@ -1667,9 +1719,18 @@ impl UserscriptManager {
             .ok_or_else(|| format!("Userscript '{}' not found", script_id))?;
         let removed = rec.kv_storage.remove(key).is_some();
         if removed {
-            self.save_index()?;
+            self.maybe_save_index()?;
         }
         Ok(removed)
+    }
+
+    /// Flushes any pending debounced `index.json` updates to disk immediately.
+    pub fn flush_index(&mut self) -> Result<(), String> {
+        if self.index_dirty {
+            self.save_index()?;
+            self.last_kv_save = Some(std::time::Instant::now());
+        }
+        Ok(())
     }
 
     /// Persistent `GM_listValues` backend.
@@ -1728,7 +1789,11 @@ impl UserscriptManager {
                     let id = self.upsert_script_in_memory(&rec.source)?;
                     if let Some(entry) = self.scripts.get_mut(&id) {
                         entry.enabled = rec.enabled;
-                        entry.kv_storage.extend(rec.kv_storage);
+                        for (k, v) in rec.kv_storage {
+                            if insert_kv_bounded(&mut entry.kv_storage, &k, v).is_err() {
+                                break;
+                            }
+                        }
                         // Never trust `granted_connect_hosts` from an imported JSON export;
                         // `upsert_script_in_memory` already preserves only hosts granted locally
                         // on this device.
@@ -1765,7 +1830,9 @@ impl UserscriptManager {
                 {
                     if let Some(entry) = self.scripts.get_mut(&id) {
                         for (k, v) in storage {
-                            entry.kv_storage.insert(k.clone(), v.to_string());
+                            if insert_kv_bounded(&mut entry.kv_storage, k, v.to_string()).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1900,7 +1967,11 @@ impl UserscriptManager {
             let id = self.upsert_script_in_memory(&src)?;
             if let Some(entry) = self.scripts.get_mut(&id) {
                 if let Some(kv) = storage_files.remove(&stem) {
-                    entry.kv_storage.extend(kv);
+                    for (k, v) in kv {
+                        if insert_kv_bounded(&mut entry.kv_storage, &k, v).is_err() {
+                            break;
+                        }
+                    }
                 }
                 if let Some(en) = options_enabled.remove(&stem) {
                     entry.enabled = en;
@@ -1923,7 +1994,19 @@ impl UserscriptManager {
         atomic_write_file(&src_path, source.as_bytes())
     }
 
-    fn save_index(&self) -> Result<(), String> {
+    fn maybe_save_index(&mut self) -> Result<(), String> {
+        self.index_dirty = true;
+        let should_write = self
+            .last_kv_save
+            .is_none_or(|t| t.elapsed() >= INDEX_SAVE_DEBOUNCE);
+        if should_write {
+            self.save_index()?;
+            self.last_kv_save = Some(std::time::Instant::now());
+        }
+        Ok(())
+    }
+
+    fn save_index(&mut self) -> Result<(), String> {
         let mut index = Vec::with_capacity(self.scripts.len());
         for rec in self.scripts.values() {
             if !is_valid_userscript_id(&rec.id) {
@@ -1941,7 +2024,9 @@ impl UserscriptManager {
         }
         let json = serde_json::to_string_pretty(&index)
             .map_err(|e| format!("Failed to serialize userscripts index: {}", e))?;
-        atomic_write_file(&self.root_dir.join("index.json"), json.as_bytes())
+        atomic_write_file(&self.root_dir.join("index.json"), json.as_bytes())?;
+        self.index_dirty = false;
+        Ok(())
     }
 }
 

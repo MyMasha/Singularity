@@ -287,6 +287,20 @@ printf 'rpm' > "${topdir}/RPMS/x86_64/singularity-browser.rpm"
     );
 }
 
+fn python_cmd() -> Command {
+    for bin in ["python3", "python"] {
+        if Command::new(bin)
+            .arg("-c")
+            .arg("import sys")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Command::new(bin);
+        }
+    }
+    Command::new("python3")
+}
+
 #[test]
 fn rt18_12_and_13_prepare_cef_win64_rejects_nested_ads_and_nested_symlink() {
     let script = repo_root().join("scripts/prepare-cef-win64.py");
@@ -333,7 +347,7 @@ with tempfile.TemporaryDirectory() as td:
         sys.exit(11)
 "#;
 
-    let out = Command::new("python3")
+    let out = python_cmd()
         .arg("-c")
         .arg(py_code)
         .arg(&script)
@@ -414,7 +428,7 @@ with tempfile.TemporaryDirectory() as td:
         sys.exit(22)
 "#;
 
-    let out = Command::new("python3")
+    let out = python_cmd()
         .arg("-c")
         .arg(py_code)
         .arg(&script)

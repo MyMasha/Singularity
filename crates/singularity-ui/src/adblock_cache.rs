@@ -22,7 +22,7 @@ use singularity_core::{
 };
 use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 #[cfg(any(target_os = "windows", test))]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -36,8 +36,69 @@ static ADBLOCK_GENERATION: AtomicU64 = AtomicU64::new(1);
 static LOGGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MIRROR_BLOCKED_DELTA: AtomicU64 = AtomicU64::new(0);
 static ADBLOCK_MIRROR: OnceLock<RwLock<Option<AdblockMirror>>> = OnceLock::new();
+static REFRESH_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(any(target_os = "windows", test))]
 static FP_SESSION_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
+
+#[cfg(any(target_os = "windows", test))]
+const MAX_COSMETIC_LRU_ENTRIES: usize = 256;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct CosmeticCssLru {
+    map: HashMap<(u64, String), (String, FingerprintProtectionLevel, bool)>,
+    order: VecDeque<(u64, String)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl CosmeticCssLru {
+    fn get(&mut self, key: &(u64, String)) -> Option<(String, FingerprintProtectionLevel, bool)> {
+        let val = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: (u64, String), val: (String, FingerprintProtectionLevel, bool)) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else {
+            while self.map.len() >= MAX_COSMETIC_LRU_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+static COSMETIC_CSS_LRU: OnceLock<Mutex<CosmeticCssLru>> = OnceLock::new();
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn cosmetic_lru() -> &'static Mutex<CosmeticCssLru> {
+    COSMETIC_CSS_LRU.get_or_init(|| Mutex::new(CosmeticCssLru::default()))
+}
+
+#[inline]
+fn refresh_lock() -> &'static Mutex<()> {
+    REFRESH_MUTEX.get_or_init(|| Mutex::new(()))
+}
 
 #[inline]
 fn mirror_lock() -> &'static RwLock<Option<AdblockMirror>> {
@@ -116,15 +177,27 @@ const COOKIE_CONSENT_COSMETIC_SELECTORS: &[&str] = &[
 /// Bumps the mirror generation so the next evaluation refreshes the read-only snapshot cleanly.
 pub(crate) fn invalidate() {
     ADBLOCK_GENERATION.fetch_add(1, Ordering::AcqRel);
+    #[cfg(any(target_os = "windows", test))]
+    {
+        if let Some(lru) = COSMETIC_CSS_LRU.get() {
+            lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
 }
 
 /// Immediately publishes a fresh read-only [`UBlockNetworkEngine`] snapshot into the RwLock mirror
 /// and advances the generation counter so lock-free readers see updated policies instantaneously.
-pub(crate) fn sync_from_engine(engine: &UBlockNetworkEngine) {
+pub fn sync_from_engine(engine: &UBlockNetworkEngine) {
     let gen = ADBLOCK_GENERATION
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
     publish_mirror(0, gen, Arc::new(engine.clone()));
+    #[cfg(any(target_os = "windows", test))]
+    {
+        if let Some(lru) = COSMETIC_CSS_LRU.get() {
+            lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
 }
 
 /// Hydrates persisted per-site Shield policies and Translate preferences from `roaming.profile`
@@ -166,12 +239,22 @@ pub(crate) fn ensure_synced(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) 
         }
     }
 
-    let fresh_engine = match shared_shell.lock() {
-        Ok(mut shell) => {
-            hydrate_persisted_profile_prefs(&mut shell);
-            Arc::new(shell.core.adblocker.clone())
+    // Serialize slow-path refreshes so concurrent CEF IO threads never deep-clone the engine together.
+    let _refresh_guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
+    {
+        let guard = read_mirror();
+        if let Some(ref m) = *guard {
+            if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
+                return;
+            }
         }
-        Err(_) => return,
+    }
+
+    let fresh_engine = {
+        let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        hydrate_persisted_profile_prefs(&mut shell);
+        Arc::new(shell.core.adblocker.clone())
     };
 
     if ADBLOCK_GENERATION.load(Ordering::Acquire) == gen {
@@ -307,18 +390,44 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
     if host.is_empty() || is_localhost_or_loopback(&host) {
         return (String::new(), FingerprintProtectionLevel::Off, false);
     }
-    let (policy, cosmetic_res) = with_mirrored_engine(|eng| {
-        let policy = eng.get_site_policy(&host);
-        let res = if policy.enabled && policy.adblock_level != AdblockLevel::Off {
-            Some(eng.cosmetic_resources_for_host(&host))
-        } else {
-            None
-        };
-        (policy, res)
-    })
-    .unwrap_or_else(|| (SiteShieldsPolicy::default(), None));
+    let mirror_gen = {
+        let guard = read_mirror();
+        guard.as_ref().map(|m| m.generation).unwrap_or(0)
+    };
+    let cache_key = (mirror_gen, host.as_ref().to_string());
+    if mirror_gen != 0 {
+        if let Some(hit) = cosmetic_lru()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return hit;
+        }
+    }
+    let (policy, cosmetic_res, actual_gen) = {
+        let guard = read_mirror();
+        match guard.as_ref() {
+            Some(m) => {
+                let policy = m.engine.get_site_policy(&host);
+                let res = if policy.enabled && policy.adblock_level != AdblockLevel::Off {
+                    Some(m.engine.cosmetic_resources_for_host(&host))
+                } else {
+                    None
+                };
+                (policy, res, m.generation)
+            }
+            None => (SiteShieldsPolicy::default(), None, 0),
+        }
+    };
     if !policy.enabled {
-        return (String::new(), FingerprintProtectionLevel::Off, false);
+        let res = (String::new(), FingerprintProtectionLevel::Off, false);
+        if actual_gen != 0 {
+            cosmetic_lru()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((actual_gen, cache_key.1), res.clone());
+        }
+        return res;
     }
 
     fn push_selector<'a>(
@@ -363,7 +472,14 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
         css.push_str(" { display: none !important; visibility: hidden !important; }\n");
     }
 
-    (css, policy.fingerprint_level, true)
+    let out = (css, policy.fingerprint_level, true);
+    if actual_gen != 0 {
+        cosmetic_lru()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((actual_gen, cache_key.1), out.clone());
+    }
+    out
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -583,20 +699,16 @@ pub(crate) fn evaluate_request(
     resource_type: NetworkResourceType,
 ) -> FilterDecision {
     if LOGGER_ACTIVE.load(Ordering::Acquire) {
-        return shared_shell
-            .lock()
-            .map(|shell| {
-                if !shell.core.adblocker.is_logger_enabled() {
-                    LOGGER_ACTIVE.store(false, Ordering::Release);
-                }
-                shell.core.adblocker.evaluate_request(
-                    request_url,
-                    request_host,
-                    first_party_host,
-                    resource_type,
-                )
-            })
-            .unwrap_or(FilterDecision::Allow);
+        let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        if !shell.core.adblocker.is_logger_enabled() {
+            LOGGER_ACTIVE.store(false, Ordering::Release);
+        }
+        return shell.core.adblocker.evaluate_request(
+            request_url,
+            request_host,
+            first_party_host,
+            resource_type,
+        );
     }
 
     let shell_key = Arc::as_ptr(shared_shell) as usize;
@@ -618,22 +730,39 @@ pub(crate) fn evaluate_request(
         }
     }
 
-    // Slow path (once at startup or after a shield policy toggle): snapshot the engine once.
-    let fresh_engine = match shared_shell.lock() {
-        Ok(mut shell) => {
-            hydrate_persisted_profile_prefs(&mut shell);
-            if shell.core.adblocker.is_logger_enabled() {
-                LOGGER_ACTIVE.store(true, Ordering::Release);
-                return shell.core.adblocker.evaluate_request(
+    // Slow path (once at startup or after a shield policy toggle): serialize refresh so concurrent
+    // CEF IO threads never deep-clone `UBlockNetworkEngine` simultaneously.
+    let _refresh_guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
+    {
+        let guard = read_mirror();
+        if let Some(ref m) = *guard {
+            if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
+                let decision = m.engine.evaluate_request(
                     request_url,
                     request_host,
                     first_party_host,
                     resource_type,
                 );
+                record_decision_delta(&decision);
+                return decision;
             }
-            Arc::new(shell.core.adblocker.clone())
         }
-        Err(_) => return FilterDecision::Allow,
+    }
+
+    let fresh_engine = {
+        let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        hydrate_persisted_profile_prefs(&mut shell);
+        if shell.core.adblocker.is_logger_enabled() {
+            LOGGER_ACTIVE.store(true, Ordering::Release);
+            return shell.core.adblocker.evaluate_request(
+                request_url,
+                request_host,
+                first_party_host,
+                resource_type,
+            );
+        }
+        Arc::new(shell.core.adblocker.clone())
     };
 
     let decision = fresh_engine.evaluate_request(

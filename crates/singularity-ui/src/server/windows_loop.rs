@@ -177,11 +177,7 @@ fn collect_extension_tabs_snapshot(
             continue;
         }
         let title = st.tab_last_titles.get(&tid).cloned().unwrap_or_default();
-        let is_muted = st
-            .tab_browsers
-            .get(&tid)
-            .map(|b| b.is_audio_muted())
-            .unwrap_or(false);
+        let is_muted = st.tab_audio_muted.get(&tid).copied().unwrap_or(false);
         let is_audible = audible_tabs.contains(&(wid, tid)) && !is_muted;
         if tid == st.active_tab_id {
             active_audible = is_audible;
@@ -729,11 +725,176 @@ fn flush_dirty_stores(
     }
 }
 
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn percent_encode_utf8(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len().saturating_mul(2));
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn build_dark_oled_error_data_url(
+    title: &str,
+    heading: &str,
+    detail: &str,
+    target_url: &str,
+    action_label: &str,
+) -> String {
+    let safe_title = escape_html_text(title);
+    let safe_heading = escape_html_text(heading);
+    let safe_detail = escape_html_text(detail);
+    let safe_url = escape_html_text(target_url);
+    let safe_action = escape_html_text(action_label);
+    let reload_js = if is_nonempty_http_url_prefix(target_url) {
+        let json_url = serde_json::to_string(target_url).unwrap_or_else(|_| "\"\"".to_string());
+        format!("location.replace({})", escape_html_text(&json_url))
+    } else {
+        "history.back()".to_string()
+    };
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{safe_title}</title>\
+<style>html,body{{margin:0;height:100%;background:#07070b;color:#f3f4f8;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center}}\
+.card{{max-width:520px;width:90%;background:#111218;border:1px solid #202330;border-radius:14px;padding:28px 30px;box-sizing:border-box}}\
+h1{{margin:0 0 10px;font-size:20px;font-weight:600;letter-spacing:-0.01em}}\
+p{{margin:0 0 8px;color:#9aa0b4;font-size:13px;line-height:1.5;word-break:break-word}}\
+.u{{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#737a91;margin-top:6px}}\
+button{{margin-top:18px;background:#2f6fed;color:#fff;border:0;border-radius:8px;padding:9px 18px;font-size:13px;font-weight:600;cursor:pointer}}\
+button:hover{{background:#3c7cff}}</style></head>\
+<body><main class=\"card\"><h1>{safe_heading}</h1><p>{safe_detail}</p>\
+<p class=\"u\">{safe_url}</p><button type=\"button\" onclick=\"{reload_js}\">{safe_action}</button></main></body></html>"
+    );
+    format!("data:text/html;charset=utf-8,{}", percent_encode_utf8(&html))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_floating_popover_state(
+    elwt: &tao::event_loop::EventLoopWindowTarget<WinEvent>,
+    wid: tao::window::WindowId,
+    st: &BrowserWindowState,
+    bind_port: u16,
+    cfg_clone: &ServerConfig,
+    proxy: &tao::event_loop::EventLoopProxy<WinEvent>,
+    ui_shell_ctx: &Option<cef::RequestContext>,
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: &CefDownloadResolver,
+    spec: FloatingPopoverOpenSpec,
+    non2xx_respawn_attempted: bool,
+    paint_timeout_respawn_attempted: bool,
+) -> Option<FloatingPopoverState> {
+    use tao::platform::windows::WindowBuilderExtWindows;
+    let (px, py) = spec.pos;
+    let (phys_w, phys_h) = (spec.size.0.max(1), spec.size.1.max(1));
+    let pop_win = tao::window::WindowBuilder::new()
+        .with_title("Singularity Popover")
+        .with_owner_window(st.window.hwnd())
+        .with_decorations(false)
+        // MUST be false for non-resizable WS_POPUP windows:
+        // tao's undecorated_shadow(true) insets WM_NCCALCSIZE by
+        // 7px left/right/bottom + 1px top assuming WS_THICKFRAME,
+        // which Windows paints as a bright white/Aero Basic border
+        // once WS_CAPTION/WS_THICKFRAME are absent. DWM rounded
+        // corners (DWMWCP_ROUND) provide native Win11 shadow cleanly.
+        .with_undecorated_shadow(false)
+        .with_skip_taskbar(true)
+        .with_resizable(false)
+        .with_maximizable(false)
+        .with_minimizable(false)
+        .with_visible(false)
+        .with_background_color((14, 15, 20, 255))
+        .with_inner_size(tao::dpi::Size::Physical(tao::dpi::PhysicalSize::new(
+            phys_w, phys_h,
+        )))
+        .with_position(tao::dpi::PhysicalPosition::new(px, py))
+        .build(elwt)
+        .ok()?;
+    configure_floating_popover_win32(pop_win.hwnd() as *mut core::ffi::c_void);
+    let pphys = pop_win.inner_size();
+    let fresh_nonce = cfg_clone.mint_bootstrap_nonce();
+    let pop_url = format!(
+        "http://127.0.0.1:{}/?boot={}&win={}&popover=1",
+        bind_port, fresh_nonce, st.session_id
+    );
+    let pop_proxy = proxy.clone();
+    let pop_sink: CefEventSink = Arc::new(move |evt| {
+        let _ = pop_proxy.send_event(WinEvent::CefCallback(wid, evt));
+    });
+    match cef_runtime::spawn_cef_child_browser(
+        pop_win.hwnd(),
+        0,
+        0,
+        pphys.width.max(1),
+        pphys.height.max(1),
+        &pop_url,
+        true,
+        false,
+        FLOATING_POPOVER_TAB_ID,
+        bind_port,
+        None,
+        None,
+        ui_shell_ctx.clone(),
+        pop_sink,
+        Arc::clone(shared_shell),
+        Arc::clone(download_resolver),
+    ) {
+        Ok(pop_b) => {
+            let pid = pop_win.id();
+            Some(FloatingPopoverState {
+                window_id: pid,
+                visible: false,
+                ready: false,
+                auto_dismiss: spec.auto_dismiss,
+                current_kind: spec.kind.clone(),
+                opened_at: std::time::Instant::now(),
+                reveal_seq: 0,
+                pending_uncloak_deadline: None,
+                expected_size: (phys_w, phys_h),
+                expected_pos: (px, py),
+                resize_correction_attempts: 0,
+                consecutive_paint_timeouts: 0,
+                non2xx_respawn_attempted,
+                paint_timeout_respawn_attempted,
+                pending_open: Some((spec.kind.clone(), spec.payload.clone())),
+                last_open_spec: Some(spec),
+                browser: pop_b,
+                window: pop_win,
+            })
+        }
+        Err(_) => {
+            drop(pop_win);
+            None
+        }
+    }
+}
+
 fn unfreeze_tab_if_frozen(
+    wid: tao::window::WindowId,
     st: &mut BrowserWindowState,
     tab_id: u64,
     fallback_url: Option<&str>,
     bind_port: u16,
+    proxy: &tao::event_loop::EventLoopProxy<WinEvent>,
 ) -> bool {
     if !st.frozen_tabs.remove(&tab_id) {
         return false;
@@ -744,7 +905,11 @@ fn unfreeze_tab_if_frozen(
                 .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
                 .or_else(|| fallback_url.map(str::to_string))
                 .unwrap_or_default();
-            cef_runtime::unfreeze_tab_via_cdp(tab_id, wake_url, bind_port);
+            let wk = st.window_key;
+            let done_proxy = proxy.clone();
+            cef_runtime::unfreeze_tab_via_cdp(wk, tab_id, wake_url, bind_port, move |ok| {
+                let _ = done_proxy.send_event(WinEvent::TabUnfreezeResult { wid, tab_id, ok });
+            });
         }
     }
     emit_ui_sync(
@@ -782,13 +947,15 @@ fn collect_visible_tab_urls<K>(windows: &HashMap<K, BrowserWindowState>) -> Vec<
 }
 
 fn reload_active_tab_checked(
+    wid: tao::window::WindowId,
     st: &mut BrowserWindowState,
     shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     bind_port: u16,
     bypass_cache: bool,
+    proxy: &tao::event_loop::EventLoopProxy<WinEvent>,
 ) {
     let active_tid = st.active_tab_id;
-    let woke = unfreeze_tab_if_frozen(st, active_tid, None, bind_port);
+    let woke = unfreeze_tab_if_frozen(wid, st, active_tid, None, bind_port, proxy);
     if woke {
         st.sync_layout();
     }
@@ -824,7 +991,7 @@ pub(super) fn run_windows_frameless_browser(
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
     smoke_opt: Option<CefSmokeTestOptions>,
 ) -> Result<(), String> {
-    use tao::dpi::{LogicalSize, PhysicalPosition as TaoPhysicalPosition, Size};
+    use tao::dpi::{PhysicalPosition as TaoPhysicalPosition, Size};
     use tao::event::{ElementState, Event, MouseButton, StartCause, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
@@ -1191,12 +1358,14 @@ pub(super) fn run_windows_frameless_browser(
     // CookieStore AND hydrate any missing encrypted Roaming auth cookies BEFORE restored tabs
     // navigate — preventing the "appeared logged out until manual F5 refresh" startup race!
     if smoke_opt.is_none() && !launched_private {
+        // Bound startup waits tightly (these CEF sync helpers drive the UI-thread message pump)
+        // so slow disk/cookie locks cannot stall first paint while keeping auth hydration intact.
         let _repaired = cef_runtime::repair_corrupted_google_cookies_cef_sync(
-            Duration::from_millis(1500),
+            Duration::from_millis(500),
         );
         let _hydrated = cef_runtime::hydrate_cookies_from_roaming_cef_sync(
             &shared_shell,
-            Duration::from_millis(1500),
+            Duration::from_millis(500),
         );
     }
 
@@ -1465,12 +1634,14 @@ pub(super) fn run_windows_frameless_browser(
 
 
     let try_auto_repair_google_cookie_mismatch =
-        |st: &mut BrowserWindowState,
+        |wid: WindowId,
+         st: &mut BrowserWindowState,
          tab_id: u64,
          url: &str,
          shared: &Arc<Mutex<SingularityBrowserShell>>,
          last_global_at: &mut Option<std::time::Instant>,
-         global_repair_count: &mut u32|
+         global_repair_count: &mut u32,
+         proxy: &tao::event_loop::EventLoopProxy<WinEvent>|
          -> bool {
             if !cef_runtime::is_google_cookie_mismatch_url(url) {
                 return false;
@@ -1506,17 +1677,12 @@ pub(super) fn run_windows_frameless_browser(
             let recovery_url =
                 cef_runtime::select_google_cookie_mismatch_recovery_url(prev_url, hist_entries);
 
-            let repaired = cef_runtime::recover_google_cookie_mismatch_cef_sync(
-                Duration::from_millis(1200),
+            let _ = proxy.send_event(WinEvent::RecoverGoogleCookieMismatch {
+                wid,
+                tab_id,
+                recovery_url,
                 escalate,
-            );
-            eprintln!(
-                "[singularity-cef] Detected accounts.google.com/CookieMismatch on tab {} (escalate={}) -> repaired/purged {} cookie(s), reloading recovery URL.",
-                tab_id, escalate, repaired
-            );
-            if let Some(b) = st.tab_browsers.get(&tab_id) {
-                b.load_url(&recovery_url);
-            }
+            });
             true
         };
 
@@ -1570,6 +1736,7 @@ pub(super) fn run_windows_frameless_browser(
     let mut prev_xbtn2_down = false;
     let mut last_activity_at = std::time::Instant::now();
     let mut woke_for_os_event = false;
+    let mut toasts_ticked_this_wake = false;
     let mut scheduled_cef_pump: Option<std::time::Instant> = None;
 
     fn pick_preferred_external_target_window_id(
@@ -1668,6 +1835,7 @@ pub(super) fn run_windows_frameless_browser(
                 cef_runtime::pump_cef_message_loop();
                 if has_active_toast {
                     tick_window_toasts(&mut windows, &shared_shell);
+                    toasts_ticked_this_wake = true;
                 }
                 let after = std::time::Instant::now();
                 if cef_runtime::take_cef_pump_needs_reschedule()
@@ -1686,15 +1854,51 @@ pub(super) fn run_windows_frameless_browser(
             }
             Event::MainEventsCleared => {
                 let now = std::time::Instant::now();
-                for st in windows.values_mut() {
-                    if st.floating_popover.as_ref().is_some_and(|fp| {
+                let mut fp_timeout_respawns: Vec<(WindowId, FloatingPopoverOpenSpec)> = Vec::new();
+                for (&cur_wid, st) in windows.iter_mut() {
+                    let fp_deadline_hit = st.floating_popover.as_ref().is_some_and(|fp| {
                         fp.visible
                             && (fp.ready || fp.opened_at.elapsed() >= Duration::from_secs(5))
                             && fp
                                 .pending_uncloak_deadline
                                 .is_some_and(|deadline| now >= deadline)
-                    }) {
-                        st.reveal_floating_popover_now();
+                    });
+                    if fp_deadline_hit {
+                        let mut respawn_spec: Option<FloatingPopoverOpenSpec> = None;
+                        if let Some(ref mut fp) = st.floating_popover {
+                            if fp.ready {
+                                fp.consecutive_paint_timeouts =
+                                    fp.consecutive_paint_timeouts.saturating_add(1);
+                            }
+                            let dead = !fp.browser.has_live_main_frame();
+                            if (dead || fp.consecutive_paint_timeouts >= 2)
+                                && !fp.paint_timeout_respawn_attempted
+                            {
+                                fp.paint_timeout_respawn_attempted = true;
+                                crate::crash_guard::record_runtime_diagnostic(
+                                    "floating_popover_paint_timeout_respawn",
+                                    &format!(
+                                        "kind={} dead={} timeouts={}",
+                                        fp.current_kind, dead, fp.consecutive_paint_timeouts
+                                    ),
+                                );
+                                respawn_spec = fp.last_open_spec.clone();
+                            } else if dead || fp.consecutive_paint_timeouts >= 2 {
+                                crate::crash_guard::record_runtime_diagnostic(
+                                    "floating_popover_paint_timeout_uncloak",
+                                    &format!(
+                                        "kind={} dead={} timeouts={}",
+                                        fp.current_kind, dead, fp.consecutive_paint_timeouts
+                                    ),
+                                );
+                            }
+                        }
+                        if let Some(spec) = respawn_spec {
+                            st.close_floating_popover();
+                            fp_timeout_respawns.push((cur_wid, spec));
+                        } else {
+                            st.reveal_floating_popover_now();
+                        }
                     }
                     if st.ext_popup.as_ref().is_some_and(|p| {
                         p.cloaked
@@ -1704,9 +1908,44 @@ pub(super) fn run_windows_frameless_browser(
                         st.reveal_ext_popup_now();
                     }
                 }
-                if has_active_toast {
+                for (cur_wid, spec) in fp_timeout_respawns {
+                    if let Some(st) = windows.get_mut(&cur_wid) {
+                        if let Some(mut fp) = spawn_floating_popover_state(
+                            elwt,
+                            cur_wid,
+                            st,
+                            bind_port,
+                            &cfg_clone,
+                            &proxy,
+                            &ui_shell_ctx,
+                            &shared_shell,
+                            &download_resolver,
+                            spec.clone(),
+                            false,
+                            true,
+                        ) {
+                            let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                            let (px, py) = spec.pos;
+                            let (tw, th) = (spec.size.0.max(1), spec.size.1.max(1));
+                            set_win32_window_cloaked(hwnd, true);
+                            enforce_floating_popover_style_win32(hwnd);
+                            set_floating_popover_bounds_win32(hwnd, px, py, tw, th);
+                            let _ = fp.browser.set_bounds(0, 0, tw, th);
+                            fp.visible = true;
+                            fp.reveal_seq = 1;
+                            fp.pending_uncloak_deadline =
+                                Some(std::time::Instant::now() + Duration::from_millis(3500));
+                            show_floating_popover_noactivate(hwnd);
+                            let _ = fp.browser.set_visible(true);
+                            st.floating_popover = Some(fp);
+                            next_cef_pump = std::time::Instant::now();
+                        }
+                    }
+                }
+                if has_active_toast && !toasts_ticked_this_wake {
                     tick_window_toasts(&mut windows, &shared_shell);
                 }
+                toasts_ticked_this_wake = false;
                 // Poll host AC / battery / Windows Battery Saver status every 30 s so laptop
                 // auto-activation policies engage and disengage cleanly without busy polling.
                 if now.saturating_duration_since(last_power_poll_at) >= Duration::from_secs(30) {
@@ -2029,6 +2268,9 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     }
                     if let Some(ref fp) = st.floating_popover {
+                        if fp.visible && fp.pending_uncloak_deadline.is_some() {
+                            return;
+                        }
                         if fp.visible && fp.auto_dismiss && fp.pending_uncloak_deadline.is_none() {
                             let inside_fp = is_win32_focus_inside_popup(
                                 fp.window.hwnd() as *mut core::ffi::c_void,
@@ -2930,6 +3172,58 @@ pub(super) fn run_windows_frameless_browser(
                     }
                     cef_runtime::pump_cef_message_loop();
                 }
+                WinEvent::TabUnfreezeResult { wid, tab_id, ok } => {
+                    if let Some(st) = windows.get_mut(&wid) {
+                        st.waking_frozen_tabs.remove(&tab_id);
+                        if ok {
+                            if let Some(TabBrowser::Cef(ref cb)) = st.tab_browsers.get(&tab_id) {
+                                let _ = cb.force_post_uncloak_present();
+                            }
+                        } else {
+                            let fallback = st
+                                .tab_browsers
+                                .get(&tab_id)
+                                .and_then(read_live_http_url)
+                                .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
+                                .unwrap_or_default();
+                            crate::crash_guard::record_runtime_diagnostic(
+                                "tab_unfreeze_failed",
+                                &format!(
+                                    "tab={} url={}",
+                                    tab_id,
+                                    sanitize_url_for_crash_or_log(&fallback, st.is_private)
+                                ),
+                            );
+                            if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                if is_nonempty_http_url_prefix(&fallback) {
+                                    b.load_url(&fallback);
+                                } else {
+                                    b.reload();
+                                }
+                            }
+                        }
+                    }
+                }
+                WinEvent::RecoverGoogleCookieMismatch {
+                    wid,
+                    tab_id,
+                    recovery_url,
+                    escalate,
+                } => {
+                    let repaired = cef_runtime::recover_google_cookie_mismatch_cef_sync(
+                        Duration::from_millis(450),
+                        escalate,
+                    );
+                    eprintln!(
+                        "[singularity-cef] Detected accounts.google.com/CookieMismatch on tab {} (escalate={}) -> repaired/purged {} cookie(s), reloading recovery URL.",
+                        tab_id, escalate, repaired
+                    );
+                    if let Some(st) = windows.get(&wid) {
+                        if let Some(b) = st.tab_browsers.get(&tab_id) {
+                            b.load_url(&recovery_url);
+                        }
+                    }
+                }
                 WinEvent::DownloadDirPicked { win_id, path } => {
                     if let Some(clean_dir) = validate_picked_download_dir(&path) {
                         {
@@ -3241,6 +3535,42 @@ pub(super) fn run_windows_frameless_browser(
                                     st.sync_layout();
                                 }
                             }
+                        } else if tab_id != 0 {
+                            if let Some(st) = windows.get_mut(&wid) {
+                                st.loading_tabs.remove(&tab_id);
+                                st.tab_is_loading.insert(tab_id, false);
+                                emit_tab_nav_state(st, tab_id);
+                                // Skip ERR_ABORTED (-3) and internal data: error pages.
+                                if error_code != -3 && !failed_url.starts_with("data:") {
+                                    crate::crash_guard::record_runtime_diagnostic(
+                                        "tab_load_error",
+                                        &format!(
+                                            "tab={} code={} text={} url={}",
+                                            tab_id, error_code, safe_err_text, safe_url
+                                        ),
+                                    );
+                                    let err_detail = if error_text.trim().is_empty() {
+                                        format!("Network error code {}", error_code)
+                                    } else {
+                                        format!("{} ({})", error_text.trim(), error_code)
+                                    };
+                                    let display_url = if is_private {
+                                        String::new()
+                                    } else {
+                                        failed_url.clone()
+                                    };
+                                    let data_url = build_dark_oled_error_data_url(
+                                        "Page Failed to Load",
+                                        "This page could not be loaded",
+                                        &err_detail,
+                                        &display_url,
+                                        "Reload",
+                                    );
+                                    if let Some(tab_b) = st.tab_browsers.get(&tab_id) {
+                                        tab_b.load_url(&data_url);
+                                    }
+                                }
+                            }
                         }
                     }
                     CefCallbackEvent::RenderProcessTerminated {
@@ -3345,19 +3675,163 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                         } else if let Some(st) = windows.get_mut(&wid) {
-                            // Single-shot automatic recovery for a crashed live web tab so the tab
-                            // does not stay stuck on a blank dead renderer surface.
+                            st.loading_tabs.remove(&tab_id);
+                            st.tab_is_loading.insert(tab_id, false);
+                            let last_url = st
+                                .tab_last_urls
+                                .get(&tab_id)
+                                .filter(|u| is_nonempty_http_url_prefix(u))
+                                .cloned()
+                                .or_else(|| {
+                                    st.tab_nav_history.get(&tab_id).and_then(|h| {
+                                        h.entries
+                                            .iter()
+                                            .rev()
+                                            .find(|u| is_nonempty_http_url_prefix(u))
+                                            .cloned()
+                                    })
+                                })
+                                .unwrap_or_default();
+                            crate::crash_guard::record_runtime_diagnostic(
+                                "tab_renderer_crash",
+                                &format!(
+                                    "tab={} status={} code={} url={}",
+                                    tab_id,
+                                    status,
+                                    error_code,
+                                    sanitize_url_for_crash_or_log(&last_url, st.is_private)
+                                ),
+                            );
+                            // Single-shot automatic recovery on first crash for a non-empty http(s)
+                            // URL; on repeat crash (or no reloadable URL) render a dark OLED
+                            // recovery page instead of leaving solid white forever.
                             let attempts = st.tab_crash_recoveries.entry(tab_id).or_insert(0);
-                            if *attempts < 1 {
+                            if *attempts < 1 && !last_url.is_empty() {
                                 *attempts += 1;
-                                let last_url = st.tab_last_urls.get(&tab_id).cloned().unwrap_or_default();
                                 if let Some(tab_b) = st.tab_browsers.get(&tab_id) {
-                                    if last_url.starts_with("https://") || last_url.starts_with("http://") {
-                                        tab_b.load_url(&last_url);
-                                    } else {
-                                        tab_b.reload();
+                                    tab_b.load_url(&last_url);
+                                }
+                            } else {
+                                *attempts = attempts.saturating_add(1);
+                                let display_url = if st.is_private {
+                                    String::new()
+                                } else {
+                                    last_url
+                                };
+                                let detail = format!(
+                                    "The tab renderer stopped unexpectedly (status={}, code={}).",
+                                    status, error_code
+                                );
+                                let data_url = build_dark_oled_error_data_url(
+                                    "Tab Crashed",
+                                    "Tab Crashed",
+                                    &detail,
+                                    &display_url,
+                                    "Reload Tab",
+                                );
+                                if let Some(tab_b) = st.tab_browsers.get(&tab_id) {
+                                    tab_b.load_url(&data_url);
+                                }
+                            }
+                            emit_tab_nav_state(st, tab_id);
+                        }
+                    }
+                    CefCallbackEvent::ExtPopupPageFinished { url, http_status } => {
+                        let mut fallback_ext_id: Option<String> = None;
+                        if let Some(st) = windows.get_mut(&wid) {
+                            if (200..400).contains(&http_status) {
+                                let mut bump_soon = false;
+                                if let Some(ref mut p) = st.ext_popup {
+                                    let (ew, eh) = p.expected_size;
+                                    if ew > 0 && eh > 0 {
+                                        let _ = p.browser.set_bounds(0, 0, ew, eh);
+                                    }
+                                    if p.cloaked {
+                                        let dl = std::time::Instant::now()
+                                            + Duration::from_millis(60);
+                                        if p.pending_uncloak_deadline.is_none_or(|cur| dl < cur) {
+                                            p.pending_uncloak_deadline = Some(dl);
+                                            bump_soon = true;
+                                        }
                                     }
                                 }
+                                if bump_soon {
+                                    let soon = std::time::Instant::now()
+                                        + Duration::from_millis(ACTIVE_CEF_PUMP_MS);
+                                    if next_cef_pump > soon {
+                                        next_cef_pump = soon;
+                                    }
+                                }
+                            } else {
+                                if let Some(ref p) = st.ext_popup {
+                                    crate::crash_guard::record_runtime_diagnostic(
+                                        "ext_popup_non2xx",
+                                        &format!(
+                                            "ext={} http_status={} url={}",
+                                            p.ext_id, http_status, url
+                                        ),
+                                    );
+                                    fallback_ext_id = Some(p.ext_id.clone());
+                                }
+                                st.close_ext_popup();
+                                if let Some(ext_id) = fallback_ext_id {
+                                    emit_ui_sync(
+                                        &st.ui_browser,
+                                        &serde_json::json!({ "ext_popup_fallback": ext_id }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    CefCallbackEvent::ExtPopupLoadError {
+                        error_code,
+                        error_text,
+                        failed_url,
+                    } => {
+                        if error_code == -3 {
+                            return;
+                        }
+                        if let Some(st) = windows.get_mut(&wid) {
+                            let safe_err = crate::crash_guard::anonymize_crash_text(&error_text);
+                            let safe_url = sanitize_url_for_crash_or_log(&failed_url, false);
+                            let fallback_ext_id = st.ext_popup.as_ref().map(|p| p.ext_id.clone());
+                            crate::crash_guard::record_runtime_diagnostic(
+                                "ext_popup_load_error",
+                                &format!(
+                                    "ext={:?} code={} text={} url={}",
+                                    fallback_ext_id, error_code, safe_err, safe_url
+                                ),
+                            );
+                            st.close_ext_popup();
+                            if let Some(ext_id) = fallback_ext_id {
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &serde_json::json!({ "ext_popup_fallback": ext_id }),
+                                );
+                            }
+                        }
+                    }
+                    CefCallbackEvent::ExtPopupRenderProcessTerminated {
+                        status,
+                        error_code,
+                        error_string,
+                    } => {
+                        if let Some(st) = windows.get_mut(&wid) {
+                            let safe_err = crate::crash_guard::anonymize_crash_text(&error_string);
+                            let fallback_ext_id = st.ext_popup.as_ref().map(|p| p.ext_id.clone());
+                            crate::crash_guard::record_runtime_diagnostic(
+                                "ext_popup_renderer_crash",
+                                &format!(
+                                    "ext={:?} status={} code={} err={}",
+                                    fallback_ext_id, status, error_code, safe_err
+                                ),
+                            );
+                            st.close_ext_popup();
+                            if let Some(ext_id) = fallback_ext_id {
+                                emit_ui_sync(
+                                    &st.ui_browser,
+                                    &serde_json::json!({ "ext_popup_fallback": ext_id }),
+                                );
                             }
                         }
                     }
@@ -3595,12 +4069,10 @@ pub(super) fn run_windows_frameless_browser(
                                     let (_, _, actual_w, actual_h) =
                                         get_win32_client_screen_rect(pop_hwnd)
                                             .unwrap_or((0, 0, pop_phys_w, pop_phys_h));
-                                    let _ = p.browser.set_bounds(
-                                        0,
-                                        0,
-                                        actual_w.max(1) as u32,
-                                        actual_h.max(1) as u32,
-                                    );
+                                    let exp_w = actual_w.max(1) as u32;
+                                    let exp_h = actual_h.max(1) as u32;
+                                    p.expected_size = (exp_w, exp_h);
+                                    let _ = p.browser.set_bounds(0, 0, exp_w, exp_h);
                                     if ready {
                                         cache_entry = Some((p.ext_id.clone(), clamped_w, clamped_h));
                                         if p.cloaked {
@@ -3654,7 +4126,14 @@ pub(super) fn run_windows_frameless_browser(
                     }
                     CefCallbackEvent::ReloadActiveTab { bypass_cache } => {
                         if let Some(st) = windows.get_mut(&wid) {
-                            reload_active_tab_checked(st, &shared_shell, bind_port, bypass_cache);
+                            reload_active_tab_checked(
+                                wid,
+                                st,
+                                &shared_shell,
+                                bind_port,
+                                bypass_cache,
+                                &proxy,
+                            );
                         }
                     }
                     CefCallbackEvent::OpenExtensionUrl { url } => {
@@ -4401,9 +4880,10 @@ pub(super) fn run_windows_frameless_browser(
                     CefCallbackEvent::SetTabAudioMuted { tab_id, muted } => {
                         let mut applied = false;
                         if tab_id != 0 {
-                            for st in windows.values() {
+                            for st in windows.values_mut() {
                                 if let Some(b) = st.tab_browsers.get(&tab_id) {
                                     b.set_audio_muted(muted);
+                                    st.tab_audio_muted.insert(tab_id, muted);
                                     if let Ok(mut shell) = shared_shell.lock() {
                                         if let Some(sess) = shell.media_sessions.get_mut(tab_id) {
                                             sess.is_muted = muted;
@@ -4422,11 +4902,16 @@ pub(super) fn run_windows_frameless_browser(
                             }
                         }
                         if !applied {
-                            if let Some(st) = windows.get(&wid).or_else(|| windows.values().next())
-                            {
+                            let target_wid = if windows.contains_key(&wid) {
+                                Some(wid)
+                            } else {
+                                windows.keys().next().copied()
+                            };
+                            if let Some(st) = target_wid.and_then(|k| windows.get_mut(&k)) {
                                 let target_id = st.active_tab_id;
                                 if let Some(b) = st.tab_browsers.get(&target_id) {
                                     b.set_audio_muted(muted);
+                                    st.tab_audio_muted.insert(target_id, muted);
                                     if let Ok(mut shell) = shared_shell.lock() {
                                         if let Some(sess) = shell.media_sessions.get_mut(target_id)
                                         {
@@ -4499,13 +4984,9 @@ pub(super) fn run_windows_frameless_browser(
                         }
                         if let Some(st) = windows.get_mut(&wid) {
                             if audible {
-                                unfreeze_tab_if_frozen(st, tab_id, None, bind_port);
+                                unfreeze_tab_if_frozen(wid, st, tab_id, None, bind_port, &proxy);
                             }
-                            let is_muted = st
-                                .tab_browsers
-                                .get(&tab_id)
-                                .map(|b| b.is_audio_muted())
-                                .unwrap_or(false);
+                            let is_muted = st.tab_audio_muted.get(&tab_id).copied().unwrap_or(false);
                             let tab_url = st
                                 .tab_last_urls
                                 .get(&tab_id)
@@ -4772,12 +5253,14 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                 }
                                 "toggle_mute_tab" => {
-                                    if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+                                    let active_tid = st.active_tab_id;
+                                    if let Some(b) = st.tab_browsers.get(&active_tid) {
                                         let next_muted = !b.is_audio_muted();
                                         b.set_audio_muted(next_muted);
+                                        st.tab_audio_muted.insert(active_tid, next_muted);
                                         if let Ok(mut shell) = shared_shell.lock() {
                                             if let Some(sess) =
-                                                shell.media_sessions.get_mut(st.active_tab_id)
+                                                shell.media_sessions.get_mut(active_tid)
                                             {
                                                 sess.is_muted = next_muted;
                                             }
@@ -4785,7 +5268,7 @@ pub(super) fn run_windows_frameless_browser(
                                         emit_ui_sync(
                                             &st.ui_browser,
                                             &UiAudioMutedSync {
-                                                tab_id: st.active_tab_id,
+                                                tab_id: active_tid,
                                                 audio_muted: next_muted,
                                             },
                                         );
@@ -4959,12 +5442,14 @@ pub(super) fn run_windows_frameless_browser(
                                 );
                             }
                             if try_auto_repair_google_cookie_mismatch(
+                                wid,
                                 st,
                                 tab_id,
                                 &url,
                                 &shared_shell,
                                 &mut last_google_cookie_mismatch_repair_at,
                                 &mut google_cookie_mismatch_repair_count,
+                                &proxy,
                             ) {
                                 return;
                             }
@@ -5030,12 +5515,14 @@ pub(super) fn run_windows_frameless_browser(
                                 return;
                             }
                             if try_auto_repair_google_cookie_mismatch(
+                                wid,
                                 st,
                                 tab_id,
                                 &url,
                                 &shared_shell,
                                 &mut last_google_cookie_mismatch_repair_at,
                                 &mut google_cookie_mismatch_repair_count,
+                                &proxy,
                             ) {
                                 return;
                             }
@@ -5117,32 +5604,101 @@ pub(super) fn run_windows_frameless_browser(
                         http_status,
                     } => {
                         if tab_id == FLOATING_POPOVER_TAB_ID {
+                            let mut respawn_spec: Option<FloatingPopoverOpenSpec> = None;
                             if let Some(st) = windows.get_mut(&wid) {
                                 if let Some(ref mut fp) = st.floating_popover {
-                                    fp.ready = true;
-                                    if fp.visible {
-                                        if let Some((kind, payload)) = fp.pending_open.take() {
-                                            if fp.pending_uncloak_deadline.is_some() {
-                                                fp.pending_uncloak_deadline = Some(
-                                                    std::time::Instant::now()
-                                                        + Duration::from_millis(700),
+                                    let is_ok = (200..400).contains(&http_status);
+                                    if is_ok {
+                                        fp.ready = true;
+                                        fp.non2xx_respawn_attempted = false;
+                                        if fp.visible {
+                                            if let Some((kind, payload)) = fp.pending_open.take() {
+                                                if fp.pending_uncloak_deadline.is_some() {
+                                                    fp.pending_uncloak_deadline = Some(
+                                                        std::time::Instant::now()
+                                                            + Duration::from_millis(700),
+                                                    );
+                                                }
+                                                dispatch_floating_popover_open(
+                                                    &fp.browser,
+                                                    &kind,
+                                                    &payload,
+                                                    fp.reveal_seq,
                                                 );
                                             }
-                                            dispatch_floating_popover_open(
-                                                &fp.browser,
-                                                &kind,
-                                                &payload,
-                                                fp.reveal_seq,
-                                            );
+                                        } else {
+                                            fp.pending_open = None;
+                                            fp.pending_uncloak_deadline = None;
+                                            let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                                            set_win32_window_cloaked(hwnd, true);
+                                            let _ = fp.browser.set_visible(false);
+                                            hide_floating_popover_win32(hwnd);
                                         }
                                     } else {
-                                        fp.pending_open = None;
-                                        fp.pending_uncloak_deadline = None;
+                                        fp.ready = false;
+                                        crate::crash_guard::record_runtime_diagnostic(
+                                            "floating_popover_non2xx",
+                                            &format!(
+                                                "kind={} http_status={} retry_used={}",
+                                                fp.current_kind,
+                                                http_status,
+                                                fp.non2xx_respawn_attempted
+                                            ),
+                                        );
+                                        if fp.visible && !fp.non2xx_respawn_attempted {
+                                            respawn_spec = fp.last_open_spec.clone().or_else(|| {
+                                                fp.pending_open.clone().map(|(kind, payload)| {
+                                                    FloatingPopoverOpenSpec {
+                                                        kind,
+                                                        payload,
+                                                        pos: fp.expected_pos,
+                                                        size: fp.expected_size,
+                                                        auto_dismiss: fp.auto_dismiss,
+                                                    }
+                                                })
+                                            });
+                                        } else {
+                                            fp.pending_open = None;
+                                            fp.pending_uncloak_deadline = None;
+                                            let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                                            set_win32_window_cloaked(hwnd, true);
+                                            let _ = fp.browser.set_visible(false);
+                                            hide_floating_popover_win32(hwnd);
+                                        }
+                                    }
+                                }
+                                if let Some(spec) = respawn_spec {
+                                    st.close_floating_popover();
+                                    if let Some(mut fp) = spawn_floating_popover_state(
+                                        elwt,
+                                        wid,
+                                        st,
+                                        bind_port,
+                                        &cfg_clone,
+                                        &proxy,
+                                        &ui_shell_ctx,
+                                        &shared_shell,
+                                        &download_resolver,
+                                        spec.clone(),
+                                        true,
+                                        false,
+                                    ) {
                                         let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+                                        let (px, py) = spec.pos;
+                                        let (tw, th) = (spec.size.0.max(1), spec.size.1.max(1));
                                         set_win32_window_cloaked(hwnd, true);
-                                        let _ = fp.browser.set_visible(false);
-                                        fp.window.set_visible(false);
-                                        hide_floating_popover_win32(hwnd);
+                                        enforce_floating_popover_style_win32(hwnd);
+                                        set_floating_popover_bounds_win32(hwnd, px, py, tw, th);
+                                        let _ = fp.browser.set_bounds(0, 0, tw, th);
+                                        fp.visible = true;
+                                        fp.reveal_seq = 1;
+                                        fp.pending_uncloak_deadline = Some(
+                                            std::time::Instant::now() + Duration::from_millis(3500),
+                                        );
+                                        show_floating_popover_noactivate(hwnd);
+                                        let _ = fp.browser.set_visible(true);
+                                        st.floating_popover = Some(fp);
+                                        next_cef_pump = std::time::Instant::now();
                                     }
                                 }
                             }
@@ -5165,12 +5721,14 @@ pub(super) fn run_windows_frameless_browser(
                                 .and_then(read_live_http_url)
                                 .unwrap_or(url);
                             if try_auto_repair_google_cookie_mismatch(
+                                wid,
                                 st,
                                 tab_id,
                                 &final_url,
                                 &shared_shell,
                                 &mut last_google_cookie_mismatch_repair_at,
                                 &mut google_cookie_mismatch_repair_count,
+                                &proxy,
                             ) {
                                 return;
                             }
@@ -5267,10 +5825,9 @@ pub(super) fn run_windows_frameless_browser(
                                 .and_then(read_live_http_url)
                                 .or_else(|| st.tab_last_urls.get(&tab_id).cloned());
                             let mut effective_title = title.clone();
-                            let mut is_placeholder = false;
                             if let Some(ref u) = live_url {
                                 let canon_u = canonical_tab_metadata_key(u);
-                                is_placeholder = is_placeholder_tab_title(u, &title);
+                                let is_placeholder = is_placeholder_tab_title(u, &title);
                                 if is_placeholder {
                                     let existing_real = st
                                         .tab_last_title_urls
@@ -6509,7 +7066,7 @@ pub(super) fn run_windows_frameless_browser(
                                     if needs_swap {
                                         audible_tabs.remove(&(wid, tid));
                                         st.frozen_tabs.remove(&tid);
-                                        cef_runtime::forget_frozen_tab_target(tid);
+                                        cef_runtime::forget_frozen_tab_target(st.window_key, tid);
                                         if let Some(old) = st.tab_browsers.remove(&tid) {
                                             if old.is_drm() {
                                                 old.close_force();
@@ -6519,10 +7076,12 @@ pub(super) fn run_windows_frameless_browser(
                                         st.layout_cache.invalidate_tab(Some(tid));
                                     } else {
                                         unfreeze_tab_if_frozen(
+                                            wid,
                                             st,
                                             tid,
                                             Some(&scrubbed_url),
                                             bind_port,
+                                            &proxy,
                                         );
                                     }
                                     if let Some(existing) = st.tab_browsers.get(&tid) {
@@ -6634,19 +7193,36 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     let mut layout_synced = false;
                                     let mut emitted_nav_state = false;
+                                    let mut woke_unloaded_tab = false;
                                     if st.web_visible {
                                         let mut unfroze_early = false;
                                         if st.tab_browsers.contains_key(&tab_id) {
                                             if was_frozen {
                                                 if let Some(existing) = st.tab_browsers.get(&tab_id) {
                                                     if !existing.is_drm() {
-                                                        let wake_url = st
-                                                            .tab_last_urls
-                                                            .get(&tab_id)
-                                                            .cloned()
+                                                        let wake_url = read_live_http_url(existing)
+                                                            .or_else(|| {
+                                                                st.tab_last_urls
+                                                                    .get(&tab_id)
+                                                                    .cloned()
+                                                            })
                                                             .unwrap_or_else(|| url.clone());
+                                                        let wk = st.window_key;
+                                                        let done_proxy = proxy.clone();
                                                         cef_runtime::unfreeze_tab_via_cdp(
-                                                            tab_id, wake_url, bind_port,
+                                                            wk,
+                                                            tab_id,
+                                                            wake_url,
+                                                            bind_port,
+                                                            move |ok| {
+                                                                let _ = done_proxy.send_event(
+                                                                    WinEvent::TabUnfreezeResult {
+                                                                        wid,
+                                                                        tab_id,
+                                                                        ok,
+                                                                    },
+                                                                );
+                                                            },
                                                         );
                                                         unfroze_early = true;
                                                     }
@@ -6670,8 +7246,22 @@ pub(super) fn run_windows_frameless_browser(
                                                     .clone()
                                                     .or_else(|| st.tab_last_urls.get(&tab_id).cloned())
                                                     .unwrap_or_else(|| url.clone());
+                                                let wk = st.window_key;
+                                                let done_proxy = proxy.clone();
                                                 cef_runtime::unfreeze_tab_via_cdp(
-                                                    tab_id, wake_url, bind_port,
+                                                    wk,
+                                                    tab_id,
+                                                    wake_url,
+                                                    bind_port,
+                                                    move |ok| {
+                                                        let _ = done_proxy.send_event(
+                                                            WinEvent::TabUnfreezeResult {
+                                                                wid,
+                                                                tab_id,
+                                                                ok,
+                                                            },
+                                                        );
+                                                    },
                                                 );
                                             }
                                             if let Some(live_url) = live_http_url {
@@ -6830,6 +7420,9 @@ pub(super) fn run_windows_frameless_browser(
                                                         st.tab_last_title_urls
                                                             .insert(tab_id, canon_u);
                                                     }
+                                                    st.loading_tabs.insert(tab_id);
+                                                    st.tab_is_loading.insert(tab_id, true);
+                                                    woke_unloaded_tab = true;
                                                     spawn_content_tab(
                                                         wid,
                                                         st,
@@ -6911,6 +7504,12 @@ pub(super) fn run_windows_frameless_browser(
                                     // Pump CEF on the very next loop tick (0ms wait) so freshly
                                     // raised or newly spawned tab HWNDs commit immediately.
                                     next_cef_pump = last_activity_at;
+                                    if woke_unloaded_tab {
+                                        cef_runtime::pump_cef_message_loop();
+                                        if !cef_pump_immediate_queued.swap(true, Ordering::AcqRel) {
+                                            let _ = proxy.send_event(WinEvent::CefPump(0));
+                                        }
+                                    }
                                     sync_extension_workers_for_window(
                                         st,
                                         &audible_tabs,
@@ -6952,8 +7551,8 @@ pub(super) fn run_windows_frameless_browser(
                             UiIpcCmd::CloseTab { tab_id } => {
                                 audible_tabs.remove(&(wid, tab_id));
                                 cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
-                                cef_runtime::forget_frozen_tab_target(tab_id);
                                 if let Some(st) = windows.get_mut(&wid) {
+                                    cef_runtime::forget_frozen_tab_target(st.window_key, tab_id);
                                     st.frozen_tabs.remove(&tab_id);
                                     st.waking_frozen_tabs.remove(&tab_id);
                                     if tab_id == st.active_tab_id && st.html_fullscreen {
@@ -6988,6 +7587,7 @@ pub(super) fn run_windows_frameless_browser(
                                     st.tab_drm_opted_out.remove(&tab_id);
                                     st.loading_tabs.remove(&tab_id);
                                     st.tab_is_loading.remove(&tab_id);
+                                    st.tab_audio_muted.remove(&tab_id);
                                     st.pending_page_html_saves.remove(&tab_id);
                                     if let Ok(mut shell) = shared_shell.lock() {
                                         shell.media_sessions.remove_tab(tab_id);
@@ -7024,7 +7624,7 @@ pub(super) fn run_windows_frameless_browser(
                                     audible_tabs.remove(&(wid, tab_id));
                                     st.frozen_tabs.remove(&tab_id);
                                     st.waking_frozen_tabs.remove(&tab_id);
-                                    cef_runtime::forget_frozen_tab_target(tab_id);
+                                    cef_runtime::forget_frozen_tab_target(st.window_key, tab_id);
                                     cef_runtime::cef_cancel_tab_permission_prompts(tab_id);
                                     if let Some(b) = st.tab_browsers.remove(&tab_id) {
                                         let exact_url = read_live_http_url(&b)
@@ -7252,15 +7852,22 @@ pub(super) fn run_windows_frameless_browser(
                                     } else {
                                         Some(root_dir.clone())
                                     };
+                                    let tab_hwnd = st
+                                        .tab_browsers
+                                        .get(&tab_id)
+                                        .map(|b| b.hwnd() as isize)
+                                        .unwrap_or(0);
                                     st.waking_frozen_tabs.remove(&tab_id);
                                     st.frozen_tabs.insert(tab_id);
                                     st.sync_layout();
                                     cef_runtime::freeze_tab_via_cdp(
+                                        st.window_key,
                                         tab_id,
                                         url,
                                         bind_port,
                                         visible_urls,
                                         snapshot_root,
+                                        tab_hwnd,
                                     );
                                 }
                             }
@@ -7322,7 +7929,7 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                     audible_tabs.remove(&(wid, tid));
                                     st.frozen_tabs.remove(&tid);
-                                    cef_runtime::forget_frozen_tab_target(tid);
+                                    cef_runtime::forget_frozen_tab_target(st.window_key, tid);
                                     if let Some(old) = st.tab_browsers.remove(&tid) {
                                         if old.is_drm() {
                                             old.close_force();
@@ -7682,9 +8289,9 @@ pub(super) fn run_windows_frameless_browser(
                                 let pop_hwnd = popup_win.hwnd() as *mut core::ffi::c_void;
                                 enable_win32_immersive_dark_window(pop_hwnd);
                                 if !open_options {
-                                    // DWM-cloak BEFORE showing so Chromium composites, runs rAF,
-                                    // and settles to its final intrinsic size completely offscreen;
-                                    // the user sees a single crisp reveal with zero resize jumps.
+                                    // DWM-cloak and enforce borderless WS_POPUP style + bounds
+                                    // BEFORE spawning the child CEF browser and BEFORE calling
+                                    // show_floating_popover_noactivate so zero blank/black flash occurs.
                                     set_win32_window_cloaked(pop_hwnd, true);
                                     enforce_floating_popover_style_win32(pop_hwnd);
                                     set_floating_popover_bounds_win32(
@@ -7694,7 +8301,6 @@ pub(super) fn run_windows_frameless_browser(
                                         pop_phys_w.max(1) as u32,
                                         pop_phys_h.max(1) as u32,
                                     );
-                                    show_floating_popover_noactivate(pop_hwnd);
                                 } else {
                                     ensure_win32_clip_children(pop_hwnd);
                                 }
@@ -7787,6 +8393,10 @@ pub(super) fn run_windows_frameless_browser(
                                     Arc::clone(&shared_shell),
                                     Arc::clone(&download_resolver),
                                 ) {
+                                    if !open_options {
+                                        // Show the cloaked owner popup AFTER the child CEF browser exists.
+                                        show_floating_popover_noactivate(pop_hwnd);
+                                    }
                                     let now = std::time::Instant::now();
                                     let (cloaked, pending_uncloak_deadline) = if open_options {
                                         bring_win32_window_to_front(popup_win.hwnd());
@@ -7808,6 +8418,10 @@ pub(super) fn run_windows_frameless_browser(
                                         anchor_x,
                                         anchor_bottom,
                                         viewport_w,
+                                        expected_size: (
+                                            actual_w.max(1) as u32,
+                                            actual_h.max(1) as u32,
+                                        ),
                                         opened_at: now,
                                         cloaked,
                                         pending_uncloak_deadline,
@@ -7983,7 +8597,14 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::WebReload => {
                                 if let Some(st) = windows.get_mut(&wid) {
-                                    reload_active_tab_checked(st, &shared_shell, bind_port, false);
+                                    reload_active_tab_checked(
+                                        wid,
+                                        st,
+                                        &shared_shell,
+                                        bind_port,
+                                        false,
+                                        &proxy,
+                                    );
                                 }
                             }
                             UiIpcCmd::SyncTokens => {
@@ -8592,10 +9213,12 @@ pub(super) fn run_windows_frameless_browser(
                                 if action == "reload" {
                                     if let Some(st) = windows.get_mut(&wid) {
                                         reload_active_tab_checked(
+                                            wid,
                                             st,
                                             &shared_shell,
                                             bind_port,
                                             false,
+                                            &proxy,
                                         );
                                     }
                                     return;
@@ -8684,7 +9307,14 @@ pub(super) fn run_windows_frameless_browser(
                             }
                             UiIpcCmd::HardReload => {
                                 if let Some(st) = windows.get_mut(&wid) {
-                                    reload_active_tab_checked(st, &shared_shell, bind_port, true);
+                                    reload_active_tab_checked(
+                                        wid,
+                                        st,
+                                        &shared_shell,
+                                        bind_port,
+                                        true,
+                                        &proxy,
+                                    );
                                 }
                             }
                             UiIpcCmd::StopLoad => {
@@ -8702,8 +9332,9 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::SetTabAudioMuted { tab_id, muted } => {
-                                if let Some(st) = windows.get(&wid) {
+                                if let Some(st) = windows.get_mut(&wid) {
                                     let tid = if tab_id == 0 { st.active_tab_id } else { tab_id };
+                                    st.tab_audio_muted.insert(tid, muted);
                                     if let Some(b) = st.tab_browsers.get(&tid) {
                                         b.set_audio_muted(muted);
                                     }
@@ -8792,10 +9423,12 @@ pub(super) fn run_windows_frameless_browser(
                                         for &(pane_tid, pane_url_opt) in &unique_panes {
                                             if st.tab_browsers.contains_key(&pane_tid) {
                                                 unfreeze_tab_if_frozen(
+                                                    wid,
                                                     st,
                                                     pane_tid,
                                                     pane_url_opt,
                                                     bind_port,
+                                                    &proxy,
                                                 );
                                                 continue;
                                             }
@@ -9103,93 +9736,46 @@ pub(super) fn run_windows_frameless_browser(
                                         py = py.clamp(min_y, mon_max_y);
                                     }
                                     let want_auto_dismiss = auto_dismiss.unwrap_or(true);
+                                    let target_w = phys_w.max(1) as u32;
+                                    let target_h = phys_h.max(1) as u32;
+                                    let open_spec = FloatingPopoverOpenSpec {
+                                        kind: kind.clone(),
+                                        payload: payload.clone(),
+                                        pos: (px, py),
+                                        size: (target_w, target_h),
+                                        auto_dismiss: want_auto_dismiss,
+                                    };
+
+                                    if let Some(ref fp) = st.floating_popover {
+                                        let live = fp.browser.has_live_main_frame();
+                                        let healthy = live && fp.consecutive_paint_timeouts < 2;
+                                        if !healthy {
+                                            crate::crash_guard::record_runtime_diagnostic(
+                                                "floating_popover_respawn",
+                                                &format!(
+                                                    "kind={} live={} timeouts={}",
+                                                    kind, live, fp.consecutive_paint_timeouts
+                                                ),
+                                            );
+                                            st.close_floating_popover();
+                                        }
+                                    }
 
                                     if st.floating_popover.is_none() {
-                                        if let Ok(pop_win) = WindowBuilder::new()
-                                            .with_title("Singularity Popover")
-                                            .with_owner_window(st.window.hwnd())
-                                            .with_decorations(false)
-                                            // MUST be false for non-resizable WS_POPUP windows:
-                                            // tao's undecorated_shadow(true) insets WM_NCCALCSIZE by
-                                            // 7px left/right/bottom + 1px top assuming WS_THICKFRAME,
-                                            // which Windows paints as a bright white/Aero Basic border
-                                            // once WS_CAPTION/WS_THICKFRAME are absent. DWM rounded
-                                            // corners (DWMWCP_ROUND) provide native Win11 shadow cleanly.
-                                            .with_undecorated_shadow(false)
-                                            .with_skip_taskbar(true)
-                                            .with_resizable(false)
-                                            .with_maximizable(false)
-                                            .with_minimizable(false)
-                                            .with_visible(false)
-                                            .with_background_color((14, 15, 20, 255))
-                                            .with_inner_size(Size::Physical(
-                                                tao::dpi::PhysicalSize::new(
-                                                    phys_w.max(1) as u32,
-                                                    phys_h.max(1) as u32,
-                                                ),
-                                            ))
-                                            .with_position(TaoPhysicalPosition::new(px, py))
-                                            .build(elwt)
-                                        {
-                                            configure_floating_popover_win32(
-                                                pop_win.hwnd() as *mut core::ffi::c_void,
-                                            );
-                                            let pphys = pop_win.inner_size();
-                                            let fresh_nonce = cfg_clone.mint_bootstrap_nonce();
-                                            let pop_url = format!(
-                                                "http://127.0.0.1:{}/?boot={}&win={}&popover=1",
-                                                bind_port, fresh_nonce, st.session_id
-                                            );
-                                            let pop_proxy = proxy.clone();
-                                            let pop_sink: CefEventSink = Arc::new(move |evt| {
-                                                let _ = pop_proxy
-                                                    .send_event(WinEvent::CefCallback(wid, evt));
-                                            });
-                                            if let Ok(pop_b) = cef_runtime::spawn_cef_child_browser(
-                                                pop_win.hwnd(),
-                                                0,
-                                                0,
-                                                pphys.width.max(1),
-                                                pphys.height.max(1),
-                                                &pop_url,
-                                                true,
-                                                false,
-                                                FLOATING_POPOVER_TAB_ID,
-                                                bind_port,
-                                                None,
-                                                None,
-                                                ui_shell_ctx.clone(),
-                                                pop_sink,
-                                                Arc::clone(&shared_shell),
-                                                Arc::clone(&download_resolver),
-                                            ) {
-                                                let pid = pop_win.id();
-                                                st.floating_popover = Some(FloatingPopoverState {
-                                                    window_id: pid,
-                                                    visible: false,
-                                                    ready: false,
-                                                    auto_dismiss: want_auto_dismiss,
-                                                    current_kind: kind.clone(),
-                                                    opened_at: std::time::Instant::now(),
-                                                    reveal_seq: 0,
-                                                    pending_uncloak_deadline: None,
-                                                    expected_size: (
-                                                        phys_w.max(1) as u32,
-                                                        phys_h.max(1) as u32,
-                                                    ),
-                                                    expected_pos: (px, py),
-                                                    resize_correction_attempts: 0,
-                                                    pending_open: Some((
-                                                        kind.clone(),
-                                                        payload.clone(),
-                                                    )),
-                                                    browser: pop_b,
-                                                    window: pop_win,
-                                                });
-                                            } else {
-                                                drop(pop_win);
-                                            }
-                                        }
+                                        st.floating_popover = spawn_floating_popover_state(
+                                            elwt,
+                                            wid,
+                                            st,
+                                            bind_port,
+                                            &cfg_clone,
+                                            &proxy,
+                                            &ui_shell_ctx,
+                                            &shared_shell,
+                                            &download_resolver,
+                                            open_spec.clone(),
+                                            false,
+                                            false,
+                                        );
                                     }
 
                                     if let Some(ref mut fp) = st.floating_popover {
@@ -9207,11 +9793,12 @@ pub(super) fn run_windows_frameless_browser(
                                             fp.window.set_maximized(false);
                                         }
                                         enforce_floating_popover_style_win32(hwnd);
-                                        let target_w = phys_w.max(1) as u32;
-                                        let target_h = phys_h.max(1) as u32;
                                         fp.expected_size = (target_w, target_h);
                                         fp.expected_pos = (px, py);
                                         fp.resize_correction_attempts = 0;
+                                        fp.non2xx_respawn_attempted = false;
+                                        fp.paint_timeout_respawn_attempted = false;
+                                        fp.last_open_spec = Some(open_spec);
                                         set_floating_popover_bounds_win32(
                                             hwnd, px, py, target_w, target_h,
                                         );
@@ -9222,7 +9809,6 @@ pub(super) fn run_windows_frameless_browser(
                                         fp.opened_at = std::time::Instant::now();
                                         fp.reveal_seq = fp.reveal_seq.wrapping_add(1).max(1);
                                         let reveal_seq = fp.reveal_seq;
-                                        let _ = fp.browser.set_visible(true);
                                         if !was_visible_same_kind {
                                             let timeout_ms = if fp.ready { 700 } else { 3500 };
                                             fp.pending_uncloak_deadline = Some(
@@ -9233,6 +9819,7 @@ pub(super) fn run_windows_frameless_browser(
                                         } else if !want_auto_dismiss {
                                             show_floating_popover_noactivate(hwnd);
                                         }
+                                        let _ = fp.browser.set_visible(true);
                                         if fp.ready {
                                             fp.pending_open = None;
                                             dispatch_floating_popover_open(
@@ -9264,6 +9851,10 @@ pub(super) fn run_windows_frameless_browser(
                                         },
                                     );
                                     if should_reveal {
+                                        if let Some(ref mut fp) = st.floating_popover {
+                                            fp.consecutive_paint_timeouts = 0;
+                                            fp.paint_timeout_respawn_attempted = false;
+                                        }
                                         st.reveal_floating_popover_now();
                                     }
                                 }
@@ -9372,6 +9963,7 @@ pub(super) fn run_windows_frameless_browser(
                                         "mute" => {
                                             if let Some(b) = st.tab_browsers.get(&tid) {
                                                 b.set_audio_muted(true);
+                                                st.tab_audio_muted.insert(tid, true);
                                                 if let Ok(mut shell) = shared_shell.lock() {
                                                     if let Some(sess) =
                                                         shell.media_sessions.get_mut(tid)
@@ -9391,6 +9983,7 @@ pub(super) fn run_windows_frameless_browser(
                                         "unmute" => {
                                             if let Some(b) = st.tab_browsers.get(&tid) {
                                                 b.set_audio_muted(false);
+                                                st.tab_audio_muted.insert(tid, false);
                                                 if let Ok(mut shell) = shared_shell.lock() {
                                                     if let Some(sess) =
                                                         shell.media_sessions.get_mut(tid)
@@ -9411,6 +10004,7 @@ pub(super) fn run_windows_frameless_browser(
                                             if let Some(b) = st.tab_browsers.get(&tid) {
                                                 let next = !b.is_audio_muted();
                                                 b.set_audio_muted(next);
+                                                st.tab_audio_muted.insert(tid, next);
                                                 if let Ok(mut shell) = shared_shell.lock() {
                                                     if let Some(sess) =
                                                         shell.media_sessions.get_mut(tid)

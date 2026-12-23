@@ -257,15 +257,13 @@ pub(super) fn fetch_and_rewrite_external_page(
                         );
                     }
                 };
-                let decision = {
-                    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    shell.core.adblocker.evaluate_request(
-                        &current_url,
-                        &host,
-                        &host,
-                        NetworkResourceType::MainFrameDocument,
-                    )
-                };
+                let decision = crate::adblock_cache::evaluate_request(
+                    shell_mutex,
+                    &current_url,
+                    &host,
+                    &host,
+                    NetworkResourceType::MainFrameDocument,
+                );
                 if let FilterDecision::BlockedByDomainRule(rule)
                 | FilterDecision::BlockedByPatternRule(rule) = decision
                 {

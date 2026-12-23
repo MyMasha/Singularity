@@ -27,7 +27,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -4833,6 +4833,21 @@ fn backup_path_for(path: &Path) -> Option<PathBuf> {
     Some(path.with_file_name(bak_name))
 }
 
+const MAX_PAGE_TOOLS_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_json_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON file exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
+
 fn load_json_with_backup<T, F>(path: &Path, default_fn: F) -> Result<T, PageToolsError>
 where
     T: serde::de::DeserializeOwned,
@@ -4840,16 +4855,16 @@ where
 {
     let bak_path = backup_path_for(path);
     if path.exists() {
-        let primary_res = std::fs::read_to_string(path)
+        let primary_res = read_json_bounded(path, MAX_PAGE_TOOLS_JSON_BYTES)
             .map_err(PageToolsError::from)
-            .and_then(|raw| serde_json::from_str(&raw).map_err(PageToolsError::from));
+            .and_then(|raw| serde_json::from_slice(&raw).map_err(PageToolsError::from));
         match primary_res {
             Ok(val) => return Ok(val),
             Err(primary_err) => {
                 if let Some(ref bak) = bak_path {
                     if bak.exists() {
-                        if let Ok(raw) = std::fs::read_to_string(bak) {
-                            if let Ok(val) = serde_json::from_str(&raw) {
+                        if let Ok(raw) = read_json_bounded(bak, MAX_PAGE_TOOLS_JSON_BYTES) {
+                            if let Ok(val) = serde_json::from_slice(&raw) {
                                 return Ok(val);
                             }
                         }
@@ -4861,8 +4876,8 @@ where
     }
     if let Some(ref bak) = bak_path {
         if bak.exists() {
-            let raw = std::fs::read_to_string(bak)?;
-            return Ok(serde_json::from_str(&raw)?);
+            let raw = read_json_bounded(bak, MAX_PAGE_TOOLS_JSON_BYTES)?;
+            return Ok(serde_json::from_slice(&raw)?);
         }
     }
     Ok(default_fn())
@@ -4883,31 +4898,56 @@ fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<(), std::io::Err
             std::fs::create_dir_all(parent)?;
         }
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(base_name);
-    tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
-    let tmp_path = path.with_file_name(tmp_name);
 
-    let mut bak_name = base_name.to_os_string();
-    bak_name.push(".bak");
-    let bak_path: PathBuf = path.with_file_name(bak_name);
+    let make_tmp_path = |suffix: &str| -> PathBuf {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(base_name);
+        tmp_name.push(format!(".{suffix}.{}.{}", std::process::id(), seq));
+        path.with_file_name(tmp_name)
+    };
 
-    let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = std::fs::OpenOptions::new()
+    let mut allocated: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..32 {
+        let candidate = make_tmp_path("tmp");
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
+            .open(&candidate)
+        {
+            Ok(f) => {
+                allocated = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file",
+        )
+    })?;
+
+    let write_res = tmp_file.write_all(data).and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
+
     if path.exists() {
-        let _ = std::fs::copy(path, &bak_path);
+        let mut bak_name = base_name.to_os_string();
+        bak_name.push(".bak");
+        let bak_path: PathBuf = path.with_file_name(bak_name);
+        let bak_tmp_path = make_tmp_path("bak.tmp");
+        let staged = std::fs::hard_link(path, &bak_tmp_path).is_ok()
+            || std::fs::copy(path, &bak_tmp_path).is_ok();
+        if staged {
+            let _ = std::fs::rename(&bak_tmp_path, &bak_path);
+        }
+        let _ = std::fs::remove_file(&bak_tmp_path);
     }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);

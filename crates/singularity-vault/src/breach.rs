@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -66,6 +66,12 @@ impl Default for OfflineBreachBloomFilter {
 }
 
 impl OfflineBreachBloomFilter {
+    /// Returns a process-wide lazily initialized shared [`OfflineBreachBloomFilter`].
+    pub fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<OfflineBreachBloomFilter>> = OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Arc::new(Self::default())))
+    }
+
     pub fn new(bit_count: usize, k_hashes: u32) -> Self {
         let clamped_bits = bit_count.clamp(64, usize::MAX - 63);
         let words = clamped_bits.div_ceil(64);

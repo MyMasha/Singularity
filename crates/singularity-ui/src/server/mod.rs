@@ -95,6 +95,8 @@ use windows_loop::run_windows_frameless_browser;
 const BRAND_LOGO_128_PNG: &[u8] = include_bytes!("../../assets/logo_128.png");
 const MAX_CONCURRENT_CONNECTIONS: usize = 96;
 const HTTP_WORKER_THREADS: usize = 32;
+const SLOW_IO_WORKER_THREADS: usize = 16;
+const MAX_SLOW_IO_QUEUE: usize = 64;
 const MAX_KEEPALIVE_REQUESTS_PER_CONN: usize = 64;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_UNAUTH_HTTP_BODY_BYTES: usize = 64 * 1024;

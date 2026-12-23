@@ -307,76 +307,129 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
         ) != 0
     };
 
-    // Enumerate all processes once and walk the descendant tree of `GetCurrentProcessId()` so
-    // background CEF renderer/utility child processes receive EcoQoS alongside the browser host,
-    // while real-time AudioService and GPU processes remain exempt when enabling EcoQoS.
+    // Offload descendant `CreateToolhelp32Snapshot` + `OpenProcess` + `NtQueryInformationProcess`
+    // sweep onto a single debounced background thread so toggling EcoQoS never stalls the Win32
+    // UI thread, while keeping real-time AudioService and GPU processes exempt when enabling EcoQoS.
     let root_pid = unsafe { GetCurrentProcessId() };
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
-        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
-        let mut entry = ProcessEntry32W {
-            dw_size: core::mem::size_of::<ProcessEntry32W>() as u32,
-            cnt_usage: 0,
-            th32_process_id: 0,
-            th32_default_heap_id: 0,
-            th32_module_id: 0,
-            cnt_threads: 0,
-            th32_parent_process_id: 0,
-            pc_pri_class_base: 0,
-            dw_flags: 0,
-            sz_exe_file: [0u16; 260],
-        };
-        if unsafe { Process32FirstW(snap, &mut entry) != 0 } {
-            loop {
-                if entry.th32_process_id != 0 {
-                    pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
-                }
-                entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
-                if unsafe { Process32NextW(snap, &mut entry) == 0 } {
-                    break;
-                }
-            }
-        }
-        unsafe {
-            let _ = CloseHandle(snap);
-        }
-
-        let mut visited: HashSet<u32> = HashSet::new();
-        let mut queue: VecDeque<u32> = VecDeque::new();
-        visited.insert(root_pid);
-        queue.push_back(root_pid);
-        while let Some(parent_pid) = queue.pop_front() {
-            for &(pid, ppid) in &pairs {
-                if ppid == parent_pid && visited.insert(pid) {
-                    queue.push_back(pid);
-                    unsafe {
-                        let desired_access = if enabled {
-                            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
-                        } else {
-                            PROCESS_SET_INFORMATION
-                        };
-                        let h_child = OpenProcess(desired_access, 0, pid);
-                        if !h_child.is_null() {
-                            // Fail closed when enabling EcoQoS: if we cannot inspect a child's
-                            // command line, skip throttling it rather than risking AudioService/GPU.
-                            // Disabling (`enabled == false`) always clears EcoQoS unconditionally.
-                            let skip_child = enabled
-                                && query_win32_process_cmdline(h_child).map_or(true, |cmd| {
-                                    crate::common::should_skip_child_process_eco_qos(&cmd)
-                                });
-                            if !skip_child {
-                                let _ = SetProcessInformation(
-                                    h_child,
-                                    PROCESS_POWER_THROTTLING_CLASS,
-                                    (&mut state as *mut ProcessPowerThrottlingState).cast(),
-                                    state_size,
-                                );
+    static PENDING_ECO_QOS: std::sync::OnceLock<std::sync::Mutex<Option<bool>>> =
+        std::sync::OnceLock::new();
+    static ECO_QOS_WORKER_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let slot = PENDING_ECO_QOS.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(enabled);
+    }
+    if ECO_QOS_WORKER_ACTIVE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        let spawned = std::thread::Builder::new()
+            .name("sg-eco-qos".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                loop {
+                    let next_enabled = {
+                        let slot = PENDING_ECO_QOS.get_or_init(|| std::sync::Mutex::new(None));
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.take() {
+                            Some(val) => val,
+                            None => {
+                                ECO_QOS_WORKER_ACTIVE
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                break;
                             }
-                            let _ = CloseHandle(h_child);
+                        }
+                    };
+                    let mut child_state = ProcessPowerThrottlingState {
+                        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                        control_mask: if next_enabled {
+                            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                        } else {
+                            0
+                        },
+                        state_mask: if next_enabled {
+                            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                        } else {
+                            0
+                        },
+                    };
+                    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+                    if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+                        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
+                        let mut entry = ProcessEntry32W {
+                            dw_size: core::mem::size_of::<ProcessEntry32W>() as u32,
+                            cnt_usage: 0,
+                            th32_process_id: 0,
+                            th32_default_heap_id: 0,
+                            th32_module_id: 0,
+                            cnt_threads: 0,
+                            th32_parent_process_id: 0,
+                            pc_pri_class_base: 0,
+                            dw_flags: 0,
+                            sz_exe_file: [0u16; 260],
+                        };
+                        if unsafe { Process32FirstW(snap, &mut entry) != 0 } {
+                            loop {
+                                if entry.th32_process_id != 0 {
+                                    pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                                }
+                                entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+                                if unsafe { Process32NextW(snap, &mut entry) == 0 } {
+                                    break;
+                                }
+                            }
+                        }
+                        unsafe {
+                            let _ = CloseHandle(snap);
+                        }
+
+                        let mut visited: HashSet<u32> = HashSet::new();
+                        let mut queue: VecDeque<u32> = VecDeque::new();
+                        visited.insert(root_pid);
+                        queue.push_back(root_pid);
+                        while let Some(parent_pid) = queue.pop_front() {
+                            for &(pid, ppid) in &pairs {
+                                if ppid == parent_pid && visited.insert(pid) {
+                                    queue.push_back(pid);
+                                    unsafe {
+                                        let desired_access = if next_enabled {
+                                            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+                                        } else {
+                                            PROCESS_SET_INFORMATION
+                                        };
+                                        let h_child = OpenProcess(desired_access, 0, pid);
+                                        if !h_child.is_null() {
+                                            // Fail closed when enabling EcoQoS: if we cannot inspect a child's
+                                            // command line, skip throttling it rather than risking AudioService/GPU.
+                                            // Disabling (`enabled == false`) always clears EcoQoS unconditionally.
+                                            let skip_child = next_enabled
+                                                && query_win32_process_cmdline(h_child).map_or(true, |cmd| {
+                                                    crate::common::should_skip_child_process_eco_qos(&cmd)
+                                                });
+                                            if !skip_child {
+                                                let _ = SetProcessInformation(
+                                                    h_child,
+                                                    PROCESS_POWER_THROTTLING_CLASS,
+                                                    (&mut child_state as *mut ProcessPowerThrottlingState).cast(),
+                                                    state_size,
+                                                );
+                                            }
+                                            let _ = CloseHandle(h_child);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+            });
+        if spawned.is_err() {
+            ECO_QOS_WORKER_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 

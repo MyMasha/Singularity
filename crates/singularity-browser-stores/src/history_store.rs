@@ -637,7 +637,10 @@ impl HistoryStore {
                 rec.total_dwell_ms = rec.total_dwell_ms.saturating_sub(evicted_dwell);
                 if rec.visit_count == 0 {
                     should_remove = true;
-                } else if rec.last_visit_unix == evicted_time {
+                } else if rec.last_visit_unix == evicted_time && !self.visits_sorted_by_time {
+                    // When `visits_sorted_by_time` is true, every surviving visit has
+                    // `visit_time_unix >= evicted_time` and `<= last_visit_unix == evicted_time`,
+                    // so `last_visit_unix` is guaranteed unchanged in O(1).
                     needs_last_visit_recompute = true;
                 }
             }
@@ -646,12 +649,18 @@ impl HistoryStore {
                     self.url_to_id.remove(&removed.url);
                 }
             } else if needs_last_visit_recompute {
-                let new_last = self.visits[self.visits_head..]
-                    .iter()
-                    .filter(|v| v.url_id == evicted_url_id)
-                    .map(|v| v.visit_time_unix)
-                    .max()
-                    .unwrap_or(0);
+                let mut new_last = 0u64;
+                for v in self.visits[self.visits_head..].iter().rev() {
+                    if v.url_id == evicted_url_id {
+                        if v.visit_time_unix >= evicted_time {
+                            new_last = v.visit_time_unix;
+                            break;
+                        }
+                        if v.visit_time_unix > new_last {
+                            new_last = v.visit_time_unix;
+                        }
+                    }
+                }
                 if let Some(rec) = self.urls.get_mut(&evicted_url_id) {
                     rec.last_visit_unix = new_last;
                 }

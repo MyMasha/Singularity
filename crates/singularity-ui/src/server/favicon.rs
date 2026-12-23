@@ -374,9 +374,22 @@ pub(super) fn try_acquire_favicon_fetch_slot() -> Option<FaviconFetchGuard> {
     }
 }
 
-pub(super) fn fetch_favicon_bytes_safe(
+fn normalize_favicon_dns_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_rfc2606_invalid_host(norm_host: &str) -> bool {
+    norm_host == "invalid" || norm_host.ends_with(".invalid")
+}
+
+fn fetch_favicon_bytes_safe_with_dns_cache(
     start_url: &str,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    failed_dns_hosts: &mut Vec<String>,
 ) -> Option<(Vec<u8>, &'static str)> {
     const MAX_FAVICON_BYTES: usize = 131_072;
     let uniform_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -387,27 +400,40 @@ pub(super) fn fetch_favicon_bytes_safe(
             current_url = strip_trailing_dot_from_url_host(&current_url);
         }
         let (host, port) = parse_http_url_authority(&current_url).ok()?;
-        // Lock `shell_mutex` ONLY for fast in-memory adblocker + Arc<KillSwitch> clone,
-        // then DROP it BEFORE blocking DNS so slow DNS never freezes the UI thread!
+        // Evaluate adblock rules via the lock-free RwLock mirror instead of locking `shell_mutex`,
+        // then briefly clone `Arc<AtomicSocketKillSwitch>` and drop `shell_mutex` BEFORE DNS!
+        let decision = crate::adblock_cache::evaluate_request(
+            shell_mutex,
+            &current_url,
+            &host,
+            &host,
+            NetworkResourceType::Image,
+        );
+        if matches!(
+            decision,
+            FilterDecision::BlockedByDomainRule(_) | FilterDecision::BlockedByPatternRule(_)
+        ) {
+            return None;
+        }
+        let norm_host = normalize_favicon_dns_host(&host);
+        if is_rfc2606_invalid_host(&norm_host)
+            || failed_dns_hosts.iter().any(|h| h == &norm_host)
+        {
+            return None;
+        }
         let kill_switch = {
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            let decision = shell.core.adblocker.evaluate_request(
-                &current_url,
-                &host,
-                &host,
-                NetworkResourceType::Image,
-            );
-            if matches!(
-                decision,
-                FilterDecision::BlockedByDomainRule(_) | FilterDecision::BlockedByPatternRule(_)
-            ) {
-                return None;
-            }
             shell.core.mullvad_vpn.kill_switch().clone()
         };
-        let resolved_ips = kill_switch
-            .authorize_outbound_host_and_dns(&host, port)
-            .ok()?;
+        let resolved_ips = match kill_switch.authorize_outbound_host_and_dns(&host, port) {
+            Ok(ips) => ips,
+            Err(_) => {
+                if !norm_host.is_empty() && !failed_dns_hosts.iter().any(|h| h == &norm_host) {
+                    failed_dns_hosts.push(norm_host);
+                }
+                return None;
+            }
+        };
         if resolved_ips.is_empty()
             || resolved_ips
                 .iter()
@@ -624,8 +650,11 @@ fn handle_private_favicon_request(
         return HttpResponse::text("503 Service Unavailable", "Favicon fetcher busy")
             .with_header("Cache-Control", "no-store");
     };
+    let mut failed_dns_hosts = Vec::new();
     for cand in candidates {
-        if let Some((bytes, mime)) = fetch_favicon_bytes_safe(cand, shell_mutex) {
+        if let Some((bytes, mime)) =
+            fetch_favicon_bytes_safe_with_dns_cache(cand, shell_mutex, &mut failed_dns_hosts)
+        {
             return HttpResponse::new("200 OK", mime, bytes)
                 .with_header("Cache-Control", "no-store")
                 .with_header("Content-Security-Policy", FAVICON_CSP);
@@ -778,6 +807,7 @@ pub(super) fn handle_favicon_request_with_cfg(
     };
 
     let mut fetcher_busy = false;
+    let mut failed_dns_hosts = Vec::new();
     for ((cand, key), &is_miss) in cand_keys.iter().zip(ram_misses.iter()) {
         if is_miss {
             continue;
@@ -814,7 +844,11 @@ pub(super) fn handle_favicon_request_with_cfg(
                     fetcher_busy = true;
                     break;
                 };
-                if let Some((bytes, mime)) = fetch_favicon_bytes_safe(cand, shell_mutex) {
+                if let Some((bytes, mime)) = fetch_favicon_bytes_safe_with_dns_cache(
+                    cand,
+                    shell_mutex,
+                    &mut failed_dns_hosts,
+                ) {
                     if !is_now_private() {
                         let _ = std::fs::create_dir_all(&favicons_dir);
                         maybe_prune_favicon_cache(&favicons_dir);
@@ -928,17 +962,29 @@ mod opt09_favicon_tests {
             SingleflightRole::Leader(g) => g,
             SingleflightRole::Follower(_) => panic!("first caller must be leader"),
         };
+        let followers_registered = Arc::new(AtomicUsize::new(0));
         let mut follower_handles = Vec::new();
         for _ in 0..4 {
             let k = sf_key.clone();
+            let registered = Arc::clone(&followers_registered);
             follower_handles.push(std::thread::spawn(move || {
                 match enter_favicon_singleflight(&k) {
-                    SingleflightRole::Follower(entry) => wait_for_favicon_singleflight(&entry),
+                    SingleflightRole::Follower(entry) => {
+                        registered.fetch_add(1, Ordering::Release);
+                        wait_for_favicon_singleflight(&entry)
+                    }
                     SingleflightRole::Leader(_) => panic!("concurrent caller must be follower"),
                 }
             }));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let wait_start = Instant::now();
+        while followers_registered.load(Ordering::Acquire) < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "timed out waiting for singleflight followers to register"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let shared_payload: Arc<[u8]> = Arc::from(&b"\x89PNG\r\n\x1a\nSF"[..]);
         leader.complete(Some((Arc::clone(&shared_payload), "image/png")));
         for h in follower_handles {

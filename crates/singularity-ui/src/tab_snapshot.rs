@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_DIR_NAME: &str = "tab_snapshots";
@@ -32,6 +32,11 @@ const MAX_SNAPSHOT_JSON_BYTES: usize = 32 * 1024;
 pub const MAX_SNAPSHOT_JPEG_BYTES: usize = 300 * 1024;
 
 static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_PRUNE_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+static SAVES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
+static ESTIMATED_SNAPSHOT_COUNT: AtomicUsize = AtomicUsize::new(0);
+const PRUNE_INTERVAL_SECS: u64 = 60;
+const PRUNE_EVERY_N_SAVES: u64 = 16;
 
 /// Strictly non-sensitive JS probe evaluated in a background tab right before Stage 2 freeze.
 /// Skips `password`, `hidden`, `file`, credit-card, OTP/2FA, and token fields at capture time.
@@ -302,7 +307,7 @@ fn write_file_atomic_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = crate::common::rename_with_windows_retry(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -341,6 +346,7 @@ pub fn save_tab_snapshot(
         return false;
     }
     let json_path = dir.join(format!("{key}.json"));
+    let is_new = !json_path.exists();
     if write_file_atomic_private(&json_path, &json_bytes).is_err() {
         return false;
     }
@@ -348,7 +354,22 @@ pub fn save_tab_snapshot(
         let jpg_path = dir.join(format!("{key}.jpg"));
         let _ = write_file_atomic_private(&jpg_path, jpg);
     }
-    prune_old_snapshots(&dir);
+    let est = if is_new {
+        ESTIMATED_SNAPSHOT_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        ESTIMATED_SNAPSHOT_COUNT.load(Ordering::Relaxed)
+    };
+    let saves = SAVES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+    let now_s = now_unix_secs();
+    let last_prune = LAST_PRUNE_UNIX_SECS.load(Ordering::Relaxed);
+    if saves >= PRUNE_EVERY_N_SAVES
+        || now_s.saturating_sub(last_prune) >= PRUNE_INTERVAL_SECS
+        || est > MAX_SNAPSHOT_ENTRIES
+    {
+        SAVES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+        LAST_PRUNE_UNIX_SECS.store(now_s, Ordering::Relaxed);
+        prune_old_snapshots(&dir);
+    }
     true
 }
 
@@ -433,11 +454,22 @@ pub fn clear_all_tab_snapshots(root_dir: &Path) {
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
+    let mut removed_json = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file() {
-            let _ = fs::remove_file(path);
+            let is_json = path.extension().and_then(|s| s.to_str()) == Some("json");
+            if fs::remove_file(path).is_ok() && is_json {
+                removed_json += 1;
+            }
         }
+    }
+    if removed_json > 0 {
+        let _ = ESTIMATED_SNAPSHOT_COUNT.fetch_update(
+            Ordering::Release,
+            Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(removed_json)),
+        );
     }
 }
 
@@ -451,6 +483,7 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
+    let mut removed_json = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
@@ -465,9 +498,18 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
             .map(|snap| snap.saved_at_unix >= cutoff)
             .unwrap_or(true);
         if should_delete {
-            let _ = fs::remove_file(&path);
+            if fs::remove_file(&path).is_ok() {
+                removed_json += 1;
+            }
             let _ = fs::remove_file(dir.join(format!("{stem}.jpg")));
         }
+    }
+    if removed_json > 0 {
+        let _ = ESTIMATED_SNAPSHOT_COUNT.fetch_update(
+            Ordering::Release,
+            Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(removed_json)),
+        );
     }
 }
 
@@ -498,14 +540,19 @@ fn prune_old_snapshots(dir: &Path) {
             }
         }
     }
-    if meta_entries.len() > MAX_SNAPSHOT_ENTRIES {
+    let remaining_count = if meta_entries.len() > MAX_SNAPSHOT_ENTRIES {
         meta_entries.sort_by_key(|(ts, _)| *ts);
         let to_drop = meta_entries.len().saturating_sub(MAX_SNAPSHOT_ENTRIES);
+        let remaining = meta_entries.len().saturating_sub(to_drop);
         for (_, stem) in meta_entries.into_iter().take(to_drop) {
             let _ = fs::remove_file(dir.join(format!("{stem}.json")));
             let _ = fs::remove_file(dir.join(format!("{stem}.jpg")));
         }
-    }
+        remaining
+    } else {
+        meta_entries.len()
+    };
+    ESTIMATED_SNAPSHOT_COUNT.store(remaining_count, Ordering::Release);
 }
 
 #[cfg(test)]

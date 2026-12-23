@@ -577,6 +577,10 @@ impl Drop for CrdtDocument {
 /// Upper wall-clock bound guarding against Byzantine/corrupted saturated `u64::MAX` HLC timestamps.
 const MAX_SAFE_HLC_WALL_MS: u64 = u64::MAX - 1_000_000_000;
 
+/// Maximum retained operations per [`CrdtDocument`] `op_log` to keep encrypted state snapshots
+/// well below the 16 MiB wire cap.
+pub const MAX_OP_LOG_ENTRIES: usize = 4_096;
+
 impl CrdtDocument {
     pub fn new(collection: SyncCollectionKind) -> Self {
         Self {
@@ -905,10 +909,89 @@ impl CrdtDocument {
         (true, needs_vault_purge)
     }
 
+    /// Prunes operations strictly subsumed by the current LWW element state and caps `op_log`
+    /// at [`MAX_OP_LOG_ENTRIES`] (preserving `elements` and `vector_clock` intact so state
+    /// snapshots remain bounded well under the 16 MiB wire limit).
+    pub fn compact_op_log(&mut self) {
+        let elements = &self.elements;
+        self.op_log.retain(|_, dev_ops| {
+            dev_ops.retain(|_, logged| match &logged.kind {
+                CrdtOperationKind::Upsert {
+                    item_id,
+                    value,
+                    timestamp,
+                } => match elements.get(item_id.as_str()) {
+                    Some(state) => {
+                        if state.remove.as_ref().is_some_and(|rem| timestamp <= rem) {
+                            return false;
+                        }
+                        match state.add.as_ref() {
+                            Some(win) => match timestamp.cmp(&win.timestamp) {
+                                Ordering::Less => false,
+                                Ordering::Equal => {
+                                    compute_value_digest_hex(value) == win.value_digest_hex
+                                }
+                                Ordering::Greater => true,
+                            },
+                            None => false,
+                        }
+                    }
+                    None => true,
+                },
+                CrdtOperationKind::Delete { item_id, timestamp } => {
+                    match elements.get(item_id.as_str()) {
+                        Some(state) => {
+                            if state.remove.as_ref().is_some_and(|rem| timestamp < rem) {
+                                return false;
+                            }
+                            if state.add.as_ref().is_some_and(|win| *timestamp < win.timestamp) {
+                                return false;
+                            }
+                            true
+                        }
+                        None => true,
+                    }
+                }
+            });
+            !dev_ops.is_empty()
+        });
+
+        let mut total = self.op_log_len();
+        while total > MAX_OP_LOG_ENTRIES {
+            let largest_dev = self
+                .op_log
+                .iter()
+                .max_by_key(|(_, dev_ops)| dev_ops.len())
+                .map(|(dev_id, _)| dev_id.clone());
+            let Some(dev_id) = largest_dev else {
+                break;
+            };
+            let mut remove_dev = false;
+            if let Some(dev_ops) = self.op_log.get_mut(&dev_id) {
+                if dev_ops.pop_first().is_some() {
+                    total = total.saturating_sub(1);
+                }
+                remove_dev = dev_ops.is_empty();
+            }
+            if remove_dev {
+                self.op_log.remove(&dev_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn compact_if_over_cap(&mut self) {
+        if self.op_log_len() > MAX_OP_LOG_ENTRIES {
+            self.compact_op_log();
+        }
+    }
+
     /// Idempotently applies a single `CrdtOperation`. Returns `true` if this operation
     /// had not been seen previously.
     pub fn apply_operation(&mut self, op: CrdtOperation) -> bool {
-        self.apply_operation_cow(std::borrow::Cow::Owned(op), true).0
+        let applied = self.apply_operation_cow(std::borrow::Cow::Owned(op), true).0;
+        self.compact_if_over_cap();
+        applied
     }
 
     fn merge_delta_iter<'a>(
@@ -935,6 +1018,7 @@ impl CrdtDocument {
         if needs_vault_purge {
             self.purge_all_dominated_vault_op_log_entries();
         }
+        self.compact_if_over_cap();
         // Only observe vector clock entries proven by actual operations in `apply_operation_cow`.
         // Merging untrusted remote `vector_clock` claims blindly would allow a malicious peer to
         // inject `u64::MAX` for a victim's `device_id` and silence all future local replication.
@@ -1028,6 +1112,7 @@ impl CrdtDocument {
         if self.collection == SyncCollectionKind::VaultCredentials {
             self.purge_all_dominated_vault_op_log_entries();
         }
+        self.compact_if_over_cap();
         if other.max_wall_ms < MAX_SAFE_HLC_WALL_MS {
             if other.max_wall_ms > self.max_wall_ms {
                 self.max_wall_ms = other.max_wall_ms;

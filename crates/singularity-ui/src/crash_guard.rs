@@ -506,6 +506,105 @@ pub fn record_runtime_error_report(
     rep
 }
 
+const MAX_RUNTIME_DIAG_LOG_BYTES: u64 = 256 * 1024;
+const MAX_RUNTIME_DIAG_LINE_BYTES: usize = 2048;
+
+fn record_runtime_diagnostic_at(roaming_root: &Path, kind: &str, detail: &str) {
+    use std::io::Write as _;
+    static DIAG_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let dir = crashes_dir(roaming_root);
+    if std::fs::symlink_metadata(&dir)
+        .map(|m| is_symlink_or_reparse(&m) || !m.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    if !is_safe_crash_dir(&dir) {
+        return;
+    }
+
+    let clean_kind: String = kind
+        .trim()
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let kind_label = if clean_kind.is_empty() {
+        "diagnostic"
+    } else {
+        clean_kind.as_str()
+    };
+
+    let redacted = anonymize_crash_text(detail);
+    let mut single_line = String::with_capacity(redacted.len().min(MAX_RUNTIME_DIAG_LINE_BYTES));
+    for ch in redacted.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        if single_line.len() + mapped.len_utf8() > MAX_RUNTIME_DIAG_LINE_BYTES {
+            break;
+        }
+        single_line.push(mapped);
+    }
+    let line = format!(
+        "[unix={}] [pid={}] [{}] {}\n",
+        unix_now_secs(),
+        std::process::id(),
+        kind_label,
+        single_line.trim()
+    );
+
+    let _guard = DIAG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let log_path = dir.join("runtime-diagnostics.log");
+    let existing_len = match std::fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                return;
+            }
+            meta.len()
+        }
+        Err(_) => 0,
+    };
+    if existing_len > 0 && existing_len.saturating_add(line.len() as u64) > MAX_RUNTIME_DIAG_LOG_BYTES
+    {
+        let backup_path = dir.join("runtime-diagnostics.log.1");
+        let backup_safe = std::fs::symlink_metadata(&backup_path)
+            .map(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+            .unwrap_or(true);
+        if backup_safe {
+            let _ = std::fs::remove_file(&backup_path);
+            let _ = std::fs::rename(&log_path, &backup_path);
+        } else {
+            return;
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Appends a timestamped, anonymized diagnostic line to the bounded (<= 256 KiB rotating)
+/// `crashes/runtime-diagnostics.log` without raising a crash modal or polluting `last_crash.json`.
+pub fn record_runtime_diagnostic(kind: &str, detail: &str) {
+    if let Some(root) = CRASH_ROAMING_ROOT.get() {
+        record_runtime_diagnostic_at(root, kind, detail);
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn should_show_native_panic_dialog(thread_name: &str) -> bool {
     if cfg!(test) {
@@ -1683,6 +1782,36 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_record_runtime_diagnostic_rotates_and_anonymizes() {
+        let root = std::env::temp_dir().join(format!(
+            "singularity_diag_log_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let pad = "x".repeat(1800);
+        for i in 0..170 {
+            record_runtime_diagnostic_at(
+                &root,
+                "renderer_exit",
+                &format!("run={i} path=C:\\Users\\Alice\\foo\nline2 {pad}"),
+            );
+        }
+        let active = crashes_dir(&root).join("runtime-diagnostics.log");
+        let rotated = crashes_dir(&root).join("runtime-diagnostics.log.1");
+        assert!(active.is_file());
+        assert!(rotated.is_file());
+        let active_meta = std::fs::metadata(&active).expect("active meta");
+        assert!(active_meta.len() <= MAX_RUNTIME_DIAG_LOG_BYTES);
+        let content = std::fs::read_to_string(&active).expect("read active");
+        assert!(!content.contains("Alice"));
+        assert!(content.contains("<REDACTED>"));
+        assert!(content.contains("[renderer_exit]"));
+        assert!(!crashes_dir(&root).join("last_crash.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

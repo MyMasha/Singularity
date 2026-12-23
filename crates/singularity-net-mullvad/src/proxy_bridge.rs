@@ -19,7 +19,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNECT_ADDRS: usize = 4;
 const RELAY_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 const WORKER_STACK_SIZE: usize = 256 * 1024;
@@ -1267,6 +1269,7 @@ struct BridgeSharedState {
     session_token: SessionToken,
     require_auth: bool,
     running: AtomicBool,
+    cancelled: AtomicBool,
     bound_port: AtomicU16,
     active_connections: AtomicUsize,
     total_connections: AtomicU64,
@@ -1340,6 +1343,7 @@ impl LoopbackProxyBridge {
             session_token: SessionToken::generate(),
             require_auth,
             running: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             bound_port: AtomicU16::new(0),
             active_connections: AtomicUsize::new(0),
             total_connections: AtomicU64::new(0),
@@ -1371,6 +1375,7 @@ impl LoopbackProxyBridge {
         let port = local_addr.port();
 
         self.state.bound_port.store(port, Ordering::SeqCst);
+        self.state.cancelled.store(false, Ordering::SeqCst);
         self.state.running.store(true, Ordering::SeqCst);
 
         let shared = Arc::clone(&self.state);
@@ -1391,6 +1396,7 @@ impl LoopbackProxyBridge {
 
     /// Cleanly stops the TCP listener and joins the accept thread. Idempotent.
     pub fn stop(&mut self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
         let was_running = self.state.running.swap(false, Ordering::SeqCst);
         let port = self.state.bound_port.swap(0, Ordering::SeqCst);
         {
@@ -1648,7 +1654,7 @@ fn proxy_worker_loop(
         handle_client_connection(first_stream, &state, &mut bufs);
     }
     loop {
-        if !state.running.load(Ordering::Acquire) {
+        if !state.running.load(Ordering::Acquire) || state.cancelled.load(Ordering::Acquire) {
             break;
         }
         let next_job = {
@@ -1661,7 +1667,9 @@ fn proxy_worker_loop(
                 pool.idle_workers += 1;
                 let mut job = None;
                 let deadline = Instant::now() + WORKER_IDLE_TIMEOUT;
-                while state.running.load(Ordering::Acquire) {
+                while state.running.load(Ordering::Acquire)
+                    && !state.cancelled.load(Ordering::Acquire)
+                {
                     if let Some(item) = pool.queue.pop_front() {
                         job = Some(item);
                         break;
@@ -2534,9 +2542,15 @@ fn connect_first_addr(
     empty_msg: &'static str,
     nodelay: bool,
 ) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
     let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, empty_msg);
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT) {
+    for addr in addrs.into_iter().take(MAX_CONNECT_ADDRS) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_err = io::Error::new(io::ErrorKind::TimedOut, "upstream dial budget exhausted");
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(s) => {
                 if nodelay {
                     let _ = s.set_nodelay(true);
@@ -2606,6 +2620,7 @@ fn is_valid_dest_host(host: &str) -> bool {
 
 fn is_relay_permitted(state: &BridgeSharedState) -> bool {
     state.running.load(Ordering::Acquire)
+        && !state.cancelled.load(Ordering::Acquire)
         && !state.kill_switch.is_emergency_lockdown()
         && (!state.kill_switch.is_strict_enabled() || state.kill_switch.is_tunnel_established())
 }
@@ -3205,6 +3220,7 @@ fn relay_bidirectional(
     let mut c2u = RelayHalf::new(&mut bufs.c2u[..]);
     let mut u2c = RelayHalf::new(&mut bufs.u2c[..]);
     let mut killed = false;
+    let mut last_activity = Instant::now();
 
     let poll_timeout_ms = RELAY_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
     let flush_counters = |c2u: &mut RelayHalf<'_>, u2c: &mut RelayHalf<'_>| {
@@ -3266,13 +3282,16 @@ fn relay_bidirectional(
 
         match sys_poll::poll_fds(&mut fds[..nfds], poll_timeout_ms) {
             Ok(ready) => {
-                if c2u.blocked_since.is_some() || u2c.blocked_since.is_some() {
-                    let now = Instant::now();
-                    if c2u.write_timed_out(now) || u2c.write_timed_out(now) {
-                        break;
-                    }
+                let now = Instant::now();
+                if (c2u.blocked_since.is_some() || u2c.blocked_since.is_some())
+                    && (c2u.write_timed_out(now) || u2c.write_timed_out(now))
+                {
+                    break;
                 }
                 if ready == 0 {
+                    if now.saturating_duration_since(last_activity) >= RELAY_IDLE_TIMEOUT {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -3287,6 +3306,10 @@ fn relay_bidirectional(
 
         let client_revents = client_idx.map_or(0, |i| fds[i].revents);
         let upstream_revents = upstream_idx.map_or(0, |i| fds[i].revents);
+        let prev_c2u_bytes = c2u.batch_bytes;
+        let prev_u2c_bytes = u2c.batch_bytes;
+        let prev_c2u_eof = c2u.src_eof;
+        let prev_u2c_eof = u2c.src_eof;
 
         if c2u.has_pending()
             && (upstream_revents & (sys_poll::POLL_WRITE | sys_poll::POLL_ERR_HUP)) != 0
@@ -3313,6 +3336,17 @@ fn relay_bidirectional(
             && u2c.pump_from_to(&mut upstream, client, state)
         {
             killed = true;
+            break;
+        }
+
+        let now = Instant::now();
+        if c2u.batch_bytes != prev_c2u_bytes
+            || u2c.batch_bytes != prev_u2c_bytes
+            || c2u.src_eof != prev_c2u_eof
+            || u2c.src_eof != prev_u2c_eof
+        {
+            last_activity = now;
+        } else if now.saturating_duration_since(last_activity) >= RELAY_IDLE_TIMEOUT {
             break;
         }
 
@@ -3352,6 +3386,9 @@ fn relay_bidirectional(
     let mut upstream_write = upstream;
 
     let rx_state = Arc::clone(state);
+    let epoch = Instant::now();
+    let shared_last_activity_ms = Arc::new(AtomicU64::new(0));
+    let rx_activity = Arc::clone(&shared_last_activity_ms);
     let down_handle = thread::spawn(move || {
         let mut buf = [0u8; RELAY_BUF_SIZE];
         let mut killed = false;
@@ -3370,6 +3407,8 @@ fn relay_bidirectional(
                     if client_write.write_all(&buf[..n]).is_err() {
                         break;
                     }
+                    let elapsed_ms = epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    rx_activity.store(elapsed_ms, Ordering::Relaxed);
                     rx_state
                         .bytes_received
                         .0
@@ -3383,6 +3422,11 @@ fn relay_bidirectional(
                             | io::ErrorKind::Interrupted
                     ) =>
                 {
+                    let now_ms = epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    let last_ms = rx_activity.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(last_ms) >= RELAY_IDLE_TIMEOUT.as_millis() as u64 {
+                        break;
+                    }
                     continue;
                 }
                 Err(_) => break,
@@ -3413,6 +3457,8 @@ fn relay_bidirectional(
                 if upstream_write.write_all(&buf[..n]).is_err() {
                     break;
                 }
+                let elapsed_ms = epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                shared_last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
                 state.bytes_sent.0.fetch_add(n as u64, Ordering::Relaxed);
             }
             Err(e)
@@ -3423,6 +3469,11 @@ fn relay_bidirectional(
                         | io::ErrorKind::Interrupted
                 ) =>
             {
+                let now_ms = epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let last_ms = shared_last_activity_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) >= RELAY_IDLE_TIMEOUT.as_millis() as u64 {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,

@@ -102,6 +102,9 @@ extern "system" {
     fn GetFocus() -> *mut core::ffi::c_void;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
+    fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
+    fn DestroyWindow(hwnd: *mut core::ffi::c_void) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -234,6 +237,20 @@ pub enum CefCallbackEvent {
     RenderProcessTerminated {
         tab_id: u64,
         is_ui: bool,
+        status: i32,
+        error_code: i32,
+        error_string: String,
+    },
+    ExtPopupPageFinished {
+        url: String,
+        http_status: i32,
+    },
+    ExtPopupLoadError {
+        error_code: i32,
+        error_text: String,
+        failed_url: String,
+    },
+    ExtPopupRenderProcessTerminated {
         status: i32,
         error_code: i32,
         error_string: String,
@@ -483,6 +500,23 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .debug_struct("RenderProcessTerminated")
                 .field("tab_id", tab_id)
                 .field("is_ui", is_ui)
+                .field("status", status)
+                .field("error_code", error_code)
+                .field("error_string", error_string)
+                .finish(),
+            Self::ExtPopupPageFinished { url, http_status } => f
+                .debug_struct("ExtPopupPageFinished")
+                .field("url", url)
+                .field("http_status", http_status)
+                .finish(),
+            Self::ExtPopupLoadError { error_code, error_text, failed_url } => f
+                .debug_struct("ExtPopupLoadError")
+                .field("error_code", error_code)
+                .field("error_text", error_text)
+                .field("failed_url", failed_url)
+                .finish(),
+            Self::ExtPopupRenderProcessTerminated { status, error_code, error_string } => f
+                .debug_struct("ExtPopupRenderProcessTerminated")
                 .field("status", status)
                 .field("error_code", error_code)
                 .field("error_string", error_string)
@@ -6646,7 +6680,7 @@ wrap_render_process_handler! {
                 let is_antibot_frame = frame_url.contains("/cdn-cgi/challenge-platform")
                     || frame_host
                         .as_deref()
-                        .is_some_and(crate::common::is_trusted_antibot_challenge_host);
+                        .is_some_and(is_trusted_antibot_host_extended);
                 if !is_antibot_frame && !cfg.init_script.is_empty() {
                     let code = CefString::from(cfg.init_script.as_str());
                     let src_url = CefString::from("singularity://init/content.js");
@@ -7123,6 +7157,40 @@ wrap_app! {
                     let mut store = singularity_settings_registry::FlagsStore::new();
                     if store.import_toml(&raw).is_ok() {
                         let (ef, df, sws) = store.compile_chromium_args();
+                        static BFCACHE_WARNED: AtomicBool = AtomicBool::new(false);
+                        let ef: Vec<String> = ef
+                            .into_iter()
+                            .filter(|f| {
+                                let low = f.to_ascii_lowercase();
+                                if low == "backforwardcache" || low == "back-forward-cache" {
+                                    if !BFCACHE_WARNED.swap(true, Ordering::AcqRel) {
+                                        eprintln!("[singularity-cef] Ignoring flags.toml override enabling BackForwardCache in CEF Alloy.");
+                                    }
+                                    return false;
+                                }
+                                if low == "vulkan" || low == "skiagraphite" {
+                                    eprintln!("[singularity-cef] Guarded experimental Windows DirectComposition feature '{}' ignored.", f);
+                                    return false;
+                                }
+                                true
+                            })
+                            .collect();
+                        let blocked_zero_copy = ["enable", "zero", "copy"].join("-");
+                        let sws: Vec<String> = sws
+                            .into_iter()
+                            .filter(|sw| {
+                                let clean = sw.trim_start_matches('-');
+                                let key = clean.split('=').next().unwrap_or("");
+                                if key.eq_ignore_ascii_case("back-forward-cache")
+                                    || key.eq_ignore_ascii_case("enable-unsafe-swiftshader")
+                                    || key.eq_ignore_ascii_case(&blocked_zero_copy)
+                                {
+                                    eprintln!("[singularity-cef] Ignoring guarded flags.toml switch '{}'.", key);
+                                    return false;
+                                }
+                                true
+                            })
+                            .collect();
                         if !ef.is_empty() {
                             disable_feats = disable_feats
                                 .split(',')
@@ -7516,8 +7584,9 @@ impl CefRuntimeGuard {
 impl Drop for CefRuntimeGuard {
     fn drop(&mut self) {
         if self._initialized {
-            // Release all thread-local CEF FFI callback wrappers BEFORE `cef::shutdown()`
-            // so none drop at thread exit after `libcef.dll` has torn down.
+            // Tear down the CDP pipe bridge and release all thread-local CEF FFI callback
+            // wrappers STRICTLY BEFORE `cef::shutdown()` so none survive past `libcef.dll` teardown.
+            teardown_cdp_pipe_bridge();
             drain_cef_thread_local_callbacks();
             shutdown();
         }
@@ -7820,6 +7889,72 @@ static CACHED_GPC_ENABLED: AtomicBool = AtomicBool::new(true);
 static CACHED_HTTPS_ONLY: AtomicBool = AtomicBool::new(false);
 static PRIVACY_CACHE_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Extended WAF/anti-bot challenge host allowlist adding DataDome, Akamai, and PerimeterX
+/// alongside Cloudflare Turnstile / hCaptcha / reCAPTCHA / Arkose.
+fn is_trusted_antibot_host_extended(host: &str) -> bool {
+    if crate::common::is_trusted_antibot_challenge_host(host) {
+        return true;
+    }
+    let h = host
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    const EXTRA_SUFFIXES: &[&str] = &[
+        "captcha-delivery.com",
+        "datadome.co",
+        "geo.captcha-delivery.com",
+        "px-cdn.net",
+        "perimeterx.net",
+        "px-cloud.net",
+    ];
+    EXTRA_SUFFIXES
+        .iter()
+        .any(|sfx| h == *sfx || h.ends_with(&format!(".{sfx}")))
+}
+
+/// Extended WAF challenge main-frame response detector covering Cloudflare Managed Challenge,
+/// DataDome, Akamai Bot Manager (`_abck`/`bm_sz`), and PerimeterX.
+fn is_waf_challenge_response_extended(
+    status: i32,
+    cf_mitigated: &str,
+    server: &str,
+    x_datadome: &str,
+    x_px: &str,
+    set_cookie: &str,
+) -> bool {
+    if crate::common::is_cloudflare_challenge_response(status, cf_mitigated, server) {
+        return true;
+    }
+    if !x_datadome.trim().is_empty() || !x_px.trim().is_empty() {
+        return true;
+    }
+    let srv = server.to_ascii_lowercase();
+    if (status == 403 || status == 503)
+        && (srv.contains("datadome") || srv.contains("akamai") || srv.contains("perimeterx"))
+    {
+        return true;
+    }
+    let sc = set_cookie.to_ascii_lowercase();
+    sc.contains("_abck=") || sc.contains("bm_sz=")
+}
+
+/// Push-updates the lock-free `adblock_disabled_domains` snapshot so CEF IO threads never block
+/// on `shared_shell.lock()` after settings/shield changes.
+pub fn push_adblock_disabled_domains(domains: &[String]) {
+    update_adblock_disabled_domains_cache(domains, monotonic_millis());
+}
+
+/// Push-updates the cached GPC and HTTPS-upgrade privacy flags for lock-free CEF IO reads.
+pub fn push_privacy_flags(gpc_enabled: bool, https_only: bool) {
+    CACHED_GPC_ENABLED.store(gpc_enabled, Ordering::Relaxed);
+    CACHED_HTTPS_ONLY.store(https_only, Ordering::Relaxed);
+    PRIVACY_CACHE_UPDATED_MS.store(monotonic_millis(), Ordering::Release);
+}
+
 /// Invalidates the cached per-site `adblock_disabled_domains` snapshot so site toggles take
 /// immediate effect on the CEF IO/network thread.
 pub fn invalidate_adblock_disabled_domains_cache() {
@@ -7871,7 +8006,8 @@ fn cached_adblock_disabled_domains(
             return Arc::clone(&guard.1);
         }
     }
-    if let Ok(shell) = shared_shell.lock() {
+    // Non-blocking try_lock on CEF IO thread: never stall Chromium's network stack behind UI locks.
+    if let Ok(shell) = shared_shell.try_lock() {
         let fresh = Arc::new(shell.roaming.profile.adblock_disabled_domains.clone());
         if let Ok(mut guard) = lock.write() {
             *guard = (now, Arc::clone(&fresh));
@@ -7967,7 +8103,8 @@ fn cached_privacy_flags(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> (
             CACHED_HTTPS_ONLY.load(Ordering::Relaxed),
         );
     }
-    if let Ok(shell) = shared_shell.lock() {
+    // Non-blocking try_lock on CEF IO thread: never stall Chromium's network stack behind UI locks.
+    if let Ok(shell) = shared_shell.try_lock() {
         read_privacy_flags_from_shell(&shell)
     } else {
         (
@@ -7975,10 +8112,6 @@ fn cached_privacy_flags(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> (
             CACHED_HTTPS_ONLY.load(Ordering::Relaxed),
         )
     }
-}
-
-fn cached_gpc_enabled(shared_shell: &Arc<Mutex<SingularityBrowserShell>>) -> bool {
-    cached_privacy_flags(shared_shell).0
 }
 
 #[derive(Clone, Debug)]
@@ -8276,7 +8409,7 @@ impl ClientConfig {
 
 wrap_context_menu_handler! {
     struct SingularityContextMenuHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl ContextMenuHandler {
@@ -8348,6 +8481,7 @@ wrap_context_menu_handler! {
 }
 
 static OPEN_CEF_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+static DRAINING_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// Returns the number of live Chromium CEF browser instances awaiting `on_before_close`.
 pub fn open_cef_browser_count() -> usize {
@@ -8355,13 +8489,246 @@ pub fn open_cef_browser_count() -> usize {
 }
 
 thread_local! {
+    static PENDING_DIRECT_DESTROY_HWNDS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static STANDALONE_POPUP_BROWSERS: RefCell<HashMap<i32, Browser>> =
         RefCell::new(HashMap::new());
+    /// Tracks ALL live CEF browsers (tabs, UI, embedded extension popups, standalone popups, DevTools)
+    /// so shutdown can force-close every remaining browser even if handles dropped out of order.
+    static ALL_OPEN_CEF_BROWSERS: RefCell<HashMap<i32, Browser>> =
+        RefCell::new(HashMap::new());
+    /// Deferred browser registrations/removals queued when a `RefCell` is re-entrantly borrowed.
+    static DEFERRED_ALL_BROWSER_INSERTS: RefCell<Vec<(i32, Browser)>> =
+        const { RefCell::new(Vec::new()) };
+    static DEFERRED_ALL_BROWSER_REMOVES: RefCell<Vec<i32>> =
+        const { RefCell::new(Vec::new()) };
+    static DEFERRED_POPUP_INSERTS: RefCell<Vec<(i32, Browser)>> =
+        const { RefCell::new(Vec::new()) };
+    static DEFERRED_POPUP_REMOVES: RefCell<Vec<i32>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn queue_direct_destroy_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    PENDING_DIRECT_DESTROY_HWNDS.with(|cell| {
+        if let Ok(mut pending) = cell.try_borrow_mut() {
+            if !pending.contains(&hwnd) {
+                pending.push(hwnd);
+            }
+        }
+    });
+}
+
+fn drain_pending_direct_destroy_hwnds() {
+    let hwnds: Vec<isize> = PENDING_DIRECT_DESTROY_HWNDS.with(|cell| {
+        if let Ok(mut pending) = cell.try_borrow_mut() {
+            std::mem::take(&mut *pending)
+        } else {
+            Vec::new()
+        }
+    });
+    for hwnd in hwnds {
+        let ptr = hwnd as *mut core::ffi::c_void;
+        if !ptr.is_null() && unsafe { IsWindow(ptr) != 0 } {
+            unsafe {
+                let _ = DestroyWindow(ptr);
+            }
+        }
+    }
+}
+
+fn pump_pending_win32_messages(max_msgs: usize) {
+    #[repr(C)]
+    struct Win32Msg {
+        hwnd: *mut core::ffi::c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        lprivate: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn PeekMessageW(
+            lp_msg: *mut Win32Msg,
+            hwnd: *mut core::ffi::c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn TranslateMessage(lp_msg: *const Win32Msg) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn DispatchMessageW(lp_msg: *const Win32Msg) -> isize;
+    }
+    const PM_REMOVE: u32 = 0x0001;
+    for _ in 0..max_msgs {
+        let mut msg = Win32Msg {
+            hwnd: core::ptr::null_mut(),
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            lprivate: 0,
+        };
+        if unsafe { PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn flush_deferred_browser_tracking() {
+    let pending_all_ins: Vec<(i32, Browser)> = DEFERRED_ALL_BROWSER_INSERTS
+        .with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+    let pending_all_rem: Vec<i32> = DEFERRED_ALL_BROWSER_REMOVES
+        .with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+    if !pending_all_ins.is_empty() || !pending_all_rem.is_empty() {
+        let mut leftover_ins = Vec::new();
+        let mut leftover_rem = Vec::new();
+        ALL_OPEN_CEF_BROWSERS.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                for (bid, b) in pending_all_ins {
+                    map.insert(bid, b);
+                }
+                for bid in pending_all_rem {
+                    map.remove(&bid);
+                }
+            } else {
+                leftover_ins = pending_all_ins;
+                leftover_rem = pending_all_rem;
+            }
+        });
+        if !leftover_ins.is_empty() {
+            DEFERRED_ALL_BROWSER_INSERTS.with(|c| {
+                if let Ok(mut v) = c.try_borrow_mut() {
+                    v.extend(leftover_ins);
+                }
+            });
+        }
+        if !leftover_rem.is_empty() {
+            DEFERRED_ALL_BROWSER_REMOVES.with(|c| {
+                if let Ok(mut v) = c.try_borrow_mut() {
+                    v.extend(leftover_rem);
+                }
+            });
+        }
+    }
+
+    let pending_pop_ins: Vec<(i32, Browser)> = DEFERRED_POPUP_INSERTS
+        .with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+    let pending_pop_rem: Vec<i32> = DEFERRED_POPUP_REMOVES
+        .with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default());
+    if !pending_pop_ins.is_empty() || !pending_pop_rem.is_empty() {
+        let mut leftover_ins = Vec::new();
+        let mut leftover_rem = Vec::new();
+        STANDALONE_POPUP_BROWSERS.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                for (bid, b) in pending_pop_ins {
+                    map.insert(bid, b);
+                }
+                for bid in pending_pop_rem {
+                    map.remove(&bid);
+                }
+            } else {
+                leftover_ins = pending_pop_ins;
+                leftover_rem = pending_pop_rem;
+            }
+        });
+        if !leftover_ins.is_empty() {
+            DEFERRED_POPUP_INSERTS.with(|c| {
+                if let Ok(mut v) = c.try_borrow_mut() {
+                    v.extend(leftover_ins);
+                }
+            });
+        }
+        if !leftover_rem.is_empty() {
+            DEFERRED_POPUP_REMOVES.with(|c| {
+                if let Ok(mut v) = c.try_borrow_mut() {
+                    v.extend(leftover_rem);
+                }
+            });
+        }
+    }
+}
+
+fn track_open_cef_browser(browser: &Browser, is_standalone_popup: bool) {
+    flush_deferred_browser_tracking();
+    let bid = browser.identifier();
+    let cloned_all = browser.clone();
+    let replaced_all = ALL_OPEN_CEF_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.insert(bid, cloned_all)
+        } else {
+            DEFERRED_ALL_BROWSER_INSERTS.with(|q| {
+                if let Ok(mut v) = q.try_borrow_mut() {
+                    v.push((bid, cloned_all));
+                }
+            });
+            None
+        }
+    });
+    drop(replaced_all);
+    if is_standalone_popup {
+        let cloned_pop = browser.clone();
+        let replaced_pop = STANDALONE_POPUP_BROWSERS.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                map.insert(bid, cloned_pop)
+            } else {
+                DEFERRED_POPUP_INSERTS.with(|q| {
+                    if let Ok(mut v) = q.try_borrow_mut() {
+                        v.push((bid, cloned_pop));
+                    }
+                });
+                None
+            }
+        });
+        drop(replaced_pop);
+    }
+}
+
+fn untrack_open_cef_browser(bid: i32) {
+    let removed_all = ALL_OPEN_CEF_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&bid)
+        } else {
+            DEFERRED_ALL_BROWSER_REMOVES.with(|q| {
+                if let Ok(mut v) = q.try_borrow_mut() {
+                    v.push(bid);
+                }
+            });
+            None
+        }
+    });
+    drop(removed_all);
+    let removed_pop = STANDALONE_POPUP_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&bid)
+        } else {
+            DEFERRED_POPUP_REMOVES.with(|q| {
+                if let Ok(mut v) = q.try_borrow_mut() {
+                    v.push(bid);
+                }
+            });
+            None
+        }
+    });
+    drop(removed_pop);
+    flush_deferred_browser_tracking();
 }
 
 /// Closes every open standalone OAuth / PiP popup browser outside any `RefCell` borrow so
 /// lingering popups never hang `cef::shutdown()`.
 pub fn close_all_standalone_popups() -> usize {
+    flush_deferred_browser_tracking();
     let popups: Vec<Browser> = STANDALONE_POPUP_BROWSERS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             map.drain().map(|(_, b)| b).collect()
@@ -8411,21 +8778,70 @@ pub fn send_tab_capture_pcm_to_standalone_ext_popups(json_payload: &str) {
     }
 }
 
-/// Pumps CEF's external message loop until all closing child browsers complete `on_before_close`
-/// (up to `timeout`) so `cef::shutdown()` never hits Chromium's open-browser teardown assertion.
+/// Pumps CEF's external message loop until all closing child browsers (including extension popups
+/// and DevTools windows) complete `on_before_close` (bounded timeout ~2500ms) so `cef::shutdown()`
+/// never hits Chromium's open-browser teardown assertion.
 pub fn drain_browsers_before_shutdown(timeout: std::time::Duration) -> usize {
+    struct DrainingShutdownGuard;
+    impl Drop for DrainingShutdownGuard {
+        fn drop(&mut self) {
+            DRAINING_SHUTDOWN.store(false, Ordering::Release);
+        }
+    }
+    DRAINING_SHUTDOWN.store(true, Ordering::Release);
+    let _draining_guard = DrainingShutdownGuard;
+
+    let effective_timeout = timeout.max(std::time::Duration::from_millis(2500)).min(std::time::Duration::from_millis(5000));
     let _ = close_all_standalone_popups();
+    flush_deferred_browser_tracking();
+    let remaining: Vec<Browser> = ALL_OPEN_CEF_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.drain().map(|(_, b)| b).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    let mut collected_hwnds: Vec<isize> = Vec::with_capacity(remaining.len());
+    for browser in &remaining {
+        if let Some(host) = browser.host() {
+            let hwnd = host.window_handle().0 as isize;
+            if hwnd != 0 && !collected_hwnds.contains(&hwnd) {
+                collected_hwnds.push(hwnd);
+            }
+        }
+    }
+    for browser in remaining {
+        if let Some(host) = browser.host() {
+            host.close_browser(1);
+        }
+    }
     drain_cef_thread_local_callbacks();
     if let Some(mgr) = cookie_manager_get_global_manager(None) {
         let _ = mgr.flush_store(None);
     }
     let start = std::time::Instant::now();
-    while open_cef_browser_count() > 0 && start.elapsed() < timeout {
+    while open_cef_browser_count() > 0 && start.elapsed() < effective_timeout {
+        drain_pending_direct_destroy_hwnds();
+        if start.elapsed() >= std::time::Duration::from_millis(50) {
+            for &hwnd in &collected_hwnds {
+                let ptr = hwnd as *mut core::ffi::c_void;
+                if hwnd != 0 && unsafe { IsWindow(ptr) != 0 } {
+                    unsafe {
+                        let _ = DestroyWindow(ptr);
+                    }
+                }
+            }
+        }
+        flush_deferred_browser_tracking();
         pump_cef_message_loop();
+        pump_pending_win32_messages(64);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    drain_pending_direct_destroy_hwnds();
     for _ in 0..3 {
+        drain_pending_direct_destroy_hwnds();
         pump_cef_message_loop();
+        pump_pending_win32_messages(64);
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
     open_cef_browser_count()
@@ -8541,28 +8957,62 @@ pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool
 }
 
 wrap_life_span_handler! {
+    struct SingularityDevToolsLifeSpanHandler {}
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            OPEN_CEF_BROWSERS.fetch_add(1, Ordering::AcqRel);
+            if let Some(b) = browser {
+                track_open_cef_browser(b, false);
+            }
+        }
+
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(b) = browser {
+                untrack_open_cef_browser(b.identifier());
+            }
+            let mut cur = OPEN_CEF_BROWSERS.load(Ordering::Acquire);
+            while cur > 0 {
+                match OPEN_CEF_BROWSERS.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+wrap_client! {
+    struct SingularityDevToolsClient {}
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(SingularityDevToolsLifeSpanHandler::new())
+        }
+    }
+}
+
+wrap_life_span_handler! {
     struct SingularityLifeSpanHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             OPEN_CEF_BROWSERS.fetch_add(1, Ordering::AcqRel);
+            if let Some(b) = browser.as_deref() {
+                track_open_cef_browser(b, self.cfg.is_standalone_popup);
+            }
             // Extension popup sizing is driven by our JS ResizeObserver/MutationObserver
             // (`measureAndEmit` -> `sg_ext_resize` with exact popup DPR) once rendered content
             // mounts, instead of Blink's premature `set_auto_resize_enabled(240x180)` which fires
             // on an empty `<div id="root"></div>` and crushes React SPAs (e.g. Proton Pass) to 240px.
             if self.cfg.is_standalone_popup {
-                if let Some(b) = browser {
-                    let bid = b.identifier();
-                    let cloned = b.clone();
-                    let replaced = STANDALONE_POPUP_BROWSERS.with(|cell| {
-                        cell.try_borrow_mut()
-                            .ok()
-                            .and_then(|mut map| map.insert(bid, cloned))
-                    });
-                    drop(replaced);
-                }
                 return;
             }
             let hwnd = browser
@@ -8579,12 +9029,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(bid) = browser.as_ref().map(|b| b.identifier()) {
                 stop_browser_tab_capture_sessions(bid);
-                let removed = STANDALONE_POPUP_BROWSERS.with(|cell| {
-                    cell.try_borrow_mut()
-                        .ok()
-                        .and_then(|mut map| map.remove(&bid))
-                });
-                drop(removed);
+                untrack_open_cef_browser(bid);
             }
             let mut cur = OPEN_CEF_BROWSERS.load(Ordering::Acquire);
             while cur > 0 {
@@ -8656,7 +9101,7 @@ wrap_life_span_handler! {
                         s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     if let Some(client_slot) = client {
-                        let ext_popup_cfg = self.cfg.for_standalone_popup(true, monotonic_millis());
+                        let ext_popup_cfg = Arc::new(self.cfg.for_standalone_popup(true, monotonic_millis()));
                         *client_slot = Some(SingularityCefClient::new(ext_popup_cfg));
                     }
                     return 0;
@@ -8671,7 +9116,7 @@ wrap_life_span_handler! {
                         s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     if let Some(client_slot) = client {
-                        let popup_cfg = self.cfg.for_standalone_popup(false, monotonic_millis());
+                        let popup_cfg = Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
                     return 0;
@@ -8692,10 +9137,10 @@ wrap_life_span_handler! {
                     // with `is_ext_popup: false` so `ResourceRequestHandler` (adblocker + local IPC
                     // guard) stays fully enforced on the external web popup!
                     if let Some(client_slot) = client {
-                        let popup_cfg = self.cfg.for_standalone_popup(
+                        let popup_cfg = Arc::new(self.cfg.for_standalone_popup(
                             false,
                             if user_gesture != 0 { monotonic_millis() } else { 0 },
-                        );
+                        ));
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
                     return 0;
@@ -8727,7 +9172,7 @@ wrap_life_span_handler! {
                     s.background_color = CEF_WEB_BACKGROUND_COLOR;
                 }
                 if let Some(client_slot) = client {
-                    let pip_cfg = self.cfg.for_standalone_popup(false, monotonic_millis());
+                    let pip_cfg = Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
                     *client_slot = Some(SingularityCefClient::new(pip_cfg));
                 }
                 return 0;
@@ -8767,10 +9212,10 @@ wrap_life_span_handler! {
                     s.background_color = CEF_WEB_BACKGROUND_COLOR;
                 }
                 if let Some(client_slot) = client {
-                    let oauth_popup_cfg = self.cfg.for_standalone_popup(
+                    let oauth_popup_cfg = Arc::new(self.cfg.for_standalone_popup(
                         false,
                         if user_gesture != 0 { monotonic_millis() } else { 0 },
-                    );
+                    ));
                     *client_slot = Some(SingularityCefClient::new(oauth_popup_cfg));
                 }
                 return 0;
@@ -8793,12 +9238,12 @@ wrap_life_span_handler! {
         }
 
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
-            if self.cfg.is_ext_popup || self.cfg.is_standalone_popup {
-                return 0; // Closing an extension/OAuth popup SHOULD close its own popup window.
+            if self.cfg.is_standalone_popup {
+                return 0; // Closing a standalone OAuth/PiP popup SHOULD close its own popup window.
             }
-            // CRITICAL: On Windows, returning 0 from `do_close()` for an embedded WS_CHILD browser
-            // causes CEF to post `WM_CLOSE` to the top-level parent `tao` window, closing the ENTIRE
-            // browser window when the user closes a single tab! Instead, schedule destruction of ONLY
+            // CRITICAL: On Windows, returning 0 from `do_close()` for ANY embedded WS_CHILD browser
+            // (including embedded extension popups) causes CEF to post `WM_CLOSE` to the top-level
+            // parent `tao` window, closing the ENTIRE browser window! Schedule destruction of ONLY
             // this child browser's HWND on the UI thread and return 1 (`true`).
             if self.cfg.tab_id != 0 {
                 cef_cancel_tab_permission_prompts(self.cfg.tab_id);
@@ -8808,7 +9253,11 @@ wrap_life_span_handler! {
                 .map(|h| h.window_handle().0 as isize)
                 .unwrap_or(0);
             if hwnd != 0 {
-                (self.cfg.sink)(CefCallbackEvent::DestroyChildHwnd { hwnd });
+                if DRAINING_SHUTDOWN.load(Ordering::Acquire) {
+                    queue_direct_destroy_hwnd(hwnd);
+                } else {
+                    (self.cfg.sink)(CefCallbackEvent::DestroyChildHwnd { hwnd });
+                }
             }
             1
         }
@@ -8930,7 +9379,7 @@ fn emit_security_info_for_browser(
 
 wrap_display_handler! {
     struct SingularityDisplayHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl DisplayHandler {
@@ -9094,7 +9543,7 @@ wrap_display_handler! {
 
 wrap_load_handler! {
     struct SingularityLoadHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl LoadHandler {
@@ -9179,7 +9628,7 @@ wrap_load_handler! {
                             // identity providers or Cloudflare/CAPTCHA verification challenges.
                             let effective_fp = if is_cf_challenge
                                 || crate::common::is_trusted_oauth_identity_host(&doc_host)
-                                || crate::common::is_trusted_antibot_challenge_host(&doc_host)
+                                || is_trusted_antibot_host_extended(&doc_host)
                             {
                                 singularity_core::FingerprintProtectionLevel::Off
                             } else {
@@ -9214,13 +9663,21 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             http_status_code: ::std::os::raw::c_int,
         ) {
-            if self.cfg.is_ext_popup || (!self.cfg.is_ui && self.cfg.tab_id == 0) {
-                return;
-            }
             let Some(frame) = frame else {
                 return;
             };
             if frame.is_main() == 0 {
+                return;
+            }
+            if self.cfg.is_ext_popup {
+                let u = cef_str_userfree(frame.url());
+                (self.cfg.sink)(CefCallbackEvent::ExtPopupPageFinished {
+                    url: u,
+                    http_status: http_status_code,
+                });
+                return;
+            }
+            if !self.cfg.is_ui && self.cfg.tab_id == 0 {
                 return;
             }
             let u = cef_str_userfree(frame.url());
@@ -9269,6 +9726,14 @@ wrap_load_handler! {
             if !is_main {
                 return;
             }
+            if self.cfg.is_ext_popup {
+                (self.cfg.sink)(CefCallbackEvent::ExtPopupLoadError {
+                    error_code: *error_code.as_ref() as i32,
+                    error_text: error_text.map(CefString::to_string).unwrap_or_default(),
+                    failed_url: failed_url.map(CefString::to_string).unwrap_or_default(),
+                });
+                return;
+            }
             (self.cfg.sink)(CefCallbackEvent::LoadError {
                 tab_id: self.cfg.tab_id,
                 is_ui: self.cfg.is_ui,
@@ -9298,38 +9763,26 @@ fn map_cef_resource_type(rt: ResourceType) -> NetworkResourceType {
     }
 }
 
-fn should_allow_cef_cookie(
+fn resolve_cef_cookie_req_ctx(
     cfg: &ClientConfig,
     browser: Option<&mut Browser>,
     frame: Option<&mut Frame>,
-    request: Option<&mut Request>,
-    cookie: Option<&Cookie>,
-) -> ::std::os::raw::c_int {
-    if cfg.is_ui || cfg.is_ext_popup {
-        return 1;
-    }
-    let Some(req) = request else {
-        return 1;
-    };
+    req: &mut Request,
+) -> Option<(String, String, bool)> {
     let req_url = cef_str_userfree(req.url());
     if starts_with_ignore_ascii_case(&req_url, "chrome-extension://") {
-        return 1;
+        return None;
     }
     let req_host = parse_http_host_port(&req_url)
         .map(|(h, _)| h)
         .unwrap_or_default();
     let is_main_frame = req.resource_type() == ResourceType::MAIN_FRAME;
     let mut doc_host = if is_main_frame {
-        // For top-level document navigations (including cross-site links, OAuth/SSO 302
-        // redirects, and `form_post` callbacks such as `accounts.google.com -> canva.com`),
-        // the target request host IS the first-party document — never the previous page's
-        // referrer/frame URL, which would otherwise strip first-party session & Cloudflare
-        // clearance cookies under `BlockThirdParty` and cause HTTP 403 sign-in failures.
         req_host.clone()
     } else {
         let first_party_url = cef_str_userfree(req.first_party_for_cookies());
         if starts_with_ignore_ascii_case(&first_party_url, "chrome-extension://") {
-            return 1;
+            return None;
         }
         parse_http_host_port(&first_party_url)
             .map(|(h, _)| h)
@@ -9338,7 +9791,7 @@ fn should_allow_cef_cookie(
     if !is_main_frame && doc_host.is_empty() {
         let ref_url = cef_str_userfree(req.referrer_url());
         if starts_with_ignore_ascii_case(&ref_url, "chrome-extension://") {
-            return 1;
+            return None;
         }
         if let Some((rh, _)) = parse_http_host_port(&ref_url) {
             doc_host = rh;
@@ -9349,7 +9802,7 @@ fn should_allow_cef_cookie(
             if f.is_valid() != 0 {
                 let frame_url = cef_str_userfree(f.url());
                 if starts_with_ignore_ascii_case(&frame_url, "chrome-extension://") {
-                    return 1;
+                    return None;
                 }
                 if let Some((fh, _)) = parse_http_host_port(&frame_url) {
                     doc_host = fh;
@@ -9364,7 +9817,7 @@ fn should_allow_cef_cookie(
             .map(|f| cef_str_userfree(f.url()))
         {
             if starts_with_ignore_ascii_case(&main_url, "chrome-extension://") {
-                return 1;
+                return None;
             }
             if let Some((mh, _)) = parse_http_host_port(&main_url) {
                 doc_host = mh;
@@ -9372,10 +9825,41 @@ fn should_allow_cef_cookie(
         }
     }
     if doc_host.is_empty() || is_local_or_ambiguous_host(&doc_host) {
-        return 1;
+        return Some((doc_host, req_host, true));
     }
     let disabled_domains = cached_adblock_disabled_domains(&cfg.shared_shell);
-    if is_adblock_disabled_for_host(&doc_host, &disabled_domains) {
+    let disabled = is_adblock_disabled_for_host(&doc_host, &disabled_domains);
+    Some((doc_host, req_host, disabled))
+}
+
+fn should_allow_cef_cookie_cached(
+    cfg: &ClientConfig,
+    cached_req_ctx: &Mutex<Option<Option<(String, String, bool)>>>,
+    browser: Option<&mut Browser>,
+    frame: Option<&mut Frame>,
+    request: Option<&mut Request>,
+    cookie: Option<&Cookie>,
+) -> ::std::os::raw::c_int {
+    if cfg.is_ui || cfg.is_ext_popup {
+        return 1;
+    }
+    let Some(req) = request else {
+        return 1;
+    };
+    let ctx_opt = {
+        let mut guard = cached_req_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *guard {
+            existing.clone()
+        } else {
+            let computed = resolve_cef_cookie_req_ctx(cfg, browser, frame, req);
+            *guard = Some(computed.clone());
+            computed
+        }
+    };
+    let Some((doc_host, req_host, disabled)) = ctx_opt else {
+        return 1;
+    };
+    if disabled || doc_host.is_empty() {
         return 1;
     }
     let mut cookie_domain = cookie
@@ -9390,6 +9874,11 @@ fn should_allow_cef_cookie(
     if cookie_domain.is_empty() {
         return 1;
     }
+    if is_trusted_antibot_host_extended(&cookie_domain)
+        || is_trusted_antibot_host_extended(&req_host)
+    {
+        return 1;
+    }
     crate::adblock_cache::ensure_synced(&cfg.shared_shell);
     if crate::adblock_cache::should_block_cookie_for_request(&doc_host, &req_host, &cookie_domain) {
         0
@@ -9400,7 +9889,8 @@ fn should_allow_cef_cookie(
 
 wrap_cookie_access_filter! {
     struct SingularityCookieAccessFilter {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
+        cached_req_ctx: Arc<Mutex<Option<Option<(String, String, bool)>>>>,
     }
 
     impl CookieAccessFilter {
@@ -9411,7 +9901,7 @@ wrap_cookie_access_filter! {
             request: Option<&mut Request>,
             cookie: Option<&Cookie>,
         ) -> ::std::os::raw::c_int {
-            should_allow_cef_cookie(&self.cfg, browser, frame, request, cookie)
+            should_allow_cef_cookie_cached(&self.cfg, &self.cached_req_ctx, browser, frame, request, cookie)
         }
 
         fn can_save_cookie(
@@ -9422,14 +9912,14 @@ wrap_cookie_access_filter! {
             _response: Option<&mut Response>,
             cookie: Option<&Cookie>,
         ) -> ::std::os::raw::c_int {
-            should_allow_cef_cookie(&self.cfg, browser, frame, request, cookie)
+            should_allow_cef_cookie_cached(&self.cfg, &self.cached_req_ctx, browser, frame, request, cookie)
         }
     }
 }
 
 wrap_resource_request_handler! {
     struct SingularityResourceRequestHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl ResourceRequestHandler {
@@ -9442,7 +9932,10 @@ wrap_resource_request_handler! {
             if self.cfg.is_ui || self.cfg.is_ext_popup {
                 return None;
             }
-            Some(SingularityCookieAccessFilter::new(self.cfg.clone()))
+            Some(SingularityCookieAccessFilter::new(
+                Arc::clone(&self.cfg),
+                Arc::new(Mutex::new(None)),
+            ))
         }
 
         fn on_before_resource_load(
@@ -9715,12 +10208,14 @@ wrap_resource_request_handler! {
             // Never block embedded OAuth / Sign-In with Google (GSI) identity provider requests
             // (e.g. `accounts.google.com/gsi/log`, or `play.google.com/log` initiated inside an
             // `accounts.google.com/gsi/button` iframe) via third-party privacy/annoyance lists.
-            if crate::common::is_exempt_oauth_or_gsi_subresource(
-                &url,
-                &req_host,
-                frame_host.as_deref(),
-                ref_host.as_deref(),
-            ) {
+            if is_trusted_antibot_host_extended(&req_host)
+                || crate::common::is_exempt_oauth_or_gsi_subresource(
+                    &url,
+                    &req_host,
+                    frame_host.as_deref(),
+                    ref_host.as_deref(),
+                )
+            {
                 return ReturnValue::CONTINUE;
             }
             // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) via the
@@ -9767,14 +10262,23 @@ wrap_resource_request_handler! {
                         cef_str_userfree(resp.header_by_name(Some(&CefString::from("cf-mitigated"))));
                     let server =
                         cef_str_userfree(resp.header_by_name(Some(&CefString::from("server"))));
-                    let is_cf = crate::common::is_cloudflare_challenge_response(
+                    let x_datadome =
+                        cef_str_userfree(resp.header_by_name(Some(&CefString::from("x-datadome"))));
+                    let x_px =
+                        cef_str_userfree(resp.header_by_name(Some(&CefString::from("x-px-blocked"))));
+                    let set_cookie =
+                        cef_str_userfree(resp.header_by_name(Some(&CefString::from("set-cookie"))));
+                    let is_waf = is_waf_challenge_response_extended(
                         status,
                         &cf_mitigated,
                         &server,
+                        &x_datadome,
+                        &x_px,
+                        &set_cookie,
                     );
                     self.cfg
                         .cf_challenge_active
-                        .store(is_cf, Ordering::Release);
+                        .store(is_waf, Ordering::Release);
                 }
             }
             0
@@ -9817,7 +10321,7 @@ fn resolve_frame_origin(
 
 wrap_request_handler! {
     struct SingularityRequestHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl RequestHandler {
@@ -10152,6 +10656,14 @@ wrap_request_handler! {
             error_code: ::std::os::raw::c_int,
             error_string: Option<&CefString>,
         ) {
+            if self.cfg.is_ext_popup {
+                (self.cfg.sink)(CefCallbackEvent::ExtPopupRenderProcessTerminated {
+                    status: *status.as_ref() as i32,
+                    error_code,
+                    error_string: error_string.map(CefString::to_string).unwrap_or_default(),
+                });
+                return;
+            }
             (self.cfg.sink)(CefCallbackEvent::RenderProcessTerminated {
                 tab_id: self.cfg.tab_id,
                 is_ui: self.cfg.is_ui,
@@ -10610,7 +11122,7 @@ fn choose_unique_path_in_dir(dir: &Path, filename: &str) -> (PathBuf, String) {
 
 wrap_download_handler! {
     struct SingularityDownloadHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl DownloadHandler {
@@ -11182,7 +11694,7 @@ fn vk_to_keybind_name(vk: i32) -> Option<&'static str> {
 
 wrap_keyboard_handler! {
     struct SingularityKeyboardHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl KeyboardHandler {
@@ -11479,7 +11991,7 @@ wrap_keyboard_handler! {
 
 wrap_drag_handler! {
     struct SingularityDragHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl DragHandler {
@@ -11560,7 +12072,7 @@ wrap_drag_handler! {
 
 wrap_find_handler! {
     struct SingularityFindHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl FindHandler {
@@ -11869,18 +12381,10 @@ fn is_installed_chrome_extension_origin(raw_origin: &str, roaming_root: &Path) -
                 return true;
             }
             let ext_path = Path::new(&e.install_path);
-            if let Ok(raw) = std::fs::read_to_string(ext_path.join("manifest.json")) {
-                if let Ok(m) =
-                    serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
-                {
-                    if m.get("key")
-                        .and_then(|v| v.as_str())
-                        .and_then(crate::extensions::chromium_id_from_public_key_b64)
-                        .is_some_and(|derived| derived.eq_ignore_ascii_case(host))
-                    {
-                        return true;
-                    }
-                }
+            if crate::extensions::cached_manifest_derived_extension_id(ext_path)
+                .is_some_and(|derived| derived.eq_ignore_ascii_case(host))
+            {
+                return true;
             }
             crate::extensions::find_runtime_extension_id(roaming_root, ext_path, &e.id, &e.name)
                 .is_some_and(|rt| rt.eq_ignore_ascii_case(host))
@@ -11889,7 +12393,7 @@ fn is_installed_chrome_extension_origin(raw_origin: &str, roaming_root: &Path) -
 
 wrap_permission_handler! {
     struct SingularityPermissionHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl PermissionHandler {
@@ -12139,7 +12643,7 @@ wrap_pdf_print_callback! {
 
 wrap_jsdialog_handler! {
     struct SingularityJsdialogHandler {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
         recent_dialog_window_ms: Arc<Mutex<(u64, u32)>>,
     }
 
@@ -12323,11 +12827,23 @@ fn drain_cef_thread_local_callbacks() {
         }
     });
     drop(pending_popups);
+    let pending_all: Vec<Browser> = ALL_OPEN_CEF_BROWSERS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.drain().map(|(_, b)| b).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    drop(pending_all);
+    let _ = DEFERRED_ALL_BROWSER_INSERTS.with(|c| c.try_borrow_mut().map(|mut v| v.clear()));
+    let _ = DEFERRED_ALL_BROWSER_REMOVES.with(|c| c.try_borrow_mut().map(|mut v| v.clear()));
+    let _ = DEFERRED_POPUP_INSERTS.with(|c| c.try_borrow_mut().map(|mut v| v.clear()));
+    let _ = DEFERRED_POPUP_REMOVES.with(|c| c.try_borrow_mut().map(|mut v| v.clear()));
 }
 
 wrap_client! {
     struct SingularityCefClient {
-        cfg: ClientConfig,
+        cfg: Arc<ClientConfig>,
     }
 
     impl Client {
@@ -12941,6 +13457,7 @@ wrap_client! {
 pub struct CefBrowserHandle {
     browser: Browser,
     cached_hwnd: Cell<isize>,
+    close_requested: AtomicBool,
     browser_initiated_local_file: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     active_local_file_doc: Arc<Mutex<Option<String>>>,
     restored_session_load: Arc<AtomicBool>,
@@ -12963,7 +13480,7 @@ impl CefBrowserHandle {
     }
 
     pub fn cache_hwnd(&self, hwnd: isize) {
-        if hwnd != 0 {
+        if hwnd != 0 && unsafe { IsWindow(hwnd as *mut core::ffi::c_void) != 0 } {
             self.cached_hwnd.set(hwnd);
         }
     }
@@ -12971,16 +13488,78 @@ impl CefBrowserHandle {
     pub fn hwnd(&self) -> *mut core::ffi::c_void {
         let cached = self.cached_hwnd.get();
         if cached != 0 {
-            return cached as *mut core::ffi::c_void;
+            let ptr = cached as *mut core::ffi::c_void;
+            if unsafe { IsWindow(ptr) != 0 } {
+                return ptr;
+            }
+            self.cached_hwnd.set(0);
         }
         if let Some(host) = self.browser.host() {
             let ptr = host.window_handle().0 as *mut core::ffi::c_void;
-            if !ptr.is_null() {
+            if !ptr.is_null() && unsafe { IsWindow(ptr) != 0 } {
                 self.cached_hwnd.set(ptr as isize);
                 return ptr;
             }
         }
         core::ptr::null_mut()
+    }
+
+    /// Returns `true` only if the child HWND is still a live Win32 window and Chromium's
+    /// main frame is valid (safe guard before reusing pooled/restored tabs).
+    pub fn has_live_main_frame(&self) -> bool {
+        if self.hwnd().is_null() {
+            return false;
+        }
+        self.browser
+            .main_frame()
+            .is_some_and(|f| f.is_valid() != 0)
+    }
+
+    /// Forces Chromium's Alloy compositor surface to re-present after DWM uncloak/restore using
+    /// strictly non-blocking invalidation flags.
+    pub fn force_post_uncloak_present(&self) -> bool {
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_SHOWWINDOW: u32 = 0x0040;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        const RDW_INVALIDATE: u32 = 0x0001;
+        const RDW_ALLCHILDREN: u32 = 0x0080;
+        const RDW_FRAME: u32 = 0x0400;
+        let hwnd = self.hwnd();
+        if hwnd.is_null() {
+            return false;
+        }
+        if let Some(host) = self.browser.host() {
+            host.notify_move_or_resize_started();
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_SHOWWINDOW
+                    | SWP_FRAMECHANGED,
+            );
+            let _ = InvalidateRect(hwnd, core::ptr::null(), 0);
+            let _ = RedrawWindow(
+                hwnd,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+            );
+        }
+        true
     }
 
     /// Resizes and positions the child CEF HWND in physical pixels. Returns `true` only if the
@@ -13319,19 +13898,25 @@ impl CefBrowserHandle {
                     .set_as_child(parent_handle, &r)
                 }
                 _ => WindowInfo {
-                    runtime_style: RuntimeStyle::ALLOY,
+                    runtime_style: RuntimeStyle::DEFAULT,
                     window_name: CefString::from("Singularity DevTools"),
                     ..Default::default()
                 },
             };
             let settings = BrowserSettings {
-                background_color: 0xFF00_0000,
+                background_color: CEF_UI_BACKGROUND_COLOR,
                 ..Default::default()
             };
             let pt = inspect_at
                 .map(|(x, y)| Point { x, y })
                 .unwrap_or_default();
-            host.show_dev_tools(Some(&window_info), None, Some(&settings), Some(&pt));
+            let mut dt_client = SingularityDevToolsClient::new();
+            host.show_dev_tools(
+                Some(&window_info),
+                Some(&mut dt_client),
+                Some(&settings),
+                Some(&pt),
+            );
         }
     }
 
@@ -13399,6 +13984,9 @@ impl CefBrowserHandle {
     }
 
     pub fn close_force(&self) {
+        if self.close_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
         const SW_HIDE: i32 = 0;
         let hwnd = self.hwnd();
         if !hwnd.is_null() {
@@ -13522,7 +14110,7 @@ fn spawn_cef_child_browser_inner(
         browser_initiated_local_file: Arc::clone(&browser_initiated_local_file),
         active_local_file_doc: Arc::clone(&active_local_file_doc),
     };
-    let mut client = SingularityCefClient::new(cfg);
+    let mut client = SingularityCefClient::new(Arc::new(cfg));
 
     let mut extra = dictionary_value_create();
     if let Some(ref mut dict) = extra {
@@ -13594,6 +14182,7 @@ fn spawn_cef_child_browser_inner(
     let handle = CefBrowserHandle {
         browser,
         cached_hwnd: Cell::new(0),
+        close_requested: AtomicBool::new(false),
         browser_initiated_local_file,
         active_local_file_doc,
         restored_session_load,
@@ -15753,6 +16342,186 @@ type CdpPendingMap =
 
 const MAX_CDP_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const CDP_WRITE_QUEUE_CAPACITY: usize = 256;
+static CDP_WRITE_QUEUE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` when the CDP pipe write queue is more than 50% full (used by WASAPI audio
+/// capture backpressure to drop stale PCM chunks before starving extension/tab RPCs).
+pub(crate) fn is_cdp_write_queue_over_half() -> bool {
+    CDP_WRITE_QUEUE_DEPTH.load(Ordering::Acquire) > (CDP_WRITE_QUEUE_CAPACITY / 2)
+}
+
+fn cdp_try_enqueue_write(
+    bridge: &CdpPipeBridge,
+    id: u64,
+    bytes: Vec<u8>,
+) -> Result<(), std::sync::mpsc::TrySendError<(u64, Vec<u8>)>> {
+    CDP_WRITE_QUEUE_DEPTH.fetch_add(1, Ordering::AcqRel);
+    match bridge.write_tx.try_send((id, bytes)) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            CDP_WRITE_QUEUE_DEPTH.fetch_sub(1, Ordering::AcqRel);
+            Err(err)
+        }
+    }
+}
+
+/// Bounded LRU map for non-extension auto-attached SW sessions waiting for
+/// `Runtime.runIfWaitingForDebugger` reply before `Target.detachFromTarget`.
+struct AutoDetachLru {
+    map: HashMap<u64, String>,
+    order: VecDeque<u64>,
+}
+
+impl AutoDetachLru {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, req_id: u64, sid: String) -> Option<String> {
+        let mut evicted_sid = None;
+        if self.map.len() >= 256 && !self.map.contains_key(&req_id) {
+            if let Some(old_id) = self.order.pop_front() {
+                evicted_sid = self.map.remove(&old_id);
+            }
+        }
+        if self.map.contains_key(&req_id) {
+            if let Some(pos) = self.order.iter().position(|&id| id == req_id) {
+                self.order.remove(pos);
+            }
+        }
+        self.order.push_back(req_id);
+        self.map.insert(req_id, sid);
+        evicted_sid
+    }
+
+    fn remove(&mut self, req_id: &u64) -> Option<String> {
+        let sid = self.map.remove(req_id)?;
+        if let Some(pos) = self.order.iter().position(|id| id == req_id) {
+            self.order.remove(pos);
+        }
+        Some(sid)
+    }
+
+    fn drain_all(&mut self) -> Vec<String> {
+        self.order.clear();
+        self.map.drain().map(|(_, sid)| sid).collect()
+    }
+}
+
+fn enqueue_ext_worker_binding_payload(cdp_sid: String, raw_payload: String) {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<(String, String)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, String)>(128);
+        let _ = std::thread::Builder::new()
+            .name("singularity-ext-binding".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                while let Ok((sid, payload)) = rx.recv() {
+                    handle_ext_worker_binding_payload(&sid, &payload);
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((cdp_sid, raw_payload));
+}
+
+enum FastLaneCdpTask {
+    ResumeAndDetachWebWorker { session_id: String },
+    ResumePausedFallback { session_id: String },
+}
+
+fn enqueue_fastlane_cdp_task(task: FastLaneCdpTask) {
+    static FASTLANE: OnceLock<Arc<(Mutex<VecDeque<FastLaneCdpTask>>, Condvar)>> = OnceLock::new();
+    let shared = FASTLANE.get_or_init(|| {
+        let s = Arc::new((Mutex::new(VecDeque::<FastLaneCdpTask>::new()), Condvar::new()));
+        let worker_s = Arc::clone(&s);
+        let _ = std::thread::Builder::new()
+            .name("singularity-cdp-fastlane".into())
+            .stack_size(256 * 1024)
+            .spawn(move || loop {
+                let task = {
+                    let Ok(mut q) = worker_s.0.lock() else {
+                        return;
+                    };
+                    loop {
+                        if let Some(t) = q.pop_front() {
+                            break t;
+                        }
+                        match worker_s.1.wait(q) {
+                            Ok(g) => q = g,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                match task {
+                    FastLaneCdpTask::ResumeAndDetachWebWorker { session_id } => {
+                        let _ = cdp_call_session(
+                            Some(&session_id),
+                            "Runtime.runIfWaitingForDebugger",
+                            serde_json::json!({}),
+                            std::time::Duration::from_millis(800),
+                            false,
+                        );
+                        let _ = cdp_send_fire_and_forget(
+                            None,
+                            "Target.detachFromTarget",
+                            serde_json::json!({ "sessionId": session_id }),
+                        );
+                    }
+                    FastLaneCdpTask::ResumePausedFallback { session_id } => {
+                        let _ = cdp_call_session(
+                            Some(&session_id),
+                            "Debugger.resume",
+                            serde_json::json!({}),
+                            std::time::Duration::from_millis(800),
+                            false,
+                        );
+                        let _ = cdp_call_session(
+                            Some(&session_id),
+                            "Debugger.disable",
+                            serde_json::json!({}),
+                            std::time::Duration::from_millis(800),
+                            false,
+                        );
+                    }
+                }
+            });
+        s
+    });
+    if let Ok(mut q) = shared.0.lock() {
+        if q.len() < 256 {
+            q.push_back(task);
+            shared.1.notify_one();
+        }
+    }
+}
+
+fn extract_cdp_id_from_prefix(prefix: &[u8]) -> Option<u64> {
+    let needle = b"\"id\"";
+    let pos = prefix.windows(needle.len()).position(|w| w == needle)?;
+    let mut i = pos + needle.len();
+    while i < prefix.len() && prefix[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= prefix.len() || prefix[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < prefix.len() && prefix[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < prefix.len() && prefix[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    std::str::from_utf8(&prefix[start..i]).ok()?.parse::<u64>().ok()
+}
 
 /// RAII wrapper for a Win32 `HANDLE` that always invokes `CloseHandle` on `Drop`.
 struct OwnedHandle {
@@ -15990,7 +16759,7 @@ fn is_extension_script_or_worklet_url(url: &str) -> bool {
 fn dispatch_cdp_frame(
     body: &[u8],
     pending: &Arc<Mutex<CdpPendingMap>>,
-    auto_detach: &Arc<Mutex<HashMap<u64, String>>>,
+    auto_detach: &Arc<Mutex<AutoDetachLru>>,
 ) {
     if body.is_empty() {
         return;
@@ -16040,22 +16809,31 @@ fn dispatch_cdp_frame(
                     if let Some(params) = val.get("params") {
                         if params.get("name").and_then(|v| v.as_str()) == Some("__sgSwBridge") {
                             if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
-                                handle_ext_worker_binding_payload(sid, payload);
+                                enqueue_ext_worker_binding_payload(
+                                    sid.to_string(),
+                                    payload.to_string(),
+                                );
                             }
                         }
                     }
                 }
             }
             "Debugger.paused" => {
-                // Always forward non-empty sessionIds to the sync thread so even a transiently
-                // pruned session can never remain paused; `ensure_ext_worker_sync_thread` is the
-                // sole caller of `Debugger.*` on this internal CDP pipe and still gates shim
-                // evaluation on `armed_breakpoints.remove(&sid)` while resuming unconditionally.
                 let sid = val.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                 if !sid.is_empty() {
-                    enqueue_cdp_paused(CdpPausedEvent {
-                        session_id: sid.to_string(),
-                    });
+                    let is_ext_session = ext_worker_sessions_set()
+                        .lock()
+                        .map(|s| s.contains(sid))
+                        .unwrap_or(false);
+                    if is_ext_session {
+                        enqueue_cdp_paused(CdpPausedEvent {
+                            session_id: sid.to_string(),
+                        });
+                    } else {
+                        enqueue_fastlane_cdp_task(FastLaneCdpTask::ResumePausedFallback {
+                            session_id: sid.to_string(),
+                        });
+                    }
                 }
             }
             "Target.attachedToTarget" => {
@@ -16112,22 +16890,33 @@ fn dispatch_cdp_frame(
                                     }
                                     return;
                                 }
-                                // Only fast-resume definite non-extension website Service Workers (never
-                                // empty/`about:` URLs where an MV3 extension SW may still be committing).
+                                // Fast-lane definite non-extension website Service Workers (never
+                                // block behind 1.2s-3.5s extension RPCs in `singularity-ext-sw-sync`).
                                 if is_definite_web {
                                     if let Some(req_id) = cdp_send_fire_and_forget_with_id(
                                         Some(sid),
                                         "Runtime.runIfWaitingForDebugger",
                                         serde_json::json!({}),
                                     ) {
-                                        if let Ok(mut map) = auto_detach.lock() {
-                                            if map.len() >= 256 {
-                                                map.clear();
-                                            }
-                                            map.insert(req_id, sid.to_string());
+                                        let evicted = auto_detach
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut map| map.insert(req_id, sid.to_string()));
+                                        if let Some(ev_sid) = evicted {
+                                            let _ = cdp_send_fire_and_forget(
+                                                None,
+                                                "Target.detachFromTarget",
+                                                serde_json::json!({ "sessionId": ev_sid }),
+                                            );
                                         }
                                         return;
                                     }
+                                    enqueue_fastlane_cdp_task(
+                                        FastLaneCdpTask::ResumeAndDetachWebWorker {
+                                            session_id: sid.to_string(),
+                                        },
+                                    );
+                                    return;
                                 }
                             }
                         }
@@ -16190,7 +16979,7 @@ struct CdpPipeBridge {
     write_tx: std::sync::mpsc::SyncSender<(u64, Vec<u8>)>,
     chrome_io_arg: String,
     pending: Arc<Mutex<CdpPendingMap>>,
-    auto_detach_on_reply: Arc<Mutex<HashMap<u64, String>>>,
+    auto_detach_on_reply: Arc<Mutex<AutoDetachLru>>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     chrome_read_raw: AtomicUsize,
@@ -16233,8 +17022,9 @@ fn teardown_cdp_pipe_bridge() {
             }
         }
         if let Ok(mut map) = bridge.auto_detach_on_reply.lock() {
-            map.clear();
+            let _ = map.drain_all();
         }
+        CDP_WRITE_QUEUE_DEPTH.store(0, Ordering::Release);
         let cr = bridge.chrome_read_raw.swap(0, Ordering::AcqRel);
         if cr != 0 && cr != usize::MAX {
             unsafe {
@@ -16298,8 +17088,8 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
     }
 
     let pending: Arc<Mutex<CdpPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
-    let auto_detach_on_reply: Arc<Mutex<HashMap<u64, String>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let auto_detach_on_reply: Arc<Mutex<AutoDetachLru>> =
+        Arc::new(Mutex::new(AutoDetachLru::new()));
     let alive = Arc::new(AtomicBool::new(true));
     let (write_tx, write_rx) =
         std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(CDP_WRITE_QUEUE_CAPACITY);
@@ -16313,6 +17103,14 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
             let write_handle = rust_write;
             let h = write_handle.as_ptr();
             while let Ok((req_id, bytes)) = write_rx.recv() {
+                let cur = CDP_WRITE_QUEUE_DEPTH.load(Ordering::Acquire);
+                if cur > 0 {
+                    let _ = CDP_WRITE_QUEUE_DEPTH.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
                 let mut offset = 0usize;
                 let mut failed = false;
                 while offset < bytes.len() {
@@ -16365,6 +17163,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
             let mut chunk = [0u8; 4096];
             let mut acc: Vec<u8> = Vec::with_capacity(8192);
             let mut discarding_oversized = false;
+            let mut oversized_id: Option<u64> = None;
             loop {
                 let mut nread: u32 = 0;
                 let ok = unsafe {
@@ -16386,6 +17185,15 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
                         // Drain oversized frame bytes up to the terminating `\0` so all
                         // subsequent CDP frames stay strictly synchronized.
                         if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                            if let Some(id) = oversized_id.take() {
+                                if let Ok(mut map) = reader_pending.lock() {
+                                    if let Some(tx) = map.remove(&id) {
+                                        let _ = tx.send(Err(
+                                            "CDP response exceeded MAX_CDP_FRAME_BYTES".into(),
+                                        ));
+                                    }
+                                }
+                            }
                             discarding_oversized = false;
                             slice = &slice[nul_pos + 1..];
                         } else {
@@ -16398,11 +17206,29 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
                         if acc.len().saturating_add(part.len()) <= MAX_CDP_FRAME_BYTES {
                             acc.extend_from_slice(part);
                             dispatch_cdp_frame(&acc, &reader_pending, &reader_auto_detach);
+                        } else {
+                            let prefix_len = acc.len().min(256);
+                            let id = extract_cdp_id_from_prefix(&acc[..prefix_len])
+                                .or_else(|| extract_cdp_id_from_prefix(&part[..part.len().min(256)]));
+                            if let Some(id) = id {
+                                if let Ok(mut map) = reader_pending.lock() {
+                                    if let Some(tx) = map.remove(&id) {
+                                        let _ = tx.send(Err(
+                                            "CDP response exceeded MAX_CDP_FRAME_BYTES".into(),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         acc.clear();
                         slice = &slice[nul_pos + 1..];
                     } else {
                         if acc.len().saturating_add(slice.len()) > MAX_CDP_FRAME_BYTES {
+                            let prefix_len = acc.len().min(256);
+                            oversized_id = extract_cdp_id_from_prefix(&acc[..prefix_len])
+                                .or_else(|| {
+                                    extract_cdp_id_from_prefix(&slice[..slice.len().min(256)])
+                                });
                             acc.clear();
                             acc.shrink_to(8192);
                             discarding_oversized = true;
@@ -16420,7 +17246,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
                 }
             }
             if let Ok(mut map) = reader_auto_detach.lock() {
-                map.clear();
+                let _ = map.drain_all();
             }
             // `read_handle` drops here and calls `CloseHandle`.
         })
@@ -16484,7 +17310,7 @@ fn cdp_send_fire_and_forget_with_id(
     };
     let mut bytes = serde_json::to_vec(&payload).ok()?;
     bytes.push(0u8);
-    bridge.write_tx.try_send((id, bytes)).ok().map(|()| id)
+    cdp_try_enqueue_write(&bridge, id, bytes).ok().map(|()| id)
 }
 
 fn cdp_send_fire_and_forget(
@@ -16604,7 +17430,7 @@ fn cdp_call_session(
     bytes.push(0u8);
 
     // Non-blocking enqueue to the dedicated bounded CDP writer thread (never blocks the UI thread).
-    if let Err(err) = bridge.write_tx.try_send((id, bytes)) {
+    if let Err(err) = cdp_try_enqueue_write(&bridge, id, bytes) {
         if let Ok(mut map) = bridge.pending.lock() {
             map.remove(&id);
         }
@@ -16671,25 +17497,274 @@ struct FrozenTabEntry {
     target_id: Option<String>,
 }
 
-fn frozen_tab_registry() -> &'static Mutex<HashMap<u64, FrozenTabEntry>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<u64, FrozenTabEntry>>> = OnceLock::new();
+fn frozen_tab_registry() -> &'static Mutex<HashMap<(u64, u64), FrozenTabEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<(u64, u64), FrozenTabEntry>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn frozen_tab_op_locks() -> &'static Mutex<HashMap<u64, Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<u64, Arc<Mutex<()>>>>> = OnceLock::new();
+fn frozen_tab_op_locks() -> &'static Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn frozen_tab_op_lock(tab_id: u64) -> Arc<Mutex<()>> {
+fn frozen_tab_op_lock(key: (u64, u64)) -> Arc<Mutex<()>> {
     let mut locks = frozen_tab_op_locks()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        locks
-            .entry(tab_id)
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+struct FreezeTabJob {
+    window_key: u64,
+    tab_id: u64,
+    gen_id: u64,
+    expected_url: String,
+    ui_port: u16,
+    excluded: HashSet<String>,
+    excluded_urls: Vec<String>,
+    snapshot_root: Option<PathBuf>,
+    tab_hwnd: isize,
+    tab_op_lock: Arc<Mutex<()>>,
+}
+
+static FREEZE_QUEUED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn freeze_worker_sender() -> &'static std::sync::mpsc::SyncSender<FreezeTabJob> {
+    static SENDER: OnceLock<std::sync::mpsc::SyncSender<FreezeTabJob>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<FreezeTabJob>(32);
+        let _ = std::thread::Builder::new()
+            .name("sg-cdp-freeze".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let queued_before = FREEZE_QUEUED_COUNT
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                            Some(v.saturating_sub(1))
+                        })
+                        .unwrap_or(0);
+                    run_freeze_tab_job(job, queued_before);
+                }
+            });
+        tx
+    })
+}
+
+fn run_freeze_tab_job(job: FreezeTabJob, queued_depth: usize) {
+    let FreezeTabJob {
+        window_key,
+        tab_id,
+        gen_id,
+        expected_url,
+        ui_port,
+        excluded,
+        excluded_urls,
+        snapshot_root,
+        tab_hwnd,
+        tab_op_lock,
+    } = job;
+    let key = (window_key, tab_id);
+
+    // Allow Win32 `SW_HIDE` from `sync_layout()` to propagate `document.visibilityState === "hidden"`
+    // before Blink transitions the page into the native `frozen` lifecycle state.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let still_current = || -> bool {
+        frozen_tab_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .is_some_and(|e| e.gen_id == gen_id)
+    };
+    if !still_current() {
+        return;
+    }
+    let Some(target_id) =
+        cdp_find_exact_tab_target_id(&expected_url, ui_port, &excluded, &excluded_urls, true)
+    else {
+        return;
+    };
+    if !still_current() {
+        return;
+    }
+    let Ok(attached) = cdp_call_session(
+        None,
+        "Target.attachToTarget",
+        serde_json::json!({
+            "targetId": target_id,
+            "flatten": true
+        }),
+        std::time::Duration::from_millis(800),
+        false,
+    ) else {
+        return;
+    };
+    let Some(session_id) = attached
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if let Ok(mut reg) = frozen_tab_registry().lock() {
+        if let Some(entry) = reg.get_mut(&key) {
+            if entry.gen_id == gen_id {
+                entry.target_id = Some(target_id.clone());
+            }
+        }
+    }
+
+    // Stage 2 proactive zero-RAM disk snapshot (strictly skipped in private mode).
+    // Skip expensive `Page.captureScreenshot(fromSurface: true)` when tab HWND is hidden
+    // (`SW_HIDE` / not visible) or when >4 freezes are queued, while still capturing scroll
+    // and non-sensitive form state via `CDP_CAPTURE_TAB_STATE_JS`.
+    if let Some(root_dir) = snapshot_root {
+        if still_current() {
+            let mut snap_title = String::new();
+            let mut snap_sx = 0u32;
+            let mut snap_sy = 0u32;
+            let mut snap_fields: Vec<crate::tab_snapshot::SavedFormField> = Vec::new();
+            if let Ok(eval_res) = cdp_call_session(
+                Some(&session_id),
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": crate::tab_snapshot::CDP_CAPTURE_TAB_STATE_JS,
+                    "returnByValue": true,
+                    "silent": true
+                }),
+                std::time::Duration::from_millis(350),
+                false,
+            ) {
+                if let Some(val) = eval_res.get("result").and_then(|r| r.get("value")) {
+                    if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+                        snap_title = t.to_string();
+                    }
+                    snap_sx = val
+                        .get("scroll_x")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(u32::MAX as u64) as u32;
+                    snap_sy = val
+                        .get("scroll_y")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(u32::MAX as u64) as u32;
+                    if let Some(arr) = val.get("form_fields") {
+                        if let Ok(parsed) = serde_json::from_value::<
+                            Vec<crate::tab_snapshot::SavedFormField>,
+                        >(arr.clone())
+                        {
+                            snap_fields = parsed;
+                        }
+                    }
+                }
+            }
+            let hwnd_visible = tab_hwnd != 0
+                && unsafe { IsWindowVisible(tab_hwnd as *mut core::ffi::c_void) != 0 };
+            let allow_screenshot = hwnd_visible && queued_depth <= 4;
+            let jpeg_bytes = if allow_screenshot && still_current() {
+                cdp_call_session(
+                    Some(&session_id),
+                    "Page.captureScreenshot",
+                    serde_json::json!({
+                        "format": "jpeg",
+                        "quality": 45,
+                        "fromSurface": true,
+                        "optimizeForSpeed": true
+                    }),
+                    std::time::Duration::from_millis(500),
+                    false,
+                )
+                .ok()
+                .and_then(|v| {
+                    v.get("data")
+                        .and_then(|d| d.as_str())
+                        .map(str::to_string)
+                })
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .filter(|b| b.len() <= crate::tab_snapshot::MAX_SNAPSHOT_JPEG_BYTES)
+            } else {
+                None
+            };
+            if snap_sx > 0 || snap_sy > 0 || !snap_fields.is_empty() || jpeg_bytes.is_some() {
+                let _ = crate::tab_snapshot::save_tab_snapshot(
+                    &root_dir,
+                    &expected_url,
+                    &snap_title,
+                    snap_sx,
+                    snap_sy,
+                    snap_fields,
+                    jpeg_bytes.as_deref(),
+                );
+            }
+        }
+    }
+
+    // Per-tab V8/Oilpan GC strictly BEFORE `tab_op_lock`.
+    // Global memory-pressure notifications are intentionally omitted to avoid GPU mailbox purges
+    // that blank visible tabs.
+    if still_current() {
+        let _ = cdp_call_session(
+            Some(&session_id),
+            "HeapProfiler.collectGarbage",
+            serde_json::json!({}),
+            std::time::Duration::from_millis(1500),
+            false,
+        );
+    }
+
+    let mut stayed_frozen = false;
+    if still_current() {
+        let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let should_freeze = {
+            let mut reg = frozen_tab_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = reg.get_mut(&key) {
+                if entry.gen_id == gen_id {
+                    entry.target_id = Some(target_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        if should_freeze {
+            let _ = cdp_call_session(
+                Some(&session_id),
+                "Page.setWebLifecycleState",
+                serde_json::json!({ "state": "frozen" }),
+                std::time::Duration::from_millis(800),
+                false,
+            );
+            if !still_current() {
+                let _ = cdp_call_session(
+                    Some(&session_id),
+                    "Page.setWebLifecycleState",
+                    serde_json::json!({ "state": "active" }),
+                    std::time::Duration::from_millis(2000),
+                    false,
+                );
+            } else {
+                stayed_frozen = true;
+            }
+        }
+    }
+
+    let _ = cdp_call_session(
+        None,
+        "Target.detachFromTarget",
+        serde_json::json!({ "sessionId": session_id }),
+        std::time::Duration::from_millis(400),
+        false,
+    );
+    if stayed_frozen {
+        trim_process_working_set_debounced();
+    }
 }
 
 static NEXT_FREEZE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -16792,21 +17867,16 @@ fn cdp_find_exact_tab_target_id(
     None
 }
 
-/// Zero-reload native Chromium tab freezing + V8/Blink/PartitionAlloc memory purge over the
-/// in-process CDP pipe. Drops hidden background tabs to 0% CPU and reclaims 40-65% RAM while
-/// keeping full DOM, scroll, form, and media state intact for <10ms instant wake (0% reload).
-///
-/// Safety invariants:
-/// - Never freezes streaming/media/meeting origins (prevents Windows WASAPI `AUDIO_RENDERER_ERROR`).
-/// - Never freezes a target whose URL matches any visible foreground/split tab (`excluded_urls`)
-///   or when multiple duplicate-URL page targets are ambiguous.
-/// - Serialized per `tab_id` against `unfreeze_tab_via_cdp` so `"frozen"` can NEVER overtake `"active"`.
+/// Zero-reload native Chromium tab freezing + per-tab V8/Blink GC over the in-process CDP pipe.
+/// Coalesced onto a single bounded worker channel (capacity 32) keyed by `(window_key, tab_id)`.
 pub fn freeze_tab_via_cdp(
+    window_key: u64,
     tab_id: u64,
     expected_url: String,
     ui_port: u16,
     excluded_urls: Vec<String>,
     snapshot_root: Option<PathBuf>,
+    tab_hwnd: isize,
 ) {
     let trimmed = expected_url.trim();
     if trimmed.is_empty()
@@ -16816,6 +17886,7 @@ pub fn freeze_tab_via_cdp(
     {
         return;
     }
+    let key = (window_key, tab_id);
     let gen_id = NEXT_FREEZE_GEN.fetch_add(1, Ordering::Relaxed);
     let excluded: HashSet<String> = {
         let mut reg = frozen_tab_registry()
@@ -16823,8 +17894,8 @@ pub fn freeze_tab_via_cdp(
             .unwrap_or_else(|e| e.into_inner());
         let other_ids = reg
             .iter()
-            .filter_map(|(&id, entry)| {
-                if id != tab_id {
+            .filter_map(|(&k, entry)| {
+                if k != key {
                     entry.target_id.clone()
                 } else {
                     None
@@ -16832,7 +17903,7 @@ pub fn freeze_tab_via_cdp(
             })
             .collect();
         reg.insert(
-            tab_id,
+            key,
             FrozenTabEntry {
                 gen_id,
                 target_id: None,
@@ -16840,256 +17911,55 @@ pub fn freeze_tab_via_cdp(
         );
         other_ids
     };
-    let tab_op_lock = frozen_tab_op_lock(tab_id);
-
-    let _ = std::thread::Builder::new()
-        .name("sg-cdp-freeze".into())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            // Allow Win32 `SW_HIDE` from `sync_layout()` to propagate `document.visibilityState === "hidden"`
-            // before Blink transitions the page into the native `frozen` lifecycle state.
-            std::thread::sleep(std::time::Duration::from_millis(150));
-
-            let still_current = || -> bool {
-                frozen_tab_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&tab_id)
-                    .is_some_and(|e| e.gen_id == gen_id)
-            };
-            if !still_current() {
-                return;
-            }
-            let Some(target_id) = cdp_find_exact_tab_target_id(
-                &expected_url,
-                ui_port,
-                &excluded,
-                &excluded_urls,
-                true,
-            ) else {
-                return;
-            };
-            if !still_current() {
-                return;
-            }
-            let Ok(attached) = cdp_call_session(
-                None,
-                "Target.attachToTarget",
-                serde_json::json!({
-                    "targetId": target_id,
-                    "flatten": true
-                }),
-                std::time::Duration::from_millis(800),
-                false,
-            ) else {
-                return;
-            };
-            let Some(session_id) = attached
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-            else {
-                return;
-            };
-            // Store target_id immediately so if the user switches back during snapshot/GC,
-            // `unfreeze_tab_via_cdp` already knows the exact CDP target without URL lookup drift.
-            if let Ok(mut reg) = frozen_tab_registry().lock() {
-                if let Some(entry) = reg.get_mut(&tab_id) {
-                    if entry.gen_id == gen_id {
-                        entry.target_id = Some(target_id.clone());
-                    }
-                }
-            }
-
-            // Stage 2 proactive zero-RAM disk snapshot (strictly skipped in private mode):
-            // capture scroll offset, non-sensitive form drafts, and a lightweight JPEG preview
-            // BEFORE freezing so if this tab later transitions to Stage 3 Deep Unload, its state
-            // is already preserved on disk with zero UI-thread stall.
-            if let Some(root_dir) = snapshot_root {
-                if still_current() {
-                    let mut snap_title = String::new();
-                    let mut snap_sx = 0u32;
-                    let mut snap_sy = 0u32;
-                    let mut snap_fields: Vec<crate::tab_snapshot::SavedFormField> = Vec::new();
-                    if let Ok(eval_res) = cdp_call_session(
-                        Some(&session_id),
-                        "Runtime.evaluate",
-                        serde_json::json!({
-                            "expression": crate::tab_snapshot::CDP_CAPTURE_TAB_STATE_JS,
-                            "returnByValue": true,
-                            "silent": true
-                        }),
-                        std::time::Duration::from_millis(350),
-                        false,
-                    ) {
-                        if let Some(val) = eval_res.get("result").and_then(|r| r.get("value")) {
-                            if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
-                                snap_title = t.to_string();
-                            }
-                            snap_sx = val
-                                .get("scroll_x")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                                .min(u32::MAX as u64) as u32;
-                            snap_sy = val
-                                .get("scroll_y")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                                .min(u32::MAX as u64) as u32;
-                            if let Some(arr) = val.get("form_fields") {
-                                if let Ok(parsed) = serde_json::from_value::<
-                                    Vec<crate::tab_snapshot::SavedFormField>,
-                                >(arr.clone())
-                                {
-                                    snap_fields = parsed;
-                                }
-                            }
-                        }
-                    }
-                    let jpeg_bytes = if still_current() {
-                        cdp_call_session(
-                            Some(&session_id),
-                            "Page.captureScreenshot",
-                            serde_json::json!({
-                                "format": "jpeg",
-                                "quality": 45,
-                                "fromSurface": true,
-                                "optimizeForSpeed": true
-                            }),
-                            std::time::Duration::from_millis(500),
-                            false,
-                        )
-                        .ok()
-                        .and_then(|v| {
-                            v.get("data")
-                                .and_then(|d| d.as_str())
-                                .map(str::to_string)
-                        })
-                        .and_then(|b64| {
-                            base64::engine::general_purpose::STANDARD.decode(b64).ok()
-                        })
-                        .filter(|b| b.len() <= crate::tab_snapshot::MAX_SNAPSHOT_JPEG_BYTES)
-                    } else {
-                        None
-                    };
-                    if snap_sx > 0
-                        || snap_sy > 0
-                        || !snap_fields.is_empty()
-                        || jpeg_bytes.is_some()
-                    {
-                        let _ = crate::tab_snapshot::save_tab_snapshot(
-                            &root_dir,
-                            &expected_url,
-                            &snap_title,
-                            snap_sx,
-                            snap_sy,
-                            snap_fields,
-                            jpeg_bytes.as_deref(),
-                        );
-                    }
-                }
-            }
-
-            // Trigger a full V8 Major Mark-Sweep-Compact + Blink Oilpan GC plus a moderate
-            // memory-pressure notification to evict decoded image/font/layout caches strictly on
-            // this hidden background tab BEFORE freezing (never `Memory.forciblyPurgeJavaScriptMemory`,
-            // which tears down execution contexts and breaks JS on resume).
-            // Check `still_current()` before each slow CDP step and do NOT hold `tab_op_lock`
-            // across GC/snapshot calls so rapid tab activation unfreezes in <15ms with 0 contention.
-            if still_current() {
-                let _ = cdp_call_session(
-                    Some(&session_id),
-                    "HeapProfiler.collectGarbage",
-                    serde_json::json!({}),
-                    std::time::Duration::from_millis(1500),
-                    false,
-                );
-            }
-            if still_current() {
-                let _ = cdp_call_session(
-                    Some(&session_id),
-                    "Memory.simulatePressureNotification",
-                    serde_json::json!({ "level": "moderate" }),
-                    std::time::Duration::from_millis(500),
-                    false,
-                );
-            }
-
-            let mut stayed_frozen = false;
-            if still_current() {
-                let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let should_freeze = {
-                    let mut reg = frozen_tab_registry()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = reg.get_mut(&tab_id) {
-                        if entry.gen_id == gen_id {
-                            entry.target_id = Some(target_id);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-
-                if should_freeze {
-                    let _ = cdp_call_session(
-                        Some(&session_id),
-                        "Page.setWebLifecycleState",
-                        serde_json::json!({ "state": "frozen" }),
-                        std::time::Duration::from_millis(800),
-                        false,
-                    );
-                    // Race guard: if the user activated the tab while `frozen` was in flight,
-                    // immediately restore `active` before releasing `tab_op_lock` and detaching.
-                    if !still_current() {
-                        let _ = cdp_call_session(
-                            Some(&session_id),
-                            "Page.setWebLifecycleState",
-                            serde_json::json!({ "state": "active" }),
-                            std::time::Duration::from_millis(2000),
-                            false,
-                        );
-                    } else {
-                        stayed_frozen = true;
-                    }
-                }
-            }
-
-            let _ = cdp_call_session(
-                None,
-                "Target.detachFromTarget",
-                serde_json::json!({ "sessionId": session_id }),
-                std::time::Duration::from_millis(400),
-                false,
-            );
-            if stayed_frozen {
-                trim_process_working_set_debounced();
-            }
+    let tab_op_lock = frozen_tab_op_lock(key);
+    FREEZE_QUEUED_COUNT.fetch_add(1, Ordering::AcqRel);
+    let job = FreezeTabJob {
+        window_key,
+        tab_id,
+        gen_id,
+        expected_url,
+        ui_port,
+        excluded,
+        excluded_urls,
+        snapshot_root,
+        tab_hwnd,
+        tab_op_lock,
+    };
+    if freeze_worker_sender().try_send(job).is_err() {
+        let _ = FREEZE_QUEUED_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(1))
         });
+    }
 }
 
 /// Instantly resumes a frozen background tab via `Page.setWebLifecycleState({ state: "active" })`
 /// with zero network reload (<15ms wake, DOM/scroll/video state preserved).
-/// Serialized per `tab_id` after any in-flight `freeze_tab_via_cdp` so `"active"` always wins,
-/// and retries up to 3 times across transient CDP backpressure so no tab can stay stuck black.
-pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
+/// Serialized per `(window_key, tab_id)` after any in-flight `freeze_tab_via_cdp` so `"active"`
+/// always wins, and invokes `on_done(true)` on success or `on_done(false)` after 3 failed retries.
+pub fn unfreeze_tab_via_cdp(
+    window_key: u64,
+    tab_id: u64,
+    expected_url: String,
+    ui_port: u16,
+    on_done: impl FnOnce(bool) + Send + 'static,
+) {
+    let key = (window_key, tab_id);
     let saved_target_id = frozen_tab_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&tab_id)
+        .remove(&key)
         .and_then(|entry| entry.target_id);
-    let tab_op_lock = frozen_tab_op_lock(tab_id);
+    let tab_op_lock = frozen_tab_op_lock(key);
 
-    let _ = std::thread::Builder::new()
+    let on_done_slot = Arc::new(Mutex::new(Some(on_done)));
+    let on_done_worker = Arc::clone(&on_done_slot);
+    let spawn_res = std::thread::Builder::new()
         .name("sg-cdp-unfreeze".into())
         .stack_size(256 * 1024)
         .spawn(move || {
             let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut candidate_target_id = saved_target_id;
+            let mut succeeded = false;
             for attempt in 0..3u8 {
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(80));
@@ -17147,23 +18017,41 @@ pub fn unfreeze_tab_via_cdp(tab_id: u64, expected_url: String, ui_port: u16) {
                     false,
                 );
                 if active_ok {
-                    return;
+                    succeeded = true;
+                    break;
                 }
                 candidate_target_id = None;
             }
+            if let Some(cb) = on_done_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                cb(succeeded);
+            }
         });
+    if spawn_res.is_err() {
+        if let Some(cb) = on_done_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cb(false);
+        }
+    }
 }
 
 /// Drops any tracked CDP freeze state when a tab is closed or fully unloaded.
-pub fn forget_frozen_tab_target(tab_id: u64) {
+pub fn forget_frozen_tab_target(window_key: u64, tab_id: u64) {
+    let key = (window_key, tab_id);
     frozen_tab_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&tab_id);
+        .remove(&key);
     frozen_tab_op_locks()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&tab_id);
+        .remove(&key);
 }
 
 /// Debounced (at most once per 30s) safe V8/Blink garbage collection on Singularity's own
@@ -19556,6 +20444,27 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                     guard.offscreen_watch_until = None;
                                 }
                             }
+                            if !armed_breakpoints.is_empty() {
+                                match worker_shared
+                                    .cvar
+                                    .wait_timeout(guard, std::time::Duration::from_secs(2))
+                                {
+                                    Ok((g, timeout_res)) => {
+                                        guard = g;
+                                        if timeout_res.timed_out() {
+                                            break Some((
+                                                guard.tab_id,
+                                                guard.url.clone(),
+                                                guard.title.clone(),
+                                                guard.audible,
+                                                guard.all_tabs.clone(),
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
                             match worker_shared.cvar.wait(guard) {
                                 Ok(g) => guard = g,
                                 Err(_) => return,
@@ -19814,31 +20723,21 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 || ev.target_type == "service_worker"
                                 || ev.target_type == "background_page"
                             {
-                                if ev.waiting_for_debugger
-                                    && cdp_call_session(
-                                        Some(&ev.session_id),
-                                        "Runtime.runIfWaitingForDebugger",
-                                        serde_json::json!({}),
-                                        std::time::Duration::from_millis(800),
-                                        false,
-                                    )
-                                    .is_err()
-                                {
-                                    let _ = cdp_call_session(
-                                        Some(&ev.session_id),
-                                        "Runtime.runIfWaitingForDebugger",
-                                        serde_json::json!({}),
-                                        std::time::Duration::from_millis(800),
-                                        false,
+                                // Offload non-extension SW resumes onto the dedicated fast-lane thread
+                                // so website workers never block behind slower extension RPCs.
+                                if ev.waiting_for_debugger {
+                                    enqueue_fastlane_cdp_task(
+                                        FastLaneCdpTask::ResumeAndDetachWebWorker {
+                                            session_id: ev.session_id,
+                                        },
+                                    );
+                                } else {
+                                    let _ = cdp_send_fire_and_forget(
+                                        None,
+                                        "Target.detachFromTarget",
+                                        serde_json::json!({ "sessionId": ev.session_id }),
                                     );
                                 }
-                                let _ = cdp_call_session(
-                                    None,
-                                    "Target.detachFromTarget",
-                                    serde_json::json!({ "sessionId": ev.session_id }),
-                                    std::time::Duration::from_millis(800),
-                                    false,
-                                );
                             }
                         }
                         continue;
@@ -20491,6 +21390,16 @@ pub fn run_cef_extension_smoke_checks(
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     };
+    let pump_close_for = |ms: u64| {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(ms) {
+            drain_pending_direct_destroy_hwnds();
+            pump_cef_message_loop();
+            pump_pending_win32_messages(64);
+            drain_pending_direct_destroy_hwnds();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
 
     let eval_target_json = |url_substr: &str, expr: &str| -> Result<serde_json::Value, String> {
         let targets_val = cdp_call_session(
@@ -20649,7 +21558,11 @@ globalThis.__sgProtonPopupPromise = (async () => {
         Ok(rt_id) => {
             pump_for(350);
             let popup_url = format!("chrome-extension://{}/popup.html", rt_id);
-            let noop_sink: CefEventSink = Arc::new(|_| {});
+            let noop_sink: CefEventSink = Arc::new(|evt| {
+                if let CefCallbackEvent::DestroyChildHwnd { hwnd } = evt {
+                    queue_direct_destroy_hwnd(hwnd);
+                }
+            });
             let popup_handle = create_cef_extension_popup_browser(
                 parent_hwnd_isize,
                 10,
@@ -20705,7 +21618,10 @@ globalThis.__sgProtonPopupPromise = (async () => {
             }
             if let Ok(h) = popup_handle {
                 h.close_force();
-                pump_for(200);
+                drain_pending_direct_destroy_hwnds();
+                pump_cef_message_loop();
+                pump_pending_win32_messages(64);
+                pump_close_for(200);
             }
             let _ = dynamic_unload_extension_cef(roaming_root, "smoke_proton_ext", &proton_dir, true);
         }
@@ -20867,14 +21783,18 @@ globalThis.__sgShazamPopupPromise = (async () => {
             let popup_url = format!("chrome-extension://{}/popup.html", rt_id);
             let captured_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let sid_sink = Arc::clone(&captured_sid);
-            let shazam_sink: CefEventSink = Arc::new(move |evt| {
-                if let CefCallbackEvent::ExtensionTabCapturePcm { session_id, .. } = evt {
+            let shazam_sink: CefEventSink = Arc::new(move |evt| match evt {
+                CefCallbackEvent::ExtensionTabCapturePcm { session_id, .. } => {
                     if let Ok(mut g) = sid_sink.lock() {
                         if g.is_none() {
                             *g = Some(session_id);
                         }
                     }
                 }
+                CefCallbackEvent::DestroyChildHwnd { hwnd } => {
+                    queue_direct_destroy_hwnd(hwnd);
+                }
+                _ => {}
             });
             let popup_handle = create_cef_extension_popup_browser(
                 parent_hwnd_isize,
@@ -20966,7 +21886,10 @@ globalThis.__sgShazamPopupPromise = (async () => {
             }
             if let Ok(h) = popup_handle {
                 h.close_force();
-                pump_for(200);
+                drain_pending_direct_destroy_hwnds();
+                pump_cef_message_loop();
+                pump_pending_win32_messages(64);
+                pump_close_for(200);
             }
             let _ = dynamic_unload_extension_cef(roaming_root, "smoke_shazam_ext", &shazam_dir, true);
         }
@@ -21125,7 +22048,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         Ok(rt_id) => {
             pump_for(350);
             let popup_url = format!("chrome-extension://{}/popup.html", rt_id);
-            let noop_sink: CefEventSink = Arc::new(|_| {});
+            let noop_sink: CefEventSink = Arc::new(|evt| {
+                if let CefCallbackEvent::DestroyChildHwnd { hwnd } = evt {
+                    queue_direct_destroy_hwnd(hwnd);
+                }
+            });
             let popup_handle = create_cef_extension_popup_browser(
                 parent_hwnd_isize,
                 10,
@@ -21306,7 +22233,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             }
             if let Ok(h) = popup_handle {
                 h.close_force();
-                pump_for(200);
+                drain_pending_direct_destroy_hwnds();
+                pump_cef_message_loop();
+                pump_pending_win32_messages(64);
+                pump_close_for(200);
             }
             let _ = dynamic_unload_extension_cef(
                 roaming_root,

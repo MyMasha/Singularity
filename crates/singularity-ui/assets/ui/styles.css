@@ -689,8 +689,8 @@
     flex-direction: column;
     background: linear-gradient(180deg, var(--bar-bg-top) 0%, var(--bar-bg-bot) 100%);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     contain: layout style;
     z-index: 30;
   }
@@ -1320,6 +1320,8 @@
     display: block;
     color: var(--gold-core);
     animation: sgSpin360 0.78s linear infinite;
+  }
+  .tab-pill.is-loading .tab-loading-spinner {
     will-change: transform;
   }
 
@@ -1426,7 +1428,7 @@
     display: none;
     flex-direction: column;
     gap: 6px;
-    backdrop-filter: blur(14px);
+    backdrop-filter: blur(8px);
   }
   #update-floating-bar.visible { display: flex; }
   #update-floating-bar > div:first-child {
@@ -1647,7 +1649,7 @@
     background: rgba(15, 17, 24, 0.98);
     border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.78);
-    backdrop-filter: blur(18px);
+    backdrop-filter: blur(8px);
     display: none;
     flex-direction: column;
     gap: 1px;
@@ -1982,8 +1984,8 @@
     gap: 8px;
     background: rgba(10, 12, 18, 0.78);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     flex-shrink: 0;
     z-index: 4;
   }
@@ -2163,8 +2165,8 @@
     border: 1px solid var(--border-strong);
     border-radius: 12px;
     box-shadow: 0 -14px 44px rgba(0, 0, 0, 0.82);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     padding: 6px;
     z-index: 25;
     display: none;
@@ -2324,8 +2326,8 @@
     inset: var(--bar-height) 0 0 0;
     z-index: 9900;
     background: rgba(0, 0, 0, 0.70);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     display: none;
     align-items: center;
     justify-content: center;
@@ -3606,8 +3608,8 @@
     align-items: center;
     justify-content: center;
     background: rgba(0, 0, 0, 0.84);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     padding: 20px;
   }
   #crash-report-modal.open {
@@ -3744,7 +3746,7 @@
   flex-direction: column;
   gap: 2px;
   contain: layout style;
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(8px);
 }
 #omnibox-dropdown.open { display: flex; animation: sgOmniDrop 0.19s var(--ease-spring) both; }
 .omni-item {
@@ -3874,7 +3876,7 @@
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
   z-index: 9600;
   display: none;
   align-items: flex-start;
@@ -4582,8 +4584,8 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   background: var(--glass-panel);
   border: 1px solid var(--border-warm);
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 .imgv-info {
   display: flex;

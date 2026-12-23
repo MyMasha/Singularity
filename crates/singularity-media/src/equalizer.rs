@@ -3,7 +3,7 @@
 //! Built-in Acoustic Presets, and Per-Tab Audio DSP Routing Manager in pure Rust.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
 /// Center frequencies (Hz) for the 10 ISO octave bands in Singularity's audio engine.
@@ -1235,6 +1235,9 @@ impl TabAudioDspProfile {
     }
 }
 
+/// Maximum number of per-tab DSP profiles retained in memory (LRU evicted).
+pub const MAX_TAB_DSP_PROFILES: usize = 256;
+
 /// Manages global and per-tab (`tab_id`) audio EQ, volume boost (0–600%), loudness normalization,
 /// dynamic range compression, and audio output device routing.
 #[derive(Debug, Clone)]
@@ -1242,6 +1245,8 @@ pub struct PerTabAudioDspManager {
     sample_rate_hz: f64,
     global_profile: TabAudioDspProfile,
     tab_profiles: HashMap<u64, TabAudioDspProfile>,
+    lru_order: VecDeque<u64>,
+    last_touched_tab: Option<u64>,
 }
 
 impl Default for PerTabAudioDspManager {
@@ -1257,7 +1262,19 @@ impl PerTabAudioDspManager {
             sample_rate_hz: safe_sr,
             global_profile: TabAudioDspProfile::new(safe_sr),
             tab_profiles: HashMap::new(),
+            lru_order: VecDeque::new(),
+            last_touched_tab: None,
         }
+    }
+
+    #[inline]
+    fn touch_lru(&mut self, tab_id: u64) {
+        if self.last_touched_tab == Some(tab_id) {
+            return;
+        }
+        self.lru_order.retain(|&id| id != tab_id);
+        self.lru_order.push_back(tab_id);
+        self.last_touched_tab = Some(tab_id);
     }
 
     pub fn global(&self) -> &TabAudioDspProfile {
@@ -1269,7 +1286,24 @@ impl PerTabAudioDspManager {
     }
 
     /// Returns an existing per-tab profile or clones the global profile as the tab's initial baseline.
+    /// Bounded to [`MAX_TAB_DSP_PROFILES`] using LRU eviction.
     pub fn get_or_create_tab(&mut self, tab_id: u64) -> &mut TabAudioDspProfile {
+        if !self.tab_profiles.contains_key(&tab_id) {
+            while self.tab_profiles.len() >= MAX_TAB_DSP_PROFILES {
+                if let Some(evicted) = self.lru_order.pop_front() {
+                    self.tab_profiles.remove(&evicted);
+                    if self.last_touched_tab == Some(evicted) {
+                        self.last_touched_tab = None;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let mut cloned = self.global_profile.clone();
+            cloned.reset();
+            self.tab_profiles.insert(tab_id, cloned);
+        }
+        self.touch_lru(tab_id);
         self.tab_profiles.entry(tab_id).or_insert_with(|| {
             let mut cloned = self.global_profile.clone();
             cloned.reset();
@@ -1282,7 +1316,14 @@ impl PerTabAudioDspManager {
     }
 
     pub fn remove_tab(&mut self, tab_id: u64) -> Option<TabAudioDspProfile> {
-        self.tab_profiles.remove(&tab_id)
+        let removed = self.tab_profiles.remove(&tab_id);
+        if removed.is_some() {
+            self.lru_order.retain(|&id| id != tab_id);
+            if self.last_touched_tab == Some(tab_id) {
+                self.last_touched_tab = None;
+            }
+        }
+        removed
     }
 
     pub fn set_tab_preset(&mut self, tab_id: u64, preset: EqualizerPreset) {
@@ -1327,8 +1368,11 @@ impl PerTabAudioDspManager {
     /// Processes stereo PCM for `tab_id` using its dedicated override profile if registered,
     /// or the global profile otherwise.
     pub fn process_tab_pcm(&mut self, tab_id: u64, pcm_stereo: &mut [f32]) {
-        if let Some(profile) = self.tab_profiles.get_mut(&tab_id) {
-            profile.process_interleaved_stereo_pcm(pcm_stereo);
+        if self.tab_profiles.contains_key(&tab_id) {
+            self.touch_lru(tab_id);
+            if let Some(profile) = self.tab_profiles.get_mut(&tab_id) {
+                profile.process_interleaved_stereo_pcm(pcm_stereo);
+            }
         } else {
             self.global_profile
                 .process_interleaved_stereo_pcm(pcm_stereo);

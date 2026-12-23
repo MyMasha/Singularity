@@ -156,11 +156,14 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     return Some(err_json("400 Bad Request", "Invalid collection color"));
                 }
             }
-            let mut shell = ctx.lock_shell();
-            let id = shell
-                .collections
-                .create_collection(title, description, color, unix_now());
-            let _ = shell.save_collections();
+            let (id, save_fn) = {
+                let mut shell = ctx.lock_shell();
+                let id = shell
+                    .collections
+                    .create_collection(title, description, color, unix_now());
+                (id, shell.take_collections_saver())
+            };
+            save_fn();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/collections/add_item" => {
@@ -239,13 +242,16 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .map(|c| validate_bounded_str(c, "color_tag", 32, false))
                 .transpose();
             let color_tag = try_resp!(color_tag).map(String::from);
-            let mut shell = ctx.lock_shell();
-            match shell
-                .collections
-                .add_item(col_id, kind, color_tag, unix_now())
-            {
-                Ok(item_id) => {
-                    let _ = shell.save_collections();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .collections
+                    .add_item(col_id, kind, color_tag, unix_now())
+                    .map(|item_id| (item_id, shell.take_collections_saver()))
+            };
+            match res {
+                Ok((item_id, save_fn)) => {
+                    save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "id": item_id }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -254,9 +260,15 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         "/api/collections/delete" => {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
-            let mut shell = ctx.lock_shell();
-            if shell.collections.delete_collection(id) {
-                let _ = shell.save_collections();
+            let save_opt = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .collections
+                    .delete_collection(id)
+                    .then(|| shell.take_collections_saver())
+            };
+            if let Some(save_fn) = save_opt {
+                save_fn();
                 ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
             } else {
                 err_json("404 Not Found", "Collection not found")
@@ -274,10 +286,16 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "item_id",
                 128
             ));
-            let mut shell = ctx.lock_shell();
-            match shell.collections.remove_item(col_id, item_id, unix_now()) {
-                Ok(true) => {
-                    let _ = shell.save_collections();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .collections
+                    .remove_item(col_id, item_id, unix_now())
+                    .map(|removed| (removed, removed.then(|| shell.take_collections_saver())))
+            };
+            match res {
+                Ok((true, Some(save_fn))) => {
+                    save_fn();
                     ok_json(&serde_json::json!({
                         "ok": true,
                         "deleted": true,
@@ -285,7 +303,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         "item_id": item_id
                     }))
                 }
-                Ok(false) => err_json("404 Not Found", "Collection item not found"),
+                Ok(_) => err_json("404 Not Found", "Collection item not found"),
                 Err(e) => err_json("404 Not Found", e.to_string()),
             }
         }
@@ -327,16 +345,19 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ),
                 None => None,
             };
-            let mut shell = ctx.lock_shell();
-            let id = shell.notes.create_note(
-                title,
-                markdown,
-                None,
-                source_url,
-                Vec::new(),
-                unix_now(),
-            );
-            let _ = shell.save_notes();
+            let (id, save_fn) = {
+                let mut shell = ctx.lock_shell();
+                let id = shell.notes.create_note(
+                    title,
+                    markdown,
+                    None,
+                    source_url,
+                    Vec::new(),
+                    unix_now(),
+                );
+                (id, shell.take_notes_saver())
+            };
+            save_fn();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/notes/update" => {
@@ -350,10 +371,16 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .map(|m| validate_bounded_str(m, "markdown", MAX_NOTE_MARKDOWN_BYTES, true))
                 .transpose();
             let markdown = try_resp!(markdown);
-            let mut shell = ctx.lock_shell();
-            match shell.notes.update_note(id, title, markdown, None, unix_now()) {
-                Ok(()) => {
-                    let _ = shell.save_notes();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .notes
+                    .update_note(id, title, markdown, None, unix_now())
+                    .map(|()| shell.take_notes_saver())
+            };
+            match res {
+                Ok(save_fn) => {
+                    save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "id": id }))
                 }
                 Err(e) => err_json("404 Not Found", e.to_string()),
@@ -362,10 +389,16 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         "/api/notes/delete" => {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
-            let mut shell = ctx.lock_shell();
-            match shell.notes.trash_note(id, unix_now()) {
-                Ok(()) => {
-                    let _ = shell.save_notes();
+            let res = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .notes
+                    .trash_note(id, unix_now())
+                    .map(|()| shell.take_notes_saver())
+            };
+            match res {
+                Ok(save_fn) => {
+                    save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
                 }
                 Err(e) => err_json("404 Not Found", e.to_string()),
@@ -404,17 +437,26 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .map(|h| validate_bounded_str(h, "html", MAX_PAGE_HTML_BYTES, true))
                 .transpose();
             let html = try_resp!(html);
-            let mut shell = ctx.lock_shell();
-            let id = shell.reading_list.add_or_update(url, title, html, unix_now());
-            let _ = shell.save_reading_list();
+            let (id, save_fn) = {
+                let mut shell = ctx.lock_shell();
+                let id = shell.reading_list.add_or_update(url, title, html, unix_now());
+                (id, shell.take_reading_list_saver())
+            };
+            save_fn();
             ok_json(&serde_json::json!({ "ok": true, "id": id }))
         }
         "/api/reading_list/delete" => {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
-            let mut shell = ctx.lock_shell();
-            if shell.reading_list.remove(id) {
-                let _ = shell.save_reading_list();
+            let save_opt = {
+                let mut shell = ctx.lock_shell();
+                shell
+                    .reading_list
+                    .remove(id)
+                    .then(|| shell.take_reading_list_saver())
+            };
+            if let Some(save_fn) = save_opt {
+                save_fn();
                 ok_json(&serde_json::json!({ "ok": true, "deleted": true, "id": id }))
             } else {
                 err_json("404 Not Found", "Reading list item not found")
@@ -650,17 +692,27 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 if let Some(v) = body.get("forgetful_browsing").and_then(|x| x.as_bool()) {
                     pol.forgetful_browsing = v;
                 }
-                shell.core.adblocker.set_site_policy(site, pol.clone());
+                const MAX_SITE_POLICIES: usize = 512;
                 let norm_site = site.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !norm_site.is_empty()
+                    && !shell.roaming.profile.site_policies.contains_key(&norm_site)
+                    && shell.roaming.profile.site_policies.len() >= MAX_SITE_POLICIES
+                {
+                    return Some(err_json(
+                        "400 Bad Request",
+                        "Maximum number of per-site Shield policies (512) reached",
+                    ));
+                }
+                shell.core.adblocker.set_site_policy(site, pol.clone());
                 if !norm_site.is_empty() {
                     shell
                         .roaming
                         .profile
                         .site_policies
                         .insert(norm_site, pol.clone());
-                    let _ = shell.roaming.save_profile();
+                    shell.roaming.schedule_save_profile();
                 }
-                crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
+                crate::adblock_cache::invalidate();
                 ok_json(&serde_json::json!({ "ok": true, "policy": pol }))
             } else {
                 let site = ctx.param("site");
@@ -698,32 +750,41 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
                 return Some(err_json("400 Bad Request", "Missing boolean enabled field"));
             };
-            let mut shell = ctx.lock_shell();
-            if !shell.core.adblocker.set_subscription_enabled(id, enabled) {
-                return Some(err_json("404 Not Found", "Filter list subscription not found"));
-            }
-            let state_map: HashMap<&str, bool> = shell
-                .core
-                .adblocker
-                .subscriptions()
-                .iter()
-                .map(|s| (s.id.as_str(), s.enabled))
-                .collect();
-            let lists_dir = shell.roaming.root_dir().join("filter_lists");
-            if std::fs::create_dir_all(&lists_dir).is_ok() {
-                if let Ok(json_bytes) = serde_json::to_vec_pretty(&state_map) {
+            let (state_json_bytes, lists_dir, rebuild_snapshot) = {
+                let mut shell = ctx.lock_shell();
+                if !shell.core.adblocker.set_subscription_enabled(id, enabled) {
+                    return Some(err_json("404 Not Found", "Filter list subscription not found"));
+                }
+                let state_map: HashMap<&str, bool> = shell
+                    .core
+                    .adblocker
+                    .subscriptions()
+                    .iter()
+                    .map(|s| (s.id.as_str(), s.enabled))
+                    .collect();
+                let lists_dir = shell.roaming.root_dir().join("filter_lists");
+                let json_bytes = serde_json::to_vec_pretty(&state_map).ok();
+                (json_bytes, lists_dir, shell.snapshot_adblocker_rebuild())
+            };
+            if let Some(json_bytes) = state_json_bytes {
+                if std::fs::create_dir_all(&lists_dir).is_ok() {
                     let _ = crate::roaming_store::atomic_write(
                         &lists_dir.join("subscriptions_state.json"),
                         &json_bytes,
                     );
                 }
             }
-            shell.rebuild_adblocker_from_disk();
+            let fresh = crate::shell::rebuild_adblocker_from_snapshot(rebuild_snapshot);
+            let lists = {
+                let mut shell = ctx.lock_shell();
+                shell.swap_rebuilt_adblocker(fresh);
+                shell.core.adblocker.subscriptions().to_vec()
+            };
             ok_json(&serde_json::json!({
                 "ok": true,
                 "id": id,
                 "enabled": enabled,
-                "lists": shell.core.adblocker.subscriptions(),
+                "lists": lists,
             }))
         }
         "/api/shields/filter_lists/update" => {
@@ -781,18 +842,18 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                             }));
                             continue;
                         }
-                        let stats = {
+                        let mut cloned_engine = ctx.lock_shell().core.adblocker.clone();
+                        let stats = cloned_engine.update_subscription_content(
+                            &id,
+                            &text,
+                            None,
+                            None,
+                            unix_now(),
+                        );
+                        {
                             let mut shell = ctx.lock_shell();
-                            let st = shell.core.adblocker.update_subscription_content(
-                                &id,
-                                &text,
-                                None,
-                                None,
-                                unix_now(),
-                            );
-                            crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
-                            st
-                        };
+                            shell.swap_rebuilt_adblocker(cloned_engine);
+                        }
                         updated.push(serde_json::json!({
                             "id": id,
                             "rules_added": stats.map(|s| s.total_added).unwrap_or(0),
@@ -818,8 +879,11 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             const MAX_CUSTOM_RULES_LINES: usize = 10_000;
             if ctx.is_post() {
                 let body = try_resp!(ctx.parse_json_strict());
-                let mut shell = ctx.lock_shell();
-                let rules_path = shell.roaming.root_dir().join("custom_adblock_rules.txt");
+                let rules_path = ctx
+                    .lock_shell()
+                    .roaming
+                    .root_dir()
+                    .join("custom_adblock_rules.txt");
 
                 let (final_text, added_count) =
                     if let Some(single_rule) = jstr_opt(&body, "rule") {
@@ -850,7 +914,9 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                                 format!("Failed to save custom rules: {}", e),
                             ));
                         }
-                        let stats = shell.core.adblocker.add_custom_rule(trimmed);
+                        let mut cloned_engine = ctx.lock_shell().core.adblocker.clone();
+                        let stats = cloned_engine.add_custom_rule(trimmed);
+                        ctx.lock_shell().swap_rebuilt_adblocker(cloned_engine);
                         (existing, stats.total_added)
                     } else {
                         let raw_text = if let Some(s) = jstr_opt(&body, "rules")
@@ -888,11 +954,12 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                             ));
                         }
                         let parsed_count = parse_custom_rules_list(&raw_text).len();
-                        shell.rebuild_adblocker_from_disk();
+                        let snapshot = ctx.lock_shell().snapshot_adblocker_rebuild();
+                        let fresh = crate::shell::rebuild_adblocker_from_snapshot(snapshot);
+                        ctx.lock_shell().swap_rebuilt_adblocker(fresh);
                         (raw_text, parsed_count)
                     };
 
-                crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
                 let rules_vec = parse_custom_rules_list(&final_text);
                 ok_json(&serde_json::json!({
                     "ok": true,
@@ -1283,10 +1350,12 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 permissions_removed,
                 auth_tokens_removed,
                 cache_entries_removed,
+                save_hist_opt,
+                save_perm_opt,
             ) = {
                 let mut shell = ctx.lock_shell();
 
-                let hist_removed = if clear_history {
+                let (hist_removed, save_hist_opt) = if clear_history {
                     let removed = if let Some(since_ts) = cutoff {
                         let r = shell.history_store.delete_since(since_ts);
                         let prof_before = shell.roaming.profile.history.len();
@@ -1305,11 +1374,11 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         shell.roaming.profile.history.clear();
                         count
                     };
-                    let _ = shell.save_history_store();
+                    let save_hist = shell.take_history_store_saver();
                     let _ = shell.roaming.save_profile();
-                    removed
+                    (removed, Some(save_hist))
                 } else {
-                    0
+                    (0, None)
                 };
 
                 let dl_removed = if clear_downloads {
@@ -1342,7 +1411,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     0
                 };
 
-                let perm_removed = if clear_site_permissions {
+                let (perm_removed, save_perm_opt) = if clear_site_permissions {
                     let removed = if let Some(since_ts) = cutoff {
                         let mut n = 0usize;
                         for per_origin in shell.permissions.grants.values_mut() {
@@ -1357,10 +1426,9 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         shell.permissions.grants.clear();
                         total
                     };
-                    let _ = shell.save_permissions();
-                    removed
+                    (removed, Some(shell.take_permissions_saver()))
                 } else {
-                    0
+                    (0, None)
                 };
 
                 let tok_removed = if clear_auth_tokens {
@@ -1392,8 +1460,22 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     );
                 }
 
-                (hist_removed, dl_removed, perm_removed, tok_removed, cache_removed)
+                (
+                    hist_removed,
+                    dl_removed,
+                    perm_removed,
+                    tok_removed,
+                    cache_removed,
+                    save_hist_opt,
+                    save_perm_opt,
+                )
             };
+            if let Some(save_hist) = save_hist_opt {
+                save_hist();
+            }
+            if let Some(save_perm) = save_perm_opt {
+                save_perm();
+            }
 
             if clear_cookies || clear_cache {
                 if let Some(hook) = get_cef_cookie_control_hook() {
@@ -1424,7 +1506,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             if norm.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing domain"));
             }
-            let (hist_removed, perm_removed, tokens_removed) = {
+            let (hist_removed, perm_removed, tokens_removed, save_hist, save_perm) = {
                 let mut shell = ctx.lock_shell();
                 crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
                 let hist_removed = shell.history_store.delete_domain(&norm);
@@ -1455,14 +1537,16 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 shell.core.asset_cache.purge_first_party_partition(&norm);
                 shell.core.adblocker.remove_site_policy(&norm);
                 let policy_removed = shell.roaming.profile.site_policies.remove(&norm).is_some();
-                crate::adblock_cache::sync_from_engine(&shell.core.adblocker);
-                let _ = shell.save_history_store();
-                let _ = shell.save_permissions();
+                crate::adblock_cache::invalidate();
+                let save_hist = shell.take_history_store_saver();
+                let save_perm = shell.take_permissions_saver();
                 if shell.roaming.profile.history.len() < prof_before || policy_removed {
                     let _ = shell.roaming.save_profile();
                 }
-                (hist_removed, perm_removed, tokens_removed)
+                (hist_removed, perm_removed, tokens_removed, save_hist, save_perm)
             };
+            save_hist();
+            save_perm();
             let cookies_removed = get_cef_cookie_control_hook()
                 .map(|hook| hook.delete_domain(&norm))
                 .unwrap_or(0);

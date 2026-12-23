@@ -1356,11 +1356,13 @@ fn test_web_canvas_background_prevents_black_sites() {
         "all popup creation paths in on_before_popup must set CEF_WEB_BACKGROUND_COLOR"
     );
 
-    // 2. DRM WebView2 must also use standard white base canvas while keeping Theme::Dark
+    // 2. DRM WebView2 uses dark OLED base canvas ((12, 13, 18, 255)) matching Theme::Dark
+    //    to avoid white startup flashes on dark streaming sites (Netflix/Disney+/Spotify/Prime).
     assert!(
-        drm_src.contains(".with_background_color((255, 255, 255, 255))")
-            && !drm_src.contains(".with_background_color((0, 0, 0, 255))"),
-        "drm_webview.rs must use white default canvas to prevent black-on-black on unstyled pages"
+        drm_src.contains(".with_background_color((12, 13, 18, 255))")
+            && !drm_src.contains(".with_background_color((0, 0, 0, 255))")
+            && !drm_src.contains(".with_background_color((255, 255, 255, 255))"),
+        "drm_webview.rs must use dark OLED default canvas ((12, 13, 18, 255)) matching Theme::Dark"
     );
 
     // 3. Fallback proxy must not inject `html { color-scheme: dark; }` into arbitrary light sites
@@ -1865,9 +1867,11 @@ fn test_oauth_popup_cross_site_main_frame_cookie_and_challenge_fix() {
     assert!(
         cef_src.contains("let is_main_frame = req.resource_type() == ResourceType::MAIN_FRAME;")
             && cef_src.contains("should_block_cookie_for_request(&doc_host, &req_host, &cookie_domain)")
-            && cef_src.contains("is_trusted_antibot_challenge_host(&doc_host)")
+            && cef_src.contains("is_trusted_antibot_host_extended(&cookie_domain)")
+            && cef_src.contains("is_trusted_antibot_host_extended(&req_host)")
+            && cef_src.contains("crate::common::is_trusted_antibot_challenge_host(host)")
             && cef_src.contains("/cdn-cgi/challenge-platform"),
-        "cef_runtime.rs must treat MAIN_FRAME target host as first-party during cross-site OAuth redirects, pass req_host to cookie policy, and skip FP spoofing on OAuth/Cloudflare challenge pages"
+        "cef_runtime.rs must treat MAIN_FRAME target host as first-party during cross-site OAuth redirects, pass req_host to cookie policy, and skip FP spoofing on OAuth/WAF challenge pages via is_trusted_antibot_host_extended"
     );
     assert!(
         common_src.contains("pub(crate) fn is_trusted_antibot_challenge_host(")
@@ -2770,10 +2774,12 @@ fn test_v3045_aero_snap_maximize_cloaked_ext_popup_and_progressive_snapshots_inv
         "Extension popups must pre-size from cache, DWM-cloak with SW_SHOWNOACTIVATE until final settled paint, and synchronously sync Service Workers before opening"
     );
 
-    // 3. Progressive Stage-2 tab freeze with moderate memory pressure, debounced working-set trim,
-    //    zero-RAM disk snapshots (disabled in private mode, cleared on Ctrl+Shift+Del), resume form/scroll restore, and authed /api/tab_snapshot
+    // 3. Progressive Stage-2 tab freeze with per-tab GC (never process-global Memory.simulatePressureNotification),
+    //    debounced working-set trim, zero-RAM disk snapshots (disabled in private mode, cleared on Ctrl+Shift+Del),
+    //    resume form/scroll restore, and authed /api/tab_snapshot
     assert!(
-        cef_src.contains("Memory.simulatePressureNotification")
+        cef_src.contains("HeapProfiler.collectGarbage")
+            && !cef_src.contains("Memory.simulatePressureNotification")
             && cef_src.contains("crate::tab_snapshot::CDP_CAPTURE_TAB_STATE_JS")
             && cef_src.contains("Page.captureScreenshot")
             && cef_src.contains("crate::tab_snapshot::save_tab_snapshot(")
@@ -2786,7 +2792,7 @@ fn test_v3045_aero_snap_maximize_cloaked_ext_popup_and_progressive_snapshots_inv
             && routes_src.contains("crate::tab_snapshot::load_tab_snapshot_image(&root, target_url)")
             && routes_src.contains("crate::tab_snapshot::clear_all_tab_snapshots(")
             && privacy_routes_src.contains("crate::tab_snapshot::clear_tab_snapshots_since("),
-        "Progressive tab freeze & disk snapshots must capture non-private state before freezing, purge caches, clear on Clear Browsing Data, restore scroll/forms on wake, and serve authenticated /api/tab_snapshot"
+        "Progressive tab freeze & disk snapshots must capture non-private state before freezing, run per-tab GC without process-global Memory.simulatePressureNotification, clear on Clear Browsing Data, restore scroll/forms on wake, and serve authenticated /api/tab_snapshot"
     );
 }
 
@@ -2834,29 +2840,37 @@ fn test_v3046_startup_download_and_rapid_tab_switch_invariants() {
         "cef_control_download_for_browser(cancel) must cancel pending Prism handoff callbacks outside RefCell borrow"
     );
 
-    // 2. Rapid tab switching: zero-contention CDP unfreeze (tab_op_lock acquired AFTER slow GC/pressure),
+    // 2. Rapid tab switching: zero-contention CDP unfreeze (tab_op_lock acquired AFTER slow per-tab GC,
+    //    and NO process-global Memory.simulatePressureNotification which blanks visible GPU surfaces),
     //    non-null top_tab_id + SWP_SHOWWINDOW + RedrawWindow + active_surface_ready + prev_top demotion,
     //    sync_layout before secondary metadata IPCs, 0ms CEF pump, and instant pointerdown tab activation.
-    let freeze_fn = slice_between(
+    let freeze_job_fn = slice_between(
+        &cef_src,
+        "fn run_freeze_tab_job(",
+        "pub fn freeze_tab_via_cdp(",
+    );
+    let freeze_dispatch_fn = slice_between(
         &cef_src,
         "pub fn freeze_tab_via_cdp(",
         "pub fn unfreeze_tab_via_cdp(",
     );
-    let gc_pos = freeze_fn
+    let gc_pos = freeze_job_fn
         .find("HeapProfiler.collectGarbage")
-        .expect("freeze_tab_via_cdp must invoke HeapProfiler.collectGarbage");
-    let pressure_pos = freeze_fn
-        .find("Memory.simulatePressureNotification")
-        .expect("freeze_tab_via_cdp must invoke Memory.simulatePressureNotification");
-    let lock_pos = freeze_fn
+        .expect("run_freeze_tab_job must invoke HeapProfiler.collectGarbage");
+    let lock_pos = freeze_job_fn
         .find("let _op_guard = tab_op_lock.lock()")
-        .expect("freeze_tab_via_cdp must acquire tab_op_lock");
-    let set_state_pos = freeze_fn
+        .expect("run_freeze_tab_job must acquire tab_op_lock");
+    let set_state_pos = freeze_job_fn
         .find("\"Page.setWebLifecycleState\"")
-        .expect("freeze_tab_via_cdp must invoke Page.setWebLifecycleState");
+        .expect("run_freeze_tab_job must invoke Page.setWebLifecycleState");
     assert!(
-        gc_pos < lock_pos && pressure_pos < lock_pos && lock_pos < set_state_pos,
-        "freeze_tab_via_cdp must NOT hold tab_op_lock during slow GC/memory-pressure CDP calls so unfreeze_tab_via_cdp never stalls"
+        gc_pos < lock_pos
+            && lock_pos < set_state_pos
+            && !freeze_job_fn.contains("Memory.simulatePressureNotification")
+            && !cef_src.contains("Memory.simulatePressureNotification")
+            && freeze_dispatch_fn.contains("let key = (window_key, tab_id);")
+            && freeze_dispatch_fn.contains("freeze_worker_sender().try_send(job)"),
+        "freeze_tab_via_cdp / run_freeze_tab_job must key by (window_key, tab_id), run HeapProfiler.collectGarbage BEFORE tab_op_lock, and MUST NOT call process-global Memory.simulatePressureNotification"
     );
 
     let zorder_fn = slice_between(
@@ -3366,9 +3380,10 @@ fn v3_0_50_lag_freeze_black_context_menu_and_cloudflare_invariants() {
     assert!(
         res_req_handler.matches("\"Sec-GPC\"").count() == 1
             && res_req_handler.contains("fn on_resource_response(")
-            && res_req_handler.contains("is_cloudflare_challenge_response(")
+            && res_req_handler.contains("is_waf_challenge_response_extended(")
+            && cef_src.contains("crate::common::is_cloudflare_challenge_response(")
             && res_req_handler.contains("cf_challenge_active"),
-        "SingularityResourceRequestHandler must inject Sec-GPC only on MAIN_FRAME and detect Cloudflare Managed Challenge responses via on_resource_response"
+        "SingularityResourceRequestHandler must inject Sec-GPC only on MAIN_FRAME and detect Cloudflare/WAF Managed Challenge responses via on_resource_response"
     );
     let rrh_factory = slice_between(
         &cef_src,
@@ -3558,6 +3573,217 @@ fn v3_0_52_offscreen_tabcapture_and_extension_permissions_invariants() {
         wasapi_src.contains("MAX_CAPTURE_DURATION_SECS: u64 = 14_400")
             && !wasapi_src.contains("MAX_CAPTURE_DURATION_SECS: u64 = 90;"),
         "wasapi_loopback.rs must raise MAX_CAPTURE_DURATION_SECS to 14_400 (4 hours)"
+    );
+}
+
+#[test]
+fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let state_src = read_crate_file("src/server/windows_state.rs").replace("\r\n", "\n");
+    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
+    let win32_src = read_crate_file("src/server/win32_native.rs").replace("\r\n", "\n");
+
+    // 1. hide_floating_popover & floating-popover PageFinished never call fp.window.set_visible(false)
+    let hide_fp_fn = slice_between(
+        &state_src,
+        "pub(super) fn hide_floating_popover(&mut self) {",
+        "pub(super) fn reveal_floating_popover_now(&mut self) {",
+    );
+    assert!(
+        !hide_fp_fn.contains("fp.window.set_visible(false)")
+            && hide_fp_fn.contains("hide_floating_popover_win32(hwnd);"),
+        "hide_floating_popover must hide via native Win32 without calling tao fp.window.set_visible(false)"
+    );
+    let page_finished_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::PageFinished {\n                        tab_id,\n                        url,\n                        http_status,\n                    } => {",
+        "if tab_id == 0 {",
+    );
+    let fp_page_finished = slice_between(
+        page_finished_arm,
+        "if tab_id == FLOATING_POPOVER_TAB_ID {",
+        "return;\n                        }",
+    );
+    assert!(
+        !fp_page_finished.contains("fp.window.set_visible(false)"),
+        "FLOATING_POPOVER_TAB_ID PageFinished must never call tao fp.window.set_visible(false)"
+    );
+
+    // 2. reveal_floating_popover_now & reveal_ext_popup_now enforce styles BEFORE uncloaking
+    //    AND call set_bounds + force_post_uncloak_present() AFTER uncloaking.
+    let rev_fp_fn = slice_between(
+        &state_src,
+        "pub(super) fn reveal_floating_popover_now(&mut self) {",
+        "pub(super) fn close_floating_popover(&mut self) {",
+    );
+    let fp_enforce = rev_fp_fn
+        .find("enforce_floating_popover_style_win32(hwnd);")
+        .expect("enforce in reveal_floating_popover_now");
+    let fp_uncloak = rev_fp_fn
+        .find("set_win32_window_cloaked(hwnd, false);")
+        .expect("uncloak in reveal_floating_popover_now");
+    let fp_after = &rev_fp_fn[fp_uncloak..];
+    assert!(
+        fp_enforce < fp_uncloak
+            && fp_after.contains("fp.browser.set_bounds(0, 0, tw, th)")
+            && fp_after.contains("fp.browser.force_post_uncloak_present()"),
+        "reveal_floating_popover_now must enforce styles before uncloaking and call set_bounds + force_post_uncloak_present() after uncloaking"
+    );
+
+    let rev_ext_fn = slice_between(
+        &state_src,
+        "pub(super) fn reveal_ext_popup_now(&mut self) {",
+        "pub(super) fn hide_floating_popover(&mut self) {",
+    );
+    let ext_enforce = rev_ext_fn
+        .find("enforce_floating_popover_style_win32(pop_hwnd);")
+        .expect("enforce in reveal_ext_popup_now");
+    let ext_uncloak = rev_ext_fn
+        .find("set_win32_window_cloaked(pop_hwnd, false);")
+        .expect("uncloak in reveal_ext_popup_now");
+    let ext_after = &rev_ext_fn[ext_uncloak..];
+    assert!(
+        ext_enforce < ext_uncloak
+            && ext_after.contains("p.browser.set_bounds(0, 0, ew, eh)")
+            && ext_after.contains("p.browser.force_post_uncloak_present()"),
+        "reveal_ext_popup_now must enforce styles before uncloaking and call set_bounds + force_post_uncloak_present() after uncloaking"
+    );
+
+    // 3. OpenFloatingPopover checks has_live_main_frame() and shows parent before child set_visible(true)
+    let open_fp_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::OpenFloatingPopover {",
+        "UiIpcCmd::CloseFloatingPopover =>",
+    );
+    let show_parent_pos = open_fp_arm
+        .find("show_floating_popover_noactivate(hwnd);")
+        .expect("show parent in OpenFloatingPopover");
+    let show_child_pos = open_fp_arm
+        .find("let _ = fp.browser.set_visible(true);")
+        .expect("show child in OpenFloatingPopover");
+    assert!(
+        open_fp_arm.contains("fp.browser.has_live_main_frame()")
+            && show_parent_pos < show_child_pos,
+        "OpenFloatingPopover must check has_live_main_frame() and show parent HWND via show_floating_popover_noactivate before child set_visible(true)"
+    );
+
+    // 4. PageFinished gates fp.ready = true on (200..400).contains(&http_status)
+    assert!(
+        fp_page_finished.contains("let is_ok = (200..400).contains(&http_status);")
+            && fp_page_finished.contains("if is_ok {\n                                        fp.ready = true;")
+            && fp_page_finished.contains("fp.ready = false;"),
+        "FLOATING_POPOVER_TAB_ID PageFinished must gate fp.ready = true on (200..400).contains(&http_status)"
+    );
+
+    // 5. WindowEvent::Focused(true) guards cloaked / pending-uncloak floating_popover
+    let focused_arm = slice_between(
+        &loop_src,
+        "event: WindowEvent::Focused(true),",
+        "if st.web_visible",
+    );
+    assert!(
+        focused_arm.contains("if let Some(ref fp) = st.floating_popover {")
+            && focused_arm.contains("if fp.visible && fp.pending_uncloak_deadline.is_some() {\n                            return;\n                        }"),
+        "WindowEvent::Focused(true) must ignore focus churn while floating_popover is still cloaked/pending uncloak"
+    );
+
+    // 6. SingularityLifeSpanHandler::do_close returns 1 + DestroyChildHwnd for embedded browsers
+    //    including is_ext_popup (returns 0 ONLY for is_standalone_popup).
+    let do_close_fn = slice_between(
+        &cef_src,
+        "fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {",
+        "fn extract_url_scheme_lower(",
+    );
+    assert!(
+        do_close_fn.contains("if self.cfg.is_standalone_popup {\n                return 0;")
+            && !do_close_fn.contains("is_ext_popup")
+            && do_close_fn.contains("CefCallbackEvent::DestroyChildHwnd { hwnd }")
+            && do_close_fn.trim_end().contains("\n            1\n"),
+        "SingularityLifeSpanHandler::do_close must return 0 only for is_standalone_popup and return 1 + DestroyChildHwnd for embedded browsers including is_ext_popup"
+    );
+
+    // 7. Multi-window (window_key, tab_id) freeze/unfreeze keying + TabUnfreezeResult reload fallback
+    let freeze_fn = slice_between(
+        &cef_src,
+        "pub fn freeze_tab_via_cdp(",
+        "pub fn unfreeze_tab_via_cdp(",
+    );
+    let unfreeze_fn = slice_between(
+        &cef_src,
+        "pub fn unfreeze_tab_via_cdp(",
+        "pub fn forget_frozen_tab_target(",
+    );
+    let unfreeze_res_arm = slice_between(
+        &loop_src,
+        "WinEvent::TabUnfreezeResult { wid, tab_id, ok } => {",
+        "WinEvent::RecoverGoogleCookieMismatch {",
+    );
+    assert!(
+        freeze_fn.contains("let key = (window_key, tab_id);")
+            && unfreeze_fn.contains("let key = (window_key, tab_id);")
+            && unfreeze_res_arm.contains("if is_nonempty_http_url_prefix(&fallback) {\n                                    b.load_url(&fallback);\n                                } else {\n                                    b.reload();\n                                }"),
+        "freeze/unfreeze must key by (window_key, tab_id) and TabUnfreezeResult must fall back to load_url/reload on failure"
+    );
+
+    // 8. Alloy LoadError & RenderProcessTerminated dark OLED recovery pages
+    let load_err_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::LoadError {",
+        "CefCallbackEvent::RenderProcessTerminated {",
+    );
+    let render_term_arm = slice_between(
+        &loop_src,
+        "CefCallbackEvent::RenderProcessTerminated {",
+        "CefCallbackEvent::ExtPopupPageFinished {",
+    );
+    assert!(
+        load_err_arm.contains("build_dark_oled_error_data_url(")
+            && load_err_arm.contains("Page Failed to Load")
+            && render_term_arm.contains("build_dark_oled_error_data_url(")
+            && render_term_arm.contains("Tab Crashed"),
+        "LoadError and RenderProcessTerminated must render dark OLED recovery pages via build_dark_oled_error_data_url"
+    );
+
+    // 9. CefRuntimeGuard::drop calls teardown_cdp_pipe_bridge() before cef::shutdown()
+    let drop_fn = slice_between(
+        &cef_src,
+        "impl Drop for CefRuntimeGuard {",
+        "thread_local! {",
+    );
+    let td_pos = drop_fn
+        .find("teardown_cdp_pipe_bridge();")
+        .expect("teardown_cdp_pipe_bridge in CefRuntimeGuard::drop");
+    let sd_pos = drop_fn
+        .find("shutdown();")
+        .expect("shutdown in CefRuntimeGuard::drop");
+    assert!(
+        td_pos < sd_pos,
+        "CefRuntimeGuard::drop must call teardown_cdp_pipe_bridge() strictly before cef::shutdown()"
+    );
+
+    // 10. flags.toml neutralizes BackForwardCache in CEF Alloy
+    assert!(
+        cef_src.contains("let flags_toml = roaming_dir.join(\"flags.toml\");")
+            && cef_src.contains("Ignoring flags.toml override enabling BackForwardCache in CEF Alloy.")
+            && cef_src.contains("key.eq_ignore_ascii_case(\"back-forward-cache\")"),
+        "CEF Alloy must ignore flags.toml overrides enabling BackForwardCache"
+    );
+
+    // 11. set_win32_process_eco_qos descendant sweep runs on background worker sg-eco-qos
+    let eco_fn = slice_between(
+        &win32_src,
+        "pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool",
+        "pub(super) fn apply_win32_black_class_brush(",
+    );
+    let worker_pos = eco_fn
+        .find(".name(\"sg-eco-qos\".into())")
+        .expect("sg-eco-qos worker in set_win32_process_eco_qos");
+    let snap_pos = eco_fn
+        .find("CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS")
+        .expect("CreateToolhelp32Snapshot call in set_win32_process_eco_qos");
+    assert!(
+        worker_pos < snap_pos,
+        "set_win32_process_eco_qos must offload CreateToolhelp32Snapshot descendant sweep onto sg-eco-qos background worker"
     );
 }
 

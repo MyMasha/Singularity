@@ -729,7 +729,8 @@ fn test_v101_exe_downloads_zero_terminal_winhttp_fast_boot_and_no_white_flash() 
     assert!(server.contains("reveal_download_in_explorer"));
     assert!(server.contains("apply_win32_black_class_brush"));
     assert!(server.contains("enable_win32_immersive_dark_window"));
-    assert!(cef.contains("background_color: 0xFF00_0000"));
+    assert!(cef.contains("const CEF_UI_BACKGROUND_COLOR: u32 = 0xFF00_0000;"));
+    assert!(cef.contains("background_color: CEF_UI_BACKGROUND_COLOR,"));
     assert!(cef.contains("run_cookie_hygiene_cef"));
     assert!(server.contains("favicon_ram_cache"));
     assert!(server.contains("try_acquire_favicon_fetch_slot"));
@@ -3464,4 +3465,50 @@ fn test_v3053_offline_debug_mode_and_local_tooling_invariants() {
     let gitignore = read_repo_file("../../.gitignore");
     assert!(gitignore.contains("/.debug-offline/"));
     assert!(gitignore.contains("/dist/debug-offline/"));
+}
+
+#[test]
+fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
+    let http_src = read_repo_file("src/server/http.rs").replace("\r\n", "\n");
+    let adblock_src = read_repo_file("src/adblock_cache.rs").replace("\r\n", "\n");
+    let crash_src = read_repo_file("src/crash_guard.rs").replace("\r\n", "\n");
+
+    // 1. Loopback keep-alive idle read timeout (2500ms) >= advertised Keep-Alive: timeout=2,
+    //    SlowIoThreadPool separation, and HttpThreadPool/SlowIoThreadPool panic log + 500 response.
+    assert!(
+        http_src.contains("Keep-Alive: timeout=2, max=64")
+            && http_src.contains("Duration::from_millis(2500)")
+            && http_src.contains("struct SlowIoThreadPool {")
+            && http_src.contains("fn is_slow_io_endpoint(path: &str) -> bool")
+            && http_src.contains("slow_pool.try_submit(stream, req, guard);")
+            && http_src.contains("[singularity-http] request handler panicked:")
+            && http_src.contains("[singularity-slow-io] request handler panicked:")
+            && http_src.matches("write_panic_500(&mut s);").count() >= 2,
+        "http.rs must keep idle timeout >= 2s, isolate slow endpoints onto SlowIoThreadPool, and log + return 500 on worker panics"
+    );
+
+    // 2. adblock_cache poison recovery, cosmetic CSS LRU cache, and sync_from_engine
+    assert!(
+        adblock_src.contains("fn read_rwlock_recover<T>(lock: &RwLock<T>)")
+            && adblock_src.contains("fn write_rwlock_recover<T>(lock: &RwLock<T>)")
+            && adblock_src.matches("lock.clear_poison();").count() >= 2
+            && adblock_src.contains("const MAX_COSMETIC_LRU_ENTRIES: usize = 256;")
+            && adblock_src.contains("static COSMETIC_CSS_LRU: OnceLock<Mutex<CosmeticCssLru>>")
+            && adblock_src.contains("pub fn sync_from_engine(engine: &UBlockNetworkEngine)"),
+        "adblock_cache.rs must recover poisoned RwLocks, cache cosmetic CSS in a bounded LRU, and expose sync_from_engine"
+    );
+
+    // 3. crash_guard::record_runtime_diagnostic exists and rotates <= 256 KiB
+    assert!(
+        crash_src.contains("const MAX_RUNTIME_DIAG_LOG_BYTES: u64 = 256 * 1024;")
+            && crash_src.contains("pub fn record_runtime_diagnostic(kind: &str, detail: &str)")
+            && crash_src.contains("record_runtime_diagnostic_at(root, kind, detail);")
+            && crash_src.contains("runtime-diagnostics.log.1")
+            && crash_src.contains("existing_len.saturating_add(line.len() as u64) > MAX_RUNTIME_DIAG_LOG_BYTES"),
+        "crash_guard.rs must provide record_runtime_diagnostic with <= 256 KiB rotating log"
+    );
+
+    // 4. Version stays pinned at 3.0.53 / v3.0.53 until Wave 4 bump
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.53");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.53"));
 }

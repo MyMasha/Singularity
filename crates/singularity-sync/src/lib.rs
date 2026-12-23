@@ -48,13 +48,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Current format version for persisted `SingularitySyncEngine` security state snapshots.
 pub const PERSISTED_SYNC_STATE_VERSION: u8 = 1;
+/// Maximum number of queued `SendTabPayload` handoffs retained in memory.
+pub const MAX_RECEIVED_TABS: usize = 256;
+const STATE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 const STATE_SNAPSHOT_HKDF_DOMAIN: &[u8] = b"singularity-sync/v1/local-state-snapshot";
 
 #[derive(Debug, Error)]
@@ -293,7 +296,17 @@ pub struct SingularitySyncEngine {
     received_tabs: Vec<SendTabPayload>,
     mullvad_killswitch_active: bool,
     state_snapshot_path: Option<PathBuf>,
+    state_dirty: bool,
+    last_crdt_persist: Option<Instant>,
     folder_pushed_clocks: BTreeMap<PathBuf, BTreeMap<SyncCollectionKind, VectorClock>>,
+}
+
+impl Drop for SingularitySyncEngine {
+    fn drop(&mut self) {
+        if self.state_dirty {
+            let _ = self.flush_state_snapshot();
+        }
+    }
 }
 
 impl SingularitySyncEngine {
@@ -397,6 +410,8 @@ impl SingularitySyncEngine {
             received_tabs: Vec::new(),
             mullvad_killswitch_active: false,
             state_snapshot_path: None,
+            state_dirty: false,
+            last_crdt_persist: None,
             folder_pushed_clocks: BTreeMap::new(),
         }
     }
@@ -488,7 +503,10 @@ impl SingularitySyncEngine {
             }
         }
 
-        let documents = DocumentTable::from_btree_map(std::mem::take(&mut state.documents))?;
+        let mut documents = DocumentTable::from_btree_map(std::mem::take(&mut state.documents))?;
+        for kind in SyncCollectionKind::ALL {
+            documents.get_mut(kind).compact_op_log();
+        }
 
         Ok(Self {
             mnemonic,
@@ -508,6 +526,8 @@ impl SingularitySyncEngine {
             received_tabs: Vec::new(),
             mullvad_killswitch_active: false,
             state_snapshot_path: None,
+            state_dirty: false,
+            last_crdt_persist: None,
             folder_pushed_clocks: std::mem::take(&mut state.folder_pushed_clocks),
         })
     }
@@ -640,7 +660,7 @@ impl SingularitySyncEngine {
             let mut file = open_opts.open(&tmp_path).map_err(TransportError::Io)?;
             let write_res: Result<(), SyncError> = (|| {
                 let mut writer = std::io::BufWriter::new(&mut file);
-                serde_json::to_writer_pretty(&mut writer, &snapshot)
+                serde_json::to_writer(&mut writer, &snapshot)
                     .map_err(|e| TransportError::Serialization(e.to_string()))?;
                 writer.flush().map_err(TransportError::Io)?;
                 drop(writer);
@@ -719,9 +739,33 @@ impl SingularitySyncEngine {
         self.state_snapshot_path.as_deref()
     }
 
-    fn persist_state_if_configured(&self) -> Result<(), SyncError> {
+    fn persist_state_if_configured(&mut self) -> Result<(), SyncError> {
         if let Some(ref path) = self.state_snapshot_path {
             self.save_state_snapshot_atomic(path)?;
+            self.state_dirty = false;
+            self.last_crdt_persist = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn persist_state_debounced(&mut self) -> Result<(), SyncError> {
+        if self.state_snapshot_path.is_none() {
+            return Ok(());
+        }
+        self.state_dirty = true;
+        let should_write = self
+            .last_crdt_persist
+            .is_none_or(|t| t.elapsed() >= STATE_PERSIST_DEBOUNCE);
+        if should_write {
+            self.persist_state_if_configured()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any pending debounced state snapshot changes to disk immediately.
+    pub fn flush_state_snapshot(&mut self) -> Result<(), SyncError> {
+        if self.state_dirty {
+            self.persist_state_if_configured()?;
         }
         Ok(())
     }
@@ -825,7 +869,7 @@ impl SingularitySyncEngine {
             .documents
             .get_mut(collection)
             .upsert(&self.local_device_id, item_id, value, now_ms);
-        let _ = self.persist_state_if_configured();
+        let _ = self.persist_state_debounced();
         op
     }
 
@@ -840,7 +884,7 @@ impl SingularitySyncEngine {
             .documents
             .get_mut(collection)
             .delete(&self.local_device_id, item_id, now_ms);
-        let _ = self.persist_state_if_configured();
+        let _ = self.persist_state_debounced();
         op
     }
 
@@ -1012,6 +1056,10 @@ impl SingularitySyncEngine {
             }
             SyncEnvelopePayload::SendTab(tab) => {
                 if tab.target_device_id == "*" || tab.target_device_id == self.local_device_id {
+                    if self.received_tabs.len() >= MAX_RECEIVED_TABS {
+                        let excess = self.received_tabs.len() + 1 - MAX_RECEIVED_TABS;
+                        self.received_tabs.drain(..excess);
+                    }
                     self.received_tabs.push(tab.clone());
                     IngestOutcome::TabReceived(tab)
                 } else {

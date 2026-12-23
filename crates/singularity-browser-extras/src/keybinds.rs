@@ -1463,6 +1463,9 @@ pub enum RockerGesture {
     RockerRight,
 }
 
+/// Maximum number of tab IDs retained in [`MruTabCycler::mru_order`].
+pub const MAX_MRU_TABS: usize = 256;
+
 /// Stateful MRU (Most-Recently-Used) wheel tab cycler (Right-Click + Scroll Wheel).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MruTabCycler {
@@ -1480,6 +1483,14 @@ impl MruTabCycler {
     pub fn touch_tab(&mut self, tab_id: &str) {
         self.mru_order.retain(|id| id != tab_id);
         self.mru_order.insert(0, tab_id.to_string());
+        if self.mru_order.len() > MAX_MRU_TABS {
+            self.mru_order.truncate(MAX_MRU_TABS);
+            if let Some(cursor) = self.active_cursor {
+                if cursor >= self.mru_order.len() {
+                    self.active_cursor = Some(self.mru_order.len().saturating_sub(1));
+                }
+            }
+        }
     }
 
     pub fn remove_tab(&mut self, tab_id: &str) {

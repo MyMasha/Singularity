@@ -817,107 +817,127 @@ fn compile_matcher_ast(
     }
 }
 
+/// Precompiled bounded linear-time Thompson NFA state table.
+struct CompiledMatcherNfa {
+    states: Vec<MatcherNfaState>,
+    start_state: usize,
+}
+
+impl CompiledMatcherNfa {
+    fn compile(pattern: &str) -> Option<Self> {
+        if pattern.len() > MAX_MATCH_PATTERN_BYTES {
+            return None;
+        }
+        let mut parser = MatcherRegexParser {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            depth: 0,
+        };
+        let ast = parser.parse_expr()?;
+        if parser.pos != parser.chars.len() {
+            return None;
+        }
+
+        let mut states = Vec::with_capacity(64);
+        states.push(MatcherNfaState::Match);
+        let start_state = compile_matcher_ast(&ast, &mut states, 0)?;
+        Some(Self {
+            states,
+            start_state,
+        })
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        if text.len() > MAX_MATCH_TEXT_BYTES {
+            return false;
+        }
+        let t: Vec<char> = text.chars().collect();
+        let n = t.len();
+        let num_states = self.states.len();
+        let mut current = vec![false; num_states];
+        let mut next = vec![false; num_states];
+        let mut stack = Vec::with_capacity(num_states);
+
+        let add_epsilon_closure = |seed: usize,
+                                   pos: usize,
+                                   end_len: usize,
+                                   states: &[MatcherNfaState],
+                                   active: &mut [bool],
+                                   stack: &mut Vec<usize>| {
+            if !active[seed] {
+                active[seed] = true;
+                stack.push(seed);
+            }
+            while let Some(s) = stack.pop() {
+                match states[s] {
+                    MatcherNfaState::Nop(target) => {
+                        if !active[target] {
+                            active[target] = true;
+                            stack.push(target);
+                        }
+                    }
+                    MatcherNfaState::StartAnchor(target) if pos == 0 => {
+                        if !active[target] {
+                            active[target] = true;
+                            stack.push(target);
+                        }
+                    }
+                    MatcherNfaState::EndAnchor(target) if pos == end_len => {
+                        if !active[target] {
+                            active[target] = true;
+                            stack.push(target);
+                        }
+                    }
+                    MatcherNfaState::Split(a, b) => {
+                        if !active[a] {
+                            active[a] = true;
+                            stack.push(a);
+                        }
+                        if !active[b] {
+                            active[b] = true;
+                            stack.push(b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // Unanchored substring matching: seed `start_state` at every input position `0..=n`
+        // (`StartAnchor` naturally restricts anchored patterns to `pos == 0`).
+        for (pos, &ch) in t.iter().enumerate() {
+            add_epsilon_closure(self.start_state, pos, n, &self.states, &mut current, &mut stack);
+            if current[0] {
+                return true;
+            }
+            next.fill(false);
+            for (idx, &is_active) in current.iter().enumerate() {
+                if !is_active {
+                    continue;
+                }
+                if let MatcherNfaState::Atom { ref atom, next: target } = self.states[idx] {
+                    if atom.matches(ch) {
+                        add_epsilon_closure(target, pos + 1, n, &self.states, &mut next, &mut stack);
+                    }
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        add_epsilon_closure(self.start_state, n, n, &self.states, &mut current, &mut stack);
+
+        current[0]
+    }
+}
+
 /// Bounded linear-time Thompson NFA regex matcher supporting `^`, `$`, `.`, `.*`, `.+`, `?`,
 /// escapes (`\.`, `\*`, `\d`, `\w`), character classes `[a-z0-9]`, nested groups `(...)`/`(?:...)`,
 /// alternation `|`, and group quantifiers `(group)*` / `(group)+` / `(group)?`.
 /// Fails closed (`false`) on malformed/unsupported syntax or state budget exhaustion.
 fn simple_regex_match(pattern: &str, text: &str) -> bool {
-    if pattern.len() > MAX_MATCH_PATTERN_BYTES || text.len() > MAX_MATCH_TEXT_BYTES {
+    if text.len() > MAX_MATCH_TEXT_BYTES {
         return false;
     }
-    let mut parser = MatcherRegexParser {
-        chars: pattern.chars().collect(),
-        pos: 0,
-        depth: 0,
-    };
-    let Some(ast) = parser.parse_expr() else {
-        return false;
-    };
-    if parser.pos != parser.chars.len() {
-        return false;
-    }
-
-    let mut states = Vec::with_capacity(64);
-    states.push(MatcherNfaState::Match);
-    let Some(start_state) = compile_matcher_ast(&ast, &mut states, 0) else {
-        return false;
-    };
-
-    let t: Vec<char> = text.chars().collect();
-    let n = t.len();
-    let num_states = states.len();
-    let mut current = vec![false; num_states];
-    let mut next = vec![false; num_states];
-    let mut stack = Vec::with_capacity(num_states);
-
-    let add_epsilon_closure = |seed: usize,
-                               pos: usize,
-                               end_len: usize,
-                               states: &[MatcherNfaState],
-                               active: &mut [bool],
-                               stack: &mut Vec<usize>| {
-        if !active[seed] {
-            active[seed] = true;
-            stack.push(seed);
-        }
-        while let Some(s) = stack.pop() {
-            match states[s] {
-                MatcherNfaState::Nop(target) => {
-                    if !active[target] {
-                        active[target] = true;
-                        stack.push(target);
-                    }
-                }
-                MatcherNfaState::StartAnchor(target) if pos == 0 => {
-                    if !active[target] {
-                        active[target] = true;
-                        stack.push(target);
-                    }
-                }
-                MatcherNfaState::EndAnchor(target) if pos == end_len => {
-                    if !active[target] {
-                        active[target] = true;
-                        stack.push(target);
-                    }
-                }
-                MatcherNfaState::Split(a, b) => {
-                    if !active[a] {
-                        active[a] = true;
-                        stack.push(a);
-                    }
-                    if !active[b] {
-                        active[b] = true;
-                        stack.push(b);
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-
-    // Unanchored substring matching: seed `start_state` at every input position `0..=n`
-    // (`StartAnchor` naturally restricts anchored patterns to `pos == 0`).
-    for (pos, &ch) in t.iter().enumerate() {
-        add_epsilon_closure(start_state, pos, n, &states, &mut current, &mut stack);
-        if current[0] {
-            return true;
-        }
-        next.fill(false);
-        for (idx, &is_active) in current.iter().enumerate() {
-            if !is_active {
-                continue;
-            }
-            if let MatcherNfaState::Atom { ref atom, next: target } = states[idx] {
-                if atom.matches(ch) {
-                    add_epsilon_closure(target, pos + 1, n, &states, &mut next, &mut stack);
-                }
-            }
-        }
-        std::mem::swap(&mut current, &mut next);
-    }
-    add_epsilon_closure(start_state, n, n, &states, &mut current, &mut stack);
-
-    current[0]
+    CompiledMatcherNfa::compile(pattern).is_some_and(|nfa| nfa.is_match(text))
 }
 
 fn contains_non_ipv6_bracket(pattern: &str) -> bool {
@@ -1098,9 +1118,11 @@ pub struct UriMatchResult<'a> {
 #[inline]
 fn evaluate_login_item_for_uri<'a>(
     item: &'a VaultItem,
+    item_idx: usize,
     target_trimmed: &str,
     target_parsed: Option<&ParsedUriRef<'_>>,
     target_etld_str: Option<&str>,
+    compiled_nfas: Option<&HashMap<(usize, usize), Option<CompiledMatcherNfa>>>,
 ) -> Option<UriMatchResult<'a>> {
     if item.is_trashed() {
         return None;
@@ -1110,14 +1132,30 @@ fn evaluate_login_item_for_uri<'a>(
     };
 
     let mut best: Option<(&str, UriMatchRule, u16)> = None;
-    for entry in &login.uris {
-        if matches_uri_rule_with_parsed_target(
-            &entry.uri,
-            entry.match_rule,
-            target_trimmed,
-            target_parsed,
-            target_etld_str,
-        ) {
+    for (entry_idx, entry) in login.uris.iter().enumerate() {
+        let matched = if entry.match_rule == UriMatchRule::GlobRegex {
+            let pat = entry.uri.trim();
+            if pat.is_empty() || target_trimmed.is_empty() {
+                false
+            } else if is_regex_like(pat) {
+                match compiled_nfas.and_then(|map| map.get(&(item_idx, entry_idx))) {
+                    Some(Some(nfa)) => nfa.is_match(target_trimmed),
+                    Some(None) => false,
+                    None => simple_regex_match(pat, target_trimmed),
+                }
+            } else {
+                glob_match(pat, target_trimmed)
+            }
+        } else {
+            matches_uri_rule_with_parsed_target(
+                &entry.uri,
+                entry.match_rule,
+                target_trimmed,
+                target_parsed,
+                target_etld_str,
+            )
+        };
+        if matched {
             let mut score = u16::from(entry.match_rule.specificity_score());
             if item.favorite {
                 score += 10;
@@ -1156,10 +1194,15 @@ pub fn match_items_for_uri<'a>(
     let target_etld_str = target_etld.as_deref();
 
     let mut results = Vec::new();
-    for item in items {
-        if let Some(matched) =
-            evaluate_login_item_for_uri(item, target_trimmed, target_parsed.as_ref(), target_etld_str)
-        {
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(matched) = evaluate_login_item_for_uri(
+            item,
+            idx,
+            target_trimmed,
+            target_parsed.as_ref(),
+            target_etld_str,
+            None,
+        ) {
             results.push(matched);
         }
     }
@@ -1862,6 +1905,7 @@ impl IndexedKnownDomain {
 pub(crate) struct VaultDomainIndex {
     login_items_by_etld: HashMap<String, Vec<usize>>,
     glob_regex_items: Vec<usize>,
+    compiled_nfas: HashMap<(usize, usize), Option<CompiledMatcherNfa>>,
     known_domains: Vec<IndexedKnownDomain>,
     skeleton_index: HashMap<String, Vec<usize>>,
     by_etld_len: LengthBuckets,
@@ -1872,6 +1916,7 @@ impl VaultDomainIndex {
     pub(crate) fn build(items: &[VaultItem], passkeys: &[StoredPasskeyCredential]) -> Self {
         let mut login_items_by_etld: HashMap<String, Vec<usize>> = HashMap::new();
         let mut glob_regex_items: Vec<usize> = Vec::new();
+        let mut compiled_nfas: HashMap<(usize, usize), Option<CompiledMatcherNfa>> = HashMap::new();
         let mut known_domains: Vec<IndexedKnownDomain> = Vec::new();
         let mut skeleton_index: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_etld_len = LengthBuckets::default();
@@ -1938,13 +1983,18 @@ impl VaultDomainIndex {
             };
 
             let mut has_glob_regex = false;
-            for entry in &login.uris {
+            for (entry_idx, entry) in login.uris.iter().enumerate() {
                 let parsed = parse_uri_ref(&entry.uri);
                 match entry.match_rule {
                     UriMatchRule::Never => {}
                     UriMatchRule::GlobRegex => {
-                        if !entry.uri.trim().is_empty() {
+                        let pat = entry.uri.trim();
+                        if !pat.is_empty() {
                             has_glob_regex = true;
+                            if is_regex_like(pat) {
+                                compiled_nfas
+                                    .insert((idx, entry_idx), CompiledMatcherNfa::compile(pat));
+                            }
                         }
                     }
                     UriMatchRule::BaseDomain
@@ -1993,6 +2043,7 @@ impl VaultDomainIndex {
         Self {
             login_items_by_etld,
             glob_regex_items,
+            compiled_nfas,
             known_domains,
             skeleton_index,
             by_etld_len,
@@ -2023,9 +2074,11 @@ impl VaultDomainIndex {
             if let Some(item) = items.get(idx) {
                 if let Some(matched) = evaluate_login_item_for_uri(
                     item,
+                    idx,
                     target_trimmed,
                     target_parsed.as_ref(),
                     target_etld_str,
+                    Some(&self.compiled_nfas),
                 ) {
                     results.push(matched);
                 }

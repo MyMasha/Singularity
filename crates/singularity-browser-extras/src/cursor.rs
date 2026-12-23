@@ -41,6 +41,9 @@ pub struct CursorTrailSample {
     pub timestamp_ms: f64,
 }
 
+/// Maximum number of per-domain custom cursor overrides retained in memory.
+pub const MAX_DOMAIN_CURSOR_OVERRIDES: usize = 512;
+
 /// Manages custom cursor packs, binary `.cur`/`.ani` decoding, per-domain CSS cursor overrides,
 /// and 200Hz+ WGPU particle trail kinematics.
 pub struct CustomCursorEngine {
@@ -49,6 +52,7 @@ pub struct CustomCursorEngine {
     pub hotspot_offset: (i32, i32),
     pub trail_enabled: bool,
     per_domain_overrides: HashMap<String, String>,
+    override_order: VecDeque<String>,
     trail_ring_buffer: VecDeque<CursorTrailSample>,
 }
 
@@ -60,6 +64,7 @@ impl Default for CustomCursorEngine {
             hotspot_offset: (4, 4),
             trail_enabled: true,
             per_domain_overrides: HashMap::new(),
+            override_order: VecDeque::new(),
             trail_ring_buffer: VecDeque::with_capacity(64),
         }
     }
@@ -246,6 +251,18 @@ impl CustomCursorEngine {
             return;
         }
         if Self::is_safe_cursor_uri(cursor_asset_uri) {
+            if self.per_domain_overrides.contains_key(&norm_domain) {
+                self.override_order.retain(|d| d != &norm_domain);
+            } else {
+                while self.per_domain_overrides.len() >= MAX_DOMAIN_CURSOR_OVERRIDES {
+                    if let Some(oldest) = self.override_order.pop_front() {
+                        self.per_domain_overrides.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.override_order.push_back(norm_domain.clone());
             self.per_domain_overrides
                 .insert(norm_domain, cursor_asset_uri.trim().to_string());
         }
@@ -254,7 +271,14 @@ impl CustomCursorEngine {
     /// Removes a per-domain custom cursor override rule, returning `true` if one existed.
     pub fn remove_domain_cursor_override(&mut self, domain: &str) -> bool {
         let norm_domain = normalize_cursor_domain(domain);
-        !norm_domain.is_empty() && self.per_domain_overrides.remove(&norm_domain).is_some()
+        if norm_domain.is_empty() {
+            return false;
+        }
+        let removed = self.per_domain_overrides.remove(&norm_domain).is_some();
+        if removed {
+            self.override_order.retain(|d| d != &norm_domain);
+        }
+        removed
     }
 
     /// Generates the high-specificity CSS stylesheet injected into Blink frames to override

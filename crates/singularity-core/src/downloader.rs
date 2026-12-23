@@ -1280,9 +1280,9 @@ pub fn write_mark_of_the_web(
         let ads_path = PathBuf::from(&ads_os);
         std::fs::write(&ads_path, zone_payload.as_bytes())
             .map_err(|e| format!("Failed writing NTFS Zone.Identifier ADS: {}", e))?;
-        return Ok(MotwWriteOutcome::WindowsZoneIdentifierAds(
+        Ok(MotwWriteOutcome::WindowsZoneIdentifierAds(
             ads_path.to_string_lossy().into_owned(),
-        ));
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -1392,6 +1392,9 @@ fn apply_linux_xdg_origin_xattr(
     }
     true
 }
+
+/// Maximum number of download records retained in memory by [`DownloadManager`].
+pub const MAX_DOWNLOAD_RECORDS: usize = 2_048;
 
 /// Manages queued and concurrent downloads, routing rules, security classification,
 /// smart collision renaming, pause/resume/cancel/retry, and multi-segment Range scheduling.
@@ -1585,6 +1588,7 @@ impl DownloadManager {
             auto_open: false,
             ephemeral_private: false,
         });
+        self.enforce_records_cap();
         id
     }
 
@@ -1924,6 +1928,7 @@ impl DownloadManager {
             auto_open: false,
             ephemeral_private: false,
         });
+        self.enforce_records_cap();
         id
     }
 
@@ -1944,6 +1949,29 @@ impl DownloadManager {
             true
         } else {
             false
+        }
+    }
+
+    fn enforce_records_cap(&mut self) {
+        while self.records.len() > MAX_DOWNLOAD_RECORDS {
+            let evict_idx = self
+                .records
+                .iter()
+                .position(|r| {
+                    matches!(
+                        r.state,
+                        DownloadState::Completed
+                            | DownloadState::Canceled
+                            | DownloadState::Failed { .. }
+                    )
+                })
+                .or_else(|| {
+                    self.records
+                        .iter()
+                        .position(|r| r.state != DownloadState::InProgress)
+                })
+                .unwrap_or(0);
+            self.records.remove(evict_idx);
         }
     }
 
@@ -2046,6 +2074,7 @@ impl DownloadManager {
             }
         }
         self.records = records;
+        self.enforce_records_cap();
         self.next_id = self.next_id.max(max_id.saturating_add(1));
     }
 

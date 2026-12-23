@@ -15,7 +15,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
@@ -1689,6 +1689,34 @@ type ExtensionHostDomainsCacheEntry = (PathBuf, Arc<[String]>);
 static EXTENSION_HOST_DOMAINS_CACHE: OnceLock<RwLock<Option<ExtensionHostDomainsCacheEntry>>> =
     OnceLock::new();
 
+type RuntimeExtIdCacheEntry = (PathBuf, String);
+static RUNTIME_EXT_ID_CACHE: OnceLock<RwLock<HashMap<RuntimeExtIdCacheEntry, Option<String>>>> =
+    OnceLock::new();
+
+type ManifestKeyIdCache = HashMap<PathBuf, Option<String>>;
+static MANIFEST_KEY_ID_CACHE: OnceLock<RwLock<ManifestKeyIdCache>> = OnceLock::new();
+
+/// Cached lookup for the Chromium public-key-derived 32-char extension ID from `manifest.json`
+/// so CEF IO/UI threads never perform repeated disk reads.
+pub fn cached_manifest_derived_extension_id(ext_dir: &Path) -> Option<String> {
+    let lock = MANIFEST_KEY_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = lock.read() {
+        if let Some(hit) = guard.get(ext_dir) {
+            return hit.clone();
+        }
+    }
+    let derived = read_manifest_json(ext_dir)
+        .and_then(|m| m.get("key").and_then(|v| v.as_str()).map(str::to_string))
+        .and_then(|k| chromium_id_from_public_key_b64(&k));
+    if let Ok(mut guard) = lock.write() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(ext_dir.to_path_buf(), derived.clone());
+    }
+    derived
+}
+
 /// Returns installed extensions from RAM as a shared `Arc<[ChromeExtensionInfo]>` using the
 /// caller's already-known UI language (zero `profile.json` stat/read and zero Vec clone on `/api/state`).
 pub fn list_extensions_cached_shared_for_lang(
@@ -1979,6 +2007,12 @@ pub fn invalidate_extensions_cache() {
     }
     if let Some(lock) = PROFILE_LANG_CACHE.get() {
         *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if let Some(lock) = RUNTIME_EXT_ID_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = MANIFEST_KEY_ID_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -3176,6 +3210,14 @@ pub fn find_runtime_extension_id(
     dir_id: &str,
     ext_name: &str,
 ) -> Option<String> {
+    let cache_key = (roaming_root.to_path_buf(), dir_id.to_ascii_lowercase());
+    let cache_lock = RUNTIME_EXT_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache_lock.read() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
     let profile_dirs = [
         roaming_root.join("cef-profile").join("Default"),
         roaming_root.join("cef-profile"),
@@ -3191,8 +3233,9 @@ pub fn find_runtime_extension_id(
         .to_ascii_lowercase();
     let suffix_match = format!("\\extensions\\{}", dir_id.to_ascii_lowercase());
     let mut name_fallback: Option<String> = None;
+    let mut resolved: Option<String> = None;
 
-    for profile_dir in &profile_dirs {
+    'outer: for profile_dir in &profile_dirs {
         for fname in ["Preferences", "Secure Preferences"] {
             let p = profile_dir.join(fname);
             let Ok(raw) = std::fs::read(&p) else {
@@ -3218,7 +3261,8 @@ pub fn find_runtime_extension_id(
                         .trim_end_matches('\\')
                         .to_ascii_lowercase();
                     if norm == norm_target || norm.ends_with(&suffix_match) {
-                        return Some(rt_id.to_ascii_lowercase());
+                        resolved = Some(rt_id.to_ascii_lowercase());
+                        break 'outer;
                     }
                 }
                 if name_fallback.is_none() && !ext_name.is_empty() {
@@ -3235,7 +3279,14 @@ pub fn find_runtime_extension_id(
             }
         }
     }
-    name_fallback
+    let result = resolved.or(name_fallback);
+    if let Ok(mut guard) = cache_lock.write() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(cache_key, result.clone());
+    }
+    result
 }
 
 /// Resolves the live `chrome-extension://<runtime_id>/<popup_or_options_html>` URL and display name
