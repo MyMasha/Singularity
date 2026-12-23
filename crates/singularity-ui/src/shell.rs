@@ -1188,19 +1188,15 @@ impl SingularityBrowserShell {
     /// Snapshots `history_store` under `shell_mutex` and returns a strictly ordered off-lock
     /// synchronous saver closure so `f.sync_all()` never blocks `shell_mutex`.
     pub(crate) fn take_history_store_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = self.roaming.root_dir().to_path_buf();
         let path = root.join(crate::history_store::HISTORY_STORE_FILENAME);
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.history_store.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+            run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_dir(&root);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            });
         }
     }
 
@@ -1236,19 +1232,15 @@ impl SingularityBrowserShell {
     /// Snapshots `bookmarks_store` under `shell_mutex` and returns a strictly ordered off-lock
     /// synchronous saver closure so `f.sync_all()` never blocks `shell_mutex`.
     pub(crate) fn take_bookmarks_store_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = self.roaming.root_dir().to_path_buf();
         let path = root.join(crate::bookmarks_store::BOOKMARKS_STORE_FILENAME);
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.bookmarks_store.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+            run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_dir(&root);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            });
         }
     }
 
@@ -1276,18 +1268,15 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_collections_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("collections.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.collections.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = snap.save_to_path(&path);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
+                let _ = snap.save_to_path(&p);
+            });
         }
     }
 
@@ -1298,18 +1287,15 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_notes_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("notes.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.notes.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = snap.save_to_path(&path);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
+                let _ = snap.save_to_path(&p);
+            });
         }
     }
 
@@ -1320,18 +1306,15 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_reading_list_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("reading_list.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.reading_list.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = snap.save_to_path(&path);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
+                let _ = snap.save_to_path(&p);
+            });
         }
     }
 
@@ -1354,20 +1337,17 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_search_engines_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("search_engines.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.omnibox.search_engines.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
                 if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
-                    let _ = atomic_write_file(&path, &bytes);
+                    let _ = atomic_write_file(&p, &bytes);
                 }
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            });
         }
     }
 
@@ -1405,18 +1385,15 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_profiles_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("profiles.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.profiles.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = snap.save_to_path(&path);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
+                let _ = snap.save_to_path(&p);
+            });
         }
     }
 
@@ -1427,18 +1404,15 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_containers_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("containers.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.containers.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = snap.save_to_path(&path);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
+                let _ = snap.save_to_path(&p);
+            });
         }
     }
 
@@ -1455,18 +1429,15 @@ impl SingularityBrowserShell {
     }
 
     pub(crate) fn take_permissions_saver(&self) -> impl FnOnce() + Send + 'static {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.roaming_file_path("permissions.json");
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.permissions.clone();
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let seq = next_off_lock_store_save_seq();
         move || {
-            let _g = off_lock_store_save_lock().lock().unwrap_or_else(|e| e.into_inner());
-            if seq >= WRITTEN.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = snap.save_to_path(&path);
-                WRITTEN.store(seq, std::sync::atomic::Ordering::Release);
-            }
+            let p = path.clone();
+            run_ordered_off_lock_save(path, seq, || {
+                let _ = snap.save_to_path(&p);
+            });
         }
     }
 
@@ -1491,9 +1462,30 @@ impl SingularityBrowserShell {
     }
 }
 
-fn off_lock_store_save_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+fn next_off_lock_store_save_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+/// Serializes off-lock store saves per destination `PathBuf` so older snapshots for the same
+/// file cannot clobber newer ones, while parallel profiles/test directories never drop each
+/// other's writes.
+fn run_ordered_off_lock_save(path: std::path::PathBuf, seq: u64, write_fn: impl FnOnce()) {
+    const MAX_TRACKED_PATHS: usize = 256;
+    static WRITTEN_BY_PATH: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, u64>>> =
+        OnceLock::new();
+    let map_lock = WRITTEN_BY_PATH.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&prev) = map.get(&path) {
+        if seq < prev {
+            return;
+        }
+    }
+    write_fn();
+    if map.len() >= MAX_TRACKED_PATHS && !map.contains_key(&path) {
+        map.clear();
+    }
+    map.insert(path, seq);
 }
 
 struct PersistedAdblockDiskData {

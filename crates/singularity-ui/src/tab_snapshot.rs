@@ -465,11 +465,20 @@ pub fn clear_all_tab_snapshots(root_dir: &Path) {
         }
     }
     if removed_json > 0 {
-        let _ = ESTIMATED_SNAPSHOT_COUNT.fetch_update(
-            Ordering::Release,
-            Ordering::Relaxed,
-            |cur| Some(cur.saturating_sub(removed_json)),
-        );
+        loop {
+            let cur = ESTIMATED_SNAPSHOT_COUNT.load(Ordering::Relaxed);
+            if ESTIMATED_SNAPSHOT_COUNT
+                .compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(removed_json),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -505,11 +514,20 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
         }
     }
     if removed_json > 0 {
-        let _ = ESTIMATED_SNAPSHOT_COUNT.fetch_update(
-            Ordering::Release,
-            Ordering::Relaxed,
-            |cur| Some(cur.saturating_sub(removed_json)),
-        );
+        loop {
+            let cur = ESTIMATED_SNAPSHOT_COUNT.load(Ordering::Relaxed);
+            if ESTIMATED_SNAPSHOT_COUNT
+                .compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(removed_json),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
 }
 

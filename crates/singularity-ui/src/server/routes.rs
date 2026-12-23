@@ -401,6 +401,8 @@ pub(super) fn import_tabs_into_saved_tabs(
     imported_tabs_out
 }
 
+type BookmarkImportResult = (usize, usize, Option<Box<dyn FnOnce() + Send>>);
+
 /// O(N) bookmark importer shared by `/api/import/execute` and `/api/bookmarks/import-file`.
 /// Deduplicates against both `roaming.profile.bookmarks` and `bookmarks_store` via `HashSet`,
 /// and commits all new tree nodes in a single `import_tree_nodes` transaction (1 undo snapshot).
@@ -408,7 +410,7 @@ fn import_bookmarks_into_shell(
     shell: &mut SingularityBrowserShell,
     incoming: Vec<browser_import::ImportedBookmark>,
     id_prefix: &str,
-) -> (usize, usize, Option<Box<dyn FnOnce() + Send>>) {
+) -> BookmarkImportResult {
     let mut existing_bms: HashSet<String> = shell
         .roaming
         .profile
