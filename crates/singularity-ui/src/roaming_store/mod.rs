@@ -1261,6 +1261,7 @@ impl fmt::Debug for RoamingSingularityStore {
 
 impl Drop for RoamingSingularityStore {
     fn drop(&mut self) {
+        self.flush_async_persistence();
         self.release_ui_webview_slot();
         self.master_key.zeroize();
     }
