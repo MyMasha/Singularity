@@ -23,7 +23,7 @@ use singularity_core::{
 use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 #[cfg(any(target_os = "windows", test))]
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 struct AdblockMirror {
@@ -35,6 +35,16 @@ struct AdblockMirror {
 static ADBLOCK_GENERATION: AtomicU64 = AtomicU64::new(1);
 static LOGGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MIRROR_BLOCKED_DELTA: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_os = "windows", test))]
+const COOKIE_LEVEL_UNKNOWN: u8 = 0;
+#[cfg(any(target_os = "windows", test))]
+const COOKIE_LEVEL_ALLOW_ALL: u8 = 1;
+#[cfg(any(target_os = "windows", test))]
+const COOKIE_LEVEL_BLOCK_THIRD_PARTY: u8 = 2;
+#[cfg(any(target_os = "windows", test))]
+const COOKIE_LEVEL_BLOCK_ALL: u8 = 3;
+#[cfg(any(target_os = "windows", test))]
+static COOKIE_BLOCKING_LEVEL_MIRROR: AtomicU8 = AtomicU8::new(COOKIE_LEVEL_UNKNOWN);
 static ADBLOCK_MIRROR: OnceLock<RwLock<Option<AdblockMirror>>> = OnceLock::new();
 static REFRESH_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(any(target_os = "windows", test))]
@@ -131,9 +141,42 @@ fn write_mirror() -> RwLockWriteGuard<'static, Option<AdblockMirror>> {
     write_rwlock_recover(mirror_lock())
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn compute_cookie_level_mirror(engine: &UBlockNetworkEngine) -> u8 {
+    let global = engine.global_policy();
+    if !global.enabled {
+        return COOKIE_LEVEL_ALLOW_ALL;
+    }
+    let has_blocking_override = engine
+        .site_policies()
+        .values()
+        .any(|p| p.enabled && p.cookie_level != CookieBlockingLevel::AllowAll);
+    match global.cookie_level {
+        CookieBlockingLevel::AllowAll => {
+            if has_blocking_override {
+                COOKIE_LEVEL_BLOCK_THIRD_PARTY
+            } else {
+                COOKIE_LEVEL_ALLOW_ALL
+            }
+        }
+        CookieBlockingLevel::BlockThirdParty => COOKIE_LEVEL_BLOCK_THIRD_PARTY,
+        CookieBlockingLevel::BlockAll => COOKIE_LEVEL_BLOCK_ALL,
+    }
+}
+
+/// Zero-alloc lock-free check returning `true` only when the published Shields mirror confirms
+/// global cookie blocking is off or `AllowAll` with no stricter per-site override enabled.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn is_cookie_blocking_allow_all() -> bool {
+    COOKIE_BLOCKING_LEVEL_MIRROR.load(Ordering::Acquire) == COOKIE_LEVEL_ALLOW_ALL
+}
+
 fn publish_mirror(shell_key: usize, generation: u64, engine: Arc<UBlockNetworkEngine>) {
     let mut guard = write_mirror();
     if guard.as_ref().is_none_or(|m| m.generation <= generation) {
+        #[cfg(any(target_os = "windows", test))]
+        COOKIE_BLOCKING_LEVEL_MIRROR.store(compute_cookie_level_mirror(&engine), Ordering::Release);
         *guard = Some(AdblockMirror {
             shell_key,
             generation,
@@ -179,6 +222,7 @@ pub(crate) fn invalidate() {
     ADBLOCK_GENERATION.fetch_add(1, Ordering::AcqRel);
     #[cfg(any(target_os = "windows", test))]
     {
+        COOKIE_BLOCKING_LEVEL_MIRROR.store(COOKIE_LEVEL_UNKNOWN, Ordering::Release);
         if let Some(lru) = COSMETIC_CSS_LRU.get() {
             lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }

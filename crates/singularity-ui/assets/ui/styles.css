@@ -1101,8 +1101,8 @@
   .tab-pill:last-child::after,
   .tab-pill.active::after,
   .tab-pill:hover::after,
-  .tab-pill:has(+ .tab-pill.active)::after,
-  .tab-pill:has(+ .tab-group-pill)::after {
+  .tab-pill.before-active::after,
+  .tab-pill.before-group::after {
     opacity: 0;
   }
   .tab-pill:hover { background: rgba(255, 255, 255, 0.068); color: var(--text-primary); }

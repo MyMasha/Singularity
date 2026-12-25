@@ -6699,20 +6699,20 @@ wrap_render_process_handler! {
                     && (cfg.ui_port == 0 || !is_blocked_local_ipc_url(&frame_url, cfg.ui_port))
                 {
                     if let Some(global) = context.global() {
-                            let mut handler = SingularityPwFormV8Handler::new();
+                            let mut pw_ok = false;
+                            let mut pw_handler = SingularityPwFormV8Handler::new();
                             let fn_name = CefString::from("__sg_pw_report");
                             if let Some(mut report_fn) =
-                                v8_value_create_function(Some(&fn_name), Some(&mut handler))
+                                v8_value_create_function(Some(&fn_name), Some(&mut pw_handler))
                             {
                                 let _ = global.set_value_bykey(
                                     Some(&fn_name),
                                     Some(&mut report_fn),
                                     V8Propertyattribute::default(),
                                 );
-                                let code = CefString::from(PASSIVE_PASSWORD_FORM_OBSERVER_JS);
-                                let src_url = CefString::from("singularity://init/pw_observer.js");
-                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                                pw_ok = true;
                             }
+                            let mut audio_ok = false;
                             let mut audio_handler = SingularityAudioStateV8Handler::new();
                             let audio_fn_name = CefString::from("__sg_audio_report");
                             if let Some(mut audio_fn) = v8_value_create_function(
@@ -6724,11 +6724,9 @@ wrap_render_process_handler! {
                                     Some(&mut audio_fn),
                                     V8Propertyattribute::default(),
                                 );
-                                let code = CefString::from(PASSIVE_AUDIO_STATE_OBSERVER_JS);
-                                let src_url =
-                                    CefString::from("singularity://init/audio_observer.js");
-                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                                audio_ok = true;
                             }
+                            let mut media_ok = false;
                             let mut media_handler = SingularityMediaProgressV8Handler::new();
                             let media_fn_name = CefString::from("__sg_media_report");
                             if let Some(mut media_fn) = v8_value_create_function(
@@ -6740,11 +6738,9 @@ wrap_render_process_handler! {
                                     Some(&mut media_fn),
                                     V8Propertyattribute::default(),
                                 );
-                                let code = CefString::from(PASSIVE_MEDIA_PROGRESS_OBSERVER_JS);
-                                let src_url =
-                                    CefString::from("singularity://init/media_progress_observer.js");
-                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                                media_ok = true;
                             }
+                            let mut link_ok = false;
                             let mut link_handler = SingularityLinkIntentV8Handler::new();
                             let link_fn_name = CefString::from("__sg_link_intent");
                             if let Some(mut link_fn) = v8_value_create_function(
@@ -6756,9 +6752,51 @@ wrap_render_process_handler! {
                                     Some(&mut link_fn),
                                     V8Propertyattribute::default(),
                                 );
-                                let code = CefString::from(PASSIVE_LINK_INTENT_OBSERVER_JS);
+                                link_ok = true;
+                            }
+                            static PASSIVE_OBSERVERS_BUNDLE_JS: OnceLock<String> = OnceLock::new();
+                            if pw_ok && audio_ok && media_ok && link_ok {
+                                let bundle = PASSIVE_OBSERVERS_BUNDLE_JS.get_or_init(|| {
+                                    let mut s = String::with_capacity(
+                                        PASSIVE_PASSWORD_FORM_OBSERVER_JS.len()
+                                            + PASSIVE_AUDIO_STATE_OBSERVER_JS.len()
+                                            + PASSIVE_MEDIA_PROGRESS_OBSERVER_JS.len()
+                                            + PASSIVE_LINK_INTENT_OBSERVER_JS.len()
+                                            + 3,
+                                    );
+                                    s.push_str(PASSIVE_PASSWORD_FORM_OBSERVER_JS);
+                                    s.push('\n');
+                                    s.push_str(PASSIVE_AUDIO_STATE_OBSERVER_JS);
+                                    s.push('\n');
+                                    s.push_str(PASSIVE_MEDIA_PROGRESS_OBSERVER_JS);
+                                    s.push('\n');
+                                    s.push_str(PASSIVE_LINK_INTENT_OBSERVER_JS);
+                                    s
+                                });
+                                let code = CefString::from(bundle.as_str());
                                 let src_url =
-                                    CefString::from("singularity://init/link_intent_observer.js");
+                                    CefString::from("singularity://init/passive_observers.js");
+                                frame.execute_java_script(Some(&code), Some(&src_url), 0);
+                            } else if pw_ok || audio_ok || media_ok || link_ok {
+                                let mut bundle = String::new();
+                                if pw_ok {
+                                    bundle.push_str(PASSIVE_PASSWORD_FORM_OBSERVER_JS);
+                                    bundle.push('\n');
+                                }
+                                if audio_ok {
+                                    bundle.push_str(PASSIVE_AUDIO_STATE_OBSERVER_JS);
+                                    bundle.push('\n');
+                                }
+                                if media_ok {
+                                    bundle.push_str(PASSIVE_MEDIA_PROGRESS_OBSERVER_JS);
+                                    bundle.push('\n');
+                                }
+                                if link_ok {
+                                    bundle.push_str(PASSIVE_LINK_INTENT_OBSERVER_JS);
+                                }
+                                let code = CefString::from(bundle.as_str());
+                                let src_url =
+                                    CefString::from("singularity://init/passive_observers.js");
                                 frame.execute_java_script(Some(&code), Some(&src_url), 0);
                             }
                             let ps_code = CefString::from(POWER_SAVER_MEDIA_OPTIMIZER_JS);
@@ -9847,11 +9885,14 @@ fn should_allow_cef_cookie_cached(
         return 1;
     };
     let ctx_opt = {
-        let mut guard = cached_req_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = cached_req_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref existing) = *guard {
             existing.clone()
         } else {
+            drop(guard);
+            crate::adblock_cache::ensure_synced(&cfg.shared_shell);
             let computed = resolve_cef_cookie_req_ctx(cfg, browser, frame, req);
+            let mut guard = cached_req_ctx.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(computed.clone());
             computed
         }
@@ -9879,7 +9920,6 @@ fn should_allow_cef_cookie_cached(
     {
         return 1;
     }
-    crate::adblock_cache::ensure_synced(&cfg.shared_shell);
     if crate::adblock_cache::should_block_cookie_for_request(&doc_host, &req_host, &cookie_domain) {
         0
     } else {
@@ -9929,7 +9969,10 @@ wrap_resource_request_handler! {
             _frame: Option<&mut Frame>,
             _request: Option<&mut Request>,
         ) -> Option<CookieAccessFilter> {
-            if self.cfg.is_ui || self.cfg.is_ext_popup {
+            if self.cfg.is_ui
+                || self.cfg.is_ext_popup
+                || crate::adblock_cache::is_cookie_blocking_allow_all()
+            {
                 return None;
             }
             Some(SingularityCookieAccessFilter::new(
@@ -13938,6 +13981,16 @@ impl CefBrowserHandle {
             .is_some_and(|host| host.send_dev_tools_message(Some(message)) != 0)
     }
 
+    pub fn set_web_lifecycle_state_direct(&self, active: bool) -> bool {
+        static NEXT_DIRECT_LIFECYCLE_MSG_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_DIRECT_LIFECYCLE_MSG_ID.fetch_add(1, Ordering::Relaxed);
+        let state = if active { "active" } else { "frozen" };
+        let payload = format!(
+            r#"{{"id":{id},"method":"Page.setWebLifecycleState","params":{{"state":"{state}"}}}}"#
+        );
+        self.send_dev_tools_message(payload.as_bytes())
+    }
+
     pub fn view_source(&self) {
         if let Some(frame) = self.browser.main_frame() {
             frame.view_source();
@@ -17105,11 +17158,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
             while let Ok((req_id, bytes)) = write_rx.recv() {
                 let cur = CDP_WRITE_QUEUE_DEPTH.load(Ordering::Acquire);
                 if cur > 0 {
-                    let _ = CDP_WRITE_QUEUE_DEPTH.fetch_update(
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                        |v| Some(v.saturating_sub(1)),
-                    );
+                    let _ = atomic_usize_saturating_dec(&CDP_WRITE_QUEUE_DEPTH);
                 }
                 let mut offset = 0usize;
                 let mut failed = false;
@@ -17529,6 +17578,18 @@ struct FreezeTabJob {
 
 static FREEZE_QUEUED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+fn atomic_usize_saturating_dec(counter: &AtomicUsize) -> usize {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(1);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(prev) => return prev,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 fn freeze_worker_sender() -> &'static std::sync::mpsc::SyncSender<FreezeTabJob> {
     static SENDER: OnceLock<std::sync::mpsc::SyncSender<FreezeTabJob>> = OnceLock::new();
     SENDER.get_or_init(|| {
@@ -17538,11 +17599,7 @@ fn freeze_worker_sender() -> &'static std::sync::mpsc::SyncSender<FreezeTabJob> 
             .stack_size(256 * 1024)
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let queued_before = FREEZE_QUEUED_COUNT
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                            Some(v.saturating_sub(1))
-                        })
-                        .unwrap_or(0);
+                    let queued_before = atomic_usize_saturating_dec(&FREEZE_QUEUED_COUNT);
                     run_freeze_tab_job(job, queued_before);
                 }
             });
@@ -17565,9 +17622,13 @@ fn run_freeze_tab_job(job: FreezeTabJob, queued_depth: usize) {
     } = job;
     let key = (window_key, tab_id);
 
-    // Allow Win32 `SW_HIDE` from `sync_layout()` to propagate `document.visibilityState === "hidden"`
-    // before Blink transitions the page into the native `frozen` lifecycle state.
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    // Skip the blind settle sleep when the tab HWND is already hidden (`SW_HIDE`); only wait
+    // briefly for `document.visibilityState === "hidden"` to propagate when still visible.
+    let already_hidden =
+        tab_hwnd != 0 && unsafe { IsWindowVisible(tab_hwnd as *mut core::ffi::c_void) == 0 };
+    if !already_hidden {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 
     let still_current = || -> bool {
         frozen_tab_registry()
@@ -17717,7 +17778,9 @@ fn run_freeze_tab_job(job: FreezeTabJob, queued_depth: usize) {
     let mut stayed_frozen = false;
     if still_current() {
         let _op_guard = tab_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let should_freeze = {
+        let tab_is_hidden = tab_hwnd == 0
+            || unsafe { IsWindowVisible(tab_hwnd as *mut core::ffi::c_void) == 0 };
+        let should_freeze = if tab_is_hidden {
             let mut reg = frozen_tab_registry()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -17731,6 +17794,14 @@ fn run_freeze_tab_job(job: FreezeTabJob, queued_depth: usize) {
             } else {
                 false
             }
+        } else {
+            let mut reg = frozen_tab_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if reg.get(&key).is_some_and(|entry| entry.gen_id == gen_id) {
+                reg.remove(&key);
+            }
+            false
         };
 
         if should_freeze {
@@ -17741,7 +17812,9 @@ fn run_freeze_tab_job(job: FreezeTabJob, queued_depth: usize) {
                 std::time::Duration::from_millis(800),
                 false,
             );
-            if !still_current() {
+            let still_hidden = tab_hwnd == 0
+                || unsafe { IsWindowVisible(tab_hwnd as *mut core::ffi::c_void) == 0 };
+            if !still_current() || !still_hidden {
                 let _ = cdp_call_session(
                     Some(&session_id),
                     "Page.setWebLifecycleState",
@@ -17869,6 +17942,7 @@ fn cdp_find_exact_tab_target_id(
 
 /// Zero-reload native Chromium tab freezing + per-tab V8/Blink GC over the in-process CDP pipe.
 /// Coalesced onto a single bounded worker channel (capacity 32) keyed by `(window_key, tab_id)`.
+/// Returns `true` iff the job was actually enqueued onto the freeze worker channel.
 pub fn freeze_tab_via_cdp(
     window_key: u64,
     tab_id: u64,
@@ -17877,14 +17951,14 @@ pub fn freeze_tab_via_cdp(
     excluded_urls: Vec<String>,
     snapshot_root: Option<PathBuf>,
     tab_hwnd: isize,
-) {
+) -> bool {
     let trimmed = expected_url.trim();
     if trimmed.is_empty()
         || is_blocked_local_ipc_url(trimmed, ui_port)
         || crate::common::is_media_freeze_exempt_url(trimmed)
         || url_matches_any_excluded(trimmed, &excluded_urls)
     {
-        return;
+        return false;
     }
     let key = (window_key, tab_id);
     let gen_id = NEXT_FREEZE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -17926,10 +18000,16 @@ pub fn freeze_tab_via_cdp(
         tab_op_lock,
     };
     if freeze_worker_sender().try_send(job).is_err() {
-        let _ = FREEZE_QUEUED_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.saturating_sub(1))
-        });
+        let _ = atomic_usize_saturating_dec(&FREEZE_QUEUED_COUNT);
+        let mut reg = frozen_tab_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if reg.get(&key).is_some_and(|entry| entry.gen_id == gen_id) {
+            reg.remove(&key);
+        }
+        return false;
     }
+    true
 }
 
 /// Instantly resumes a frozen background tab via `Page.setWebLifecycleState({ state: "active" })`
@@ -17944,11 +18024,21 @@ pub fn unfreeze_tab_via_cdp(
     on_done: impl FnOnce(bool) + Send + 'static,
 ) {
     let key = (window_key, tab_id);
-    let saved_target_id = frozen_tab_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key)
-        .and_then(|entry| entry.target_id);
+    let (unfreeze_gen, saved_target_id) = {
+        let mut reg = frozen_tab_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let new_gen = NEXT_FREEZE_GEN.fetch_add(1, Ordering::Relaxed);
+        let prev_tid = if let Some(entry) = reg.get_mut(&key) {
+            // Bump gen_id so any in-flight freeze job sees `!still_current()`, while retaining
+            // `target_id` until `"active"` is confirmed or `forget_frozen_tab_target` runs.
+            entry.gen_id = new_gen;
+            entry.target_id.clone()
+        } else {
+            None
+        };
+        (new_gen, prev_tid)
+    };
     let tab_op_lock = frozen_tab_op_lock(key);
 
     let on_done_slot = Arc::new(Mutex::new(Some(on_done)));
@@ -17966,7 +18056,7 @@ pub fn unfreeze_tab_via_cdp(
                 }
                 let target_id = candidate_target_id.clone().or_else(|| {
                     let empty = HashSet::new();
-                    cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty, &[], false)
+                    cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty, &[], true)
                 });
                 let Some(target_id) = target_id else {
                     continue;
@@ -18017,6 +18107,15 @@ pub fn unfreeze_tab_via_cdp(
                     false,
                 );
                 if active_ok {
+                    let mut reg = frozen_tab_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if reg
+                        .get(&key)
+                        .is_some_and(|entry| entry.gen_id == unfreeze_gen)
+                    {
+                        reg.remove(&key);
+                    }
                     succeeded = true;
                     break;
                 }
@@ -18273,6 +18372,49 @@ fn extension_prefs_need_permission_heal(
         .is_none_or(|arr| arr.is_empty())
 }
 
+fn extension_dir_has_background_worker(ext_dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(ext_dir.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    manifest
+        .pointer("/background/service_worker")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || manifest
+            .pointer("/background/scripts")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+        || manifest
+            .pointer("/background/page")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn arm_sw_auto_attach_if_needed(pump_ui: bool) {
+    if CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if cdp_call(
+        "Target.setAutoAttach",
+        serde_json::json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+            "filter": cdp_auto_attach_worker_filter()
+        }),
+        std::time::Duration::from_millis(1500),
+        pump_ui,
+    )
+    .is_ok()
+    {
+        CDP_AUTO_ATTACH_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
 /// Connects to Chromium's private anonymous CDP pipe immediately after CEF initialization
 /// and reconciles `%APPDATA%\.singularity\extensions\` live via `Extensions.loadUnpacked` and
 /// `Extensions.uninstall` so extensions can be installed, reloaded, toggled, and removed at
@@ -18344,10 +18486,10 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         }
     }
 
-    // Start the background CDP extension Service Worker sync thread and arm Chromium's
-    // `Target.setDiscoverTargets` + `Target.setAutoAttach(waitForDebuggerOnStart: true)` BEFORE
-    // `Extensions.loadUnpacked` runs so every extension Service Worker / Background Page (Proton
-    // Pass, uBlock Origin Lite, etc.) is shimmed BEFORE line 1 of `background.js` executes!
+    // Start the background CDP extension Service Worker sync thread and passive target discovery;
+    // only arm `Target.setAutoAttach(waitForDebuggerOnStart: true)` when at least one enabled
+    // extension declares a service worker / background script (and dynamically on `loadUnpacked`),
+    // so zero-extension profiles never pause unrelated web Service Workers.
     let _ = ensure_ext_worker_sync_thread();
     let _ = cdp_call(
         "Target.setDiscoverTargets",
@@ -18358,20 +18500,11 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
         std::time::Duration::from_millis(1500),
         true,
     );
-    if cdp_call(
-        "Target.setAutoAttach",
-        serde_json::json!({
-            "autoAttach": true,
-            "waitForDebuggerOnStart": true,
-            "flatten": true,
-            "filter": cdp_auto_attach_worker_filter()
-        }),
-        std::time::Duration::from_millis(1500),
-        true,
-    )
-    .is_ok()
+    if wanted_by_norm
+        .values()
+        .any(|(_, dir_path)| extension_dir_has_background_worker(dir_path))
     {
-        CDP_AUTO_ATTACH_ACTIVE.store(true, Ordering::Release);
+        arm_sw_auto_attach_if_needed(true);
     }
 
     // One-time v3.0.48 self-heal: profiles that ran v3.0.47 had `Default/Preferences` edited on
@@ -21241,6 +21374,9 @@ pub fn dynamic_load_extension_cef(
 ) -> Result<String, String> {
     if !is_dynamic_extensions_active() {
         return Err("Dynamic extensions bridge is not active".into());
+    }
+    if extension_dir_has_background_worker(install_path) {
+        arm_sw_auto_attach_if_needed(pump_ui);
     }
     let abs = clean_win_abs_path(install_path);
     let val = cdp_call(

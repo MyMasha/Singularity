@@ -436,6 +436,45 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
     self_ok
 }
 
+static HIGH_RES_TIMER_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Requests or releases the Windows 1 ms multimedia timer resolution (`timeBeginPeriod(1)` /
+/// `timeEndPeriod(1)`), strictly paired 1:1 via an atomic guard so every successful
+/// `timeBeginPeriod(1)` is matched by at most one `timeEndPeriod(1)`.
+pub(crate) fn set_win32_high_res_timer_enabled(enabled: bool) {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+        fn timeEndPeriod(u_period: u32) -> u32;
+    }
+    const TIMERR_NOERROR: u32 = 0;
+    if enabled {
+        if HIGH_RES_TIMER_ENABLED
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+            && unsafe { timeBeginPeriod(1) } != TIMERR_NOERROR
+        {
+            HIGH_RES_TIMER_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    } else if HIGH_RES_TIMER_ENABLED
+        .compare_exchange(
+            true,
+            false,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        let _ = unsafe { timeEndPeriod(1) };
+    }
+}
+
 pub(super) fn apply_win32_black_class_brush(hwnd: *mut core::ffi::c_void) {
     if hwnd.is_null() {
         return;

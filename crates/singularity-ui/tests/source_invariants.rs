@@ -3512,3 +3512,46 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
     assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
     assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
 }
+
+#[test]
+fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
+    let adblock_src = read_repo_file("src/adblock_cache.rs").replace("\r\n", "\n");
+    let cef_src = read_repo_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let snap_src = read_repo_file("src/tab_snapshot.rs").replace("\r\n", "\n");
+
+    // 1. adblock_cache::is_cookie_blocking_allow_all() exists and is checked in cookie_access_filter()
+    assert!(
+        adblock_src.contains("pub(crate) fn is_cookie_blocking_allow_all() -> bool"),
+        "adblock_cache.rs must expose pub(crate) fn is_cookie_blocking_allow_all()"
+    );
+    let cookie_filter_pos = cef_src
+        .find("fn cookie_access_filter(")
+        .expect("cookie_access_filter in cef_runtime.rs");
+    let next_hook_pos = cef_src[cookie_filter_pos..]
+        .find("fn on_before_resource_load(")
+        .map(|rel| cookie_filter_pos + rel)
+        .expect("on_before_resource_load after cookie_access_filter");
+    let cookie_filter_fn = &cef_src[cookie_filter_pos..next_hook_pos];
+    assert!(
+        cookie_filter_fn.contains("crate::adblock_cache::is_cookie_blocking_allow_all()"),
+        "cookie_access_filter() must fast-return None via adblock_cache::is_cookie_blocking_allow_all()"
+    );
+
+    // 2. Keep 3.0.55 / v3.0.55 version pins intact until bump step
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+
+    // 3. Zero fetch_update in cef_runtime.rs / tab_snapshot.rs (portable compare_exchange_weak)
+    assert!(
+        !cef_src.contains("fetch_update(") && !cef_src.contains(".fetch_update"),
+        "cef_runtime.rs must not use fetch_update; use portable compare_exchange_weak loops"
+    );
+    assert!(
+        !snap_src.contains("fetch_update(") && !snap_src.contains(".fetch_update"),
+        "tab_snapshot.rs must not use fetch_update; use portable compare_exchange_weak loops"
+    );
+    assert!(
+        cef_src.contains("compare_exchange_weak(") && snap_src.contains("compare_exchange_weak("),
+        "cef_runtime.rs and tab_snapshot.rs must use compare_exchange_weak for saturating/bounded atomic updates"
+    );
+}

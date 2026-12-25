@@ -2023,7 +2023,7 @@ fn test_laptop_battery_youtube_power_optimizations_invariants() {
             && loop_src.contains("pump_deadline_cb.compare_exchange_weak")
             && loop_src.contains("woke_for_os_event = false;")
             && loop_src
-                .contains("let want_tree_eco_qos = power_saver_mode && all_minimized && !any_audio_playing;")
+                .contains("let want_tree_eco_qos = power_saver_mode && all_min && !any_audio_playing;")
             && loop_src.contains("eco_qos_currently_applied")
             && loop_src.contains("POWER_SAVER_TAB_ENABLE_JS")
             && loop_src.contains("POWER_SAVER_TAB_DISABLE_JS")
@@ -3490,7 +3490,7 @@ fn v3_0_51_black_viewport_cdp_session_pump_and_perf_invariants() {
             && adblock_src.contains("if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {")
             && wasapi_src.contains("static ACTIVE_CAPTURE_COUNT: AtomicUsize = AtomicUsize::new(0);")
             && wasapi_src.contains("ACTIVE_CAPTURE_COUNT.load(Ordering::Acquire) > 0")
-            && loop_src.contains("cef_runtime::set_all_windows_minimized_for_trim(all_minimized);")
+            && loop_src.contains("cef_runtime::set_all_windows_minimized_for_trim(all_min);")
             && loop_src.contains("shell.schedule_save_history_store();")
             && loop_src.contains("shell.schedule_save_bookmarks_store();")
             && loop_src.contains("CefCallbackEvent::ChromeWebStoreOpFinished {")
@@ -3721,8 +3721,15 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
     assert!(
         freeze_fn.contains("let key = (window_key, tab_id);")
             && unfreeze_fn.contains("let key = (window_key, tab_id);")
-            && unfreeze_res_arm.contains("if is_nonempty_http_url_prefix(&fallback) {\n                                    b.load_url(&fallback);\n                                } else {\n                                    b.reload();\n                                }"),
-        "freeze/unfreeze must key by (window_key, tab_id) and TabUnfreezeResult must fall back to load_url/reload on failure"
+            && unfreeze_res_arm.contains("let is_active_visible = tab_id == st.active_tab_id")
+            && unfreeze_res_arm.contains("&& st.web_visible")
+            && unfreeze_res_arm.contains("&& !st.overlay_open;")
+            && unfreeze_res_arm.contains("st.layout_cache.tab_visible.remove(&tab_id);")
+            && unfreeze_res_arm.contains("st.sync_layout();")
+            && unfreeze_res_arm.contains("let _ = b.set_web_lifecycle_state_direct(true);")
+            && unfreeze_res_arm.contains("b.reload_ignore_cache();")
+            && unfreeze_res_arm.contains("spawn_content_tab("),
+        "freeze/unfreeze must key by (window_key, tab_id) and TabUnfreezeResult must enforce active+visible+!overlay guard, invalidate tab_visible, call sync_layout(), resume lifecycle, and fall back to reload_ignore_cache/spawn_content_tab on failure"
     );
 
     // 8. Alloy LoadError & RenderProcessTerminated dark OLED recovery pages
@@ -3784,6 +3791,166 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
     assert!(
         worker_pos < snap_pos,
         "set_win32_process_eco_qos must offload CreateToolhelp32Snapshot descendant sweep onto sg-eco-qos background worker"
+    );
+}
+
+#[test]
+fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let state_src = read_crate_file("src/server/windows_state.rs").replace("\r\n", "\n");
+    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
+    let win32_src = read_crate_file("src/server/win32_native.rs").replace("\r\n", "\n");
+
+    // 1. CefBrowserHandle::set_web_lifecycle_state_direct exists and is called in
+    //    ActivateTab, SetViewMode, SetOverlay, and reload_active_tab_checked (WebReload/HardReload).
+    let lifecycle_fn = slice_between(
+        &cef_src,
+        "pub fn set_web_lifecycle_state_direct(&self, active: bool) -> bool {",
+        "pub fn view_source(&self) {",
+    );
+    assert!(
+        lifecycle_fn.contains("Page.setWebLifecycleState")
+            && lifecycle_fn.contains("self.send_dev_tools_message("),
+        "CefBrowserHandle::set_web_lifecycle_state_direct must send Page.setWebLifecycleState via send_dev_tools_message"
+    );
+    let reload_fn = slice_between(
+        &loop_src,
+        "fn reload_active_tab_checked(",
+        "let event_loop = EventLoopBuilder::<WinEvent>::with_user_event().build();",
+    );
+    let activate_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::ActivateTab {",
+        "UiIpcCmd::FocusActiveWeb {",
+    );
+    let view_mode_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::SetViewMode {",
+        "UiIpcCmd::SetOverlay { open } => {",
+    );
+    let overlay_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::SetOverlay { open } => {",
+        "UiIpcCmd::SetPrivateMode { enabled } => {",
+    );
+    let web_reload_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::WebReload => {",
+        "UiIpcCmd::SyncTokens => {",
+    );
+    let hard_reload_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::HardReload => {",
+        "UiIpcCmd::StopLoad => {",
+    );
+    assert!(
+        reload_fn.contains("set_web_lifecycle_state_direct(true)")
+            && activate_arm.contains("set_web_lifecycle_state_direct(true)")
+            && view_mode_arm.contains("set_web_lifecycle_state_direct(true)")
+            && overlay_arm.contains("set_web_lifecycle_state_direct(true)")
+            && web_reload_arm.contains("reload_active_tab_checked(")
+            && hard_reload_arm.contains("reload_active_tab_checked("),
+        "set_web_lifecycle_state_direct(true) must be wired into ActivateTab, SetViewMode, SetOverlay, and reload_active_tab_checked (used by WebReload/HardReload)"
+    );
+
+    // 2. run_freeze_tab_job re-checks IsWindowVisible before freezing; unfreeze_tab_via_cdp
+    //    does not eagerly drop target_id and passes reject_ambiguous_duplicates = true.
+    let freeze_job_fn = slice_between(
+        &cef_src,
+        "fn run_freeze_tab_job(job: FreezeTabJob, queued_depth: usize) {",
+        "pub fn freeze_tab_via_cdp(",
+    );
+    let unfreeze_fn = slice_between(
+        &cef_src,
+        "pub fn unfreeze_tab_via_cdp(",
+        "pub fn forget_frozen_tab_target(",
+    );
+    assert!(
+        freeze_job_fn.matches("IsWindowVisible(").count() >= 4
+            && freeze_job_fn.contains("let tab_is_hidden = tab_hwnd == 0")
+            && freeze_job_fn.contains("let still_hidden = tab_hwnd == 0"),
+        "run_freeze_tab_job must re-check IsWindowVisible both before and after Page.setWebLifecycleState(frozen)"
+    );
+    assert!(
+        !unfreeze_fn.contains("entry.target_id.take()")
+            && unfreeze_fn.contains("entry.target_id.clone()")
+            && unfreeze_fn.contains("cdp_find_exact_tab_target_id(&expected_url, ui_port, &empty, &[], true)"),
+        "unfreeze_tab_via_cdp must retain target_id until active is confirmed and pass reject_ambiguous_duplicates = true"
+    );
+
+    // 3. FreezeTab rejects tab_id == st.active_tab_id unconditionally, emits frozen_tab_rejected,
+    //    and inserts frozen_tabs only when freeze_tab_via_cdp returns true.
+    let freeze_arm = slice_between(
+        &loop_src,
+        "UiIpcCmd::FreezeTab { tab_id } => {",
+        "UiIpcCmd::PurgeUiMemory => {",
+    );
+    let active_reject = slice_between(
+        freeze_arm,
+        "if tab_id == st.active_tab_id {",
+        "if st\n                                        .split_layout",
+    );
+    assert!(
+        active_reject.contains("\"frozen_tab_rejected\": tab_id")
+            && active_reject.contains("return;")
+            && freeze_arm.contains("let enqueued = cef_runtime::freeze_tab_via_cdp(")
+            && freeze_arm.contains("if enqueued {\n                                        st.waking_frozen_tabs.remove(&tab_id);\n                                        st.frozen_tabs.insert(tab_id);\n                                        st.sync_layout();\n                                    } else {\n                                        emit_ui_sync(\n                                            &st.ui_browser,\n                                            &serde_json::json!({\n                                                \"frozen_tab_rejected\": tab_id,"),
+        "FreezeTab must reject active_tab_id unconditionally with frozen_tab_rejected and insert frozen_tabs only when freeze_tab_via_cdp returns true"
+    );
+
+    // 4. sync_layout Pass 1 calls force_post_uncloak_present() on hidden->visible / waking-frozen
+    //    active tab transitions.
+    let sync_layout_fn = slice_between(
+        &state_src,
+        "pub(super) fn sync_layout(&mut self) {",
+        "pub(super) fn sync_maximized(&mut self, force: bool) {",
+    );
+    let pass1 = slice_between(
+        sync_layout_fn,
+        "// Pass 1: position, reveal, and raise ONLY the active tab to HWND_TOP FIRST.",
+        "// Pass 2: keep the 6 most recently used CEF tabs live behind the active tab",
+    );
+    assert!(
+        pass1.contains("(!active_was_vis || active_waking_frozen)")
+            && pass1.contains("active_hwnd_ready")
+            && pass1.contains("active_b.force_post_uncloak_present()"),
+        "sync_layout Pass 1 must call force_post_uncloak_present() on hidden->visible or waking-frozen active tab transitions"
+    );
+
+    // 5. HOT_TAB_POOL_COOLOFF_SECS + window_focused gate keep_hot.
+    assert!(
+        state_src.contains("pub(super) const HOT_TAB_POOL_COOLOFF_SECS: u64 =")
+            && sync_layout_fn.contains("Duration::from_secs(HOT_TAB_POOL_COOLOFF_SECS)")
+            && sync_layout_fn.contains("&& self.window_focused")
+            && sync_layout_fn.contains("&& hot_within_cooloff;"),
+        "keep_hot in sync_layout must be gated by window_focused and HOT_TAB_POOL_COOLOFF_SECS"
+    );
+
+    // 6. DeviceEventFilter::Always is set on tao EventLoop.
+    assert!(
+        loop_src.contains("event_loop.set_device_event_filter(tao::event_loop::DeviceEventFilter::Always);"),
+        "tao EventLoop must enable DeviceEventFilter::Always"
+    );
+
+    // 7. set_win32_high_res_timer_enabled (timeBeginPeriod/timeEndPeriod) is paired and released
+    //    (false) inside Event::LoopDestroyed.
+    let timer_fn = slice_between(
+        &win32_src,
+        "pub(crate) fn set_win32_high_res_timer_enabled(enabled: bool) {",
+        "pub(super) fn apply_win32_black_class_brush(",
+    );
+    let destroyed_arm = slice_between(
+        &loop_src,
+        "Event::LoopDestroyed => {",
+        "_ => {}",
+    );
+    assert!(
+        timer_fn.contains("timeBeginPeriod(1)")
+            && timer_fn.contains("timeEndPeriod(1)")
+            && timer_fn.contains("HIGH_RES_TIMER_ENABLED")
+            && timer_fn.matches(".compare_exchange(").count() >= 2
+            && destroyed_arm.contains("set_win32_high_res_timer_enabled(false);"),
+        "set_win32_high_res_timer_enabled must pair timeBeginPeriod/timeEndPeriod with atomic guard and release (false) in Event::LoopDestroyed"
     );
 }
 

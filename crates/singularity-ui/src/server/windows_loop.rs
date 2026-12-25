@@ -955,6 +955,11 @@ fn reload_active_tab_checked(
     proxy: &tao::event_loop::EventLoopProxy<WinEvent>,
 ) {
     let active_tid = st.active_tab_id;
+    if let Some(b) = st.tab_browsers.get(&active_tid) {
+        if !b.is_drm() {
+            let _ = b.set_web_lifecycle_state_direct(true);
+        }
+    }
     let woke = unfreeze_tab_if_frozen(wid, st, active_tid, None, bind_port, proxy);
     if woke {
         st.sync_layout();
@@ -1001,6 +1006,7 @@ pub(super) fn run_windows_frameless_browser(
     enable_win32_dark_menus();
 
     let event_loop = EventLoopBuilder::<WinEvent>::with_user_event().build();
+    event_loop.set_device_event_filter(tao::event_loop::DeviceEventFilter::Always);
     let proxy = event_loop.create_proxy();
 
     let adopt_proxy = proxy.clone();
@@ -1738,6 +1744,12 @@ pub(super) fn run_windows_frameless_browser(
     let mut woke_for_os_event = false;
     let mut toasts_ticked_this_wake = false;
     let mut scheduled_cef_pump: Option<std::time::Instant> = None;
+    let mut last_hot_tab_cooloff_check_at = std::time::Instant::now();
+    let mut last_xbtn_poll_at: Option<std::time::Instant> = None;
+    let mut cached_all_minimized = false;
+    let mut cached_has_active_toast = false;
+    let mut cached_has_auto_popup = false;
+    let mut cached_pump_ceiling_ms = IDLE_CEF_PUMP_MS;
 
     fn pick_preferred_external_target_window_id(
         windows: &HashMap<WindowId, BrowserWindowState>,
@@ -1761,58 +1773,77 @@ pub(super) fn run_windows_frameless_browser(
 
     event_loop.run(move |event, elwt, control_flow| {
         let now_tick = std::time::Instant::now();
-        let all_minimized = windows.values().all(|st| st.was_minimized);
-        all_minimized_atomic.store(all_minimized, Ordering::Relaxed);
-        if !audible_tabs.is_empty() {
-            audible_tabs.retain(|(w, tid)| {
-                windows
-                    .get(w)
-                    .is_some_and(|st| st.tab_browsers.contains_key(tid))
-            });
-        }
-        let any_audio_playing = !audible_tabs.is_empty();
-        let want_tree_eco_qos = power_saver_mode && all_minimized && !any_audio_playing;
-        if want_tree_eco_qos != eco_qos_currently_applied {
-            let _ = set_win32_process_eco_qos(want_tree_eco_qos);
-            eco_qos_currently_applied = want_tree_eco_qos;
-            last_eco_qos_refresh_at = now_tick;
-        }
-        let has_pending_popover_reveal = windows.values().any(|st| {
-            st.floating_popover
-                .as_ref()
-                .is_some_and(|fp| fp.visible && fp.pending_uncloak_deadline.is_some())
-                || st
-                    .ext_popup
-                    .as_ref()
-                    .is_some_and(|p| p.cloaked && p.pending_uncloak_deadline.is_some())
-        });
-        let has_loading_tab = has_pending_popover_reveal
-            || windows
-                .values()
-                .any(|st| !st.was_minimized && !st.loading_tabs.is_empty());
-        let has_active_toast = windows
-            .values()
-            .any(|st| st.toast_overlay.as_ref().is_some_and(|t| t.is_active()));
-        let has_auto_popup = windows.values().any(|st| {
-            st.ext_popup
-                .as_ref()
-                .is_some_and(|p| p.auto_dismiss || p.pending_uncloak_deadline.is_some())
-                || st.floating_popover.as_ref().is_some_and(|fp| {
-                    fp.visible && (fp.auto_dismiss || fp.pending_uncloak_deadline.is_some())
-                })
-        });
-        cef_runtime::set_all_windows_minimized_for_trim(all_minimized);
-        let has_active_tab_capture = crate::wasapi_loopback::has_active_tab_capture();
-        let pump_ceiling_ms = compute_cef_pump_ceiling_ms(
-            all_minimized,
-            has_loading_tab,
-            has_auto_popup,
-            has_active_toast,
-            has_active_tab_capture,
-            power_saver_mode,
-            now_tick.saturating_duration_since(last_activity_at),
-            smoke_tracker.is_some(),
+        let skip_preamble = matches!(
+            event,
+            Event::NewEvents(_) | Event::RedrawEventsCleared | Event::DeviceEvent { .. }
         );
+        let (all_minimized, has_active_toast, has_auto_popup, pump_ceiling_ms) = if skip_preamble {
+            (
+                cached_all_minimized,
+                cached_has_active_toast,
+                cached_has_auto_popup,
+                cached_pump_ceiling_ms,
+            )
+        } else {
+            let all_min = windows.values().all(|st| st.was_minimized);
+            all_minimized_atomic.store(all_min, Ordering::Relaxed);
+            if !audible_tabs.is_empty() {
+                audible_tabs.retain(|(w, tid)| {
+                    windows
+                        .get(w)
+                        .is_some_and(|st| st.tab_browsers.contains_key(tid))
+                });
+            }
+            let any_audio_playing = !audible_tabs.is_empty();
+            let want_tree_eco_qos = power_saver_mode && all_min && !any_audio_playing;
+            if want_tree_eco_qos != eco_qos_currently_applied {
+                let _ = set_win32_process_eco_qos(want_tree_eco_qos);
+                eco_qos_currently_applied = want_tree_eco_qos;
+                last_eco_qos_refresh_at = now_tick;
+            }
+            set_win32_high_res_timer_enabled(!all_min && !power_saver_mode);
+            let has_pending_popover_reveal = windows.values().any(|st| {
+                st.floating_popover
+                    .as_ref()
+                    .is_some_and(|fp| fp.visible && fp.pending_uncloak_deadline.is_some())
+                    || st
+                        .ext_popup
+                        .as_ref()
+                        .is_some_and(|p| p.cloaked && p.pending_uncloak_deadline.is_some())
+            });
+            let has_loading_tab = has_pending_popover_reveal
+                || windows
+                    .values()
+                    .any(|st| !st.was_minimized && !st.loading_tabs.is_empty());
+            let has_toast = windows
+                .values()
+                .any(|st| st.toast_overlay.as_ref().is_some_and(|t| t.is_active()));
+            let has_popup = windows.values().any(|st| {
+                st.ext_popup
+                    .as_ref()
+                    .is_some_and(|p| p.auto_dismiss || p.pending_uncloak_deadline.is_some())
+                    || st.floating_popover.as_ref().is_some_and(|fp| {
+                        fp.visible && (fp.auto_dismiss || fp.pending_uncloak_deadline.is_some())
+                    })
+            });
+            cef_runtime::set_all_windows_minimized_for_trim(all_min);
+            let has_active_tab_capture = crate::wasapi_loopback::has_active_tab_capture();
+            let ceiling = compute_cef_pump_ceiling_ms(
+                all_min,
+                has_loading_tab,
+                has_popup,
+                has_toast,
+                has_active_tab_capture,
+                power_saver_mode,
+                now_tick.saturating_duration_since(last_activity_at),
+                smoke_tracker.is_some(),
+            );
+            cached_all_minimized = all_min;
+            cached_has_active_toast = has_toast;
+            cached_has_auto_popup = has_popup;
+            cached_pump_ceiling_ms = ceiling;
+            (all_min, has_toast, has_popup, ceiling)
+        };
         let max_deadline = now_tick + Duration::from_millis(pump_ceiling_ms);
         if let Some(sched) = scheduled_cef_pump {
             if sched < next_cef_pump {
@@ -2050,12 +2081,47 @@ pub(super) fn run_windows_frameless_browser(
                         }
                     }
                 }
+                if !all_minimized
+                    && now.saturating_duration_since(last_hot_tab_cooloff_check_at)
+                        >= Duration::from_secs(2)
+                {
+                    last_hot_tab_cooloff_check_at = now;
+                    let cooloff = Duration::from_secs(HOT_TAB_POOL_COOLOFF_SECS);
+                    for st in windows.values_mut() {
+                        if st.was_minimized {
+                            continue;
+                        }
+                        let has_stale_visible_hot = st.recent_hot_tabs.iter().any(|&tid| {
+                            tid != st.active_tab_id
+                                && st
+                                    .layout_cache
+                                    .tab_visible
+                                    .get(&tid)
+                                    .copied()
+                                    .unwrap_or(false)
+                                && !st
+                                    .split_layout
+                                    .as_ref()
+                                    .is_some_and(|tree| tree.leaf_tab_ids().contains(&tid))
+                                && st
+                                    .recent_hot_tab_timestamps
+                                    .get(&tid)
+                                    .is_none_or(|ts| now.saturating_duration_since(*ts) >= cooloff)
+                        });
+                        if has_stale_visible_hot {
+                            st.sync_layout();
+                        }
+                    }
+                }
                 let check_xbtn = woke_for_os_event
                     || (!all_minimized
                         && now.saturating_duration_since(last_activity_at) < ACTIVITY_BURST_WINDOW);
                 woke_for_os_event = false;
-                if check_xbtn
-                    && poll_xbutton_navigation(
+                let xbtn_cooldown_ok = last_xbtn_poll_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(16));
+                if check_xbtn && xbtn_cooldown_ok {
+                    last_xbtn_poll_at = Some(now);
+                    if poll_xbutton_navigation(
                         &mut windows,
                         &mut prev_xbtn1_down,
                         &mut prev_xbtn2_down,
@@ -2067,9 +2133,9 @@ pub(super) fn run_windows_frameless_browser(
                         &proxy,
                         &shared_shell,
                         &download_resolver,
-                    )
-                {
-                    last_activity_at = now;
+                    ) {
+                        last_activity_at = now;
+                    }
                 }
                 if now >= next_cef_pump {
                     cef_pump_immediate_queued.store(false, Ordering::Release);
@@ -2253,6 +2319,7 @@ pub(super) fn run_windows_frameless_browser(
             } => {
                 last_activity_at = std::time::Instant::now();
                 if let Some(st) = windows.get_mut(&window_id) {
+                    st.window_focused = true;
                     last_focused_window_id = Some(window_id);
                     if let Some(ref p) = st.ext_popup {
                         let inside_popup =
@@ -2304,7 +2371,12 @@ pub(super) fn run_windows_frameless_browser(
                 event: WindowEvent::Focused(false),
                 ..
             } => {
-                if !windows.contains_key(&window_id) {
+                if let Some(st) = windows.get_mut(&window_id) {
+                    if st.window_focused {
+                        st.window_focused = false;
+                        st.sync_layout();
+                    }
+                } else {
                     for st in windows.values_mut() {
                         let should_close = st
                             .ext_popup
@@ -3175,9 +3247,19 @@ pub(super) fn run_windows_frameless_browser(
                 WinEvent::TabUnfreezeResult { wid, tab_id, ok } => {
                     if let Some(st) = windows.get_mut(&wid) {
                         st.waking_frozen_tabs.remove(&tab_id);
+                        let is_active_visible = tab_id == st.active_tab_id
+                            && st.web_visible
+                            && !st.overlay_open;
+                        if !is_active_visible {
+                            return;
+                        }
+                        st.layout_cache.tab_visible.remove(&tab_id);
+                        st.sync_layout();
                         if ok {
-                            if let Some(TabBrowser::Cef(ref cb)) = st.tab_browsers.get(&tab_id) {
-                                let _ = cb.force_post_uncloak_present();
+                            if let Some(b) = st.tab_browsers.get(&tab_id) {
+                                if !b.is_drm() {
+                                    let _ = b.force_post_uncloak_present();
+                                }
                             }
                         } else {
                             let fallback = st
@@ -3194,11 +3276,49 @@ pub(super) fn run_windows_frameless_browser(
                                     sanitize_url_for_crash_or_log(&fallback, st.is_private)
                                 ),
                             );
+                            let mut need_recreate = false;
                             if let Some(b) = st.tab_browsers.get(&tab_id) {
-                                if is_nonempty_http_url_prefix(&fallback) {
-                                    b.load_url(&fallback);
+                                let _ = b.set_web_lifecycle_state_direct(true);
+                                if b.has_live_main_frame() {
+                                    b.reload_ignore_cache();
                                 } else {
-                                    b.reload();
+                                    need_recreate = true;
+                                }
+                            }
+                            if need_recreate && is_nonempty_http_url_prefix(&fallback) {
+                                if let Ok(scrubbed_url) =
+                                    check_navigation_policy(&fallback, &shared_shell)
+                                {
+                                    if let Some(old) = st.tab_browsers.remove(&tab_id) {
+                                        if old.is_drm() {
+                                            old.close_force();
+                                        }
+                                        drop(old);
+                                    }
+                                    st.layout_cache.invalidate_tab(Some(tab_id));
+                                    let is_private = shared_shell
+                                        .lock()
+                                        .map(|s| s.private_browsing_active)
+                                        .unwrap_or(false);
+                                    spawn_content_tab(
+                                        wid,
+                                        st,
+                                        tab_id,
+                                        &scrubbed_url,
+                                        bind_port,
+                                        is_private,
+                                        enable_widevine_drm,
+                                        &root_dir,
+                                        &mut incognito_ctx,
+                                        &mut drm_web_context,
+                                        None,
+                                        None,
+                                        false,
+                                        &proxy,
+                                        &shared_shell,
+                                        &download_resolver,
+                                    );
+                                    st.sync_layout();
                                 }
                             }
                         }
@@ -7197,6 +7317,12 @@ pub(super) fn run_windows_frameless_browser(
                                     if st.web_visible {
                                         let mut unfroze_early = false;
                                         if st.tab_browsers.contains_key(&tab_id) {
+                                            if let Some(existing) = st.tab_browsers.get(&tab_id) {
+                                                if !existing.is_drm() {
+                                                    let _ = existing
+                                                        .set_web_lifecycle_state_direct(true);
+                                                }
+                                            }
                                             if was_frozen {
                                                 if let Some(existing) = st.tab_browsers.get(&tab_id) {
                                                     if !existing.is_drm() {
@@ -7775,13 +7901,14 @@ pub(super) fn run_windows_frameless_browser(
                                     .ok()
                                     .is_some_and(|s| s.media_sessions.get(tab_id).is_some());
                                 if let Some(st) = windows.get_mut(&wid) {
-                                    if tab_id == st.active_tab_id
-                                        && st.web_visible
-                                        && !st.overlay_open
-                                    {
+                                    if tab_id == st.active_tab_id {
                                         emit_ui_sync(
                                             &st.ui_browser,
-                                            &serde_json::json!({ "tab_id": tab_id, "frozen": false }),
+                                            &serde_json::json!({
+                                                "frozen_tab_rejected": tab_id,
+                                                "tab_id": tab_id,
+                                                "frozen": false
+                                            }),
                                         );
                                         return;
                                     }
@@ -7796,9 +7923,18 @@ pub(super) fn run_windows_frameless_browser(
                                         );
                                         return;
                                     }
-                                    if st.loading_tabs.contains(&tab_id)
-                                        || st.frozen_tabs.contains(&tab_id)
-                                    {
+                                    if st.loading_tabs.contains(&tab_id) {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &serde_json::json!({
+                                                "frozen_tab_rejected": tab_id,
+                                                "tab_id": tab_id,
+                                                "frozen": false
+                                            }),
+                                        );
+                                        return;
+                                    }
+                                    if st.frozen_tabs.contains(&tab_id) {
                                         return;
                                     }
                                     let target_url = if let Some(b) = st.tab_browsers.get(&tab_id) {
@@ -7857,10 +7993,7 @@ pub(super) fn run_windows_frameless_browser(
                                         .get(&tab_id)
                                         .map(|b| b.hwnd() as isize)
                                         .unwrap_or(0);
-                                    st.waking_frozen_tabs.remove(&tab_id);
-                                    st.frozen_tabs.insert(tab_id);
-                                    st.sync_layout();
-                                    cef_runtime::freeze_tab_via_cdp(
+                                    let enqueued = cef_runtime::freeze_tab_via_cdp(
                                         st.window_key,
                                         tab_id,
                                         url,
@@ -7869,6 +8002,20 @@ pub(super) fn run_windows_frameless_browser(
                                         snapshot_root,
                                         tab_hwnd,
                                     );
+                                    if enqueued {
+                                        st.waking_frozen_tabs.remove(&tab_id);
+                                        st.frozen_tabs.insert(tab_id);
+                                        st.sync_layout();
+                                    } else {
+                                        emit_ui_sync(
+                                            &st.ui_browser,
+                                            &serde_json::json!({
+                                                "frozen_tab_rejected": tab_id,
+                                                "tab_id": tab_id,
+                                                "frozen": false
+                                            }),
+                                        );
+                                    }
                                 }
                             }
                             UiIpcCmd::PurgeUiMemory => {
@@ -8505,6 +8652,13 @@ pub(super) fn run_windows_frameless_browser(
                                             st.apply_fullscreen(true, false);
                                         }
                                     }
+                                    if st.web_visible && !st.overlay_open {
+                                        if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+                                            if !b.is_drm() {
+                                                let _ = b.set_web_lifecycle_state_direct(true);
+                                            }
+                                        }
+                                    }
                                     st.sync_layout();
                                     if st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
@@ -8523,6 +8677,13 @@ pub(super) fn run_windows_frameless_browser(
                                         st.html_fullscreen = false;
                                         if !st.user_f11_fullscreen {
                                             st.apply_fullscreen(true, false);
+                                        }
+                                    }
+                                    if st.web_visible && !st.overlay_open {
+                                        if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
+                                            if !b.is_drm() {
+                                                let _ = b.set_web_lifecycle_state_direct(true);
+                                            }
                                         }
                                     }
                                     st.sync_layout();
@@ -10402,6 +10563,7 @@ pub(super) fn run_windows_frameless_browser(
                 drop(incognito_ctx.take());
                 drop(ui_shell_ctx.take());
                 drop(cef_guard.take());
+                set_win32_high_res_timer_enabled(false);
                 if let Some(ref priv_dir) = ephemeral_private_profile_dir {
                     let _ = std::fs::remove_dir_all(priv_dir);
                 }

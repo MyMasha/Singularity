@@ -1414,6 +1414,11 @@
 
   function cleanupClosedTabResources(tab, { keepLocalImage = false, keepServerMedia = false } = {}) {
     if (!tab) return;
+    if (typeof window !== "undefined" && window.__sgPendingUnloadedActivateTimer && window.__sgPendingUnloadedActivateTabId === tab.id) {
+      clearTimeout(window.__sgPendingUnloadedActivateTimer);
+      window.__sgPendingUnloadedActivateTimer = 0;
+      window.__sgPendingUnloadedActivateTabId = 0;
+    }
     if (!keepLocalImage) {
       releaseLocalImageForTab(tab, keepServerMedia ? { keepServerMedia: true } : undefined);
     }
@@ -3785,6 +3790,15 @@
       if (t.id === activeTabId) activePill = pill;
     }
 
+    // Maintain O(1) separator-suppression classes without `:has(+ ...)` whole-strip CSS invalidation
+    for (let i = 0; i < desiredNodes.length; i++) {
+      const node = desiredNodes[i];
+      if (!node.dataset || !node.dataset.tabId) continue;
+      const nextNode = desiredNodes[i + 1] || null;
+      node.classList.toggle("before-active", !!(nextNode && nextNode.dataset && Number(nextNode.dataset.tabId) === activeTabId));
+      node.classList.toggle("before-group", !!(nextNode && nextNode.dataset && nextNode.dataset.groupId));
+    }
+
     // Only snapshot FLIP positions when tab membership or order actually changes
     let structureChanged = strip.children.length !== desiredNodes.length;
     if (!structureChanged) {
@@ -4033,6 +4047,11 @@
   // `actionMode`: "navigate" (new URL in active tab), "activate" (zero-reload tab switch), or "view" (overlay/home)
   function syncViewportToActiveTab(actionMode, opts) {
     const syncSeq = ++viewportSyncSeq;
+    if (typeof window !== "undefined" && window.__sgPendingUnloadedActivateTimer) {
+      clearTimeout(window.__sgPendingUnloadedActivateTimer);
+      window.__sgPendingUnloadedActivateTimer = 0;
+      window.__sgPendingUnloadedActivateTabId = 0;
+    }
     if (typeof window !== "undefined" && typeof window.__sgCloseCustomSelectMenus === "function") {
       window.__sgCloseCustomSelectMenus();
     }
@@ -4102,7 +4121,29 @@
       !!tab.url &&
       !isInternalUiUrl(tab.url);
     if (isInstantNativeActivate) {
-      sendActiveWebIpc(tab, overlayOpen);
+      const switchNow = Date.now();
+      const prevSwitchAt = Number(window.__sgLastTabSwitchAt || 0);
+      const isRapidSwitch = prevSwitchAt > 0 && (switchNow - prevSwitchAt) < 180;
+      window.__sgLastTabSwitchAt = switchNow;
+      if (tab.unloaded === true && isRapidSwitch) {
+        // Coalesce ultra-rapid switching across unloaded tabs so we don't spawn a renderer for every skipped pill
+        const delayedTabId = tab.id;
+        const delayedSeq = syncSeq;
+        window.__sgPendingUnloadedActivateTabId = delayedTabId;
+        window.__sgPendingUnloadedActivateTimer = setTimeout(() => {
+          window.__sgPendingUnloadedActivateTimer = 0;
+          window.__sgPendingUnloadedActivateTabId = 0;
+          if (delayedSeq !== viewportSyncSeq || activeTabId !== delayedTabId) return;
+          const curTab = (typeof tabs !== "undefined" && Array.isArray(tabs))
+            ? tabs.find(t => t.id === delayedTabId)
+            : tab;
+          if (!curTab || !curTab.url || isInternalUiUrl(curTab.url)) return;
+          sendActiveWebIpc(curTab, anyOverlayActive());
+          if (typeof updateSingleTabPill === "function") updateSingleTabPill(curTab);
+        }, 80);
+      } else {
+        sendActiveWebIpc(tab, overlayOpen);
+      }
     }
 
     const omni = document.getElementById("omnibar-input");
@@ -4121,8 +4162,14 @@
               ch.classList.remove("active");
             } else if (tid === tab.id) {
               ch.classList.add("active");
-              ch.classList.remove("sleeping", "frozen");
+              if (tab.unloaded !== true) {
+                ch.classList.remove("sleeping", "frozen");
+              } else {
+                ch.classList.remove("frozen");
+              }
             }
+            const nextCh = strip.children[i + 1] || null;
+            ch.classList.toggle("before-active", !!(nextCh && nextCh.dataset && Number(nextCh.dataset.tabId) === tab.id));
           }
           lastRenderedActiveTabId = tab.id;
           if (tabScrollIntoViewRafId) cancelAnimationFrame(tabScrollIntoViewRafId);
@@ -4244,11 +4291,18 @@
             if (typeof syncUpdateFloatingBarVisibility === "function") syncUpdateFloatingBarVisibility();
             if (window.__v3 && window.__v3.syncChromeInsets) window.__v3.syncChromeInsets();
           }
-          if (window.__sgRamSweepTimer) clearTimeout(window.__sgRamSweepTimer);
-          window.__sgRamSweepTimer = setTimeout(() => {
-            window.__sgRamSweepTimer = 0;
-            if (typeof sweepInactiveTabsForRam === "function") sweepInactiveTabsForRam();
-          }, 400);
+          const sweepNow = Date.now();
+          if (window.__sgRamSweepTimer && window.__sgRamSweepScheduledAt && (sweepNow - window.__sgRamSweepScheduledAt) > 2000) {
+            // Bounded throttle: let the existing sweep run instead of starving RAM cleanup during rapid tab switching
+          } else {
+            if (window.__sgRamSweepTimer) clearTimeout(window.__sgRamSweepTimer);
+            if (!window.__sgRamSweepScheduledAt) window.__sgRamSweepScheduledAt = sweepNow;
+            window.__sgRamSweepTimer = setTimeout(() => {
+              window.__sgRamSweepTimer = 0;
+              window.__sgRamSweepScheduledAt = 0;
+              if (typeof sweepInactiveTabsForRam === "function") sweepInactiveTabsForRam();
+            }, 400);
+          }
         } else {
           document.body.classList.remove("bar-only");
           setBlackHoleSuspended(true);
@@ -4265,6 +4319,12 @@
         return;
       }
       if (opts && opts.prechecked) {
+        commitWebViewport(tab, tab.url, false);
+        return;
+      }
+      if (hasNativeIpc() && actionMode === "navigate") {
+        // Native IPC `navigate_web` enforces `check_navigation_policy` synchronously in Rust,
+        // so skip the redundant loopback `GET /api/navigate_check` round-trip.
         commitWebViewport(tab, tab.url, false);
         return;
       }
@@ -5694,12 +5754,17 @@
       && Number(t.mediaTimeSec || 0) <= 0
       && !visibleUrls.has(String(t.url || "").trim())
     );
+    const STAGE3_RECENT_PROTECT_MS = 20000;
+    const isRecentlyActiveForUnload = (t) => (now - (t.lastActiveAt || 0)) < STAGE3_RECENT_PROTECT_MS;
     const unloadTabStage3 = (t) => {
+      if (isRecentlyActiveForUnload(t)) return false;
       if (typeof rememberTabTitle === "function") rememberTabTitle(t.url, t.title);
       t.unloaded = true;
       t.frozen = false;
+      t.freezing = false;
       t.frozenAt = 0;
       sendNativeIpc({ cmd: "unload_tab", tab_id: t.id });
+      return true;
     };
     const freezeTabStage2 = (t) => {
       t.frozen = true;
@@ -5711,6 +5776,7 @@
     let frozenNow = 0;
     const activeBackground = [];
     const frozenBackground = [];
+    const stage3Due = [];
 
     // Brave-style progressive 3-stage pipeline:
     //   Stage 1 (Active) -> Stage 2 (Frozen: 0% CPU + GC/cache purge + disk snapshot + 0ms wake)
@@ -5722,26 +5788,33 @@
       const idleMs = now - (t.lastActiveAt || now);
       if (t.frozen) {
         const frozenElapsed = now - (t.frozenAt || t.lastActiveAt || now);
-        if (frozenElapsed >= thresholdMs || idleMs >= deepUnloadMs) {
-          unloadTabStage3(t);
-          unloadedNow++;
+        if ((frozenElapsed >= thresholdMs || idleMs >= deepUnloadMs) && !isRecentlyActiveForUnload(t)) {
+          stage3Due.push(t);
         } else {
           frozenBackground.push(t);
         }
-      } else if (idleMs >= deepUnloadMs) {
-        unloadTabStage3(t);
-        unloadedNow++;
+      } else if (idleMs >= deepUnloadMs && !isRecentlyActiveForUnload(t)) {
+        stage3Due.push(t);
       } else if (idleMs >= thresholdMs) {
         if (canFreezeZeroReload(t)) {
           freezeTabStage2(t);
           frozenNow++;
           frozenBackground.push(t);
+        } else if (!isRecentlyActiveForUnload(t)) {
+          stage3Due.push(t);
         } else {
-          unloadTabStage3(t);
-          unloadedNow++;
+          activeBackground.push(t);
         }
       } else {
         activeBackground.push(t);
+      }
+    }
+
+    // Evict threshold-expired Stage-3 candidates strictly oldest-lastActiveAt-first
+    if (stage3Due.length > 0) {
+      stage3Due.sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
+      for (let i = 0; i < stage3Due.length; i++) {
+        if (unloadTabStage3(stage3Due[i])) unloadedNow++;
       }
     }
 
@@ -5757,25 +5830,23 @@
           freezeTabStage2(victim);
           frozenNow++;
           frozenBackground.push(victim);
-        } else {
-          unloadTabStage3(victim);
+        } else if (unloadTabStage3(victim)) {
           unloadedNow++;
         }
       }
     }
 
     // Total live background cap (active + frozen): only evict the oldest already-frozen tabs
-    // to Stage 3 (0 B RAM, state already preserved on disk at Stage 2) when total live tabs
-    // exceed 2x the active cap.
+    // (strictly oldest lastActiveAt first, protecting tabs active within 20s) to Stage 3.
     const maxTotalLiveBg = maxBg * 2;
     const liveActiveRemaining = Math.min(activeBackground.length, maxBg);
     const totalLiveBg = liveActiveRemaining + frozenBackground.length;
     if (totalLiveBg > maxTotalLiveBg) {
-      frozenBackground.sort((a, b) => (a.frozenAt || a.lastActiveAt || 0) - (b.frozenAt || b.lastActiveAt || 0));
-      const excessFrozen = Math.min(frozenBackground.length, totalLiveBg - maxTotalLiveBg);
+      const stage3Candidates = frozenBackground.filter((t) => !isRecentlyActiveForUnload(t));
+      stage3Candidates.sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));
+      const excessFrozen = Math.min(stage3Candidates.length, totalLiveBg - maxTotalLiveBg);
       for (let i = 0; i < excessFrozen; i++) {
-        unloadTabStage3(frozenBackground[i]);
-        unloadedNow++;
+        if (unloadTabStage3(stage3Candidates[i])) unloadedNow++;
       }
     }
 
@@ -7069,14 +7140,30 @@
         if (targetTab.audible) targetTab.frozen = false;
         updateSingleTabPill(targetTab);
       }
+      if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.is_loading !== "boolean" && typeof msg.unloaded !== "boolean" && typeof msg.frozen !== "boolean" && !msg.frozen_tab_rejected) return;
+    }
+
+    if (msg.frozen_tab_rejected) {
+      const targetTabId = (typeof msg.tab_id === "number" && msg.tab_id > 0)
+        ? msg.tab_id
+        : (typeof msg.frozen_tab_rejected === "number" ? msg.frozen_tab_rejected : activeTabId);
+      const targetTab = tabs.find(t => t.id === targetTabId);
+      if (targetTab && (targetTab.frozen || targetTab.freezing)) {
+        targetTab.frozen = false;
+        targetTab.freezing = false;
+        targetTab.frozenAt = 0;
+        updateSingleTabPill(targetTab);
+        updateRamStatusUI();
+      }
       if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.is_loading !== "boolean" && typeof msg.unloaded !== "boolean" && typeof msg.frozen !== "boolean") return;
     }
 
     if (typeof msg.frozen === "boolean") {
       const targetTabId = (typeof msg.tab_id === "number" && msg.tab_id > 0) ? msg.tab_id : activeTabId;
       const targetTab = tabs.find(t => t.id === targetTabId);
-      if (targetTab && !!targetTab.frozen !== msg.frozen) {
+      if (targetTab && (!!targetTab.frozen !== msg.frozen || (!msg.frozen && targetTab.freezing))) {
         targetTab.frozen = !!msg.frozen;
+        if (!targetTab.frozen) targetTab.freezing = false;
         targetTab.frozenAt = targetTab.frozen ? (targetTab.frozenAt || Date.now()) : 0;
         updateSingleTabPill(targetTab);
         updateRamStatusUI();

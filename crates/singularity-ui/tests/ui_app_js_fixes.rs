@@ -12157,4 +12157,43 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
     );
 }
 
+#[test]
+fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
+    let js = app_js().replace("\r\n", "\n");
+    let css = read_ui_asset("assets/ui/styles.css").replace("\r\n", "\n");
+
+    // 1. sweepInactiveTabsForRam protects tabs with < 20000ms since lastActiveAt from Stage-3 unload thrash
+    let sweep_fn = slice_between(
+        &js,
+        "function sweepInactiveTabsForRam() {",
+        "function isMediaFreezeExemptUrl(rawUrl) {",
+    );
+    assert!(
+        sweep_fn.contains("const STAGE3_RECENT_PROTECT_MS = 20000;")
+            && sweep_fn.contains("const isRecentlyActiveForUnload = (t) => (now - (t.lastActiveAt || 0)) < STAGE3_RECENT_PROTECT_MS;")
+            && sweep_fn.contains("if (isRecentlyActiveForUnload(t)) return false;"),
+        "sweepInactiveTabsForRam must protect tabs active within the last 20000ms from Stage-3 unload thrash"
+    );
+
+    // 2. frozen_tab_rejected handler clears frozen/freezing
+    let rejected_block = slice_between(
+        &js,
+        "if (msg.frozen_tab_rejected) {",
+        "if (typeof msg.frozen === \"boolean\") {",
+    );
+    assert!(
+        rejected_block.contains("targetTab.frozen || targetTab.freezing")
+            && rejected_block.contains("targetTab.frozen = false;")
+            && rejected_block.contains("targetTab.freezing = false;")
+            && rejected_block.contains("targetTab.frozenAt = 0;"),
+        "frozen_tab_rejected handler must clear frozen, freezing, and frozenAt on the target tab"
+    );
+
+    // 3. styles.css contains zero .tab-pill:has(
+    assert!(
+        !css.contains(".tab-pill:has("),
+        "styles.css must not contain expensive .tab-pill:has( selectors"
+    );
+}
+
 

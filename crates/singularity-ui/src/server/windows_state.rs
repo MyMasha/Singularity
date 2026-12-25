@@ -11,6 +11,7 @@ use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 /// via Win32 Z-order (`HWND_BOTTOM` + `WS_CLIPSIBLINGS`) instead of `SW_HIDE`, eliminating
 /// Chromium `DelegatedFrameHost::WasHidden()` frame eviction and 1-3s black screens on tab switch.
 pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 6;
+pub(super) const HOT_TAB_POOL_COOLOFF_SECS: u64 = 8;
 
 #[inline]
 pub(super) fn sanitize_scale_factor(raw: f64) -> f64 {
@@ -1321,6 +1322,27 @@ impl TabBrowser {
             Self::Drm(d) => d.reload(),
         }
     }
+
+    pub(super) fn set_web_lifecycle_state_direct(&self, active: bool) -> bool {
+        match self {
+            Self::Cef(b) => b.set_web_lifecycle_state_direct(active),
+            Self::Drm(_) => false,
+        }
+    }
+
+    pub(super) fn force_post_uncloak_present(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.force_post_uncloak_present(),
+            Self::Drm(_) => false,
+        }
+    }
+
+    pub(super) fn has_live_main_frame(&self) -> bool {
+        match self {
+            Self::Cef(b) => b.has_live_main_frame(),
+            Self::Drm(_) => true,
+        }
+    }
 }
 
 macro_rules! impl_tab_browser_delegates {
@@ -1447,6 +1469,8 @@ pub(super) struct BrowserWindowState {
     pub(super) bottom_bar_logical_px: u32,
     pub(super) split_layout: Option<singularity_core::SplitLayoutTree>,
     pub(super) recent_hot_tabs: VecDeque<u64>,
+    pub(super) recent_hot_tab_timestamps: HashMap<u64, std::time::Instant>,
+    pub(super) window_focused: bool,
     pub(super) frozen_tabs: HashSet<u64>,
     pub(super) waking_frozen_tabs: HashMap<u64, std::time::Instant>,
     pub(super) power_saver_mode: bool,
@@ -1577,13 +1601,18 @@ impl BrowserWindowState {
         }
         self.recent_hot_tabs.retain(|&id| id != tab_id);
         self.recent_hot_tabs.push_front(tab_id);
+        self.recent_hot_tab_timestamps
+            .insert(tab_id, std::time::Instant::now());
         while self.recent_hot_tabs.len() > HOT_TAB_ZORDER_POOL_LIMIT {
-            self.recent_hot_tabs.pop_back();
+            if let Some(evicted) = self.recent_hot_tabs.pop_back() {
+                self.recent_hot_tab_timestamps.remove(&evicted);
+            }
         }
     }
 
     pub(super) fn remove_hot_tab(&mut self, tab_id: u64) {
         self.recent_hot_tabs.retain(|&id| id != tab_id);
+        self.recent_hot_tab_timestamps.remove(&tab_id);
     }
 
     pub(super) fn close_ext_popup(&mut self) {
@@ -1864,6 +1893,8 @@ impl BrowserWindowState {
             .retain(|tid, _| self.tab_browsers.contains_key(tid));
         self.recent_hot_tabs
             .retain(|tid| self.tab_browsers.contains_key(tid));
+        self.recent_hot_tab_timestamps
+            .retain(|tid, _| self.tab_browsers.contains_key(tid));
 
         fn apply_ui(
             cache: &mut WebViewLayoutCache,
@@ -2020,6 +2051,12 @@ impl BrowserWindowState {
                             self.layout_cache.top_tab_id = None;
                         }
                     }
+                    if (!active_was_vis || active_waking_frozen)
+                        && active_hwnd_ready
+                        && !active_b.is_drm()
+                    {
+                        let _ = active_b.force_post_uncloak_present();
+                    }
                 }
 
                 // Pass 2: keep the 6 most recently used CEF tabs live behind the active tab
@@ -2033,12 +2070,20 @@ impl BrowserWindowState {
                     // hide the tab (`SW_HIDE`) so Chromium natively applies `document.hidden = true`,
                     // releases its GPU Viz surface/VRAM, applies 1Hz timer throttling, and allows
                     // `Page.setWebLifecycleState("frozen")` (0% CPU, <10ms instant resume, 0% reload).
+                    let hot_within_cooloff = self
+                        .recent_hot_tab_timestamps
+                        .get(&tid)
+                        .is_some_and(|ts| {
+                            ts.elapsed() < Duration::from_secs(HOT_TAB_POOL_COOLOFF_SECS)
+                        });
                     let keep_hot = !self.power_saver_mode
+                        && self.window_focused
                         && active_is_cef
                         && active_surface_ready
                         && !b.is_drm()
                         && !self.frozen_tabs.contains(&tid)
-                        && self.recent_hot_tabs.contains(&tid);
+                        && self.recent_hot_tabs.contains(&tid)
+                        && hot_within_cooloff;
                     if keep_hot {
                         let was_vis = self
                             .layout_cache
@@ -3222,6 +3267,8 @@ pub(super) fn create_browser_window(
         bottom_bar_logical_px: 0,
         split_layout: None,
         recent_hot_tabs: VecDeque::with_capacity(HOT_TAB_ZORDER_POOL_LIMIT),
+        recent_hot_tab_timestamps: HashMap::with_capacity(HOT_TAB_ZORDER_POOL_LIMIT),
+        window_focused: true,
         frozen_tabs: HashSet::new(),
         waking_frozen_tabs: HashMap::new(),
         power_saver_mode: shared_shell
