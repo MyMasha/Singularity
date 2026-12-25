@@ -23,7 +23,9 @@ use singularity_core::{
 use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 #[cfg(any(target_os = "windows", test))]
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+#[cfg(any(target_os = "windows", test))]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 struct AdblockMirror {
@@ -166,7 +168,7 @@ fn compute_cookie_level_mirror(engine: &UBlockNetworkEngine) -> u8 {
 
 /// Zero-alloc lock-free check returning `true` only when the published Shields mirror confirms
 /// global cookie blocking is off or `AllowAll` with no stricter per-site override enabled.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 #[inline]
 pub(crate) fn is_cookie_blocking_allow_all() -> bool {
     COOKIE_BLOCKING_LEVEL_MIRROR.load(Ordering::Acquire) == COOKIE_LEVEL_ALLOW_ALL
