@@ -636,11 +636,11 @@ fn test_v100_public_release_english_i18n_mandatory_onboarding_ed25519_and_zero_p
     assert!(roaming_store::is_valid_language("en"));
     assert!(roaming_store::is_valid_language("fr"));
     assert!(!roaming_store::is_valid_language("xx"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
 
     // 4. English HTML default, live EN/FR i18n, mandatory Step 1 language+theme gate, and zero bundled brand SVGs
     assert!(SINGULARITY_UI_HTML.contains("<html lang=\"en\">"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
     assert!(SINGULARITY_UI_HTML.contains("function applyLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function selectLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function pickOnboardLanguage("));
@@ -1041,7 +1041,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
     assert!(SINGULARITY_UI_HTML.contains("focus_active_web"));
     assert!(SINGULARITY_UI_HTML.contains("toggle_media_play"));
     assert!(SINGULARITY_UI_HTML.contains("restored_windows_count"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }
@@ -1303,7 +1303,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     let txt = rep.format_copyable_text();
     assert!(txt.contains("=== SINGULARITY BROWSER CRASH REPORT ==="));
     assert!(txt.contains("simulated crash line"));
-    assert!(txt.contains("v3.0.55"));
+    assert!(txt.contains("v3.0.56"));
 
     // Clean shutdown clears running.lock sentinel
     crash_guard::mark_clean_shutdown(&tmp_dir);
@@ -1337,7 +1337,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     assert!(SINGULARITY_UI_HTML.contains("copyCrashReport"));
     assert!(SINGULARITY_UI_HTML.contains("closeCrashReportModal"));
     assert!(SINGULARITY_UI_HTML.contains("copy_text"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
 }
 
 #[test]
@@ -1813,8 +1813,8 @@ fn test_v207_manifest_json_local_extension_loading_and_restart() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 7. Verify UI, IPC, Win32 picker, and clean --wait-pid restart invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-file\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-folder\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"ext-restart-banner\""));
@@ -1923,8 +1923,8 @@ fn test_v208_stable_tabs_update_progress_and_dynamic_extensions() {
     assert!(prog_json.get("speed_bps").is_some());
 
     // 6. Verify v3.0.1 UI, tab-stability, update progress bar, and zero-restart dynamic extension invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
     assert!(SINGULARITY_UI_HTML.contains("if ((ev.buttons & 1) === 0)"));
     assert!(SINGULARITY_UI_HTML.contains("window.addEventListener(\"pointerup\""));
     assert!(SINGULARITY_UI_HTML.contains("lostpointercapture"));
@@ -3508,9 +3508,9 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
         "crash_guard.rs must provide record_runtime_diagnostic with <= 256 KiB rotating log"
     );
 
-    // 4. Version stays pinned at 3.0.55 / v3.0.55 until Wave 4 bump
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    // 4. Version stays pinned at 3.0.56 / v3.0.56 until Wave 4 bump
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
 }
 
 #[test]
@@ -3537,9 +3537,9 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
         "cookie_access_filter() must fast-return None via adblock_cache::is_cookie_blocking_allow_all()"
     );
 
-    // 2. Keep 3.0.55 / v3.0.55 version pins intact until bump step
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.55");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.55"));
+    // 2. Keep 3.0.56 / v3.0.56 version pins intact until bump step
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
 
     // 3. Zero fetch_update in cef_runtime.rs / tab_snapshot.rs (portable compare_exchange_weak)
     assert!(
