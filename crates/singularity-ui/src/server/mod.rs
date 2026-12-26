@@ -545,6 +545,7 @@ impl ServerConfig {
         *lock_recover(&self.adopt_tab_tx) = Some(Box::new(handler));
     }
 
+    #[cfg(any(target_os = "windows", test))]
     fn mark_window_session_closed(&self, window_id: &str) {
         lock_recover(&self.closed_window_sessions).insert(window_id.to_string());
     }
