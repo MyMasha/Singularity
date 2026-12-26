@@ -53,6 +53,8 @@ Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité val
    git commit -m "chore(release): bump version to vX.Y.Z"
    git tag -a vX.Y.Z -m "Singularity Browser vX.Y.Z"
    git push origin main
+   # Attendre que la CI de `main` soit verte sur ce commit : elle prépare le build release
+   # (`release-build-windows`) que le tag réutilise au lieu de tout recompiler.
    git push origin vX.Y.Z
    ```
 5. **Surveiller le workflow GitHub Actions** (`Build & Publish Verified Release Assets`) jusqu'à publication complète :

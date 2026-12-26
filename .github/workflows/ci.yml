@@ -114,3 +114,88 @@ jobs:
       - name: Run Windows workspace test suite
         if: ${{ !cancelled() }}
         run: cargo test --workspace --locked --no-fail-fast
+
+  # Fills the cache `build-windows` in release.yml restores, so a tag on this commit publishes without
+  # recompiling. Keep the cache step, the flags and the `cargo build` command identical to that job.
+  release-build-windows:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
+
+      - name: Cache Cargo registry and release build of this commit
+        id: release-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-win64-release-v2-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-win64-release-v2-${{ hashFiles('**/Cargo.lock') }}-
+            ${{ runner.os }}-win64-release-v2-
+
+      # Cargo compares file dates, and a fresh checkout looks newer than the cache. Backdating is only
+      # safe because an exact hit means the cache was built from this very commit.
+      - name: Let Cargo reuse the build of this exact commit
+        if: steps.release-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: git ls-files -z | xargs -0 touch -d "2001-01-01 00:00:00"
+
+      - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/cef
+          key: cef-win64-obs-7871-54cd191a
+
+      - name: Configure CEF_PATH, stage proprietary-codec CEF 150 SDK, and setup Ninja
+        shell: pwsh
+        run: |
+          $cefPath = Join-Path $env:USERPROFILE ".local\share\cef"
+          "CEF_PATH=$cefPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $cefPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # Prevent silent fallback to Spotify's non-H.264 CDN if CEF_PATH validation ever fails.
+          "CEF_DOWNLOAD_URL=http://127.0.0.1:1/forbidden-spotify-fallback" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          python scripts/prepare-cef-win64.py "$cefPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $vsRoots = @(
+              "C:\Program Files\Microsoft Visual Studio",
+              "C:\Program Files (x86)\Microsoft Visual Studio"
+            ) | Where-Object { Test-Path $_ }
+            $vsNinja = $vsRoots | ForEach-Object {
+              Get-ChildItem -Path $_ -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue
+            } | Select-Object -First 1
+            if ($vsNinja) {
+              $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              Write-Error "ninja.exe not found on PATH or in Visual Studio installation."
+              exit 1
+            }
+          }
+
+      - name: Build Windows browser and installer in release mode
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link --remap-path-prefix=${{ github.workspace }}=/src"
+        run: |
+          # The public key pinned in the source, same value the release job derives from its secret.
+          $src = Get-Content -Raw crates/singularity-ui/src/updater.rs
+          if ($src -notmatch 'const RELEASE_SIGNING_PUBKEY_HEX: &str =\s*"([0-9a-fA-F]{64})"') {
+            Write-Error "Pinned release public key not found in updater.rs."
+            exit 1
+          }
+          $env:SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX = $Matches[1]
+          cargo build --release --locked -p singularity-app -p singularity-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

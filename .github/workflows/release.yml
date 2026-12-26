@@ -101,84 +101,36 @@ jobs:
           fi
           rm -rf "${RUNNER_TEMP}/dry-run-ephemeral-key"
 
-  build-linux:
-    needs: [prepare-signing-key]
+  # Test jobs run beside the builds; `publish-release` waits for all of them. Tags cannot read each
+  # other's caches, so every cache here is restore-only and filled by the CI workflow on `main`.
+  test-linux:
     runs-on: ubuntu-24.04
     env:
       CARGO_INCREMENTAL: "0"
-    outputs:
-      cargo_version: ${{ steps.pkg.outputs.cargo_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust stable toolchain (with static musl target)
+      - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
           toolchain: "1.98.1"
-          targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-linux-musl-v1-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-linux-musl-v1-
-
-      - name: Install Linux packaging & fast linking tools (rpm, mold, clang)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm mold clang
+          key: ${{ runner.os }}-ci-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ci-v2-
 
       - name: Run full workspace test suite
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
-      - name: Build static Linux x86_64 release binary
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=/src"
-          SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin singularity
-
-      - name: Package Linux distributions (Debian, Ubuntu, Mint, Bazzite)
-        id: pkg
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          mkdir -p release-artifacts
-          VER="$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed -E 's/version = "([^"]+)"/\1/')"
-          if [ -z "${VER}" ]; then
-            echo "[ERROR] Failed to extract workspace version from Cargo.toml." >&2
-            exit 1
-          fi
-          EXPECTED_TAG=""
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            EXPECTED_TAG="${GITHUB_REF_NAME}"
-          elif [ -n "${INPUT_TAG}" ]; then
-            EXPECTED_TAG="${INPUT_TAG}"
-          fi
-          if [ -n "${EXPECTED_TAG}" ] && [ "v${VER}" != "${EXPECTED_TAG}" ]; then
-            echo "[ERROR] Cargo.toml version 'v${VER}' does not match release tag '${EXPECTED_TAG}'." >&2
-            exit 1
-          fi
-          echo "cargo_version=${VER}" >> "${GITHUB_OUTPUT}"
-          cp target/x86_64-unknown-linux-musl/release/singularity release-artifacts/singularity-linux-x86_64
-          bash scripts/package-linux.sh target/x86_64-unknown-linux-musl/release/singularity "${VER}" release-artifacts
-          ls -lh release-artifacts
-
-      - name: Upload Linux artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-x86_64
-          path: release-artifacts/*
-
-  # Runs beside `build-windows` to shorten releases; `publish-release` waits for both. The cache is
-  # filled by the CI workflow on `main`.
   test-windows:
     runs-on: windows-latest
     env:
@@ -217,7 +169,7 @@ jobs:
           toolchain: "1.98.1"
 
       - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -265,6 +217,65 @@ jobs:
       - name: Run workspace tests on Windows
         run: cargo test --workspace --locked --no-fail-fast
 
+  build-linux:
+    needs: [prepare-signing-key]
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    outputs:
+      cargo_version: ${{ steps.pkg.outputs.cargo_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable toolchain (with static musl target)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install Linux packaging tools (rpm)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Build static Linux x86_64 release binary
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ github.workspace }}=/src"
+          SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin singularity
+
+      - name: Package Linux distributions (Debian, Ubuntu, Mint, Bazzite)
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p release-artifacts
+          VER="$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed -E 's/version = "([^"]+)"/\1/')"
+          if [ -z "${VER}" ]; then
+            echo "[ERROR] Failed to extract workspace version from Cargo.toml." >&2
+            exit 1
+          fi
+          EXPECTED_TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            EXPECTED_TAG="${INPUT_TAG}"
+          fi
+          if [ -n "${EXPECTED_TAG}" ] && [ "v${VER}" != "${EXPECTED_TAG}" ]; then
+            echo "[ERROR] Cargo.toml version 'v${VER}' does not match release tag '${EXPECTED_TAG}'." >&2
+            exit 1
+          fi
+          echo "cargo_version=${VER}" >> "${GITHUB_OUTPUT}"
+          cp target/x86_64-unknown-linux-musl/release/singularity release-artifacts/singularity-linux-x86_64
+          bash scripts/package-linux.sh target/x86_64-unknown-linux-musl/release/singularity "${VER}" release-artifacts
+          ls -lh release-artifacts
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: release-artifacts/*
+
   build-windows:
     needs: [prepare-signing-key]
     runs-on: windows-latest
@@ -303,16 +314,26 @@ jobs:
           # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
           toolchain: "1.98.1"
 
-      - name: Cache Cargo registry and build artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache Cargo registry and release build of this commit
+        id: release-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-win64-cef150-v1-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-win64-cef150-v1-
+          key: ${{ runner.os }}-win64-release-v2-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-win64-release-v2-${{ hashFiles('**/Cargo.lock') }}-
+            ${{ runner.os }}-win64-release-v2-
+
+      # Cargo compares file dates, and a fresh checkout looks newer than the cache. Backdating is only
+      # safe because an exact hit means the cache was built from this very commit.
+      - name: Let Cargo reuse the build of this exact commit
+        if: steps.release-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: git ls-files -z | xargs -0 touch -d "2001-01-01 00:00:00"
 
       - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -602,7 +623,7 @@ jobs:
           path: release-artifacts/*
 
   publish-release:
-    needs: [build-linux, test-windows, sign-windows-sfx]
+    needs: [test-linux, test-windows, build-linux, sign-windows-sfx]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     # Configure required reviewers & deployment branch/tag policy on the "release" GitHub environment
     # (and optionally scope SINGULARITY_RELEASE_SIGNING_KEY to this environment).
