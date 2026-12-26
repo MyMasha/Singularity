@@ -10,8 +10,8 @@ use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 /// Maximum number of recently active CEF web tabs kept GPU-warm behind the active tab
 /// via Win32 Z-order (`HWND_BOTTOM` + `WS_CLIPSIBLINGS`) instead of `SW_HIDE`, eliminating
 /// Chromium `DelegatedFrameHost::WasHidden()` frame eviction and 1-3s black screens on tab switch.
-pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 6;
-pub(super) const HOT_TAB_POOL_COOLOFF_SECS: u64 = 8;
+pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 2;
+pub(super) const HOT_TAB_POOL_COOLOFF_SECS: u64 = 3;
 
 #[inline]
 pub(super) fn sanitize_scale_factor(raw: f64) -> f64 {
@@ -28,7 +28,18 @@ pub(super) enum SaveDialogKind {
     PagePdf,
 }
 
+pub(super) type CapturedWindowGeometry = (bool, Option<(i32, i32)>, u32, u32);
+type TabPaneRect = (u64, (i32, i32, u32, u32));
+type PendingCefDeferPos = (
+    u64,
+    *mut core::ffi::c_void,
+    bool,
+    Option<(i32, i32, u32, u32)>,
+    bool,
+);
+
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum WinEvent {
     CefPump(i64),
     CefCallback(WindowId, CefCallbackEvent),
@@ -69,6 +80,16 @@ pub(super) enum WinEvent {
         kind: SaveDialogKind,
         tab_id: u64,
         path: String,
+    },
+    PageHtmlSaved {
+        wid: WindowId,
+        tab_id: u64,
+        safe_path: Option<PathBuf>,
+        byte_len: u64,
+        is_private: bool,
+        is_fr: bool,
+        surface_mode: String,
+        err: Option<String>,
     },
     ApplyCefProxyConfig(crate::mullvad_cli::CefProxySpec),
     TabUnfreezeResult {
@@ -168,6 +189,9 @@ pub(super) enum UiIpcCmd {
         tab_id: u64,
     },
     FreezeTab {
+        tab_id: u64,
+    },
+    SoftHibernateTab {
         tab_id: u64,
     },
     PurgeUiMemory,
@@ -700,6 +724,30 @@ pub(super) fn set_child_hwnd_zorder(hwnd: *mut core::ffi::c_void, to_top: bool) 
 /// 2. Zero Win32 non-client frame or white/Aero Basic border can ever appear around the popup.
 /// 3. Windows 11 DWM rounded corners (`DWMWCP_ROUND`) and border-none (`DWMWA_COLOR_NONE`)
 ///    stay active after any `SetWindowPos(..., SWP_FRAMECHANGED)` frame refresh.
+fn floating_popover_style_cache() -> &'static Mutex<HashMap<isize, (isize, isize)>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<isize, (isize, isize)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn floating_popover_cloak_cache() -> &'static Mutex<HashMap<isize, bool>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<isize, bool>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn forget_floating_popover_win32_cache(hwnd: *mut core::ffi::c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    let key = hwnd as isize;
+    if let Ok(mut g) = floating_popover_style_cache().lock() {
+        g.remove(&key);
+    }
+    if let Ok(mut g) = floating_popover_cloak_cache().lock() {
+        g.remove(&key);
+    }
+}
+
 pub(super) fn enforce_floating_popover_style_win32(hwnd: *mut core::ffi::c_void) {
     if hwnd.is_null() {
         return;
@@ -798,6 +846,15 @@ pub(super) fn enforce_floating_popover_style_win32(hwnd: *mut core::ffi::c_void)
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
             frame_dirty = true;
         }
+        let key = hwnd as isize;
+        let cached_matches = floating_popover_style_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).copied())
+            == Some((new_style, new_ex));
+        if !frame_dirty && cached_matches {
+            return;
+        }
         if frame_dirty {
             let _ = SetWindowPos(
                 hwnd,
@@ -823,6 +880,9 @@ pub(super) fn enforce_floating_popover_style_win32(hwnd: *mut core::ffi::c_void)
             &corner_pref as *const u32 as *const core::ffi::c_void,
             core::mem::size_of::<u32>() as u32,
         );
+        if let Ok(mut g) = floating_popover_style_cache().lock() {
+            g.insert(key, (new_style, new_ex));
+        }
     }
 }
 
@@ -842,6 +902,15 @@ pub(super) fn set_win32_window_cloaked(hwnd: *mut core::ffi::c_void, cloaked: bo
     if hwnd.is_null() {
         return;
     }
+    let key = hwnd as isize;
+    if floating_popover_cloak_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).copied())
+        == Some(cloaked)
+    {
+        return;
+    }
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -854,12 +923,17 @@ pub(super) fn set_win32_window_cloaked(hwnd: *mut core::ffi::c_void, cloaked: bo
     const DWMWA_CLOAK: u32 = 13;
     let val: u32 = u32::from(cloaked);
     unsafe {
-        let _ = DwmSetWindowAttribute(
+        if DwmSetWindowAttribute(
             hwnd,
             DWMWA_CLOAK,
             &val as *const u32 as *const core::ffi::c_void,
             core::mem::size_of::<u32>() as u32,
-        );
+        ) == 0
+        {
+            if let Ok(mut g) = floating_popover_cloak_cache().lock() {
+                g.insert(key, cloaked);
+            }
+        }
     }
 }
 
@@ -879,14 +953,12 @@ pub(super) fn show_floating_popover_noactivate(hwnd: *mut core::ffi::c_void) {
             uflags: u32,
         ) -> i32;
     }
-    const SW_SHOWNOACTIVATE: i32 = 4;
     const HWND_TOP: isize = 0;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOP as *mut core::ffi::c_void,
@@ -915,14 +987,15 @@ pub(super) fn hide_floating_popover_win32(hwnd: *mut core::ffi::c_void) {
             uflags: u32,
         ) -> i32;
     }
-    const SW_HIDE: i32 = 0;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_HIDEWINDOW: u32 = 0x0080;
     unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        if IsWindowVisible(hwnd) == 0 {
+            return;
+        }
         let _ = SetWindowPos(
             hwnd,
             core::ptr::null_mut(),
@@ -1343,6 +1416,44 @@ impl TabBrowser {
             Self::Drm(_) => true,
         }
     }
+
+    pub(super) fn drm_try_suspend(&self, audible: bool, pip_active: bool) -> bool {
+        match self {
+            Self::Drm(d) => d.try_suspend(audible, pip_active),
+            Self::Cef(_) => false,
+        }
+    }
+
+    pub(super) fn drm_resume(&self) -> bool {
+        match self {
+            Self::Drm(d) => d.resume(),
+            Self::Cef(_) => false,
+        }
+    }
+
+    pub(super) fn drm_set_memory_usage_target_low(&self, low: bool) -> bool {
+        match self {
+            Self::Drm(d) => d.set_memory_usage_target_low(low),
+            Self::Cef(_) => false,
+        }
+    }
+}
+
+pub(super) struct SpareTabBrowser {
+    pub(super) browser: CefBrowserHandle,
+    pub(super) is_private: bool,
+    #[allow(dead_code)]
+    pub(super) created_at: std::time::Instant,
+}
+
+impl SpareTabBrowser {
+    pub(super) fn close_force(&self) {
+        self.browser.close_force();
+    }
+
+    pub(super) fn set_visible(&self, vis: bool) -> bool {
+        self.browser.set_visible(vis)
+    }
 }
 
 macro_rules! impl_tab_browser_delegates {
@@ -1425,6 +1536,7 @@ pub(super) struct BrowserWindowState {
     pub(super) floating_popover: Option<FloatingPopoverState>,
     pub(super) toast_overlay: Option<NativeToastOverlay>,
     pub(super) tab_browsers: HashMap<u64, TabBrowser>,
+    pub(super) spare_browser: Option<SpareTabBrowser>,
     pub(super) ui_browser: CefBrowserHandle,
     pub(super) window: Window,
     pub(super) tab_drm_pinned: HashSet<u64>,
@@ -1447,7 +1559,7 @@ pub(super) struct BrowserWindowState {
     pub(super) tab_crash_recoveries: HashMap<u64, u8>,
     pub(super) tab_cookie_mismatch_repaired_at: HashMap<u64, std::time::Instant>,
     pub(super) layout_cache: WebViewLayoutCache,
-    pub(super) last_captured_geometry: Cell<Option<(bool, Option<(i32, i32)>, u32, u32)>>,
+    pub(super) last_captured_geometry: Cell<Option<CapturedWindowGeometry>>,
     pub(super) active_tab_id: u64,
     pub(super) web_visible: bool,
     pub(super) overlay_open: bool,
@@ -1482,6 +1594,12 @@ pub(super) struct BrowserWindowState {
     pub(super) last_loading_progress_emitted: Option<(u64, f64, std::time::Instant)>,
     pub(super) last_adblock_sync_at: Option<std::time::Instant>,
     pub(super) last_ext_title_sync_at: Option<std::time::Instant>,
+    pub(super) resizing_active: bool,
+    pub(super) last_resized_at: Option<std::time::Instant>,
+    pub(super) is_occluded: bool,
+    pub(super) geometry_dirty_at: Option<std::time::Instant>,
+    pub(super) tab_last_active_at: HashMap<u64, std::time::Instant>,
+    pub(super) stage15_tabs: HashSet<u64>,
 }
 
 pub(super) struct PendingExternalProtocolPrompt {
@@ -1579,6 +1697,9 @@ impl BrowserWindowState {
         let _ = self.ui_browser.set_visible(false);
         self.layout_cache.ui_visible = Some(false);
         self.layout_cache.top_tab_id = None;
+        if let Some(ref spare) = self.spare_browser {
+            let _ = spare.set_visible(false);
+        }
         for (&tid, b) in &self.tab_browsers {
             let should_hide = self
                 .layout_cache
@@ -1617,6 +1738,7 @@ impl BrowserWindowState {
 
     pub(super) fn close_ext_popup(&mut self) {
         if let Some(p) = self.ext_popup.take() {
+            forget_floating_popover_win32_cache(p.window.hwnd() as *mut core::ffi::c_void);
             self.last_ext_popup_closed = Some((p.ext_id, std::time::Instant::now()));
             p.browser.close_force();
             drop(p.browser);
@@ -1693,9 +1815,6 @@ impl BrowserWindowState {
             show_floating_popover_noactivate(hwnd);
             enforce_floating_popover_style_win32(hwnd);
             let (tw, th) = fp.expected_size;
-            if tw > 0 && th > 0 {
-                let _ = fp.browser.set_bounds(0, 0, tw, th);
-            }
             let _ = fp.browser.set_visible(true);
             set_win32_window_cloaked(hwnd, false);
             if tw > 0 && th > 0 {
@@ -1712,7 +1831,9 @@ impl BrowserWindowState {
 
     pub(super) fn close_floating_popover(&mut self) {
         if let Some(fp) = self.floating_popover.take() {
-            hide_floating_popover_win32(fp.window.hwnd() as *mut core::ffi::c_void);
+            let hwnd = fp.window.hwnd() as *mut core::ffi::c_void;
+            hide_floating_popover_win32(hwnd);
+            forget_floating_popover_win32_cache(hwnd);
             fp.browser.close_force();
             drop(fp.browser);
             drop(fp.window);
@@ -1751,11 +1872,18 @@ impl BrowserWindowState {
         if self.floating_popover.is_some() {
             closing_cef_count = closing_cef_count.saturating_add(1);
         }
+        if self.spare_browser.is_some() {
+            closing_cef_count = closing_cef_count.saturating_add(1);
+        }
         let target_remaining =
             cef_runtime::open_cef_browser_count().saturating_sub(closing_cef_count);
 
         self.close_ext_popup();
         self.close_floating_popover();
+        if let Some(spare) = self.spare_browser.take() {
+            spare.close_force();
+            drop(spare);
+        }
         if let Some(mut toast) = self.toast_overlay.take() {
             toast.dismiss();
             drop(toast);
@@ -1839,7 +1967,7 @@ impl BrowserWindowState {
         let content_w = w.saturating_sub(left_w.saturating_add(right_w)).max(1);
         let content_h = h.saturating_sub(bar_h.saturating_add(bottom_h)).max(1);
         // Multi-pane Split View support via `singularity_core::SplitLayoutTree`
-        let split_rects: Option<Vec<(u64, (i32, i32, u32, u32))>> =
+        let split_rects: Option<Vec<TabPaneRect>> =
             if !self.overlay_open && !in_fs {
                 self.split_layout.as_ref().and_then(|tree| {
                     let panes = tree.compute_pane_rects(
@@ -2062,6 +2190,32 @@ impl BrowserWindowState {
                 // Pass 2: keep the 6 most recently used CEF tabs live behind the active tab
                 // (`WS_CLIPSIBLINGS`) when `active_surface_ready` is true, and explicitly demote
                 // the previous top tab (`prev_top_tab_id`) to `HWND_BOTTOM`.
+                // Note: pool cap is tuned via `HOT_TAB_ZORDER_POOL_LIMIT` (2) and
+                // `HOT_TAB_POOL_COOLOFF_SECS` (3) to bound VRAM/commit during idle browsing.
+                #[link(name = "user32")]
+                extern "system" {
+                    fn BeginDeferWindowPos(n_num_windows: i32) -> *mut core::ffi::c_void;
+                    fn DeferWindowPos(
+                        h_win_pos_info: *mut core::ffi::c_void,
+                        h_wnd: *mut core::ffi::c_void,
+                        h_wnd_insert_after: *mut core::ffi::c_void,
+                        x: i32,
+                        y: i32,
+                        cx: i32,
+                        cy: i32,
+                        u_flags: u32,
+                    ) -> *mut core::ffi::c_void;
+                    fn EndDeferWindowPos(h_win_pos_info: *mut core::ffi::c_void) -> i32;
+                }
+                const HWND_BOTTOM_DWP: isize = 1;
+                const SWP_NOSIZE_DWP: u32 = 0x0001;
+                const SWP_NOMOVE_DWP: u32 = 0x0002;
+                const SWP_NOZORDER_DWP: u32 = 0x0004;
+                const SWP_NOACTIVATE_DWP: u32 = 0x0010;
+                const SWP_SHOWWINDOW_DWP: u32 = 0x0040;
+                const SWP_HIDEWINDOW_DWP: u32 = 0x0080;
+
+                let mut pending_cef_dwp: Vec<PendingCefDeferPos> = Vec::new();
                 for (&tid, b) in &self.tab_browsers {
                     if tid == self.active_tab_id {
                         continue;
@@ -2078,28 +2232,98 @@ impl BrowserWindowState {
                         });
                     let keep_hot = !self.power_saver_mode
                         && self.window_focused
+                        && !self.resizing_active
+                        && !self.is_occluded
                         && active_is_cef
                         && active_surface_ready
                         && !b.is_drm()
                         && !self.frozen_tabs.contains(&tid)
                         && self.recent_hot_tabs.contains(&tid)
                         && hot_within_cooloff;
+                    if b.is_drm() {
+                        // DRM WebView2 returns null HWND; update directly outside DeferWindowPos.
+                        apply_tab(&mut self.layout_cache, tid, b, false, None);
+                        continue;
+                    }
+                    let child_hwnd = b.hwnd();
+                    let was_vis = self
+                        .layout_cache
+                        .tab_visible
+                        .get(&tid)
+                        .copied()
+                        .unwrap_or(false);
                     if keep_hot {
-                        let was_vis = self
-                            .layout_cache
-                            .tab_visible
-                            .get(&tid)
-                            .copied()
-                            .unwrap_or(false);
-                        apply_tab(&mut self.layout_cache, tid, b, true, Some(content_rect));
-                        if !was_vis
+                        let need_bounds =
+                            self.layout_cache.tab_bounds.get(&tid).copied() != Some(content_rect);
+                        let need_zorder = !was_vis
                             || prev_top_tab_id == Some(tid)
-                            || (ui_full_bg && ui_full_bg_changed)
-                        {
-                            let _ = set_child_hwnd_zorder(b.hwnd(), false);
+                            || (ui_full_bg && ui_full_bg_changed);
+                        if !child_hwnd.is_null() && (need_bounds || !was_vis || need_zorder) {
+                            pending_cef_dwp.push((
+                                tid,
+                                child_hwnd,
+                                true,
+                                need_bounds.then_some(content_rect),
+                                need_zorder,
+                            ));
+                        } else if child_hwnd.is_null() {
+                            apply_tab(&mut self.layout_cache, tid, b, true, Some(content_rect));
+                            if need_zorder {
+                                let _ = set_child_hwnd_zorder(b.hwnd(), false);
+                            }
+                        }
+                    } else if was_vis || !self.layout_cache.tab_visible.contains_key(&tid) {
+                        if !child_hwnd.is_null() {
+                            pending_cef_dwp.push((tid, child_hwnd, false, None, false));
+                        } else {
+                            apply_tab(&mut self.layout_cache, tid, b, false, None);
+                        }
+                    }
+                }
+                if !pending_cef_dwp.is_empty() {
+                    let mut dwp = unsafe { BeginDeferWindowPos(pending_cef_dwp.len() as i32) };
+                    let mut dwp_ok = !dwp.is_null();
+                    if dwp_ok {
+                        for &(_, hwnd, vis, rect_opt, need_zorder) in &pending_cef_dwp {
+                            let mut flags = SWP_NOACTIVATE_DWP;
+                            let (x, y, cw, ch) = if let Some((rx, ry, rw, rh)) = rect_opt {
+                                (rx, ry, rw as i32, rh as i32)
+                            } else {
+                                flags |= SWP_NOMOVE_DWP | SWP_NOSIZE_DWP;
+                                (0, 0, 0, 0)
+                            };
+                            let insert_after = if need_zorder {
+                                HWND_BOTTOM_DWP as *mut core::ffi::c_void
+                            } else {
+                                flags |= SWP_NOZORDER_DWP;
+                                core::ptr::null_mut()
+                            };
+                            flags |= if vis { SWP_SHOWWINDOW_DWP } else { SWP_HIDEWINDOW_DWP };
+                            dwp = unsafe {
+                                DeferWindowPos(dwp, hwnd, insert_after, x, y, cw, ch, flags)
+                            };
+                            if dwp.is_null() {
+                                dwp_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if dwp_ok && unsafe { EndDeferWindowPos(dwp) != 0 } {
+                        for (tid, _, vis, rect_opt, _) in pending_cef_dwp {
+                            if let Some(r) = rect_opt {
+                                self.layout_cache.tab_bounds.insert(tid, r);
+                            }
+                            self.layout_cache.tab_visible.insert(tid, vis);
                         }
                     } else {
-                        apply_tab(&mut self.layout_cache, tid, b, false, None);
+                        for (tid, _, vis, rect_opt, need_zorder) in pending_cef_dwp {
+                            if let Some(b) = self.tab_browsers.get(&tid) {
+                                apply_tab(&mut self.layout_cache, tid, b, vis, rect_opt);
+                                if vis && need_zorder {
+                                    let _ = set_child_hwnd_zorder(b.hwnd(), false);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3002,17 +3226,29 @@ pub(super) fn build_resume_init_script_exact(
     if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
     setTimeout(tryApplyScroll, 350);
   }}, {{ once: true }});
-  const timer = setInterval(function() {{
-    attempts++;
-    tryApplyMedia();
-    tryApplySavedForms();
-    tryApplyScroll();
-    if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
-    if ((mediaSettled && scrollDone && formsDone && (!startPaused || userPlayIntent)) || attempts >= 45) {{
+  const retryDelays = [120, 250, 500, 1000, 1000, 1000, 1000, 1000];
+  let resumeTimer = null;
+  function scheduleNextResumeTick() {{
+    if (attempts >= retryDelays.length) {{
       finishMediaResume();
-      clearInterval(timer);
+      return;
     }}
-  }}, 250);
+    const delay = retryDelays[attempts];
+    resumeTimer = setTimeout(function() {{
+      resumeTimer = null;
+      attempts++;
+      tryApplyMedia();
+      tryApplySavedForms();
+      tryApplyScroll();
+      if (startPaused && !userPlayIntent) pauseAllMediaAndYt();
+      if (mediaSettled && scrollDone && formsDone) {{
+        finishMediaResume();
+        return;
+      }}
+      scheduleNextResumeTick();
+    }}, delay);
+  }}
+  scheduleNextResumeTick();
 }})();"##
     ))
 }
@@ -3096,7 +3332,7 @@ pub(super) fn create_browser_window(
         }
     }
 
-    let effective_pos = override_pos.or_else(|| match (saved_geom.pos_x, saved_geom.pos_y) {
+    let effective_pos = override_pos.or(match (saved_geom.pos_x, saved_geom.pos_y) {
         (Some(x), Some(y)) if !saved_geom.maximized => Some((x, y)),
         _ => None,
     });
@@ -3222,6 +3458,7 @@ pub(super) fn create_browser_window(
         window,
         ui_browser,
         tab_browsers: HashMap::new(),
+        spare_browser: None,
         tab_drm_pinned: HashSet::new(),
         tab_drm_opted_out: HashSet::new(),
         loading_tabs: HashSet::new(),
@@ -3286,6 +3523,12 @@ pub(super) fn create_browser_window(
         last_loading_progress_emitted: None,
         last_adblock_sync_at: None,
         last_ext_title_sync_at: None,
+        resizing_active: false,
+        last_resized_at: None,
+        is_occluded: false,
+        geometry_dirty_at: None,
+        tab_last_active_at: HashMap::new(),
+        stage15_tabs: HashSet::new(),
     };
     st.capture_geometry(server_cfg, shared_shell);
     st.sync_layout();

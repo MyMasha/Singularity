@@ -82,6 +82,7 @@ pub struct DetectedPrism {
     pub exe_path: Option<PathBuf>,
     pub ipc_path: PathBuf,
     pub installed_version: Option<String>,
+    pub ipc_info: Option<PrismIpcInfo>,
 }
 
 /// Live UI-facing status snapshot for Settings, Downloads popover, and API routes.
@@ -146,17 +147,64 @@ struct PrismInstallTracker {
 static PRISM_INSTALL_LOCK: AtomicBool = AtomicBool::new(false);
 static PRISM_AUTO_BOOTSTRAPPED: AtomicBool = AtomicBool::new(false);
 
-const PRISM_HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
+const PRISM_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 struct CachedPrismHealth {
     updated_at: Option<Instant>,
+    ipc_mtime: Option<SystemTime>,
     in_flight: bool,
     installed: bool,
     running: bool,
     source: String,
     installed_version: Option<String>,
     exe_path: Option<String>,
+}
+
+fn ipc_file_mtime(roaming_root: &Path) -> Option<SystemTime> {
+    std::fs::metadata(managed_prism_ipc_path(roaming_root))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// Fast Win32 PID liveness check so stale `ipc.json` files fail in <1 ms instead of waiting
+/// 800-1600 ms for a TCP loopback connect timeout.
+#[cfg(target_os = "windows")]
+fn is_prism_ipc_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn GetExitCodeProcess(
+            h_process: *mut core::ffi::c_void,
+            lp_exit_code: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+    // SAFETY: `OpenProcess` returns null on failure; valid handles are closed once after query.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_prism_ipc_pid_alive(pid: u32) -> bool {
+    pid != 0
 }
 
 fn health_cache() -> &'static Mutex<HashMap<PathBuf, CachedPrismHealth>> {
@@ -741,13 +789,15 @@ pub fn detect_prism_installation(roaming_root: &Path) -> Option<DetectedPrism> {
     let managed_live = read_prism_ipc_info(&managed_ipc)
         .filter(|info| verify_prism_health(info).unwrap_or(false));
     if let Some(live_info) = managed_live {
+        let ver = Some(live_info.version.clone())
+            .filter(|v| !v.is_empty())
+            .or_else(|| managed_meta.map(|m| m.version));
         return Some(DetectedPrism {
             source: "managed",
             exe_path: managed_exists.then_some(managed_exe),
             ipc_path: managed_ipc,
-            installed_version: Some(live_info.version)
-                .filter(|v| !v.is_empty())
-                .or_else(|| managed_meta.map(|m| m.version)),
+            installed_version: ver,
+            ipc_info: Some(live_info),
         });
     }
 
@@ -755,11 +805,13 @@ pub fn detect_prism_installation(roaming_root: &Path) -> Option<DetectedPrism> {
     for (exe_opt, ipc_path) in &system_candidates {
         if let Some(info) = read_prism_ipc_info(ipc_path) {
             if verify_prism_health(&info).unwrap_or(false) {
+                let ver = (!info.version.is_empty()).then_some(info.version.clone());
                 return Some(DetectedPrism {
                     source: "system",
                     exe_path: exe_opt.clone(),
                     ipc_path: ipc_path.clone(),
-                    installed_version: (!info.version.is_empty()).then_some(info.version),
+                    installed_version: ver,
+                    ipc_info: Some(info),
                 });
             }
         }
@@ -771,6 +823,7 @@ pub fn detect_prism_installation(roaming_root: &Path) -> Option<DetectedPrism> {
             exe_path: Some(managed_exe),
             ipc_path: managed_ipc,
             installed_version: managed_meta.map(|m| m.version),
+            ipc_info: None,
         });
     }
 
@@ -781,6 +834,7 @@ pub fn detect_prism_installation(roaming_root: &Path) -> Option<DetectedPrism> {
                 exe_path: exe_opt,
                 ipc_path,
                 installed_version: None,
+                ipc_info: None,
             });
         }
     }
@@ -830,6 +884,7 @@ pub fn get_prism_status(roaming_root: &Path, enabled: bool) -> PrismStatusSnapsh
                 };
                 CachedPrismHealth {
                     updated_at: None,
+                    ipc_mtime: ipc_file_mtime(roaming_root),
                     in_flight: false,
                     installed,
                     running: false,
@@ -838,9 +893,11 @@ pub fn get_prism_status(roaming_root: &Path, enabled: bool) -> PrismStatusSnapsh
                     exe_path,
                 }
             });
+        let cur_mtime = ipc_file_mtime(roaming_root);
         let stale = entry
             .updated_at
-            .is_none_or(|t| t.elapsed() >= PRISM_HEALTH_CACHE_TTL);
+            .is_none_or(|t| t.elapsed() >= PRISM_HEALTH_CACHE_TTL)
+            || entry.ipc_mtime != cur_mtime;
         let probe = stale && !entry.in_flight;
         if probe {
             entry.in_flight = true;
@@ -864,20 +921,15 @@ pub fn get_prism_status(roaming_root: &Path, enabled: bool) -> PrismStatusSnapsh
             .stack_size(256 * 1024)
             .spawn(move || {
                 let detected = detect_prism_installation(&root_bg);
+                let new_mtime = ipc_file_mtime(&root_bg);
                 let (installed, running, source, installed_version, exe_path) = match detected {
                     Some(det) => {
-                        let live = read_prism_ipc_info(&det.ipc_path)
-                            .filter(|info| verify_prism_health(info).unwrap_or(false));
-                        let ver = live
-                            .as_ref()
-                            .map(|i| i.version.clone())
-                            .filter(|v| !v.is_empty())
-                            .or(det.installed_version);
+                        let running = det.ipc_info.is_some();
                         (
                             true,
-                            live.is_some(),
+                            running,
                             det.source.to_string(),
-                            ver,
+                            det.installed_version,
                             det.exe_path.map(|p| p.to_string_lossy().into_owned()),
                         )
                     }
@@ -890,6 +942,7 @@ pub fn get_prism_status(roaming_root: &Path, enabled: bool) -> PrismStatusSnapsh
                     root_bg,
                     CachedPrismHealth {
                         updated_at: Some(Instant::now()),
+                        ipc_mtime: new_mtime,
                         in_flight: false,
                         installed,
                         running,
@@ -941,24 +994,25 @@ pub fn get_prism_status(roaming_root: &Path, enabled: bool) -> PrismStatusSnapsh
     }
 }
 
-/// Minimal strict HTTP/1.1 loopback request helper (`127.0.0.1:<port>` only, `Connection: close`).
-fn loopback_http_json(
+/// Minimal strict HTTP/1.1 loopback request helper (`127.0.0.1:<port>` only).
+#[allow(clippy::too_many_arguments)]
+fn loopback_http_json_on_stream(
+    stream: &mut TcpStream,
     port: u16,
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    keep_alive: bool,
     read_timeout: Duration,
-) -> Result<(u16, serde_json::Value), String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .map_err(|e| format!("Prism IPC connect failed: {e}"))?;
+) -> Result<(u16, serde_json::Value, bool), String> {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_read_timeout(Some(read_timeout));
 
     let body_bytes = body.unwrap_or(&[]);
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {conn_hdr}\r\n"
     );
     for (k, v) in headers {
         if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
@@ -981,7 +1035,22 @@ fn loopback_http_json(
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut hdr_end_opt: Option<usize> = None;
+    let mut content_len_opt: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut server_close = false;
+    let mut status_code: u16 = 0;
+
     loop {
+        if let Some(hdr_end) = hdr_end_opt {
+            if let Some(cl) = content_len_opt {
+                if raw.len() >= hdr_end + 4 + cl {
+                    break;
+                }
+            } else if is_chunked && raw[hdr_end + 4..].ends_with(b"0\r\n\r\n") {
+                break;
+            }
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -989,40 +1058,54 @@ fn loopback_http_json(
                     return Err("Prism IPC response exceeded maximum size".into());
                 }
                 raw.extend_from_slice(&buf[..n]);
+                if hdr_end_opt.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header_str = std::str::from_utf8(&raw[..hdr_end])
+                            .map_err(|_| "Non-UTF8 Prism IPC HTTP headers".to_string())?;
+                        let mut lines = header_str.lines();
+                        let status_line = lines
+                            .next()
+                            .ok_or_else(|| "Empty Prism IPC HTTP status line".to_string())?;
+                        status_code = status_line
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(|| {
+                                format!("Unparseable Prism IPC status line: {status_line}")
+                            })?;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim();
+                                if kl.eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                } else if kl.eq_ignore_ascii_case("content-length") {
+                                    content_len_opt = v.trim().parse::<usize>().ok();
+                                } else if kl.eq_ignore_ascii_case("connection")
+                                    && v.to_ascii_lowercase().contains("close")
+                                {
+                                    server_close = true;
+                                }
+                            }
+                        }
+                        hdr_end_opt = Some(hdr_end);
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("Prism IPC read failed: {e}")),
         }
     }
 
-    let hdr_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Malformed Prism IPC HTTP response".to_string())?;
-    let header_str = std::str::from_utf8(&raw[..hdr_end])
-        .map_err(|_| "Non-UTF8 Prism IPC HTTP headers".to_string())?;
-    let mut lines = header_str.lines();
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "Empty Prism IPC HTTP status line".to_string())?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("Unparseable Prism IPC status line: {status_line}"))?;
-
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-    }
-
-    let raw_body = &raw[hdr_end + 4..];
+    let hdr_end =
+        hdr_end_opt.ok_or_else(|| "Malformed Prism IPC HTTP response".to_string())?;
+    let raw_body = if let Some(cl) = content_len_opt {
+        let end = (hdr_end + 4 + cl).min(raw.len());
+        &raw[hdr_end + 4..end]
+    } else {
+        &raw[hdr_end + 4..]
+    };
     let decoded_body = if is_chunked {
         decode_chunked_body(raw_body)?
     } else {
@@ -1031,7 +1114,24 @@ fn loopback_http_json(
 
     let json: serde_json::Value = serde_json::from_slice(&decoded_body)
         .map_err(|e| format!("Invalid Prism IPC JSON body: {e}"))?;
-    Ok((status_code, json))
+    let can_reuse = keep_alive && !server_close && (content_len_opt.is_some() || is_chunked);
+    Ok((status_code, json, can_reuse))
+}
+
+fn loopback_http_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    read_timeout: Duration,
+) -> Result<(u16, serde_json::Value), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| format!("Prism IPC connect failed: {e}"))?;
+    let (status, json, _) =
+        loopback_http_json_on_stream(&mut stream, port, method, path, headers, body, false, read_timeout)?;
+    Ok((status, json))
 }
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
@@ -1072,6 +1172,9 @@ pub fn verify_prism_health(info: &PrismIpcInfo) -> Result<bool, String> {
     if !info.challenge {
         return Ok(false);
     }
+    if info.pid != 0 && !is_prism_ipc_pid_alive(info.pid) {
+        return Ok(false);
+    }
     let mut challenge_bytes = [0u8; 32];
     OsRng.fill_bytes(&mut challenge_bytes);
     let challenge = hex::encode(challenge_bytes);
@@ -1099,29 +1202,83 @@ pub fn verify_prism_health(info: &PrismIpcInfo) -> Result<bool, String> {
 }
 
 /// Sends an authenticated message to Prism over `POST /v1/message`, ALWAYS verifying
-/// `GET /v1/health` challenge proof first so the bearer token is never leaked to another process.
+/// `GET /v1/health` challenge proof first on the same HTTP/1.1 keep-alive socket (falling
+/// back to a fresh socket if the server closes after `/v1/health`).
 pub fn send_prism_ipc_message(
     info: &PrismIpcInfo,
     payload: &serde_json::Value,
     read_timeout: Duration,
 ) -> Result<serde_json::Value, String> {
-    if !verify_prism_health(info)? {
+    if !info.challenge || (info.pid != 0 && !is_prism_ipc_pid_alive(info.pid)) {
         return Err("Prism IPC health challenge verification failed".into());
     }
+    let mut challenge_bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut challenge_bytes);
+    let challenge = hex::encode(challenge_bytes);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| format!("Prism IPC connect failed: {e}"))?;
+    let (h_status, h_body, can_reuse) = loopback_http_json_on_stream(
+        &mut stream,
+        info.port,
+        "GET",
+        "/v1/health",
+        &[("X-Prism-Challenge", challenge.as_str())],
+        None,
+        true,
+        Duration::from_millis(1200),
+    )?;
+    let health_ok = h_status == 200
+        && h_body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+        && h_body.get("app").and_then(|v| v.as_str()).unwrap_or("") == "prism"
+        && h_body
+            .get("proof")
+            .and_then(|v| v.as_str())
+            .is_some_and(|proof| verify_health_proof(&info.token, &challenge, proof));
+    if !health_ok {
+        return Err("Prism IPC health challenge verification failed".into());
+    }
+
     let body_bytes =
         serde_json::to_vec(payload).map_err(|e| format!("Failed serializing Prism message: {e}"))?;
     let auth_header = format!("Bearer {}", info.token);
-    let (status, resp) = loopback_http_json(
-        info.port,
-        "POST",
-        "/v1/message",
-        &[
-            ("Authorization", auth_header.as_str()),
-            ("Content-Type", "application/json"),
-        ],
-        Some(&body_bytes),
-        read_timeout,
-    )?;
+    let headers = [
+        ("Authorization", auth_header.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (status, resp) = if can_reuse {
+        match loopback_http_json_on_stream(
+            &mut stream,
+            info.port,
+            "POST",
+            "/v1/message",
+            &headers,
+            Some(&body_bytes),
+            false,
+            read_timeout,
+        ) {
+            Ok((st, json, _)) => (st, json),
+            Err(_) => loopback_http_json(
+                info.port,
+                "POST",
+                "/v1/message",
+                &headers,
+                Some(&body_bytes),
+                read_timeout,
+            )?,
+        }
+    } else {
+        drop(stream);
+        loopback_http_json(
+            info.port,
+            "POST",
+            "/v1/message",
+            &headers,
+            Some(&body_bytes),
+            read_timeout,
+        )?
+    };
     if status != 200 {
         return Err(format!("Prism IPC returned HTTP status {status}"));
     }
@@ -1151,6 +1308,9 @@ fn spawn_prism_process(exe_path: &Path, background: bool) -> Result<(), String> 
 }
 
 fn ensure_prism_running(det: &DetectedPrism, timeout: Duration) -> Result<PrismIpcInfo, String> {
+    if let Some(ref info) = det.ipc_info {
+        return Ok(info.clone());
+    }
     if let Some(info) = read_prism_ipc_info(&det.ipc_path) {
         if verify_prism_health(&info).unwrap_or(false) {
             return Ok(info);
@@ -1179,16 +1339,16 @@ pub fn open_prism_ui(roaming_root: &Path) -> Result<String, String> {
     let Some(det) = detect_prism_installation(roaming_root) else {
         return Err("Prism Download Manager is not installed yet.".into());
     };
-    if let Some(info) = read_prism_ipc_info(&det.ipc_path) {
-        if verify_prism_health(&info).unwrap_or(false) {
-            let resp = send_prism_ipc_message(
-                &info,
-                &serde_json::json!({ "type": "show" }),
-                Duration::from_millis(2500),
-            )?;
-            if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                return Ok("Prism window focused".into());
-            }
+    if let Some(info) = det.ipc_info.clone().or_else(|| {
+        read_prism_ipc_info(&det.ipc_path).filter(|i| verify_prism_health(i).unwrap_or(false))
+    }) {
+        let resp = send_prism_ipc_message(
+            &info,
+            &serde_json::json!({ "type": "show" }),
+            Duration::from_millis(2500),
+        )?;
+        if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Ok("Prism window focused".into());
         }
     }
     let Some(ref exe_path) = det.exe_path else {
@@ -2021,7 +2181,7 @@ mod tests {
         let info = PrismIpcInfo {
             port,
             token: token.clone(),
-            pid: 1234,
+            pid: std::process::id(),
             version: "1.3.4".into(),
             challenge: true,
         };
@@ -2059,7 +2219,7 @@ mod tests {
         let bad_info = PrismIpcInfo {
             port: bad_port,
             token: token.clone(),
-            pid: 9999,
+            pid: std::process::id(),
             version: "1.3.4".into(),
             challenge: true,
         };
@@ -2094,7 +2254,7 @@ mod tests {
         let cf_info = PrismIpcInfo {
             port: cf_port,
             token,
-            pid: 1234,
+            pid: std::process::id(),
             version: "1.3.4".into(),
             challenge: true,
         };

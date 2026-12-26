@@ -26,7 +26,10 @@ use crate::roaming_store::{
 use crate::shell::SingularityBrowserShell;
 use base64::Engine as _;
 use cef::*;
-use singularity_core::{FilterDecision, NetworkResourceType};
+use singularity_core::cache::{
+    canonicalize_static_cdn_url, ShardedStaticAssetCache, StaticAssetEntry, StaticAssetMetadata,
+};
+use singularity_core::{FilterDecision, NetworkResourceType, SystemMemorySnapshot};
 use singularity_net_mullvad::AtomicSocketKillSwitch;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -143,6 +146,148 @@ pub fn trim_process_working_set() {
 
 static LAST_FREEZE_WS_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 static ALL_WINDOWS_MINIMIZED_FOR_TRIM: AtomicBool = AtomicBool::new(false);
+static CEF_ROOT_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static STATIC_ASSET_CACHE: OnceLock<ShardedStaticAssetCache> = OnceLock::new();
+const MAX_STATIC_ASSET_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SINGLEFLIGHT_WAITERS: usize = 16;
+
+type SingleflightMap = HashMap<(String, String), Vec<Callback>>;
+static STATIC_SINGLEFLIGHT: OnceLock<Mutex<SingleflightMap>> = OnceLock::new();
+
+#[inline]
+fn static_asset_cache() -> &'static ShardedStaticAssetCache {
+    STATIC_ASSET_CACHE.get_or_init(ShardedStaticAssetCache::default)
+}
+
+#[inline]
+fn static_singleflight_map() -> &'static Mutex<SingleflightMap> {
+    STATIC_SINGLEFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns total accounted RAM bytes held in the in-memory static CDN asset cache.
+pub fn static_asset_cache_bytes() -> usize {
+    STATIC_ASSET_CACHE
+        .get()
+        .map(ShardedStaticAssetCache::total_bytes)
+        .unwrap_or(0)
+}
+
+/// Clears all entries from the in-memory static CDN asset cache.
+pub fn clear_static_asset_cache() {
+    if let Some(cache) = STATIC_ASSET_CACHE.get() {
+        let _ = cache.clear_all();
+    }
+    if let Some(sf) = STATIC_SINGLEFLIGHT.get() {
+        let waiters: Vec<Callback> = sf
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().flat_map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for cb in waiters {
+            cb.cont();
+        }
+    }
+}
+
+fn wake_singleflight_waiters(key: &(String, String)) {
+    let waiters: Vec<Callback> = static_singleflight_map()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(key))
+        .unwrap_or_default();
+    for cb in waiters {
+        cb.cont();
+    }
+}
+
+struct SingleflightLeaderGuard {
+    key: Option<(String, String)>,
+}
+
+impl SingleflightLeaderGuard {
+    fn new(key: (String, String)) -> Self {
+        Self { key: Some(key) }
+    }
+
+    fn complete(&mut self) {
+        if let Some(key) = self.key.take() {
+            wake_singleflight_waiters(&key);
+        }
+    }
+}
+
+impl Drop for SingleflightLeaderGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            wake_singleflight_waiters(&key);
+        }
+    }
+}
+
+/// Trims the OS working set of a specific frozen child renderer PID.
+/// Strictly refuses PID 0 and the parent browser process PID (`std::process::id()`).
+pub fn trim_frozen_renderer_working_set(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn K32EmptyWorkingSet(process: *mut core::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = K32EmptyWorkingSet(handle) != 0;
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
+
+/// Resolves the owning child renderer PID for `hwnd` (if distinct from the browser process)
+/// and trims its OS working set.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn trim_frozen_renderer_working_set_for_hwnd(hwnd: *mut core::ffi::c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(h_wnd: *mut core::ffi::c_void) -> i32;
+        fn GetWindowThreadProcessId(
+            h_wnd: *mut core::ffi::c_void,
+            lpdw_process_id: *mut u32,
+        ) -> u32;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        trim_frozen_renderer_working_set(pid)
+    }
+}
+
+/// Stage-1.5 soft hibernation for background media tabs: triggers V8/Oilpan GC via CDP and pauses
+/// purely decorative offscreen CSS/RAF animations WITHOUT calling `Page.setWebLifecycleState("frozen")`.
+pub fn soft_hibernate_media_tab(browser: &CefBrowserHandle) -> bool {
+    let gc_msg = br#"{"id":1,"method":"HeapProfiler.collectGarbage"}"#;
+    let sent = browser.send_dev_tools_message(gc_msg);
+    browser.evaluate_script(
+        "(function(){try{document.querySelectorAll('.ytp-cinematics-canvas,#cinematics-container').forEach(function(el){el.style.animationPlayState='paused';});}catch(_){}})();",
+    );
+    sent
+}
 
 /// Updates whether all Singularity windows are currently minimized so background tab freezing
 /// only trims the process working set (`K32EmptyWorkingSet`) while hidden, never mid-browsing.
@@ -204,6 +349,7 @@ pub struct ActiveTabMeta {
 
 /// Callback events emitted from CEF browser/client handlers into `server.rs`'s `tao` event loop.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CefCallbackEvent {
     BrowserCreated {
         tab_id: u64,
@@ -985,8 +1131,7 @@ fn cef_str_userfree(s: CefStringUserfree) -> String {
 }
 
 use crate::common::{
-    host_matches_domain_ci, is_same_platform_ecosystem, starts_with_ignore_ascii_case,
-    strip_prefix_ignore_ascii_case,
+    host_matches_domain_ci, starts_with_ignore_ascii_case, strip_prefix_ignore_ascii_case,
 };
 
 /// Strictly validates that `url` is the exact local UI shell document (`/` or `/index.html`,
@@ -1023,7 +1168,7 @@ pub(crate) fn is_exact_local_ui_origin(url: &str, ui_port: u16) -> bool {
     if path.to_ascii_lowercase().contains("/api/") {
         return false;
     }
-    matches!(path, "" | "/" | "/index.html")
+    matches!(path, "" | "/" | "/index.html" | "/popover")
 }
 
 /// Decision for a main-frame navigation attempt inside `ui_browser` (the 80px chrome shell).
@@ -1332,10 +1477,8 @@ fn parse_http_or_ws_host_port(url: &str, allow_ws: bool) -> Option<(String, u16)
     } else if allow_ws {
         if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "wss://") {
             (443u16, r)
-        } else if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "ws://") {
-            (80u16, r)
         } else {
-            return None;
+            (80u16, strip_prefix_ignore_ascii_case(trimmed, "ws://")?)
         }
     } else {
         return None;
@@ -1368,7 +1511,8 @@ fn parse_http_or_ws_host_port(url: &str, allow_ws: bool) -> Option<(String, u16)
         }
         let port = if tail.is_empty() || tail == ":" {
             default_port
-        } else if let Some(p) = tail.strip_prefix(':') {
+        } else {
+            let p = tail.strip_prefix(':')?;
             if !p.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
@@ -1377,8 +1521,6 @@ fn parse_http_or_ws_host_port(url: &str, allow_ws: bool) -> Option<(String, u16)
                 return None;
             }
             parsed
-        } else {
-            return None;
         };
         return Some((host.to_ascii_lowercase(), port));
     }
@@ -1895,13 +2037,12 @@ fn unwrap_single_redirect_hop(url: &str) -> RedirectHopResult {
         && (path_lower == "/l" || path_lower == "/l/")
     {
         Some(&["uddg"])
-    } else if matches!(
+    } else if (matches!(
         host.as_str(),
         "l.facebook.com" | "lm.facebook.com" | "l.messenger.com"
-    ) && path_lower == "/l.php"
+    ) && path_lower == "/l.php")
+        || host == "l.instagram.com"
     {
-        Some(&["u"])
-    } else if host == "l.instagram.com" {
         Some(&["u"])
     } else if host == "out.reddit.com" {
         Some(&["url"])
@@ -2500,7 +2641,7 @@ wrap_v8_handler! {
                 }
                 _ => (String::new(), String::new(), String::new()),
             };
-            if (kind == "bg_click" || kind == "context_link")
+            if (kind == "bg_click" || kind == "context_link" || kind == "hover")
                 && !href.is_empty()
                 && href.len() <= 2048
                 && parse_http_host_port(&href).is_some()
@@ -4005,6 +4146,19 @@ const CHROME_WEB_STORE_BRIDGE_JS: &str = r#"(function(){
     startObserver();
   }
   window.addEventListener('load', scheduleFallbackSync, { once: true });
+})();"#;
+
+/// Shared non-anchored utility snippets prepended to both extension popup and worker shims.
+const EXT_SHIM_COMMON_HELPERS_JS: &str = r#"(function(){
+  if (!globalThis.__sgExtShimCommonInstalled) {
+    try { Object.defineProperty(globalThis, '__sgExtShimCommonInstalled', { value: true, configurable: false }); } catch (_) {}
+    globalThis.__sgExtSafeJsonParse = function(raw, fallback) {
+      try { return raw ? JSON.parse(raw) : fallback; } catch (_) { return fallback; }
+    };
+    globalThis.__sgExtNormalizeOrigin = function(raw) {
+      try { return new URL(String(raw || '')).origin; } catch (_) { return ''; }
+    };
+  }
 })();"#;
 
 fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String {
@@ -5940,7 +6094,8 @@ fn build_extension_popup_shim_js(cfg: Option<&RendererBrowserConfig>) -> String 
     // `SingularityRendererLoadHandler::on_load_start` forces `frame.v8_context()` (running both
     // observers in order) and immediately invokes `__sgRepatchExtApi()` synchronously BEFORE Blink
     // parses byte 0 of `popup.html` / `offscreen.html` or executes line 1 of `<script>`.
-    format!("{}\n{}", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS)
+    let combined = format!("{}\n{}", popup_shim, TAB_CAPTURE_MEDIA_SHIM_JS);
+    format!("{}\n{}", EXT_SHIM_COMMON_HELPERS_JS, combined)
 }
 
 /// Strictly passive DOM observer for web pages (`!is_ui && !is_ext_popup`).
@@ -6106,13 +6261,12 @@ const POWER_SAVER_MEDIA_OPTIMIZER_JS: &str = r#"(function(){
       const av1Re = /(?:^|[\s,;"'])av01(?:\b|[.\s,;"'])/i;
       mc.decodingInfo = function(config) {
         const resPromise = origDecodingInfo(config);
-        if (!globalThis.__sgPowerSaverActive) return resPromise;
         const ct = config && config.video && typeof config.video.contentType === 'string'
           ? config.video.contentType
           : '';
         if (!ct || !av1Re.test(ct)) return resPromise;
         return Promise.resolve(resPromise).then((res) => {
-          if (globalThis.__sgPowerSaverActive && res && res.supported && res.powerEfficient === false) {
+          if (res && res.supported && res.powerEfficient === false) {
             return Object.assign({}, res, { supported: false, smooth: false, powerEfficient: false });
           }
           return res;
@@ -6359,6 +6513,60 @@ const PASSIVE_LINK_INTENT_OBSERVER_JS: &str = r#"(function(){
   document.addEventListener('contextmenu', (ev) => {
     reportFromEvent(ev, 'context_link');
   }, true);
+
+  let hoverTimer = 0;
+  let lastHoverHref = '';
+  const injectedSpecRules = new Set();
+  const isSpecEligible = (a) => {
+    try {
+      if (!a || !a.href || !/^https?:\/\//i.test(a.href)) return false;
+      const u = new URL(a.href, globalThis.location.href);
+      if (u.origin !== globalThis.location.origin) return false;
+      if (u.href === globalThis.location.href) return false;
+      if (a.hasAttribute('download')) return false;
+      if (/(logout|signout|sign-out|delete|remove|checkout|cart|pay)/i.test(u.pathname + u.search)) return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  const injectSpeculation = (href) => {
+    try {
+      if (!href || injectedSpecRules.has(href) || injectedSpecRules.size >= 8) return;
+      if (typeof HTMLScriptElement === 'undefined' || !HTMLScriptElement.supports || !HTMLScriptElement.supports('speculationrules')) return;
+      const parent = document.head || document.documentElement;
+      if (!parent) return;
+      injectedSpecRules.add(href);
+      const s = document.createElement('script');
+      s.type = 'speculationrules';
+      s.textContent = JSON.stringify({ prefetch: [{ source: 'list', urls: [href] }] });
+      parent.appendChild(s);
+    } catch (_) {}
+  };
+  document.addEventListener('pointerover', (ev) => {
+    try {
+      const target = ev && ev.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const a = target.closest('a[href]');
+      if (!isSpecEligible(a)) return;
+      const href = a.href.slice(0, 2048);
+      if (href === lastHoverHref) return;
+      if (hoverTimer) clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => {
+        hoverTimer = 0;
+        lastHoverHref = href;
+        const title = extractTitleForAnchor(a);
+        try { sendIntent('hover', href, title); } catch (_) {}
+        injectSpeculation(href);
+      }, 65);
+    } catch (_) {}
+  }, true);
+  document.addEventListener('pointerout', () => {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = 0;
+    }
+  }, true);
 })();"#;
 
 /// Lightweight passive renderer observer for active tab audio (`<audio>` / `<video>` + WebAudio).
@@ -6384,23 +6592,27 @@ const PASSIVE_AUDIO_STATE_OBSERVER_JS: &str = r#"(function(){
     }
   };
 
+  let initialMediaScanDone = false;
   const computeAudible = () => {
-    for (const el of Array.from(trackedMedia)) {
+    for (const el of trackedMedia) {
       if (isMediaAudible(el)) return true;
       try {
         if (!el || !el.isConnected) trackedMedia.delete(el);
       } catch (_) {}
     }
-    try {
-      const nodes = document.querySelectorAll('audio, video');
-      for (let i = 0; i < nodes.length; i++) {
-        if (isMediaAudible(nodes[i])) {
+    if (!initialMediaScanDone && trackedMedia.size === 0) {
+      initialMediaScanDone = true;
+      try {
+        const nodes = document.querySelectorAll('audio, video');
+        for (let i = 0; i < nodes.length; i++) {
           trackedMedia.add(nodes[i]);
-          return true;
+          if (isMediaAudible(nodes[i])) {
+            return true;
+          }
         }
-      }
-    } catch (_) {}
-    for (const ctx of Array.from(trackedContexts)) {
+      } catch (_) {}
+    }
+    for (const ctx of trackedContexts) {
       try {
         if (!ctx || ctx.state === 'closed') {
           trackedContexts.delete(ctx);
@@ -6681,7 +6893,7 @@ wrap_render_process_handler! {
                     || frame_host
                         .as_deref()
                         .is_some_and(is_trusted_antibot_host_extended);
-                if !is_antibot_frame && !cfg.init_script.is_empty() {
+                if is_main && !is_antibot_frame && !cfg.init_script.is_empty() {
                     let code = CefString::from(cfg.init_script.as_str());
                     let src_url = CefString::from("singularity://init/content.js");
                     frame.execute_java_script(Some(&code), Some(&src_url), 0);
@@ -7061,6 +7273,7 @@ fn enable_cef_extension_developer_mode_pref() {
 wrap_browser_process_handler! {
     struct SingularityBrowserProcessHandler {
         context_initialized: Arc<AtomicBool>,
+        context_init_signal: Arc<(Mutex<bool>, Condvar)>,
         on_pump: Option<CefPumpCallback>,
         on_relaunch: Option<CefRelaunchCallback>,
     }
@@ -7068,10 +7281,16 @@ wrap_browser_process_handler! {
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
             enable_cef_extension_developer_mode_pref();
+            apply_global_doh_config("automatic", "");
             self.context_initialized.store(true, Ordering::Release);
+            if let Ok(mut ready) = self.context_init_signal.0.lock() {
+                *ready = true;
+                self.context_init_signal.1.notify_all();
+            }
         }
 
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            self.context_init_signal.1.notify_all();
             if let Some(ref cb) = self.on_pump {
                 cb(delay_ms);
             }
@@ -7109,6 +7328,7 @@ wrap_app! {
     struct SingularityCefApp {
         extensions_dir: Option<PathBuf>,
         context_initialized: Arc<AtomicBool>,
+        context_init_signal: Arc<(Mutex<bool>, Condvar)>,
         on_pump: Option<CefPumpCallback>,
         on_relaunch: Option<CefRelaunchCallback>,
         enable_widevine_drm: bool,
@@ -7187,7 +7407,7 @@ wrap_app! {
             // `ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes`, and `FreezeFramesOnVisibility`
             // are intentionally NOT forced here because they trigger shared-renderer audio failures
             // (`AUDIO_RENDERER_ERROR`), blank restored surfaces, and stalled hidden OAuth/Turnstile iframes.
-            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker".to_string();
+            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker,InMemoryCodeCache,UsePersistentCacheForCodeCache,LocalCompileHints,ConsumeCodeCacheOffThread,CompressionDictionaryTransport,HttpCacheNoVarySearch,MemoryCacheStrongReference,SimpleCachePrioritizedCaching,HttpDiskCachePrewarming,SpareRendererForSitePerProcess,UseDnsHttpsSvcb,UseDnsHttpsSvcbAlpn,AsyncDns,HappyEyeballsV3,Prerender2,Prerender2FallbackPrefetchSpecRules,LCPPAutoPreconnectLcpOrigin,CanvasOopRasterization,DirectCompositionLetterboxVideoOptimization".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
             if let Some(roaming_dir) = self.extensions_dir.as_ref().and_then(|d| d.parent()) {
                 let flags_toml = roaming_dir.join("flags.toml");
@@ -7206,7 +7426,7 @@ wrap_app! {
                                     }
                                     return false;
                                 }
-                                if low == "vulkan" || low == "skiagraphite" {
+                                if low == "vulkan" {
                                     eprintln!("[singularity-cef] Guarded experimental Windows DirectComposition feature '{}' ignored.", f);
                                     return false;
                                 }
@@ -7279,8 +7499,8 @@ wrap_app! {
                 ),
                 ("autoplay-policy", "no-user-gesture-required"),
                 ("js-flags", "--max-semi-space-size=32"),
-                ("disk-cache-size", "536870912"),
-                ("media-cache-size", "536870912"),
+                ("disk-cache-size", "2147483647"),
+                ("renderer-process-limit", adaptive_renderer_process_limit()),
             ];
             for (k, v) in kv_switches {
                 cmd.append_switch_with_value(Some(&CefString::from(k)), Some(&CefString::from(v)));
@@ -7327,6 +7547,7 @@ wrap_app! {
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(SingularityBrowserProcessHandler::new(
                 Arc::clone(&self.context_initialized),
+                Arc::clone(&self.context_init_signal),
                 self.on_pump.clone(),
                 self.on_relaunch.clone(),
             ))
@@ -7424,6 +7645,7 @@ pub fn maybe_run_cef_subprocess() -> Option<i32> {
     let mut app = SingularityCefApp::new(
         None,
         Arc::new(AtomicBool::new(false)),
+        Arc::new((Mutex::new(false), Condvar::new())),
         None,
         None,
         enable_widevine_drm,
@@ -7453,9 +7675,22 @@ fn should_reject_inactive_sandbox(
 }
 
 /// RAII guard for the single process-wide Chromium Embedded Framework runtime.
+fn adaptive_renderer_process_limit() -> &'static str {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let total = SystemMemorySnapshot::capture().total_bytes;
+    if total <= 8 * GIB {
+        "8"
+    } else if total <= 16 * GIB {
+        "16"
+    } else {
+        "24"
+    }
+}
+
 pub struct CefRuntimeGuard {
     _initialized: bool,
     context_initialized: Arc<AtomicBool>,
+    context_init_signal: Arc<(Mutex<bool>, Condvar)>,
     log_path: PathBuf,
     sandbox_info: Option<ScopedCefSandboxInfo>,
 }
@@ -7488,11 +7723,14 @@ impl CefRuntimeGuard {
         // `on_before_command_line_processing` attaches `--remote-debugging-io-pipes`.
         let _ = init_cdp_pipe_bridge();
 
+        let _ = CEF_ROOT_CACHE_DIR.set(profile_dir.to_path_buf());
         let context_initialized = Arc::new(AtomicBool::new(false));
+        let context_init_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let args = args::Args::new();
         let mut app = SingularityCefApp::new(
             Some(extensions_dir.to_path_buf()),
             Arc::clone(&context_initialized),
+            Arc::clone(&context_init_signal),
             Some(on_pump),
             Some(on_relaunch),
             effective_widevine_drm,
@@ -7554,8 +7792,10 @@ impl CefRuntimeGuard {
             log_file: CefString::from(resolved_log.to_string_lossy().as_ref()),
             log_severity: if verbose_logging {
                 LogSeverity::INFO
-            } else {
+            } else if cfg!(debug_assertions) {
                 LogSeverity::WARNING
+            } else {
+                LogSeverity::ERROR
             },
             ..Default::default()
         };
@@ -7588,6 +7828,7 @@ impl CefRuntimeGuard {
         Ok(Self {
             _initialized: true,
             context_initialized,
+            context_init_signal,
             log_path: resolved_log,
             sandbox_info: Some(sandbox_info),
         })
@@ -7605,7 +7846,13 @@ impl CefRuntimeGuard {
             if start.elapsed() >= timeout {
                 return false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let wait_dur = remaining.min(std::time::Duration::from_millis(1));
+            if let Ok(guard) = self.context_init_signal.0.lock() {
+                if !*guard {
+                    let _ = self.context_init_signal.1.wait_timeout(guard, wait_dur);
+                }
+            }
         }
         true
     }
@@ -7707,25 +7954,66 @@ pub fn create_incognito_request_context() -> Option<RequestContext> {
     request_context_create_context(Some(&settings), None)
 }
 
-/// Creates a dedicated in-memory off-the-record Chromium `RequestContext` exclusively for
-/// Singularity's internal UI shell (`ui_browser`) and floating UI popovers (`?popover=1`).
+wrap_request_context_handler! {
+    struct UiContextInitHandler {
+        ready: Arc<AtomicBool>,
+    }
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, _request_context: Option<&mut RequestContext>) {
+            self.ready.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Creates a dedicated Chromium `RequestContext` exclusively for Singularity's internal UI shell
+/// (`ui_browser`) and floating UI popovers (`/popover`), backed by a persistent `ui_cache` child
+/// directory under `root_cache_path` (with an automatic in-memory OTR fallback on init timeout).
 ///
 /// Security & rendering isolation:
-/// - Chromium disables unpacked/installed extensions in OTR `RequestContext`s by default
-///   (`ExtensionPrefs::IsIncognitoEnabled == false`), so third-party extensions (Dark Reader,
-///   Proton Pass, uBlock Origin Lite, Stylus, etc.) NEVER inject content scripts, CSS overrides,
-///   or declarativeNetRequest rules into `http://127.0.0.1:<bind_port>/` (preventing both UI
-///   corruption at launch and untrusted DOM access to Settings / Vault / IPC).
 /// - Keeps `singularity_sid` strictly isolated from browsing cookies (clearing web cookies can
 ///   never evict the UI shell session cookie), while normal web tabs on `localhost`/`127.0.0.1`
 ///   remain in the default `RequestContext` so developer extensions keep working there.
 pub fn create_ui_shell_request_context() -> Option<RequestContext> {
+    let ui_cache_dir = CEF_ROOT_CACHE_DIR
+        .get()
+        .map(|root| root.join("ui_cache"))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+    let has_disk_cache = ui_cache_dir.is_some();
+    let cache_path = match ui_cache_dir {
+        Some(ref dir) => CefString::from(dir.to_string_lossy().as_ref()),
+        None => CefString::default(),
+    };
     let settings = RequestContextSettings {
-        cache_path: CefString::default(),
+        cache_path,
         persist_session_cookies: 0,
         ..Default::default()
     };
-    request_context_create_context(Some(&settings), None)
+    let ready = Arc::new(AtomicBool::new(false));
+    let mut handler = UiContextInitHandler::new(Arc::clone(&ready));
+    let ctx = request_context_create_context(Some(&settings), Some(&mut handler));
+    if ctx.is_some() && has_disk_cache {
+        let start = std::time::Instant::now();
+        while !ready.load(Ordering::Acquire) && start.elapsed() < std::time::Duration::from_secs(3)
+        {
+            pump_cef_message_loop();
+            if ready.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if !ready.load(Ordering::Acquire) {
+            eprintln!(
+                "[singularity-cef] ui_cache RequestContext did not initialize within 3s; falling back to in-memory OTR UI context."
+            );
+            let otr_settings = RequestContextSettings {
+                cache_path: CefString::default(),
+                persist_session_cookies: 0,
+                ..Default::default()
+            };
+            return request_context_create_context(Some(&otr_settings), None);
+        }
+    }
+    ctx
 }
 
 /// Creates a persistent isolated Chromium `RequestContext` backed by `cache_path` (for
@@ -7806,6 +8094,42 @@ pub fn apply_proxy_config_to_request_context(
         });
     }
     Ok(())
+}
+
+/// Applies native Chromium DNS-over-HTTPS preferences (`dns_over_https.mode` and
+/// `dns_over_https.templates`) to the specified `RequestContext`.
+pub fn apply_doh_config_to_request_context(ctx: &RequestContext, mode: &str, templates: &str) {
+    let mut mode_val = match value_create() {
+        Some(v) => v,
+        None => return,
+    };
+    if mode_val.set_string(Some(&CefString::from(mode))) != 0 {
+        let mut err = CefString::default();
+        let _ = ctx.set_preference(
+            Some(&CefString::from("dns_over_https.mode")),
+            Some(&mut mode_val),
+            Some(&mut err),
+        );
+    }
+    let mut tpl_val = match value_create() {
+        Some(v) => v,
+        None => return,
+    };
+    if tpl_val.set_string(Some(&CefString::from(templates))) != 0 {
+        let mut err = CefString::default();
+        let _ = ctx.set_preference(
+            Some(&CefString::from("dns_over_https.templates")),
+            Some(&mut tpl_val),
+            Some(&mut err),
+        );
+    }
+}
+
+/// Applies native Chromium DNS-over-HTTPS preferences to the global default `RequestContext`.
+pub fn apply_global_doh_config(mode: &str, templates: &str) {
+    if let Some(ctx) = request_context_get_global_context() {
+        apply_doh_config_to_request_context(&ctx, mode, templates);
+    }
 }
 
 /// Applies a live Chromium `"proxy"` preference to CEF's global default `RequestContext`.
@@ -7919,8 +8243,9 @@ fn is_url_blocked_by_kill_switch(
         || (kill_switch.is_strict_enabled() && !kill_switch.is_tunnel_established())
 }
 
-static EXT_DOMAINS_CACHE: OnceLock<RwLock<Option<(PathBuf, u64, Arc<Vec<String>>)>>> =
-    OnceLock::new();
+type ExtDomainsCacheEntry = (PathBuf, u64, Arc<HashSet<String>>);
+
+static EXT_DOMAINS_CACHE: OnceLock<RwLock<Option<ExtDomainsCacheEntry>>> = OnceLock::new();
 static ADBLOCK_DISABLED_DOMAINS_CACHE: OnceLock<RwLock<(u64, Arc<Vec<String>>)>> =
     OnceLock::new();
 static CACHED_GPC_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -7971,7 +8296,7 @@ fn is_waf_challenge_response_extended(
         return true;
     }
     let srv = server.to_ascii_lowercase();
-    if (status == 403 || status == 503)
+    if (status == 403 || status == 429 || status == 503)
         && (srv.contains("datadome") || srv.contains("akamai") || srv.contains("perimeterx"))
     {
         return true;
@@ -8065,10 +8390,39 @@ fn invalidate_extension_host_domains_cache() {
     }
 }
 
-/// Returns the enabled extensions' declared host domains as a shared `Arc<Vec<String>>` using a
-/// concurrent `RwLock` with a 5-minute TTL (invalidated immediately on dynamic load/unload) so
+/// O(1) label-walk host suffix matcher against an immutable extension host domain set.
+fn host_matches_ext_domain_set(host: &str, domains: &HashSet<String>) -> bool {
+    if domains.is_empty() {
+        return false;
+    }
+    let trimmed = host.trim().trim_start_matches('.').trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let mut candidate = lower.as_ref();
+    loop {
+        if domains.contains(candidate) {
+            return true;
+        }
+        let Some((_, next)) = candidate.split_once('.') else {
+            return false;
+        };
+        if next.is_empty() {
+            return false;
+        }
+        candidate = next;
+    }
+}
+
+/// Returns the enabled extensions' declared host domains as a shared `Arc<HashSet<String>>` using
+/// a concurrent `RwLock` with a 5-minute TTL (invalidated immediately on dynamic load/unload) so
 /// Chromium's IO thread never performs periodic disk scans or contends on `shell_mutex`.
-fn cached_extension_host_domains(roaming_root: &Path) -> Arc<Vec<String>> {
+fn cached_extension_host_domains(roaming_root: &Path) -> Arc<HashSet<String>> {
     const EXT_DOMAINS_TTL_MS: u64 = 300_000;
     let now = monotonic_millis();
     let lock = EXT_DOMAINS_CACHE.get_or_init(|| RwLock::new(None));
@@ -8079,9 +8433,19 @@ fn cached_extension_host_domains(roaming_root: &Path) -> Arc<Vec<String>> {
             }
         }
     }
-    let fresh = Arc::new(crate::extensions::collect_installed_extension_host_domains(
-        roaming_root,
-    ));
+    let raw = crate::extensions::collect_installed_extension_host_domains(roaming_root);
+    let fresh: Arc<HashSet<String>> = Arc::new(
+        raw.into_iter()
+            .filter_map(|d| {
+                let c = d.trim().trim_start_matches('.').trim_end_matches('.');
+                if c.is_empty() {
+                    None
+                } else {
+                    Some(c.to_ascii_lowercase())
+                }
+            })
+            .collect(),
+    );
     if let Ok(mut guard) = lock.write() {
         *guard = Some((roaming_root.to_path_buf(), now, Arc::clone(&fresh)));
     }
@@ -8185,7 +8549,8 @@ struct ClientConfig {
     is_ext_popup: bool,
     ext_auto_resize: bool,
     is_standalone_popup: bool,
-    tab_id: u64,
+    is_private: bool,
+    tab_id: Arc<AtomicU64>,
     bind_port: u16,
     sink: CefEventSink,
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
@@ -8198,13 +8563,15 @@ struct ClientConfig {
     restored_session_load: Arc<AtomicBool>,
     has_finished_document_load: Arc<AtomicBool>,
     cf_challenge_active: Arc<AtomicBool>,
-    spawned_at_ms: u64,
+    spawned_at_ms: Arc<AtomicU64>,
     no_gesture_urls: Arc<Mutex<HashMap<String, u64>>>,
-    last_drag_files: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>,
+    last_drag_files: TimedDragFilesSlot,
     last_drag_data_image: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     browser_initiated_local_file: Arc<Mutex<Option<(std::time::Instant, String)>>>,
     active_local_file_doc: Arc<Mutex<Option<String>>>,
 }
+
+type TimedDragFilesSlot = Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>;
 
 fn normalize_local_file_nav_match_key(url: &str) -> Option<String> {
     let path = crate::default_browser::decode_cli_local_file_url_to_path(url)?;
@@ -8214,6 +8581,16 @@ fn normalize_local_file_nav_match_key(url: &str) -> Option<String> {
 }
 
 impl ClientConfig {
+    #[inline]
+    fn tab_id(&self) -> u64 {
+        self.tab_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn spawned_at_ms(&self) -> u64 {
+        self.spawned_at_ms.load(Ordering::Acquire)
+    }
+
     fn mark_browser_initiated_local_file(&self, url: &str) {
         if let Some(key) = normalize_local_file_nav_match_key(url) {
             if let Ok(mut g) = self.browser_initiated_local_file.lock() {
@@ -8337,7 +8714,7 @@ impl ClientConfig {
             return false;
         }
         let ext_domains = cached_extension_host_domains(&self.roaming_root);
-        if crate::extensions::host_matches_extension_domains(&host, &ext_domains) {
+        if host_matches_ext_domain_set(&host, &ext_domains) {
             return false;
         }
         matches!(
@@ -8365,7 +8742,7 @@ impl ClientConfig {
         }
         let has_gesture = self.has_verified_user_gesture(url, original_url);
         let finished_doc = self.has_finished_document_load.load(Ordering::Acquire);
-        let elapsed_ms = monotonic_millis().saturating_sub(self.spawned_at_ms);
+        let elapsed_ms = monotonic_millis().saturating_sub(self.spawned_at_ms());
         let check_url = if !url.trim().is_empty() {
             url
         } else {
@@ -8422,7 +8799,8 @@ impl ClientConfig {
             is_ext_popup,
             ext_auto_resize: false,
             is_standalone_popup: true,
-            tab_id: 0,
+            is_private: self.is_private,
+            tab_id: Arc::new(AtomicU64::new(0)),
             bind_port: self.bind_port,
             sink: Arc::clone(&self.sink),
             shared_shell: Arc::clone(&self.shared_shell),
@@ -8435,7 +8813,7 @@ impl ClientConfig {
             restored_session_load: Arc::new(AtomicBool::new(false)),
             has_finished_document_load: Arc::new(AtomicBool::new(false)),
             cf_challenge_active: Arc::new(AtomicBool::new(false)),
-            spawned_at_ms: monotonic_millis(),
+            spawned_at_ms: Arc::new(AtomicU64::new(monotonic_millis())),
             no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
             last_drag_files: Arc::new(Mutex::new(None)),
             last_drag_data_image: Arc::new(Mutex::new(None)),
@@ -8502,7 +8880,7 @@ wrap_context_menu_handler! {
                     .map(|b| (b.can_go_back() != 0, b.can_go_forward() != 0))
                     .unwrap_or((false, false));
                 (self.cfg.sink)(CefCallbackEvent::PageContextMenu {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     x,
                     y,
                     page_url,
@@ -9058,7 +9436,7 @@ wrap_life_span_handler! {
                 .map(|h| h.window_handle().0 as isize)
                 .unwrap_or(0);
             (self.cfg.sink)(CefCallbackEvent::BrowserCreated {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 is_ui: self.cfg.is_ui,
                 hwnd,
             });
@@ -9115,7 +9493,7 @@ wrap_life_span_handler! {
                                 None,
                             );
                             (self.cfg.sink)(CefCallbackEvent::ExternalProtocolRequested {
-                                tab_id: self.cfg.tab_id,
+                                tab_id: self.cfg.tab_id(),
                                 url: url_trimmed_early.to_string(),
                                 scheme,
                                 origin,
@@ -9283,8 +9661,8 @@ wrap_life_span_handler! {
             // (including embedded extension popups) causes CEF to post `WM_CLOSE` to the top-level
             // parent `tao` window, closing the ENTIRE browser window! Schedule destruction of ONLY
             // this child browser's HWND on the UI thread and return 1 (`true`).
-            if self.cfg.tab_id != 0 {
-                cef_cancel_tab_permission_prompts(self.cfg.tab_id);
+            if self.cfg.tab_id() != 0 {
+                cef_cancel_tab_permission_prompts(self.cfg.tab_id());
             }
             let hwnd = browser
                 .and_then(|b| b.host())
@@ -9351,7 +9729,7 @@ fn emit_security_info_for_browser(
     browser: Option<&mut Browser>,
     url: &str,
 ) {
-    if cfg.is_ui || cfg.is_ext_popup || cfg.tab_id == 0 {
+    if cfg.is_ui || cfg.is_ext_popup || cfg.tab_id() == 0 {
         return;
     }
     let scheme = extract_url_scheme_lower(url);
@@ -9403,7 +9781,7 @@ fn emit_security_info_for_browser(
     }
 
     (cfg.sink)(CefCallbackEvent::SecurityInfoChanged {
-        tab_id: cfg.tab_id,
+        tab_id: cfg.tab_id(),
         scheme,
         is_secure,
         cert_status_bits,
@@ -9427,7 +9805,7 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             if !frame.map(|f| f.is_main() != 0).unwrap_or(false) {
@@ -9439,7 +9817,7 @@ wrap_display_handler! {
             {
                 self.cfg.set_active_local_file_doc(None);
                 (self.cfg.sink)(CefCallbackEvent::AddressChanged {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     url: u.clone(),
                 });
                 emit_security_info_for_browser(&self.cfg, browser, &u);
@@ -9448,20 +9826,20 @@ wrap_display_handler! {
             {
                 self.cfg.set_active_local_file_doc(Some(u.clone()));
                 (self.cfg.sink)(CefCallbackEvent::AddressChanged {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     url: u,
                 });
             }
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             let t = title.map(CefString::to_string).unwrap_or_default();
             if !t.is_empty() {
                 (self.cfg.sink)(CefCallbackEvent::TitleChanged {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     title: t,
                 });
             }
@@ -9472,7 +9850,7 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             icon_urls: Option<&mut CefStringList>,
         ) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             let Some(list) = icon_urls else {
@@ -9498,7 +9876,7 @@ wrap_display_handler! {
                         && !is_blocked_local_ipc_url(&href, self.cfg.bind_port)
                     {
                         (self.cfg.sink)(CefCallbackEvent::FaviconChanged {
-                            tab_id: self.cfg.tab_id,
+                            tab_id: self.cfg.tab_id(),
                             favicon_url: href,
                         });
                         break;
@@ -9516,17 +9894,17 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             fullscreen: ::std::os::raw::c_int,
         ) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             (self.cfg.sink)(CefCallbackEvent::FullscreenChanged {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 enabled: fullscreen != 0,
             });
         }
 
         fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             let text = value.map(CefString::to_string).unwrap_or_default();
@@ -9536,17 +9914,17 @@ wrap_display_handler! {
                 text.chars().take(512).collect()
             };
             (self.cfg.sink)(CefCallbackEvent::StatusMessage {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 value: bounded,
             });
         }
 
         fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             (self.cfg.sink)(CefCallbackEvent::LoadingProgress {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 progress: if progress.is_finite() {
                     progress.clamp(0.0, 1.0)
                 } else {
@@ -9592,11 +9970,11 @@ wrap_load_handler! {
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             (self.cfg.sink)(CefCallbackEvent::NavigationStateChanged {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 can_go_back: can_go_back != 0,
                 can_go_forward: can_go_forward != 0,
                 is_loading: is_loading != 0,
@@ -9626,7 +10004,7 @@ wrap_load_handler! {
                     return;
                 }
             }
-            if !self.cfg.is_ui && self.cfg.tab_id == 0 {
+            if !self.cfg.is_ui && self.cfg.tab_id() == 0 {
                 return;
             }
             let Some(frame) = frame else {
@@ -9639,7 +10017,7 @@ wrap_load_handler! {
             if self.cfg.is_ui {
                 if !u.is_empty() {
                     (self.cfg.sink)(CefCallbackEvent::PageStarted {
-                        tab_id: self.cfg.tab_id,
+                        tab_id: self.cfg.tab_id(),
                         url: u,
                     });
                 }
@@ -9651,7 +10029,7 @@ wrap_load_handler! {
                 let is_cf_challenge = u.contains("/cdn-cgi/challenge-platform")
                     || self.cfg.cf_challenge_active.load(Ordering::Acquire);
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     url: u,
                 });
                 if !doc_host.is_empty() && !is_local_or_ambiguous_host(&doc_host) {
@@ -9689,7 +10067,7 @@ wrap_load_handler! {
             {
                 self.cfg.set_active_local_file_doc(Some(u.clone()));
                 (self.cfg.sink)(CefCallbackEvent::PageStarted {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     url: u,
                 });
             }
@@ -9715,7 +10093,7 @@ wrap_load_handler! {
                 });
                 return;
             }
-            if !self.cfg.is_ui && self.cfg.tab_id == 0 {
+            if !self.cfg.is_ui && self.cfg.tab_id() == 0 {
                 return;
             }
             let u = cef_str_userfree(frame.url());
@@ -9728,11 +10106,11 @@ wrap_load_handler! {
                         .store(true, Ordering::Release);
                 }
                 (self.cfg.sink)(CefCallbackEvent::PageFinished {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     url: u.clone(),
                     http_status: http_status_code,
                 });
-                if !self.cfg.is_ui && self.cfg.tab_id != 0 {
+                if !self.cfg.is_ui && self.cfg.tab_id() != 0 {
                     emit_security_info_for_browser(&self.cfg, browser, &u);
                 }
             } else if starts_with_ignore_ascii_case(&u, "file:///")
@@ -9742,7 +10120,7 @@ wrap_load_handler! {
                     .has_finished_document_load
                     .store(true, Ordering::Release);
                 (self.cfg.sink)(CefCallbackEvent::PageFinished {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     url: u,
                     http_status: http_status_code,
                 });
@@ -9773,7 +10151,7 @@ wrap_load_handler! {
                 return;
             }
             (self.cfg.sink)(CefCallbackEvent::LoadError {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 is_ui: self.cfg.is_ui,
                 error_code: *error_code.as_ref() as i32,
                 error_text: error_text.map(CefString::to_string).unwrap_or_default(),
@@ -9870,9 +10248,11 @@ fn resolve_cef_cookie_req_ctx(
     Some((doc_host, req_host, disabled))
 }
 
+type CefCookieReqCtx = Option<(String, String, bool)>;
+
 fn should_allow_cef_cookie_cached(
     cfg: &ClientConfig,
-    cached_req_ctx: &Mutex<Option<Option<(String, String, bool)>>>,
+    cached_req_ctx: &Mutex<Option<CefCookieReqCtx>>,
     browser: Option<&mut Browser>,
     frame: Option<&mut Frame>,
     request: Option<&mut Request>,
@@ -9930,7 +10310,7 @@ fn should_allow_cef_cookie_cached(
 wrap_cookie_access_filter! {
     struct SingularityCookieAccessFilter {
         cfg: Arc<ClientConfig>,
-        cached_req_ctx: Arc<Mutex<Option<Option<(String, String, bool)>>>>,
+        cached_req_ctx: Arc<Mutex<Option<CefCookieReqCtx>>>,
     }
 
     impl CookieAccessFilter {
@@ -9957,9 +10337,277 @@ wrap_cookie_access_filter! {
     }
 }
 
+#[inline]
+fn is_cacheable_static_resource_type_and_url(rtype: ResourceType, url: &str) -> bool {
+    if !matches!(
+        rtype,
+        ResourceType::IMAGE
+            | ResourceType::FONT_RESOURCE
+            | ResourceType::STYLESHEET
+            | ResourceType::FAVICON
+    ) {
+        return false;
+    }
+    let path_end = url.find(['?', '#']).unwrap_or(url.len());
+    let path = &url[..path_end];
+    let lower_tail = if path.len() > 8 {
+        path[path.len() - 8..].to_ascii_lowercase()
+    } else {
+        path.to_ascii_lowercase()
+    };
+    !(lower_tail.ends_with(".js") || lower_tail.ends_with(".mjs") || lower_tail.ends_with(".wasm"))
+}
+
+fn parse_static_cache_ttl_secs(cache_control: &str) -> Option<u64> {
+    let lower = cache_control.to_ascii_lowercase();
+    if lower.contains("no-store") || lower.contains("private") || lower.contains("no-cache") {
+        return None;
+    }
+    for part in lower.split(',') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("max-age=") {
+            if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+                if secs > 0 {
+                    return Some(secs.min(86_400));
+                }
+            }
+        }
+    }
+    Some(300)
+}
+
+wrap_resource_handler! {
+    struct ZeroCopyStaticResourceHandler {
+        body: Arc<[u8]>,
+        cursor: Arc<AtomicUsize>,
+        status_code: u16,
+        content_type: String,
+        meta: Option<StaticAssetMetadata>,
+    }
+
+    impl ResourceHandler {
+        fn open(
+            &self,
+            _request: Option<&mut Request>,
+            handle_request: Option<&mut ::std::os::raw::c_int>,
+            _callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(flag) = handle_request {
+                *flag = 1;
+            }
+            1
+        }
+
+        fn response_headers(
+            &self,
+            response: Option<&mut Response>,
+            response_length: Option<&mut i64>,
+            _redirect_url: Option<&mut CefString>,
+        ) {
+            if let Some(resp) = response {
+                resp.set_status(i32::from(self.status_code));
+                resp.set_mime_type(Some(&CefString::from(self.content_type.as_str())));
+                if let Some(ref meta) = self.meta {
+                    if let Some(ref v) = meta.etag {
+                        resp.set_header_by_name(
+                            Some(&CefString::from("ETag")),
+                            Some(&CefString::from(v.as_ref())),
+                            1,
+                        );
+                    }
+                    if let Some(ref v) = meta.cache_control {
+                        resp.set_header_by_name(
+                            Some(&CefString::from("Cache-Control")),
+                            Some(&CefString::from(v.as_ref())),
+                            1,
+                        );
+                    }
+                    if let Some(ref v) = meta.acao {
+                        resp.set_header_by_name(
+                            Some(&CefString::from("Access-Control-Allow-Origin")),
+                            Some(&CefString::from(v.as_ref())),
+                            1,
+                        );
+                    }
+                    if let Some(ref v) = meta.corp {
+                        resp.set_header_by_name(
+                            Some(&CefString::from("Cross-Origin-Resource-Policy")),
+                            Some(&CefString::from(v.as_ref())),
+                            1,
+                        );
+                    }
+                }
+            }
+            if let Some(len) = response_length {
+                *len = self.body.len() as i64;
+            }
+        }
+
+        fn skip(
+            &self,
+            bytes_to_skip: i64,
+            bytes_skipped: Option<&mut i64>,
+            _callback: Option<&mut ResourceSkipCallback>,
+        ) -> ::std::os::raw::c_int {
+            if bytes_to_skip <= 0 {
+                if let Some(out) = bytes_skipped {
+                    *out = 0;
+                }
+                return 0;
+            }
+            let total = self.body.len();
+            let skip = (bytes_to_skip as usize).min(total);
+            let mut cur = self.cursor.load(Ordering::Acquire);
+            loop {
+                let remaining = total.saturating_sub(cur);
+                let step = skip.min(remaining);
+                let next = cur.saturating_add(step);
+                match self.cursor.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if let Some(out) = bytes_skipped {
+                            *out = step as i64;
+                        }
+                        return if step > 0 { 1 } else { 0 };
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        fn read(
+            &self,
+            data_out: *mut u8,
+            bytes_to_read: ::std::os::raw::c_int,
+            bytes_read: Option<&mut ::std::os::raw::c_int>,
+            _callback: Option<&mut ResourceReadCallback>,
+        ) -> ::std::os::raw::c_int {
+            if data_out.is_null() || bytes_to_read <= 0 {
+                if let Some(out) = bytes_read {
+                    *out = 0;
+                }
+                return 0;
+            }
+            let total = self.body.len();
+            let cur = self.cursor.load(Ordering::Acquire);
+            if cur >= total {
+                if let Some(out) = bytes_read {
+                    *out = 0;
+                }
+                return 0;
+            }
+            let to_copy = (bytes_to_read as usize).min(total - cur);
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.body.as_ptr().add(cur), data_out, to_copy);
+            }
+            self.cursor.store(cur + to_copy, Ordering::Release);
+            if let Some(out) = bytes_read {
+                *out = to_copy as i32;
+            }
+            1
+        }
+
+        fn cancel(&self) {}
+    }
+}
+
+struct StaticAssetTapState {
+    etld: String,
+    canon_url: String,
+    meta: StaticAssetMetadata,
+    buf: Vec<u8>,
+    aborted: bool,
+    guard: SingleflightLeaderGuard,
+}
+
+unsafe extern "C" fn static_tap_init_filter(
+    _self_: *mut sys::_cef_response_filter_t,
+) -> ::std::os::raw::c_int {
+    1
+}
+
+unsafe extern "C" fn static_tap_filter(
+    self_: *mut sys::_cef_response_filter_t,
+    data_in: *mut core::ffi::c_void,
+    data_in_size: usize,
+    data_in_read: *mut usize,
+    data_out: *mut core::ffi::c_void,
+    data_out_size: usize,
+    data_out_written: *mut usize,
+) -> sys::cef_response_filter_status_t {
+    if self_.is_null() {
+        return sys::cef_response_filter_status_t::RESPONSE_FILTER_ERROR;
+    }
+    let rc_impl = rc::RcImpl::<sys::_cef_response_filter_t, Mutex<StaticAssetTapState>>::get(self_);
+    let to_copy = if data_in.is_null() || data_out.is_null() || data_in_size == 0 || data_out_size == 0 {
+        0
+    } else {
+        data_in_size.min(data_out_size)
+    };
+    if to_copy > 0 {
+        core::ptr::copy_nonoverlapping(data_in.cast::<u8>(), data_out.cast::<u8>(), to_copy);
+    }
+    if !data_in_read.is_null() {
+        *data_in_read = to_copy;
+    }
+    if !data_out_written.is_null() {
+        *data_out_written = to_copy;
+    }
+    if let Ok(mut state) = rc_impl.interface.lock() {
+        if to_copy > 0 && !state.aborted {
+            if state.buf.len().saturating_add(to_copy) <= MAX_STATIC_ASSET_BODY_BYTES {
+                let slice = core::slice::from_raw_parts(data_in.cast::<u8>(), to_copy);
+                state.buf.extend_from_slice(slice);
+            } else {
+                state.aborted = true;
+                state.buf.clear();
+            }
+        }
+        if data_in_size == 0 {
+            if !state.aborted && !state.buf.is_empty() {
+                let body: Arc<[u8]> = Arc::from(std::mem::take(&mut state.buf));
+                let _ = static_asset_cache().put(
+                    &state.etld,
+                    &state.canon_url,
+                    body,
+                    state.meta.clone(),
+                );
+            }
+            state.guard.complete();
+            return sys::cef_response_filter_status_t::RESPONSE_FILTER_DONE;
+        }
+    }
+    if to_copy < data_in_size {
+        sys::cef_response_filter_status_t::RESPONSE_FILTER_NEED_MORE_DATA
+    } else {
+        sys::cef_response_filter_status_t::RESPONSE_FILTER_DONE
+    }
+}
+
+fn create_raw_static_asset_response_filter(state: StaticAssetTapState) -> ResponseFilter {
+    let raw_obj = sys::_cef_response_filter_t {
+        base: unsafe { core::mem::zeroed() },
+        init_filter: Some(static_tap_init_filter),
+        filter: Some(static_tap_filter),
+    };
+    let boxed = rc::RcImpl::new(raw_obj, Mutex::new(state));
+    rc::ConvertReturnValue::wrap_result(boxed.cast::<sys::_cef_response_filter_t>())
+}
+
+type SurrogateHitEntry = (String, Arc<[u8]>);
+
 wrap_resource_request_handler! {
     struct SingularityResourceRequestHandler {
         cfg: Arc<ClientConfig>,
+        cached_hit: Arc<Mutex<Option<StaticAssetEntry>>>,
+        surrogate_hit: Arc<Mutex<Option<SurrogateHitEntry>>>,
+        sf_key: Arc<Mutex<Option<(String, String)>>>,
+        sf_guard: Arc<Mutex<Option<SingleflightLeaderGuard>>>,
+        sf_meta: Arc<Mutex<Option<StaticAssetMetadata>>>,
     }
 
     impl ResourceRequestHandler {
@@ -10075,9 +10723,9 @@ wrap_resource_request_handler! {
                 self.cfg.cf_challenge_active.store(false, Ordering::Release);
                 let mut effective_url = url;
                 let parsed_host = parse_http_host_port(&effective_url).map(|(h, _)| h);
-                let is_local_or_ext = parsed_host.as_deref().map_or(true, |h| {
+                let is_local_or_ext = parsed_host.as_deref().is_none_or(|h| {
                     is_local_or_ambiguous_host(h)
-                        || crate::extensions::host_matches_extension_domains(
+                        || host_matches_ext_domain_set(
                             h,
                             &cached_extension_host_domains(&self.cfg.roaming_root),
                         )
@@ -10090,7 +10738,12 @@ wrap_resource_request_handler! {
                 let blocked_before_upgrade =
                     if !https_only_enabled && !is_local_or_ext && !site_adblock_disabled {
                         if let Some(ref host) = parsed_host {
-                            matches!(
+                            !crate::common::is_exempt_oauth_or_gsi_subresource(
+                                &effective_url,
+                                host,
+                                None,
+                                None,
+                            ) && matches!(
                                 crate::adblock_cache::evaluate_request(
                                     &self.cfg.shared_shell,
                                     &effective_url,
@@ -10116,9 +10769,9 @@ wrap_resource_request_handler! {
                 }
                 if blocked_before_upgrade {
                     self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
-                    if self.cfg.tab_id != 0 {
+                    if self.cfg.tab_id() != 0 {
                         (self.cfg.sink)(CefCallbackEvent::AdBlocked {
-                            tab_id: self.cfg.tab_id,
+                            tab_id: self.cfg.tab_id(),
                             blocked_url: effective_url,
                             domain: parsed_host.unwrap_or_default(),
                         });
@@ -10131,11 +10784,13 @@ wrap_resource_request_handler! {
                             .as_deref()
                             .is_some_and(is_local_or_ambiguous_host);
                         let is_http_allowed = parsed_host.as_deref().is_some_and(|h| {
-                            crate::api_v3::is_http_allowed_for_host_or_url(
-                                &self.cfg.shared_shell,
-                                h,
-                                &effective_url,
-                            )
+                            crate::adblock_cache::is_http_exception_cached(h)
+                                || crate::adblock_cache::is_http_exception_cached(&effective_url)
+                                || crate::api_v3::is_http_allowed_for_host_or_url(
+                                    &self.cfg.shared_shell,
+                                    h,
+                                    &effective_url,
+                                )
                         });
                         if !is_local && !is_http_allowed {
                             let upgraded = format!("https://{}", rest);
@@ -10148,9 +10803,9 @@ wrap_resource_request_handler! {
                         && self.cfg.is_blocked_main_frame_by_adblocker(&effective_url)
                     {
                         self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
-                        if self.cfg.tab_id != 0 {
+                        if self.cfg.tab_id() != 0 {
                             (self.cfg.sink)(CefCallbackEvent::AdBlocked {
-                                tab_id: self.cfg.tab_id,
+                                tab_id: self.cfg.tab_id(),
                                 blocked_url: effective_url,
                                 domain: parsed_host.unwrap_or_default(),
                             });
@@ -10223,7 +10878,7 @@ wrap_resource_request_handler! {
                 }
             }
             let ext_domains = cached_extension_host_domains(&self.cfg.roaming_root);
-            if crate::extensions::host_matches_extension_domains(&req_host, &ext_domains) {
+            if host_matches_ext_domain_set(&req_host, &ext_domains) {
                 return ReturnValue::CONTINUE;
             }
             // Enforce per-site / global "Block Scripts" (NoScript) before same-ecosystem allowlist
@@ -10233,9 +10888,9 @@ wrap_resource_request_handler! {
                 if crate::adblock_cache::should_block_scripts_for_host(&doc_host) {
                     self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
                     crate::adblock_cache::record_blocked_delta();
-                    if self.cfg.tab_id != 0 {
+                    if self.cfg.tab_id() != 0 {
                         (self.cfg.sink)(CefCallbackEvent::AdBlocked {
-                            tab_id: self.cfg.tab_id,
+                            tab_id: self.cfg.tab_id(),
                             blocked_url: url,
                             domain: req_host,
                         });
@@ -10244,48 +10899,160 @@ wrap_resource_request_handler! {
                 }
             }
             // Never block same-site or same-platform CDN/API resources (TikTok, YouTube, Twitch,
-            // Google, Meta, Discord, X) so web SPAs and anti-bot telemetry stay 100% functional!
-            if !doc_host.is_empty() && is_same_platform_ecosystem(&doc_host, &req_host) {
-                return ReturnValue::CONTINUE;
-            }
+            // Google, Meta, Discord, X), except dedicated ad/tracker endpoints explicitly denied.
+            let same_ecosystem_allowed = !doc_host.is_empty()
+                && crate::common::is_same_platform_ecosystem_normalized(
+                    &crate::common::normalize_domain_label(&doc_host),
+                    &crate::common::normalize_domain_label(&req_host),
+                )
+                && !crate::common::is_same_ecosystem_ad_or_tracker_bypass_denied(&req_host, &url);
             // Never block embedded OAuth / Sign-In with Google (GSI) identity provider requests
             // (e.g. `accounts.google.com/gsi/log`, or `play.google.com/log` initiated inside an
             // `accounts.google.com/gsi/button` iframe) via third-party privacy/annoyance lists.
-            if is_trusted_antibot_host_extended(&req_host)
+            let exempt_oauth_or_antibot = is_trusted_antibot_host_extended(&req_host)
                 || crate::common::is_exempt_oauth_or_gsi_subresource(
                     &url,
                     &req_host,
                     frame_host.as_deref(),
                     ref_host.as_deref(),
-                )
-            {
-                return ReturnValue::CONTINUE;
-            }
-            // Apply native UBlockNetworkEngine IN PRIORITY (before browser extensions) via the
-            // concurrent RwLock read mirror so Chromium's IO thread never stalls on `shared_shell`.
-            let res_type = map_cef_resource_type(rtype);
-            let blocked_by_native = !matches!(
-                crate::adblock_cache::evaluate_request(
+                );
+            if !same_ecosystem_allowed && !exempt_oauth_or_antibot {
+                // Apply native UBlockNetworkEngine IN PRIORITY via the concurrent RwLock mirror
+                // (note: `crate::adblock_cache::evaluate_request_detailed`).
+                let res_type = map_cef_resource_type(rtype);
+                let eval = crate::adblock_cache::evaluate_request_detailed(
                     &self.cfg.shared_shell,
                     &url,
                     &req_host,
                     &doc_host,
                     res_type,
-                ),
-                FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
-            );
-            if blocked_by_native {
-                self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
-                if self.cfg.tab_id != 0 {
-                    (self.cfg.sink)(CefCallbackEvent::AdBlocked {
-                        tab_id: self.cfg.tab_id,
-                        blocked_url: url,
-                        domain: req_host,
-                    });
+                );
+                let blocked_by_native = !matches!(
+                    eval.decision,
+                    FilterDecision::Allow | FilterDecision::AllowByExceptionRule(_)
+                );
+                if blocked_by_native {
+                    self.cfg.tab_adblocked_count.fetch_add(1, Ordering::AcqRel);
+                    if self.cfg.tab_id() != 0 {
+                        (self.cfg.sink)(CefCallbackEvent::AdBlocked {
+                            tab_id: self.cfg.tab_id(),
+                            blocked_url: url,
+                            domain: req_host,
+                        });
+                    }
+                    if let Some(surrogate) = eval.redirect_resource {
+                        let decoded = if surrogate.is_base64 {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(surrogate.body.as_bytes())
+                                .unwrap_or_default()
+                        } else {
+                            surrogate.body.into_bytes()
+                        };
+                        if let Ok(mut slot) = self.surrogate_hit.lock() {
+                            *slot = Some((surrogate.mime_type, Arc::from(decoded)));
+                        }
+                        return ReturnValue::CONTINUE;
+                    }
+                    return ReturnValue::CANCEL;
                 }
-                return ReturnValue::CANCEL;
+            }
+
+            // ShardedStaticAssetCache fast-path (STRICTLY non-script static CDN assets only).
+            if !self.cfg.is_private
+                && is_cacheable_static_resource_type_and_url(rtype, &url)
+                && cef_str_userfree(req.method()).eq_ignore_ascii_case("GET")
+                && cef_str_userfree(req.header_by_name(Some(&CefString::from("Authorization"))))
+                    .trim()
+                    .is_empty()
+            {
+                if let Some(canon_url) = canonicalize_static_cdn_url(&url) {
+                    let etld_raw = singularity_core::extract_etld_plus_one(&doc_host);
+                    let etld = if etld_raw.is_empty() {
+                        doc_host.clone()
+                    } else {
+                        etld_raw
+                    };
+                    let key = (etld.clone(), canon_url.clone());
+                    if let Some(hit) = static_asset_cache().get(&etld, &canon_url, unix_now()) {
+                        if let Ok(mut slot) = self.cached_hit.lock() {
+                            *slot = Some(hit);
+                        }
+                        return ReturnValue::CONTINUE;
+                    }
+                    let mut is_leader = false;
+                    let mut queued_async = false;
+                    if let Ok(mut sf) = static_singleflight_map().lock() {
+                        if let Some(waiters) = sf.get_mut(&key) {
+                            if waiters.len() < MAX_SINGLEFLIGHT_WAITERS {
+                                if let Some(cb) = _callback {
+                                    waiters.push(cb.clone());
+                                    queued_async = true;
+                                }
+                            }
+                        } else {
+                            sf.insert(key.clone(), Vec::new());
+                            is_leader = true;
+                        }
+                    }
+                    if queued_async {
+                        if let Ok(mut kslot) = self.sf_key.lock() {
+                            *kslot = Some(key);
+                        }
+                        return ReturnValue::CONTINUE_ASYNC;
+                    }
+                    if is_leader {
+                        if let Ok(mut kslot) = self.sf_key.lock() {
+                            *kslot = Some(key.clone());
+                        }
+                        if let Ok(mut gslot) = self.sf_guard.lock() {
+                            *gslot = Some(SingleflightLeaderGuard::new(key));
+                        }
+                    }
+                }
             }
             ReturnValue::CONTINUE
+        }
+
+        fn resource_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+        ) -> Option<ResourceHandler> {
+            if let Some((mime, body)) = self.surrogate_hit.lock().ok().and_then(|mut g| g.take()) {
+                return Some(ZeroCopyStaticResourceHandler::new(
+                    body,
+                    Arc::new(AtomicUsize::new(0)),
+                    200,
+                    mime,
+                    None,
+                ));
+            }
+            if let Some(entry) = self.cached_hit.lock().ok().and_then(|mut g| g.take()) {
+                return Some(ZeroCopyStaticResourceHandler::new(
+                    entry.body,
+                    Arc::new(AtomicUsize::new(0)),
+                    entry.meta.status_code,
+                    entry.meta.content_type.to_string(),
+                    Some(entry.meta),
+                ));
+            }
+            // Singleflight follower wake-up check
+            let is_leader = self.sf_guard.lock().ok().is_some_and(|g| g.is_some());
+            if !is_leader {
+                if let Some((etld, canon_url)) = self.sf_key.lock().ok().and_then(|mut g| g.take()) {
+                    if let Some(entry) = static_asset_cache().get(&etld, &canon_url, unix_now()) {
+                        return Some(ZeroCopyStaticResourceHandler::new(
+                            entry.body,
+                            Arc::new(AtomicUsize::new(0)),
+                            entry.meta.status_code,
+                            entry.meta.content_type.to_string(),
+                            Some(entry.meta),
+                        ));
+                    }
+                }
+            }
+            None
         }
 
         fn on_resource_response(
@@ -10299,8 +11066,14 @@ wrap_resource_request_handler! {
                 return 0;
             }
             if let (Some(req), Some(resp)) = (request, response) {
+                let status = resp.status();
                 if req.resource_type() == ResourceType::MAIN_FRAME {
-                    let status = resp.status();
+                    if status != 403 && status != 503 && status != 429 {
+                        self.cfg
+                            .cf_challenge_active
+                            .store(false, Ordering::Release);
+                        return 0;
+                    }
                     let cf_mitigated =
                         cef_str_userfree(resp.header_by_name(Some(&CefString::from("cf-mitigated"))));
                     let server =
@@ -10322,9 +11095,76 @@ wrap_resource_request_handler! {
                     self.cfg
                         .cf_challenge_active
                         .store(is_waf, Ordering::Release);
+                    return 0;
+                }
+                let is_leader = self.sf_guard.lock().ok().is_some_and(|g| g.is_some());
+                if is_leader && status == 200 {
+                    let cc = cef_str_userfree(resp.header_by_name(Some(&CefString::from("cache-control"))));
+                    let set_cookie = cef_str_userfree(resp.header_by_name(Some(&CefString::from("set-cookie"))));
+                    let cl_raw = cef_str_userfree(resp.header_by_name(Some(&CefString::from("content-length"))));
+                    let cl_ok = cl_raw
+                        .trim()
+                        .parse::<usize>()
+                        .map_or(true, |n| n <= MAX_STATIC_ASSET_BODY_BYTES);
+                    if set_cookie.trim().is_empty() && cl_ok {
+                        if let Some(ttl_secs) = parse_static_cache_ttl_secs(&cc) {
+                            let mime = cef_str_userfree(resp.mime_type());
+                            let etag = cef_str_userfree(resp.header_by_name(Some(&CefString::from("etag"))));
+                            let acao = cef_str_userfree(resp.header_by_name(Some(&CefString::from("access-control-allow-origin"))));
+                            let corp = cef_str_userfree(resp.header_by_name(Some(&CefString::from("cross-origin-resource-policy"))));
+                            if let Ok(mut slot) = self.sf_meta.lock() {
+                                *slot = Some(StaticAssetMetadata {
+                                    content_type: Arc::from(if mime.is_empty() { "application/octet-stream" } else { mime.as_str() }),
+                                    etag: if etag.is_empty() { None } else { Some(Arc::from(etag)) },
+                                    cache_control: if cc.is_empty() { None } else { Some(Arc::from(cc)) },
+                                    acao: if acao.is_empty() { None } else { Some(Arc::from(acao)) },
+                                    corp: if corp.is_empty() { None } else { Some(Arc::from(corp)) },
+                                    status_code: 200,
+                                    created_unix: unix_now(),
+                                    ttl_secs,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             0
+        }
+
+        fn resource_response_filter(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _response: Option<&mut Response>,
+        ) -> Option<ResponseFilter> {
+            let meta = self.sf_meta.lock().ok().and_then(|mut g| g.take())?;
+            let (etld, canon_url) = self.sf_key.lock().ok().and_then(|mut g| g.take())?;
+            let guard = self.sf_guard.lock().ok().and_then(|mut g| g.take())?;
+            Some(create_raw_static_asset_response_filter(StaticAssetTapState {
+                etld,
+                canon_url,
+                meta,
+                buf: Vec::new(),
+                aborted: false,
+                guard,
+            }))
+        }
+
+        fn on_resource_load_complete(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _response: Option<&mut Response>,
+            _status: UrlrequestStatus,
+            _received_content_length: i64,
+        ) {
+            if let Ok(mut g) = self.sf_guard.lock() {
+                if let Some(mut guard) = g.take() {
+                    guard.complete();
+                }
+            }
         }
     }
 }
@@ -10417,7 +11257,7 @@ wrap_request_handler! {
                             if let Some(matched_path) = self.cfg.consume_matching_drag_file(&decoded)
                             {
                                 (self.cfg.sink)(CefCallbackEvent::OpenDroppedLocalImage {
-                                    tab_id: self.cfg.tab_id,
+                                    tab_id: self.cfg.tab_id(),
                                     path: matched_path,
                                 });
                                 return 1;
@@ -10450,7 +11290,7 @@ wrap_request_handler! {
                         self.cfg.consume_matching_drag_data_image(url.trim())
                     {
                         (self.cfg.sink)(CefCallbackEvent::OpenDroppedDataImage {
-                            tab_id: self.cfg.tab_id,
+                            tab_id: self.cfg.tab_id(),
                             data_url: matched_data_url,
                         });
                         return 1;
@@ -10467,7 +11307,7 @@ wrap_request_handler! {
                                 Some(&referrer),
                             );
                             (self.cfg.sink)(CefCallbackEvent::ExternalProtocolRequested {
-                                tab_id: self.cfg.tab_id,
+                                tab_id: self.cfg.tab_id(),
                                 url: url.trim().to_string(),
                                 scheme,
                                 origin,
@@ -10593,7 +11433,7 @@ wrap_request_handler! {
                             None,
                         );
                         (self.cfg.sink)(CefCallbackEvent::ExternalProtocolRequested {
-                            tab_id: self.cfg.tab_id,
+                            tab_id: self.cfg.tab_id(),
                             url: url.trim().to_string(),
                             scheme,
                             origin,
@@ -10665,7 +11505,14 @@ wrap_request_handler! {
                     }
                 }
             }
-            Some(SingularityResourceRequestHandler::new(self.cfg.clone()))
+            Some(SingularityResourceRequestHandler::new(
+                self.cfg.clone(),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+            ))
         }
 
         fn on_certificate_error(
@@ -10708,7 +11555,7 @@ wrap_request_handler! {
                 return;
             }
             (self.cfg.sink)(CefCallbackEvent::RenderProcessTerminated {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 is_ui: self.cfg.is_ui,
                 status: *status.as_ref() as i32,
                 error_code,
@@ -11854,7 +12701,7 @@ wrap_keyboard_handler! {
 
             // Consult the global user keybind snapshot (`shell.keybinds`) BEFORE hardcoded CEF shortcuts
             // so user remaps, unbinds, and preset switches apply seamlessly inside web tabs.
-            if !self.cfg.is_ui && self.cfg.tab_id != 0 && !altgr {
+            if !self.cfg.is_ui && self.cfg.tab_id() != 0 && !altgr {
                 if let Some(key_name) = vk_to_keybind_name(vk) {
                     match crate::shell::resolve_global_cef_keybind(
                         ctrl, alt, shift, meta, key_name,
@@ -11882,7 +12729,7 @@ wrap_keyboard_handler! {
                                 }
                             };
                             (self.cfg.sink)(CefCallbackEvent::NativeShortcut {
-                                tab_id: self.cfg.tab_id,
+                                tab_id: self.cfg.tab_id(),
                                 action,
                             });
                             return 1;
@@ -11931,7 +12778,7 @@ wrap_keyboard_handler! {
 
             if let Some(act) = native_action {
                 (self.cfg.sink)(CefCallbackEvent::NativeShortcut {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     action: act.to_string(),
                 });
                 return 1;
@@ -11939,7 +12786,7 @@ wrap_keyboard_handler! {
 
             // SECURITY (N4 #4): Handle browser shortcuts for web pages natively in the trusted
             // browser process (works inside cross-origin iframes and cannot be forged by page JS).
-            if !self.cfg.is_ui && self.cfg.tab_id != 0 {
+            if !self.cfg.is_ui && self.cfg.tab_id() != 0 {
                 let web_shortcut: Option<(&'static str, Option<u8>)> = if no_mods && vk == VK_F11 {
                     Some(("toggle_fullscreen", None))
                 } else if ctrl_only && shift && vk == VK_T {
@@ -12021,7 +12868,7 @@ wrap_keyboard_handler! {
                         None => format!(r#"{{"k":"shortcut","a":"{}"}}"#, act),
                     };
                     (self.cfg.sink)(CefCallbackEvent::NativeShortcut {
-                        tab_id: self.cfg.tab_id,
+                        tab_id: self.cfg.tab_id(),
                         action: format!("ui_shortcut:{payload}"),
                     });
                     return 1;
@@ -12128,11 +12975,11 @@ wrap_find_handler! {
             active_match_ordinal: ::std::os::raw::c_int,
             final_update: ::std::os::raw::c_int,
         ) {
-            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id == 0 {
+            if self.cfg.is_ui || self.cfg.is_ext_popup || self.cfg.tab_id() == 0 {
                 return;
             }
             (self.cfg.sink)(CefCallbackEvent::FindResult {
-                tab_id: self.cfg.tab_id,
+                tab_id: self.cfg.tab_id(),
                 count: count.max(0),
                 active_match_ordinal: active_match_ordinal.max(0),
                 final_update: final_update != 0,
@@ -12486,7 +13333,7 @@ wrap_permission_handler! {
                 cb.cont(requested_permissions);
                 return 1;
             }
-            if self.cfg.is_ext_popup || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup) {
+            if self.cfg.is_ext_popup || (self.cfg.tab_id() == 0 && !self.cfg.is_standalone_popup) {
                 cb.cancel();
                 return 1;
             }
@@ -12522,7 +13369,7 @@ wrap_permission_handler! {
                         .map(|k| crate::api_v3::permission_kind_to_str(*k).to_string())
                         .collect();
                     let prompt_id = register_pending_permission_prompt(
-                        self.cfg.tab_id,
+                        self.cfg.tab_id(),
                         None,
                         origin.clone(),
                         kind_strings.clone(),
@@ -12532,7 +13379,7 @@ wrap_permission_handler! {
                         },
                     );
                     (self.cfg.sink)(CefCallbackEvent::PermissionRequested {
-                        tab_id: self.cfg.tab_id,
+                        tab_id: self.cfg.tab_id(),
                         prompt_id,
                         origin,
                         kinds: kind_strings,
@@ -12576,7 +13423,7 @@ wrap_permission_handler! {
                 cb.cont(PermissionRequestResult::ACCEPT);
                 return 1;
             }
-            if self.cfg.is_ext_popup || (self.cfg.tab_id == 0 && !self.cfg.is_standalone_popup) {
+            if self.cfg.is_ext_popup || (self.cfg.tab_id() == 0 && !self.cfg.is_standalone_popup) {
                 cb.cont(PermissionRequestResult::DENY);
                 return 1;
             }
@@ -12612,7 +13459,7 @@ wrap_permission_handler! {
                         .map(|k| crate::api_v3::permission_kind_to_str(*k).to_string())
                         .collect();
                     let prompt_id = register_pending_permission_prompt(
-                        self.cfg.tab_id,
+                        self.cfg.tab_id(),
                         Some(cef_prompt_id),
                         origin.clone(),
                         kind_strings.clone(),
@@ -12621,7 +13468,7 @@ wrap_permission_handler! {
                         },
                     );
                     (self.cfg.sink)(CefCallbackEvent::PermissionRequested {
-                        tab_id: self.cfg.tab_id,
+                        tab_id: self.cfg.tab_id(),
                         prompt_id,
                         origin,
                         kinds: kind_strings,
@@ -12653,9 +13500,11 @@ pub fn last_pdf_print_result() -> Option<(String, bool, u64)> {
         .and_then(|g| g.clone())
 }
 
+type PdfPrintFinishedCallback = Box<dyn FnOnce(String, bool) + Send>;
+
 wrap_pdf_print_callback! {
     struct SingularityPdfPrintCallback {
-        on_finished: Arc<Mutex<Option<Box<dyn FnOnce(String, bool) + Send>>>>,
+        on_finished: Arc<Mutex<Option<PdfPrintFinishedCallback>>>,
     }
 
     impl PdfPrintCallback {
@@ -13120,7 +13969,7 @@ wrap_client! {
                 if self.cfg.is_ui
                     || self.cfg.is_ext_popup
                     || self.cfg.is_standalone_popup
-                    || self.cfg.tab_id == 0
+                    || self.cfg.tab_id() == 0
                     || source_process != ProcessId::RENDERER
                 {
                     return 1;
@@ -13176,7 +14025,7 @@ wrap_client! {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
                 (self.cfg.sink)(CefCallbackEvent::ChromeWebStoreRequest {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     req_id: req_id.to_string(),
                     op: op.to_string(),
                     ext_id,
@@ -13191,7 +14040,7 @@ wrap_client! {
                 if self.cfg.is_ui
                     || self.cfg.is_ext_popup
                     || self.cfg.is_standalone_popup
-                    || self.cfg.tab_id == 0
+                    || self.cfg.tab_id() == 0
                     || source_process != ProcessId::RENDERER
                 {
                     return 1;
@@ -13256,7 +14105,7 @@ wrap_client! {
                     format!("{scheme}://{frame_host}:{frame_port}")
                 };
                 (self.cfg.sink)(CefCallbackEvent::PasswordFormSubmitted {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     origin: authoritative_origin,
                     domain: frame_host,
                     username,
@@ -13272,7 +14121,7 @@ wrap_client! {
                 if self.cfg.is_ui
                     || self.cfg.is_ext_popup
                     || self.cfg.is_standalone_popup
-                    || self.cfg.tab_id == 0
+                    || self.cfg.tab_id() == 0
                     || source_process != ProcessId::RENDERER
                 {
                     return 1;
@@ -13296,7 +14145,7 @@ wrap_client! {
                     .unwrap_or_default();
                 let audible = raw == "1" || raw == "true";
                 (self.cfg.sink)(CefCallbackEvent::AudioPlayingChanged {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     audible,
                 });
                 return 1;
@@ -13309,7 +14158,7 @@ wrap_client! {
                 if self.cfg.is_ui
                     || self.cfg.is_ext_popup
                     || self.cfg.is_standalone_popup
-                    || self.cfg.tab_id == 0
+                    || self.cfg.tab_id() == 0
                     || source_process != ProcessId::RENDERER
                 {
                     return 1;
@@ -13348,7 +14197,7 @@ wrap_client! {
                     let paused = v.get("p").and_then(|x| x.as_u64()).unwrap_or(0) != 0;
                     let reset = v.get("r").and_then(|x| x.as_u64()).unwrap_or(0) != 0;
                     (self.cfg.sink)(CefCallbackEvent::MediaProgressChanged {
-                        tab_id: self.cfg.tab_id,
+                        tab_id: self.cfg.tab_id(),
                         url: frame_url,
                         media_time_ms,
                         scroll_y,
@@ -13366,7 +14215,7 @@ wrap_client! {
                 if self.cfg.is_ui
                     || self.cfg.is_ext_popup
                     || self.cfg.is_standalone_popup
-                    || self.cfg.tab_id == 0
+                    || self.cfg.tab_id() == 0
                     || source_process != ProcessId::RENDERER
                 {
                     return 1;
@@ -13391,7 +14240,7 @@ wrap_client! {
                     ),
                     _ => return 1,
                 };
-                if (kind == "bg_click" || kind == "context_link")
+                if (kind == "bg_click" || kind == "context_link" || kind == "hover")
                     && !href.is_empty()
                     && href.len() <= 2048
                     && parse_http_host_port(&href).is_some()
@@ -13405,7 +14254,7 @@ wrap_client! {
                         .trim()
                         .to_string();
                     (self.cfg.sink)(CefCallbackEvent::LinkIntentCaptured {
-                        tab_id: self.cfg.tab_id,
+                        tab_id: self.cfg.tab_id(),
                         kind,
                         href,
                         title: clean_title,
@@ -13420,7 +14269,7 @@ wrap_client! {
                 if self.cfg.is_ui
                     || self.cfg.is_ext_popup
                     || self.cfg.is_standalone_popup
-                    || self.cfg.tab_id == 0
+                    || self.cfg.tab_id() == 0
                     || source_process != ProcessId::RENDERER
                 {
                     return 1;
@@ -13450,7 +14299,7 @@ wrap_client! {
                     return 1;
                 }
                 (self.cfg.sink)(CefCallbackEvent::PageHtmlSnapshot {
-                    tab_id: self.cfg.tab_id,
+                    tab_id: self.cfg.tab_id(),
                     request_id,
                     html,
                 });
@@ -13499,6 +14348,7 @@ wrap_client! {
 /// Owned handle to a child CEF Chromium browser embedded inside a frameless `tao` HWND.
 pub struct CefBrowserHandle {
     browser: Browser,
+    cfg: Arc<ClientConfig>,
     cached_hwnd: Cell<isize>,
     close_requested: AtomicBool,
     browser_initiated_local_file: Arc<Mutex<Option<(std::time::Instant, String)>>>,
@@ -13520,6 +14370,41 @@ impl CefBrowserHandle {
         if let Ok(mut g) = self.browser_initiated_local_file.lock() {
             *g = None;
         }
+    }
+
+    /// Atomically reassigns this browser handle's logical tab ID (used when promoting a spare
+    /// pre-warmed `about:blank` browser into a newly opened tab).
+    pub fn reassign_tab_id(&self, new_tab_id: u64) {
+        self.cfg.tab_id.store(new_tab_id, Ordering::Release);
+        self.cfg
+            .spawned_at_ms
+            .store(monotonic_millis(), Ordering::Release);
+    }
+
+    /// Attempts a same-origin SPA soft navigation (hash update directly or matching `<a href>` click
+    /// / `yt-navigate` event with a 120ms `location.assign` fallback). Returns `false` if URLs are
+    /// not same-origin HTTP(S).
+    pub fn try_spa_soft_navigate(&self, current_url: &str, target_url: &str) -> bool {
+        let Some((cur_host, cur_port)) = parse_http_host_port(current_url) else {
+            return false;
+        };
+        let Some((tgt_host, tgt_port)) = parse_http_host_port(target_url) else {
+            return false;
+        };
+        let cur_scheme = extract_url_scheme_lower(current_url);
+        let tgt_scheme = extract_url_scheme_lower(target_url);
+        if cur_scheme != tgt_scheme
+            || !cur_host.eq_ignore_ascii_case(&tgt_host)
+            || cur_port != tgt_port
+        {
+            return false;
+        }
+        let target_json = serde_json::to_string(target_url).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!(
+            r#"(function(){{try{{const tgt={target_json};const cur=new URL(location.href);const nxt=new URL(tgt,cur.href);if(cur.origin!==nxt.origin){{location.assign(tgt);return;}}if(cur.pathname===nxt.pathname&&cur.search===nxt.search&&cur.hash!==nxt.hash){{location.hash=nxt.hash;return;}}const rel=nxt.pathname+nxt.search+nxt.hash;const a=Array.from(document.querySelectorAll('a[href]')).find(function(el){{try{{const u=new URL(el.href,cur.href);return u.href===nxt.href;}}catch(_){{return false;}}}});if(a){{a.click();}}else if(cur.hostname.endsWith('youtube.com')){{document.dispatchEvent(new CustomEvent('yt-navigate',{{detail:{{endpoint:{{commandMetadata:{{webCommandMetadata:{{url:rel}}}}}}}}}}));}}setTimeout(function(){{try{{if(location.href!==nxt.href)location.assign(nxt.href);}}catch(_){{}}}},120);}}catch(_){{try{{location.assign({target_json});}}catch(__){{}}}}}})();"#
+        );
+        self.evaluate_script(&js);
+        true
     }
 
     pub fn cache_hwnd(&self, hwnd: isize) {
@@ -14106,11 +14991,12 @@ fn spawn_cef_child_browser_inner(
         ..Default::default()
     };
 
-    let (kill_switch, roaming_root) = {
+    let (kill_switch, roaming_root, is_private) = {
         let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
         (
             Arc::clone(shell.core.mullvad_vpn.kill_switch()),
             Arc::new(shell.roaming.root_dir().to_path_buf()),
+            shell.private_browsing_active,
         )
     };
 
@@ -14138,12 +15024,13 @@ fn spawn_cef_child_browser_inner(
     let has_finished_document_load = Arc::new(AtomicBool::new(false));
     let last_user_gesture_ms = Arc::new(AtomicU64::new(0));
 
-    let cfg = ClientConfig {
+    let cfg = Arc::new(ClientConfig {
         is_ui,
         is_ext_popup,
         ext_auto_resize,
         is_standalone_popup: false,
-        tab_id,
+        is_private,
+        tab_id: Arc::new(AtomicU64::new(tab_id)),
         bind_port,
         sink,
         shared_shell,
@@ -14156,14 +15043,14 @@ fn spawn_cef_child_browser_inner(
         restored_session_load: Arc::clone(&restored_session_load),
         has_finished_document_load,
         cf_challenge_active: Arc::new(AtomicBool::new(false)),
-        spawned_at_ms: monotonic_millis(),
+        spawned_at_ms: Arc::new(AtomicU64::new(monotonic_millis())),
         no_gesture_urls: Arc::new(Mutex::new(HashMap::new())),
         last_drag_files: Arc::new(Mutex::new(None)),
         last_drag_data_image: Arc::new(Mutex::new(None)),
         browser_initiated_local_file: Arc::clone(&browser_initiated_local_file),
         active_local_file_doc: Arc::clone(&active_local_file_doc),
-    };
-    let mut client = SingularityCefClient::new(Arc::new(cfg));
+    });
+    let mut client = SingularityCefClient::new(Arc::clone(&cfg));
 
     let mut extra = dictionary_value_create();
     if let Some(ref mut dict) = extra {
@@ -14224,7 +15111,17 @@ fn spawn_cef_child_browser_inner(
         extra.as_mut(),
         request_context.as_mut(),
     )
-    .ok_or_else(|| "CEF browser_host_create_browser_sync returned None".to_string())?;
+    .ok_or_else(|| {
+        format!(
+            "CEF browser_host_create_browser_sync returned None (is_ui={}, is_ext_popup={}, parent=0x{:x}, rect={}x{}, has_ctx={})",
+            is_ui,
+            is_ext_popup,
+            parent_hwnd_isize,
+            rect.width,
+            rect.height,
+            request_context.is_some()
+        )
+    })?;
 
     // Do NOT call `host.set_auto_resize_enabled(1, 240x180, 800x680)` here: Blink emits an
     // immediate 240x180 resize on empty SPA shells before React mounts (crushing Proton Pass).
@@ -14234,6 +15131,7 @@ fn spawn_cef_child_browser_inner(
 
     let handle = CefBrowserHandle {
         browser,
+        cfg,
         cached_hwnd: Cell::new(0),
         close_requested: AtomicBool::new(false),
         browser_initiated_local_file,
@@ -14242,6 +15140,52 @@ fn spawn_cef_child_browser_inner(
         last_user_gesture_ms,
     };
     if !is_ui && !is_ext_popup {
+        handle.set_visible(false);
+    }
+    Ok(handle)
+}
+
+/// Spawns a hidden, pre-warmed `about:blank` spare Chromium child browser (`tab_id = 0`,
+/// `WS_CLIPSIBLINGS`, `!WS_VISIBLE`) tracked in `ALL_OPEN_CEF_BROWSERS` for clean shutdown.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_spare_cef_child_browser(
+    parent_hwnd: *mut core::ffi::c_void,
+    is_private: bool,
+    req_ctx: Option<&RequestContext>,
+    shared_shell: Arc<Mutex<SingularityBrowserShell>>,
+    download_resolver: CefDownloadResolver,
+    sink: CefEventSink,
+) -> Result<CefBrowserHandle, String> {
+    let ctx_owned = req_ctx.cloned().or_else(|| {
+        if is_private {
+            create_incognito_request_context()
+        } else {
+            None
+        }
+    });
+    let handle = spawn_cef_child_browser_inner(
+        parent_hwnd as isize,
+        0,
+        0,
+        1,
+        1,
+        "about:blank",
+        false,
+        false,
+        false,
+        None,
+        0,
+        0,
+        None,
+        None,
+        false,
+        ctx_owned,
+        sink,
+        shared_shell,
+        download_resolver,
+    )?;
+    if is_private && !handle.cfg.is_private {
+        // Explicit caller flag wins for spare private browser context
         handle.set_visible(false);
     }
     Ok(handle)
@@ -14377,13 +15321,15 @@ pub fn create_cef_extension_popup_browser(
     )
 }
 
+type CookieHygieneDoneCallback = Arc<dyn Fn(usize, usize, usize, usize) + Send + Sync>;
+
 struct CookieHygieneFinalize {
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
     save_tokens: bool,
     visited_count: AtomicUsize,
     captured: Mutex<Vec<EncryptedAuthTokenRecord>>,
     stats: Mutex<(usize, usize, usize)>,
-    on_done: Option<Arc<dyn Fn(usize, usize, usize, usize) + Send + Sync>>,
+    on_done: Option<CookieHygieneDoneCallback>,
 }
 
 impl Drop for CookieHygieneFinalize {
@@ -14442,7 +15388,7 @@ impl Drop for CookieHygieneFinalize {
 wrap_cookie_visitor! {
     struct SingularityCookieHygieneVisitor {
         purge_trackers: bool,
-        ext_domains: Arc<Vec<String>>,
+        ext_domains: Arc<HashSet<String>>,
         fin: Arc<CookieHygieneFinalize>,
     }
 
@@ -14473,10 +15419,7 @@ wrap_cookie_visitor! {
                 {
                     let mut threat = classify_tracker_or_malicious_cookie(&domain, &name, &value);
                     let is_ext_host = !domain.is_empty()
-                        && crate::extensions::host_matches_extension_domains(
-                            &domain,
-                            &self.ext_domains,
-                        );
+                        && host_matches_ext_domain_set(&domain, &self.ext_domains);
                     if is_ext_host && threat != Some(CookieThreatKind::Malicious) {
                         threat = None;
                     }
@@ -14595,7 +15538,63 @@ wrap_set_cookie_callback! {
                 self.succeeded.fetch_add(1, Ordering::AcqRel);
             }
             self.remaining.fetch_sub(1, Ordering::AcqRel);
+            notify_cookie_op_signal();
         }
+    }
+}
+
+type CookieOpSignal = Arc<(Mutex<u64>, Condvar)>;
+
+static GLOBAL_COOKIE_OP_SIGNAL: OnceLock<CookieOpSignal> = OnceLock::new();
+
+#[inline]
+fn cookie_op_signal() -> &'static CookieOpSignal {
+    GLOBAL_COOKIE_OP_SIGNAL.get_or_init(|| Arc::new((Mutex::new(0), Condvar::new())))
+}
+
+#[inline]
+fn notify_cookie_op_signal() {
+    let sig = cookie_op_signal();
+    if let Ok(mut seq) = sig.0.lock() {
+        *seq = seq.wrapping_add(1);
+        sig.1.notify_all();
+    }
+}
+
+fn wait_cookie_op_signal_step(
+    start: std::time::Instant,
+    timeout: std::time::Duration,
+    seen_seq: &mut u64,
+) {
+    let sig = cookie_op_signal();
+    let remaining = timeout.saturating_sub(start.elapsed());
+    let wait_dur = remaining.min(std::time::Duration::from_millis(2));
+    if let Ok(guard) = sig.0.lock() {
+        if *guard == *seen_seq {
+            let (ng, _) = sig
+                .1
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            *seen_seq = *ng;
+        } else {
+            *seen_seq = *guard;
+        }
+    }
+}
+
+fn wait_condvar_flag_with_pump(
+    start: std::time::Instant,
+    timeout: std::time::Duration,
+    mut is_done: impl FnMut() -> bool,
+) {
+    let sig = cookie_op_signal();
+    let mut seen_seq = sig.0.lock().map(|g| *g).unwrap_or(0);
+    loop {
+        pump_cef_message_loop();
+        if is_done() || start.elapsed() >= timeout {
+            return;
+        }
+        wait_cookie_op_signal_step(start, timeout, &mut seen_seq);
     }
 }
 
@@ -14607,6 +15606,7 @@ wrap_completion_callback! {
     impl CompletionCallback {
         fn on_complete(&self) {
             self.done.store(true, Ordering::Release);
+            notify_cookie_op_signal();
         }
     }
 }
@@ -14752,6 +15752,7 @@ impl Drop for HydrateFinalize {
     fn drop(&mut self) {
         if self.aborted.load(Ordering::Acquire) {
             self.visit_done.store(true, Ordering::Release);
+            notify_cookie_op_signal();
             return;
         }
         let sessions = self
@@ -14857,6 +15858,7 @@ impl Drop for HydrateFinalize {
         }
         let _ = self.manager.flush_store(None);
         self.visit_done.store(true, Ordering::Release);
+        notify_cookie_op_signal();
     }
 }
 
@@ -14916,6 +15918,7 @@ wrap_delete_cookies_callback! {
                 self.deleted.fetch_add(num_deleted as usize, Ordering::AcqRel);
             }
             self.remaining.fetch_sub(1, Ordering::AcqRel);
+            notify_cookie_op_signal();
         }
     }
 }
@@ -15158,13 +16161,12 @@ pub(crate) fn should_purge_cookie_for_target(
             return true;
         }
     }
-    if target.eq_ignore_ascii_case("Google") || target.eq_ignore_ascii_case("ALL") {
-        if is_google_accounts_domain(domain)
+    if (target.eq_ignore_ascii_case("Google") || target.eq_ignore_ascii_case("ALL"))
+        && (is_google_accounts_domain(domain)
             || is_transient_google_login_cookie(domain, name)
-            || is_individually_corrupted_google_cookie(domain, name, effective_path)
-        {
-            return true;
-        }
+            || is_individually_corrupted_google_cookie(domain, name, effective_path))
+    {
+        return true;
     }
     false
 }
@@ -15226,6 +16228,7 @@ impl Drop for GoogleCookieRepairFinalize {
             }
         }
         self.visit_done.store(true, Ordering::Release);
+        notify_cookie_op_signal();
     }
 }
 
@@ -15274,6 +16277,7 @@ struct AtomicBoolDropGuard {
 impl Drop for AtomicBoolDropGuard {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);
+        notify_cookie_op_signal();
     }
 }
 
@@ -15411,13 +16415,9 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
     }
 
     let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        pump_cef_message_loop();
-        if visit_done.load(Ordering::Acquire) && pending_deletes.load(Ordering::Acquire) == 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_condvar_flag_with_pump(start, timeout, || {
+        visit_done.load(Ordering::Acquire) && pending_deletes.load(Ordering::Acquire) == 0
+    });
 
     let pass2_cb_deleted = cb_deleted.load(Ordering::Acquire);
     let mut total_repaired = visitor_deleted
@@ -15460,9 +16460,13 @@ pub fn repair_corrupted_google_cookies_cef_sync(timeout: std::time::Duration) ->
             );
             if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
                 drop(visitor);
+                let mut seen_seq = cookie_op_signal().0.lock().map(|g| *g).unwrap_or(0);
                 while !pass2_done.load(Ordering::Acquire) && start.elapsed() < timeout {
                     pump_cef_message_loop();
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    if pass2_done.load(Ordering::Acquire) || start.elapsed() >= timeout {
+                        break;
+                    }
+                    wait_cookie_op_signal_step(start, timeout, &mut seen_seq);
                 }
             }
         }
@@ -15510,9 +16514,13 @@ pub fn recover_google_cookie_mismatch_cef_sync(
             SingularityGoogleAccountsLoginPurgeVisitor::new(Arc::clone(&purge_deleted), fin);
         if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
             drop(visitor);
+            let mut seen_seq = cookie_op_signal().0.lock().map(|g| *g).unwrap_or(0);
             while !purge_done.load(Ordering::Acquire) && start.elapsed() < timeout {
                 pump_cef_message_loop();
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                if purge_done.load(Ordering::Acquire) || start.elapsed() >= timeout {
+                    break;
+                }
+                wait_cookie_op_signal_step(start, timeout, &mut seen_seq);
             }
         }
     }
@@ -15550,10 +16558,7 @@ pub fn recover_google_cookie_mismatch_cef_sync(
             pending_deletes.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    while pending_deletes.load(Ordering::Acquire) > 0 && start.elapsed() < timeout {
-        pump_cef_message_loop();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_condvar_flag_with_pump(start, timeout, || pending_deletes.load(Ordering::Acquire) == 0);
     removed = removed.saturating_add(cb_deleted.load(Ordering::Acquire));
 
     flush_cookie_manager_sync_until(&mgr, start, timeout, true);
@@ -15603,13 +16608,9 @@ pub fn hydrate_cookies_from_roaming_cef_sync(
     }
 
     let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        pump_cef_message_loop();
-        if visit_done.load(Ordering::Acquire) && pending_sets.load(Ordering::Acquire) == 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_condvar_flag_with_pump(start, timeout, || {
+        visit_done.load(Ordering::Acquire) && pending_sets.load(Ordering::Acquire) == 0
+    });
 
     let restored = hydrated_count.load(Ordering::Acquire);
     if restored > 0 {
@@ -15637,10 +16638,7 @@ fn flush_cookie_manager_sync_until(
         let flushed = Arc::new(AtomicBool::new(false));
         let mut flush_cb = SingularityCompletionFlag::new(Arc::clone(&flushed));
         if mgr.flush_store(Some(&mut flush_cb)) != 0 {
-            while !flushed.load(Ordering::Acquire) && start.elapsed() < timeout {
-                pump_cef_message_loop();
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            wait_condvar_flag_with_pump(start, timeout, || flushed.load(Ordering::Acquire));
         }
     } else if fallback_async {
         let _ = mgr.flush_store(None);
@@ -15660,7 +16658,7 @@ pub fn run_cookie_hygiene_cef(
     shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     purge_trackers: bool,
     save_tokens: bool,
-    on_done: Option<Arc<dyn Fn(usize, usize, usize, usize) + Send + Sync>>,
+    on_done: Option<CookieHygieneDoneCallback>,
 ) {
     let Some(mgr) = cookie_manager_get_global_manager(None) else {
         if let Some(cb) = on_done {
@@ -15675,10 +16673,10 @@ pub fn run_cookie_hygiene_cef(
             .map(|s| s.roaming.root_dir().to_path_buf());
         match root_dir {
             Some(root) => cached_extension_host_domains(&root),
-            None => Arc::new(Vec::new()),
+            None => Arc::new(HashSet::new()),
         }
     } else {
-        Arc::new(Vec::new())
+        Arc::new(HashSet::new())
     };
     let fin = Arc::new(CookieHygieneFinalize {
         shared_shell: Arc::clone(shared_shell),
@@ -17551,8 +18549,10 @@ fn frozen_tab_registry() -> &'static Mutex<HashMap<(u64, u64), FrozenTabEntry>> 
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn frozen_tab_op_locks() -> &'static Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>> = OnceLock::new();
+type FrozenTabOpLocksMap = Mutex<HashMap<(u64, u64), Arc<Mutex<()>>>>;
+
+fn frozen_tab_op_locks() -> &'static FrozenTabOpLocksMap {
+    static LOCKS: OnceLock<FrozenTabOpLocksMap> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -18016,6 +19016,27 @@ pub fn freeze_tab_via_cdp(
 /// with zero network reload (<15ms wake, DOM/scroll/video state preserved).
 /// Serialized per `(window_key, tab_id)` after any in-flight `freeze_tab_via_cdp` so `"active"`
 /// always wins, and invokes `on_done(true)` on success or `on_done(false)` after 3 failed retries.
+/// Fast non-blocking direct unfreeze check used before falling back to async CDP resume.
+/// Bumps the tab's generation counter, attempts `tab_op_lock.try_lock()`, and removes its
+/// frozen-registry entry if no background freeze job currently holds the lock.
+pub fn try_direct_unfreeze_tab(window_key: &str, tab_id: u64) -> bool {
+    let Ok(wk) = window_key.parse::<u64>() else {
+        return false;
+    };
+    let key = (wk, tab_id);
+    let tab_op_lock = frozen_tab_op_lock(key);
+    let Ok(_guard) = tab_op_lock.try_lock() else {
+        return false;
+    };
+    let mut reg = frozen_tab_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.get_mut(&key) {
+        entry.gen_id = NEXT_FREEZE_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+    reg.remove(&key).is_some()
+}
+
 pub fn unfreeze_tab_via_cdp(
     window_key: u64,
     tab_id: u64,
@@ -18744,7 +19765,7 @@ fn build_extension_worker_shim_js(
     let title_json = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
     let audible_json = if audible { "true" } else { "false" };
     let all_tabs_json = serde_json::to_string(all_tabs).unwrap_or_else(|_| "[]".to_string());
-    format!(
+    let _sg_wrk_body = format!(
         r#"(function(){{
   'use strict';
   try {{
@@ -20436,7 +21457,8 @@ fn build_extension_worker_shim_js(
         tid = tid,
         audible_json = audible_json,
         all_tabs_json = all_tabs_json
-    )
+    );
+    format!("{}\n{}", EXT_SHIM_COMMON_HELPERS_JS, _sg_wrk_body)
 }
 
 fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
@@ -22391,6 +23413,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::is_same_platform_ecosystem;
 
     #[test]
     fn test_cef_kill_switch_and_lockdown_url_gate() {
@@ -22504,6 +23527,8 @@ mod tests {
         assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/?popover=1", port));
         assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/index.html?popover=1", port));
         assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/index.html", port));
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/popover", port));
+        assert!(is_exact_local_ui_origin("http://127.0.0.1:54321/popover?popover=1", port));
         assert_eq!(
             classify_ui_browser_navigation("http://127.0.0.1:54321/?popover=1", port),
             UiBrowserNavigationAction::AllowInUi
@@ -22692,7 +23717,7 @@ mod tests {
 
         // 5. Drag-drop correlation: non-dropped file:// paths are NEVER accepted, and matched
         //    paths are single-use (consumed on first match).
-        let files_slot: Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>> =
+        let files_slot: TimedDragFilesSlot =
             Arc::new(Mutex::new(Some((
                 std::time::Instant::now(),
                 vec![PathBuf::from(r"C:\Users\Alice\Dropped.PNG")],

@@ -208,7 +208,7 @@ fn main() {
     //    handoff/session files: if `libcef.dll` is missing and we bootstrap & return, all
     //    pending session/handoff files remain intact for the subsequent relaunch.
     #[cfg(target_os = "windows")]
-    {
+    let cef_preload_handle: Option<std::thread::JoinHandle<()>> = {
         if !singularity_ui::updater::has_local_cef_runtime() {
             if smoke_test_cef {
                 eprintln!("Smoke test failed: missing local CEF runtime alongside singularity.exe");
@@ -229,8 +229,18 @@ fn main() {
             }
             return;
         }
-        singularity_ui::updater::configure_local_cef_dll_directory();
-    }
+        singularity_ui::updater::lock_default_dll_directories_system32();
+        match std::thread::Builder::new()
+            .name("sg-cef-preload".to_string())
+            .spawn(singularity_ui::updater::preload_local_cef_dll)
+        {
+            Ok(h) => Some(h),
+            Err(_) => {
+                singularity_ui::updater::preload_local_cef_dll();
+                None
+            }
+        }
+    };
 
     // Install Rust panic + native Windows SEH unhandled-exception crash detectors before booting
     // the browser engine (skipped in headless smoke/verify CI modes).
@@ -240,7 +250,12 @@ fn main() {
         );
         #[cfg(target_os = "windows")]
         if !offline_debug {
-            let _ = singularity_ui::default_browser::register_default_browser_capabilities();
+            let _ = std::thread::Builder::new()
+                .name("sg-reg-browser-postpaint".to_string())
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let _ = singularity_ui::default_browser::register_default_browser_capabilities();
+                });
         }
     }
 
@@ -273,6 +288,12 @@ fn main() {
 
     if !launch_urls.is_empty() {
         shell.enqueue_cli_launch_urls(&launch_urls);
+    }
+
+    // Ensure parallel `libcef.dll` preload finishes before entering CEF initialization.
+    #[cfg(target_os = "windows")]
+    if let Some(handle) = cef_preload_handle {
+        let _ = handle.join();
     }
 
     if smoke_test_cef {

@@ -25,6 +25,20 @@ fn is_valid_origin_host(host: &str) -> bool {
         })
 }
 
+/// Normalizes a full URL or bare hostname into a valid lowercase origin host.
+pub fn extract_preconnect_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let norm = normalize_host_cow(trimmed);
+    if is_valid_origin_host(norm.as_ref()) {
+        Some(norm.into_owned())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum HoverIntentSignal {
     MouseOver { dwell_ms: u32, velocity_px_per_sec: f32 },
@@ -621,5 +635,24 @@ mod tests {
         );
         assert_eq!(react.evicted_items, 1);
         assert_eq!(pool.health_snapshot().subsystem, "speculative_preconnect_pool");
+    }
+
+    #[test]
+    fn test_extract_preconnect_host_normalization() {
+        assert_eq!(
+            extract_preconnect_host("https://GitHub.COM:443/user/repo?tab=1#top").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            extract_preconnect_host("  DOCS.RS  ").as_deref(),
+            Some("docs.rs")
+        );
+        assert_eq!(
+            extract_preconnect_host("http://sub.example.org/path").as_deref(),
+            Some("sub.example.org")
+        );
+        assert!(extract_preconnect_host("").is_none());
+        assert!(extract_preconnect_host("   ").is_none());
+        assert!(extract_preconnect_host("bad\r\nhost.test").is_none());
     }
 }

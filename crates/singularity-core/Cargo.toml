@@ -13,3 +13,4 @@ singularity-net-mullvad = { path = "../singularity-net-mullvad" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+aho-corasick = "1.1.5"

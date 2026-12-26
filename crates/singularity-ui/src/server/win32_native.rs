@@ -76,7 +76,7 @@ pub(super) fn enable_win32_dark_menus() {
         if h_ntdll.is_null() {
             return;
         }
-        let p_rtl = GetProcAddress(h_ntdll, b"RtlGetVersion\0".as_ptr());
+        let p_rtl = GetProcAddress(h_ntdll, c"RtlGetVersion".as_ptr().cast());
         if p_rtl.is_null() {
             return;
         }
@@ -159,7 +159,7 @@ fn query_win32_process_cmdline(h_process: *mut core::ffi::c_void) -> Option<Stri
         if h_ntdll.is_null() {
             return 0;
         }
-        let proc = GetProcAddress(h_ntdll, b"NtQueryInformationProcess\0".as_ptr());
+        let proc = GetProcAddress(h_ntdll, c"NtQueryInformationProcess".as_ptr().cast());
         proc as usize
     });
     if fn_addr == 0 {
@@ -203,7 +203,7 @@ fn query_win32_process_cmdline(h_process: *mut core::ffi::c_void) -> Option<Stri
         return None;
     }
     let us = unsafe { core::ptr::read_unaligned(words.as_ptr().cast::<UnicodeString>()) };
-    if us.buffer.is_null() || us.length == 0 || (us.length as usize) % 2 != 0 {
+    if us.buffer.is_null() || us.length == 0 || !(us.length as usize).is_multiple_of(2) {
         return None;
     }
     let buf_start = words.as_ptr() as usize;
@@ -219,8 +219,10 @@ fn query_win32_process_cmdline(h_process: *mut core::ffi::c_void) -> Option<Stri
     let offset = str_start - buf_start;
     let bytes = buf_bytes.get(offset..offset.checked_add(us.length as usize)?)?;
     let utf16: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_ne_bytes(*c))
         .collect();
     Some(String::from_utf16_lossy(&utf16))
 }
@@ -360,7 +362,8 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
                     };
                     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
                     if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
-                        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(256);
+                        let mut children_by_ppid: std::collections::HashMap<u32, Vec<u32>> =
+                            std::collections::HashMap::with_capacity(256);
                         let mut entry = ProcessEntry32W {
                             dw_size: core::mem::size_of::<ProcessEntry32W>() as u32,
                             cnt_usage: 0,
@@ -376,7 +379,10 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
                         if unsafe { Process32FirstW(snap, &mut entry) != 0 } {
                             loop {
                                 if entry.th32_process_id != 0 {
-                                    pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                                    children_by_ppid
+                                        .entry(entry.th32_parent_process_id)
+                                        .or_default()
+                                        .push(entry.th32_process_id);
                                 }
                                 entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
                                 if unsafe { Process32NextW(snap, &mut entry) == 0 } {
@@ -393,33 +399,36 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
                         visited.insert(root_pid);
                         queue.push_back(root_pid);
                         while let Some(parent_pid) = queue.pop_front() {
-                            for &(pid, ppid) in &pairs {
-                                if ppid == parent_pid && visited.insert(pid) {
-                                    queue.push_back(pid);
-                                    unsafe {
-                                        let desired_access = if next_enabled {
-                                            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
-                                        } else {
-                                            PROCESS_SET_INFORMATION
-                                        };
-                                        let h_child = OpenProcess(desired_access, 0, pid);
-                                        if !h_child.is_null() {
-                                            // Fail closed when enabling EcoQoS: if we cannot inspect a child's
-                                            // command line, skip throttling it rather than risking AudioService/GPU.
-                                            // Disabling (`enabled == false`) always clears EcoQoS unconditionally.
-                                            let skip_child = next_enabled
-                                                && query_win32_process_cmdline(h_child).map_or(true, |cmd| {
-                                                    crate::common::should_skip_child_process_eco_qos(&cmd)
-                                                });
-                                            if !skip_child {
-                                                let _ = SetProcessInformation(
-                                                    h_child,
-                                                    PROCESS_POWER_THROTTLING_CLASS,
-                                                    (&mut child_state as *mut ProcessPowerThrottlingState).cast(),
-                                                    state_size,
-                                                );
+                            if let Some(children) = children_by_ppid.get(&parent_pid) {
+                                for &pid in children {
+                                    if visited.insert(pid) {
+                                        queue.push_back(pid);
+                                        unsafe {
+                                            let desired_access = if next_enabled {
+                                                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+                                            } else {
+                                                PROCESS_SET_INFORMATION
+                                            };
+                                            let h_child = OpenProcess(desired_access, 0, pid);
+                                            if !h_child.is_null() {
+                                                // Fail closed when enabling EcoQoS: if we cannot inspect a child's
+                                                // command line, skip throttling it rather than risking AudioService/GPU.
+                                                // Disabling (`enabled == false`) always clears EcoQoS unconditionally.
+                                                #[allow(clippy::unnecessary_map_or)]
+                                                let skip_child = next_enabled
+                                                    && query_win32_process_cmdline(h_child).map_or(true, |cmd| {
+                                                        crate::common::should_skip_child_process_eco_qos(&cmd)
+                                                    });
+                                                if !skip_child {
+                                                    let _ = SetProcessInformation(
+                                                        h_child,
+                                                        PROCESS_POWER_THROTTLING_CLASS,
+                                                        (&mut child_state as *mut ProcessPowerThrottlingState).cast(),
+                                                        state_size,
+                                                    );
+                                                }
+                                                let _ = CloseHandle(h_child);
                                             }
-                                            let _ = CloseHandle(h_child);
                                         }
                                     }
                                 }
@@ -1279,10 +1288,8 @@ fn verify_local_path_no_symlinks_or_reparse(
                     return Err("Only local drive paths are permitted.".to_string());
                 }
             }
-            std::path::Component::Normal(seg) => {
-                if seg.to_string_lossy().contains(':') {
-                    return Err("Alternate data streams are not permitted.".to_string());
-                }
+            std::path::Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
+                return Err("Alternate data streams are not permitted.".to_string());
             }
             _ => {}
         }
@@ -1544,8 +1551,10 @@ fn read_reg_default_string(hkey: *mut core::ffi::c_void) -> Option<String> {
     }
     let byte_len = (cb as usize).min(buf.len());
     let u16s: Vec<u16> = buf[..byte_len]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .take_while(|&w| w != 0)
         .collect();
     let s = String::from_utf16_lossy(&u16s);
@@ -2330,19 +2339,24 @@ fn get_win32_window_dpi_scale(hwnd: *mut core::ffi::c_void) -> f64 {
         b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
         b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
     ];
-    unsafe {
+    static GET_DPI_FOR_WINDOW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    #[allow(clippy::manual_c_str_literals)]
+    let fn_addr = *GET_DPI_FOR_WINDOW.get_or_init(|| unsafe {
         let hmod = GetModuleHandleW(USER32_W.as_ptr());
         if hmod.is_null() {
-            return 1.0;
+            0
+        } else {
+            GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr()) as usize
         }
-        let proc = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
-        if proc.is_null() {
-            return 1.0;
-        }
+    });
+    if fn_addr == 0 {
+        return 1.0;
+    }
+    unsafe {
         let get_dpi: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
-            core::mem::transmute(proc);
+            core::mem::transmute(fn_addr);
         let dpi = get_dpi(hwnd);
-        if dpi >= 96 && dpi <= 480 {
+        if (96..=480).contains(&dpi) {
             (dpi as f64) / 96.0
         } else {
             1.0
@@ -2461,6 +2475,8 @@ pub struct NativeToastOverlay {
     last_rect: (i32, i32, i32, i32), // (x, y, w, h)
     last_scale: f64,
     cached_bitmap: Option<CachedToastBitmap>,
+    bitmap_gen: u64,
+    last_presented: Option<(i32, i32, i32, i32, u8, i32, u64)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -2491,6 +2507,8 @@ impl NativeToastOverlay {
             last_rect: (0, 0, 330, 58),
             last_scale: 1.0,
             cached_bitmap: None,
+            bitmap_gen: 0,
+            last_presented: None,
         }
     }
 
@@ -2587,6 +2605,7 @@ impl NativeToastOverlay {
         self.phase_started_at = now;
         self.last_tick_at = now;
         self.action = action;
+        self.last_presented = None;
         self.click_flag.store(false, Ordering::Release);
     }
 
@@ -2598,6 +2617,7 @@ impl NativeToastOverlay {
         self.phase = ToastPhase::Hidden;
         self.action = None;
         self.cached_bitmap = None;
+        self.last_presented = None;
         self.click_flag.store(false, Ordering::Release);
         if !self.hwnd.is_null() {
             const SW_HIDE: i32 = 0;
@@ -2619,10 +2639,13 @@ impl NativeToastOverlay {
 
     pub fn set_owner_minimized(&mut self, minimized: bool) {
         self.owner_minimized = minimized;
-        if minimized && !self.hwnd.is_null() {
-            const SW_HIDE: i32 = 0;
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+        if minimized {
+            self.last_presented = None;
+            if !self.hwnd.is_null() {
+                const SW_HIDE: i32 = 0;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
             }
         }
     }
@@ -2631,7 +2654,7 @@ impl NativeToastOverlay {
         if !self.is_active() || self.owner_minimized {
             return;
         }
-        let (x, y, w, h, scale) = self.compute_anchor_rect(owner_hwnd, 0);
+        let (x, y, w, h, scale) = self.compute_anchor_rect(owner_hwnd, 0, None);
         self.last_rect = (x, y, w, h);
         self.last_scale = scale;
         let progress = (self.elapsed_ms / (self.duration_ms.max(1) as f64)).clamp(0.0, 1.0);
@@ -2739,7 +2762,7 @@ impl NativeToastOverlay {
             }
         };
 
-        let (x, y, w, h, _) = self.compute_anchor_rect(owner_hwnd, slide_px);
+        let (x, y, w, h, _) = self.compute_anchor_rect(owner_hwnd, slide_px, Some(scale));
         self.last_rect = (x, y, w, h);
         let alpha_byte = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
         self.render_and_present(x, y, w, h, scale, progress, alpha_byte);
@@ -2750,6 +2773,7 @@ impl NativeToastOverlay {
         &self,
         owner_hwnd: isize,
         slide_offset_x: i32,
+        scale_hint: Option<f64>,
     ) -> (i32, i32, i32, i32, f64) {
         #[link(name = "user32")]
         extern "system" {
@@ -2767,10 +2791,10 @@ impl NativeToastOverlay {
 
         let owner_ptr = owner_hwnd as *mut core::ffi::c_void;
         let has_owner = !owner_ptr.is_null() && unsafe { IsWindow(owner_ptr) != 0 };
-        let scale = if has_owner {
-            get_win32_window_dpi_scale(owner_ptr)
-        } else {
-            1.0
+        let scale = match scale_hint {
+            Some(s) => s,
+            None if has_owner => get_win32_window_dpi_scale(owner_ptr),
+            None => 1.0,
         };
         let w = (Self::LOGICAL_WIDTH * scale).round().clamp(120.0, 2048.0) as i32;
         let h = (Self::LOGICAL_HEIGHT * scale).round().clamp(24.0, 512.0) as i32;
@@ -2972,6 +2996,14 @@ impl NativeToastOverlay {
                 && c.message == self.message
                 && c.surface_mode == self.surface_mode
         });
+        let expected_fill_px = ((progress as f32).clamp(0.0, 1.0) * (w as f32)).round() as i32;
+        if cache_valid
+            && self.last_presented
+                == Some((x, y, w, h, master_alpha, expected_fill_px, self.bitmap_gen))
+            && unsafe { IsWindowVisible(self.hwnd) != 0 }
+        {
+            return;
+        }
 
         unsafe {
             let screen_dc = GetDC(core::ptr::null_mut());
@@ -3103,7 +3135,7 @@ impl NativeToastOverlay {
 
                         // Bottom 3px progress bar track (fill is updated incrementally per tick)
                         if yf >= bar_y_start {
-                            let track_a = ((24.0 * shape_cov).round() as u8).min(255);
+                            let track_a = (24.0 * shape_cov).round() as u8;
                             col = blend_src_over_pm(col, 255, 255, 255, track_a);
                         }
 
@@ -3248,6 +3280,7 @@ impl NativeToastOverlay {
                 let bar_offset = (bar_y_start_row as usize) * (w as usize);
                 let bar_base_rows = pixels[bar_offset..pixel_count].to_vec();
 
+                self.bitmap_gen = self.bitmap_gen.wrapping_add(1);
                 self.cached_bitmap = Some(CachedToastBitmap {
                     message: self.message.clone(),
                     surface_mode: self.surface_mode.clone(),
@@ -3325,6 +3358,15 @@ impl NativeToastOverlay {
                     &blend,
                     ULW_ALPHA,
                 );
+                self.last_presented = Some((
+                    x,
+                    y,
+                    cache.width,
+                    cache.height,
+                    master_alpha,
+                    fill_px,
+                    self.bitmap_gen,
+                ));
                 if IsWindowVisible(self.hwnd) == 0 {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetWindowPos(
@@ -3484,6 +3526,120 @@ pub(super) fn find_peer_in_process_window(
         }
     }
     None
+}
+
+/// Walks `GW_HWNDPREV` above `hwnd` and returns `true` if another opaque,
+/// visible, non-iconic, non-cloaked top-level window completely covers `hwnd`'s rect.
+pub(super) fn is_win32_window_fully_occluded(hwnd: *mut core::ffi::c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindow(hwnd: *mut core::ffi::c_void, u_cmd: u32) -> *mut core::ffi::c_void;
+        fn GetWindowLongPtrW(hwnd: *mut core::ffi::c_void, n_index: i32) -> isize;
+        fn GetLayeredWindowAttributes(
+            hwnd: *mut core::ffi::c_void,
+            pcr_key: *mut u32,
+            pb_alpha: *mut u8,
+            pdw_flags: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *mut core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const GW_HWNDPREV: u32 = 3;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+    const WS_EX_LAYERED: isize = 0x0008_0000;
+    const LWA_ALPHA: u32 = 0x0000_0002;
+    const LWA_COLORKEY: u32 = 0x0000_0001;
+    const DWMWA_CLOAKED: u32 = 14;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut target_rc = WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut target_rc) == 0
+            || target_rc.right <= target_rc.left
+            || target_rc.bottom <= target_rc.top
+        {
+            return false;
+        }
+        let mut prev = GetWindow(hwnd, GW_HWNDPREV);
+        let mut walked = 0u32;
+        while !prev.is_null() && walked < 512 {
+            walked += 1;
+            let cur = prev;
+            prev = GetWindow(cur, GW_HWNDPREV);
+            if IsWindowVisible(cur) == 0 || IsIconic(cur) != 0 {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0 {
+                continue;
+            }
+            if (ex & WS_EX_LAYERED) != 0 {
+                let mut alpha: u8 = 255;
+                let mut flags: u32 = 0;
+                if GetLayeredWindowAttributes(cur, core::ptr::null_mut(), &mut alpha, &mut flags)
+                    == 0
+                {
+                    continue;
+                }
+                if (flags & LWA_COLORKEY) != 0 || ((flags & LWA_ALPHA) != 0 && alpha < 255) {
+                    continue;
+                }
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+                core::mem::size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
+            {
+                continue;
+            }
+            let mut rc = WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let got_rc = DwmGetWindowAttribute(
+                cur,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rc as *mut WinRect as *mut core::ffi::c_void,
+                core::mem::size_of::<WinRect>() as u32,
+            ) == 0
+                || GetWindowRect(cur, &mut rc) != 0;
+            if got_rc
+                && rc.left <= target_rc.left
+                && rc.top <= target_rc.top
+                && rc.right >= target_rc.right
+                && rc.bottom >= target_rc.bottom
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -511,9 +511,9 @@ fn test_v3_0_10_instant_zero_black_screen_tab_switching() {
         "CefBrowserHandle::set_visible must not call blocking GDI UpdateWindow"
     );
 
-    // 3. Hot MRU Z-order pool keeps top 6 CEF tabs GPU-warm behind active tab (zero WasHidden black screen)
+    // 3. Hot MRU Z-order pool keeps top 2 CEF tabs GPU-warm behind active tab (zero WasHidden black screen)
     assert!(
-        state_src.contains("HOT_TAB_ZORDER_POOL_LIMIT: usize = 6")
+        state_src.contains("HOT_TAB_ZORDER_POOL_LIMIT: usize = 2")
             && state_src.contains("pub(super) recent_hot_tabs: VecDeque<u64>")
             && state_src.contains("let keep_hot ="),
         "windows_state.rs must keep recent hot CEF tabs GPU-warm via Z-order pool"
@@ -9732,13 +9732,13 @@ const vm = require("vm");
   sandbox.globalThis = sandbox;
   vm.runInNewContext({opt_json}, sandbox);
 
-  // Power Saver OFF: no Ambient CSS injected, SW AV1 passes through untouched
+  // Power Saver OFF: no Ambient CSS injected, but v3.0.57 always steers SW AV1 (powerEfficient=false) to HW VP9/H.264
   assert.strictEqual(byIdMap.has("__sg_power_saver_media_css"), false, "no ambient CSS when Power Saver OFF");
   const swAv1Off = await sandbox.navigator.mediaCapabilities.decodingInfo({{
     type: "media-source",
     video: {{ contentType: 'video/mp4; codecs="av01.0.05M.08"' }}
   }});
-  assert.strictEqual(swAv1Off.supported, true, "Power Saver OFF must not block AV1");
+  assert.strictEqual(swAv1Off.supported, false, "v3.0.57 Normal mode steers SW AV1 (powerEfficient=false) away");
 
   // Power Saver ON: Ambient Mode CSS injected + SW AV1 blocked so YouTube picks HW VP9/H.264
   sandbox.__sgSetPowerSaver(true);
@@ -9767,14 +9767,14 @@ const vm = require("vm");
   }});
   assert.strictEqual(vp9On.supported, true, "VP9 must remain supported");
 
-  // Power Saver OFF again: Ambient CSS removed and decodingInfo restored
+  // Power Saver OFF again: Ambient CSS removed; v3.0.57 keeps SW AV1 steered away
   sandbox.__sgSetPowerSaver(false);
   assert.strictEqual(byIdMap.has("__sg_power_saver_media_css"), false, "Power Saver OFF must remove ambient CSS");
   const swAv1OffAgain = await sandbox.navigator.mediaCapabilities.decodingInfo({{
     type: "media-source",
     video: {{ contentType: 'video/mp4; codecs="av01.0.05M.08"' }}
   }});
-  assert.strictEqual(swAv1OffAgain.supported, true);
+  assert.strictEqual(swAv1OffAgain.supported, false);
 
   // B. PASSIVE_MEDIA_PROGRESS_OBSERVER_JS throttles continuous timeupdate to >= 15s checkpoints
   const reports = [];
@@ -10237,7 +10237,13 @@ assert.strictEqual(tabs.find(t => t.id === 4).frozen, false, "Spotify tab must N
 assert.strictEqual(tabs.find(t => t.id === 5).frozen, false, "Tab with paused mediaTimeSec > 0 must NEVER freeze");
 assert.strictEqual(tabs.find(t => t.id === 6).frozen, false, "Background tab duplicating active URL must NEVER freeze");
 assert.strictEqual(tabs.find(t => t.id === 7).frozen, true, "Regular idle tab must still freeze cleanly");
-assert.deepStrictEqual(ipcLog, [{{ cmd: "freeze_tab", tab_id: 7 }}]);
+assert.deepStrictEqual(ipcLog, [
+  {{ cmd: "soft_hibernate_tab", tab_id: 2 }},
+  {{ cmd: "soft_hibernate_tab", tab_id: 3 }},
+  {{ cmd: "soft_hibernate_tab", tab_id: 4 }},
+  {{ cmd: "soft_hibernate_tab", tab_id: 5 }},
+  {{ cmd: "freeze_tab", tab_id: 7 }},
+]);
 console.log("V3040_FREEZE_EXEMPTIONS_OK");
 "#
     );
@@ -12193,6 +12199,41 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
     assert!(
         !css.contains(".tab-pill:has("),
         "styles.css must not contain expensive .tab-pill:has( selectors"
+    );
+}
+
+#[test]
+fn test_v3_0_57_wave3_ui_perf_invariants() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
+    let body = read_ui_asset("assets/ui/body.html");
+
+    // 1. Lazy-mounted settings modal & onboarding overlay templates
+    assert!(
+        body.contains("<template id=\"tpl-onboarding-overlay\">")
+            && body.contains("<template id=\"tpl-settings-modal\">")
+            && js.contains("function ensureOnboardingMounted()")
+            && js.contains("function ensureSettingsModalMounted()"),
+        "onboarding overlay and settings modal must remain lazily mounted from <template>"
+    );
+
+    // 2. WebGL2 blur/idle pause & 128x128 tileable noise texture cache
+    assert!(
+        js.contains("let cachedNoiseRGBA128 = null;")
+            && js.contains("let bhWindowBlurred =")
+            && js.contains("const BH_IDLE_PAUSE_MS = 15000;")
+            && js.contains("if (bhWindowBlurred || bhIdlePaused) return;"),
+        "WebGL2 background must cache 128x128 noise and pause on blur or idle"
+    );
+
+    // 3. GPU-composited CSS toast progress bar animation
+    assert!(
+        css.contains("@keyframes sgToastProgress")
+            && css.contains("#toast.show .toast-progress-fill")
+            && css.contains("animation: sgToastProgress var(--toast-duration, 3000ms) linear forwards;")
+            && css.contains("#toast:hover .toast-progress-fill")
+            && css.contains("animation-play-state: paused;"),
+        "toast progress fill must use CSS @keyframes sgToastProgress animation with hover pause"
     );
 }
 

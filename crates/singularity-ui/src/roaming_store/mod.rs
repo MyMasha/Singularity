@@ -106,8 +106,8 @@ pub fn resolve_roaming_singularity_dir() -> PathBuf {
     std::env::temp_dir().join(format!(".singularity-{}", std::process::id()))
 }
 
-/// Ensures `%APPDATA%\.singularity` and its `browser-engine` subdirectory exist and initializes
-/// the sealed master key if not yet created.
+/// Ensures `%APPDATA%\.singularity` and its `browser-engine` subdirectory exist.
+/// Master key creation/unsealing happens strictly once inside `open_at_with_launch_args`.
 pub fn ensure_roaming_dir_initialized() -> Result<PathBuf, String> {
     let dir = resolve_roaming_singularity_dir();
     std::fs::create_dir_all(&dir)
@@ -115,8 +115,6 @@ pub fn ensure_roaming_dir_initialized() -> Result<PathBuf, String> {
     let engine_dir = dir.join("browser-engine");
     let _ = std::fs::create_dir_all(&engine_dir);
     tighten_private_dirs(&[&dir, &engine_dir]);
-
-    let _key = Zeroizing::new(load_or_create_master_key(&dir)?);
     Ok(dir)
 }
 
@@ -556,6 +554,15 @@ struct TabMetadataFile {
     #[serde(default)]
     entries: HashMap<String, TabMetadataEntry>,
 }
+
+#[derive(Serialize)]
+struct TabMetadataFileRef<'a> {
+    version: u32,
+    entries: &'a HashMap<String, TabMetadataEntry>,
+}
+
+static LAST_TAB_META_BACKUP_UNIX: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn is_valid_youtube_id(id: &str) -> bool {
     (6..=32).contains(&id.len())
@@ -1245,6 +1252,7 @@ pub struct RoamingSingularityStore {
     pub tokens: RoamingTokensPlaintext,
     pub tab_metadata: HashMap<String, TabMetadataEntry>,
     deleted_token_ids: HashMap<String, u64>,
+    last_merged_tokens_stamp: Option<TokensDiskStamp>,
 }
 
 impl fmt::Debug for RoamingSingularityStore {
@@ -1534,6 +1542,7 @@ impl RoamingSingularityStore {
             tokens,
             tab_metadata,
             deleted_token_ids: HashMap::new(),
+            last_merged_tokens_stamp: None,
         };
         if !store.profile.saved_tabs.is_empty() && !store.tab_metadata.is_empty() {
             let mut enriched = store.profile.saved_tabs.clone();
@@ -1810,16 +1819,55 @@ impl RoamingSingularityStore {
         let _ = std::fs::remove_file(p.with_extension("json.bak"));
     }
 
-    /// Atomically persists a rolling multi-window crash-recovery checkpoint containing ALL open
-    /// windows, tabs, groups, active indices, geometries, and latest video timestamps.
+    /// Coalesced async persistence for the rolling multi-window crash-recovery checkpoint
+    /// containing ALL open windows, tabs, groups, active indices, geometries, and video timestamps.
     pub fn save_crash_checkpoint(&self, sessions: &[WindowSessionFile]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let path = self.sessions_dir().join("crash_checkpoint.json");
+        if let Ok(bytes) = serde_json::to_vec(sessions) {
+            self.schedule_atomic_file_write(path, bytes, false);
+        }
+    }
+
+    /// Zero-stall coalesced async persistence for the rolling multi-window crash-recovery
+    /// checkpoint, serializing `sessions` on `singularity-io-persist` off the Win32 UI thread.
+    pub fn schedule_crash_checkpoint(&self, sessions: Vec<WindowSessionFile>) {
+        if sessions.is_empty() {
+            return;
+        }
+        let path = self.sessions_dir().join("crash_checkpoint.json");
+        let write_path = path.clone();
+        self.schedule_file_save_fn(
+            path,
+            Box::new(move || {
+                if let Some(parent) = write_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Ok(bytes) = serde_json::to_vec(&sessions) {
+                    if !file_bytes_equal(&write_path, &bytes) {
+                        let _ = atomic_write(&write_path, &bytes);
+                    }
+                }
+            }),
+        );
+    }
+
+    /// Synchronously persists the rolling multi-window crash-recovery checkpoint (clean shutdown).
+    #[allow(dead_code)]
+    pub fn flush_live_crash_checkpoint(&self, sessions: &[WindowSessionFile]) {
         if sessions.is_empty() {
             return;
         }
         let sessions_dir = self.sessions_dir();
         let _ = std::fs::create_dir_all(&sessions_dir);
+        let path = sessions_dir.join("crash_checkpoint.json");
+        self.invalidate_atomic_file_write(&path);
         if let Ok(bytes) = serde_json::to_vec(sessions) {
-            let _ = atomic_write(&sessions_dir.join("crash_checkpoint.json"), &bytes);
+            let _ = atomic_write(&path, &bytes);
         }
     }
 
@@ -1955,9 +2003,14 @@ impl RoamingSingularityStore {
     }
 
     /// Loads and decrypts `sync_chain.enc` if present. Returns `Ok(None)` when no sync chain is
-    /// persisted on disk.
+    /// persisted on disk (lock-free `NotFound` short-circuit before acquiring `.sync_chain.lock`).
     pub fn load_sync_chain(&self) -> Result<Option<PersistedSyncChainRecord>, String> {
         let path = self.sync_chain_file_path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Failed inspecting {}: {}", path.display(), e)),
+        }
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".sync_chain.lock"))?;
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
@@ -2317,16 +2370,15 @@ impl RoamingSingularityStore {
         if self.tab_metadata.len() <= MAX_TAB_METADATA_ENTRIES {
             return;
         }
+        // 10% eviction hysteresis so consecutive inserts don't re-sort 2,000+ entries each time.
+        let target_len = MAX_TAB_METADATA_ENTRIES.saturating_sub(MAX_TAB_METADATA_ENTRIES / 10);
         let mut keys_by_age: Vec<(u64, String)> = self
             .tab_metadata
             .iter()
             .map(|(k, v)| (v.updated_unix, k.clone()))
             .collect();
         keys_by_age.sort_unstable_by_key(|a| a.0);
-        let excess = self
-            .tab_metadata
-            .len()
-            .saturating_sub(MAX_TAB_METADATA_ENTRIES);
+        let excess = self.tab_metadata.len().saturating_sub(target_len);
         for (_, k) in keys_by_age.into_iter().take(excess) {
             self.tab_metadata.remove(&k);
         }
@@ -2429,33 +2481,17 @@ impl RoamingSingularityStore {
         changed
     }
 
-    /// Looks up the best saved non-placeholder title for `url` from `tab_titles.json`
-    /// (falling back to bookmarks & profile history).
+    /// Looks up the best saved non-placeholder title for `url` in O(1) from `tab_titles.json`
+    /// without scanning the full bookmark/history arrays.
     pub fn lookup_tab_title(&self, url: &str) -> Option<&str> {
         let key = canonical_tab_metadata_key(url);
-        if let Some(entry) = self.tab_metadata.get(&key) {
-            let t = entry.title.trim();
-            if !t.is_empty() && !is_placeholder_tab_title(url, t) {
-                return Some(t);
-            }
+        let entry = self.tab_metadata.get(&key)?;
+        let t = entry.title.trim();
+        if !t.is_empty() && !is_placeholder_tab_title(url, t) {
+            Some(t)
+        } else {
+            None
         }
-        for bm in &self.profile.bookmarks {
-            if canonical_tab_metadata_key(&bm.url) == key {
-                let t = bm.title.trim();
-                if !t.is_empty() && !is_placeholder_tab_title(url, t) {
-                    return Some(t);
-                }
-            }
-        }
-        for h in &self.profile.history {
-            if canonical_tab_metadata_key(&h.url) == key {
-                let t = h.title.trim();
-                if !t.is_empty() && !is_placeholder_tab_title(url, t) {
-                    return Some(t);
-                }
-            }
-        }
-        None
     }
 
     /// Looks up the saved exact playback timestamp (in milliseconds) for `url` from `tab_titles.json`.
@@ -2556,15 +2592,15 @@ impl RoamingSingularityStore {
     }
 
     fn serialize_tab_metadata_bytes(&self) -> Result<Vec<u8>, String> {
-        let payload = TabMetadataFile {
+        let payload = TabMetadataFileRef {
             version: default_tab_metadata_version(),
-            entries: self.tab_metadata.clone(),
+            entries: &self.tab_metadata,
         };
-        serde_json::to_vec_pretty(&payload)
+        serde_json::to_vec(&payload)
             .map_err(|e| format!("Tab metadata serialization error: {}", e))
     }
 
-    /// Synchronously writes `tab_titles.json` (plus `.bak` crash mirror).
+    /// Synchronously writes `tab_titles.json` (plus throttled 30s `.bak` crash mirror).
     pub fn save_tab_metadata(&self) -> Result<(), String> {
         let path = self.tab_titles_file_path();
         self.invalidate_atomic_file_write(&path);
@@ -2572,17 +2608,28 @@ impl RoamingSingularityStore {
         if !file_bytes_equal(&path, &bytes) {
             atomic_write(&path, &bytes)?;
         }
-        let bak = path.with_extension("json.bak");
-        if !file_bytes_equal(&bak, &bytes) {
-            let _ = atomic_write(&bak, &bytes);
+        let now = unix_now();
+        let last_bak = LAST_TAB_META_BACKUP_UNIX.load(std::sync::atomic::Ordering::Acquire);
+        if now.saturating_sub(last_bak) >= 30 {
+            let bak = path.with_extension("json.bak");
+            if !file_bytes_equal(&bak, &bytes) {
+                let _ = atomic_write(&bak, &bytes);
+            }
+            LAST_TAB_META_BACKUP_UNIX.store(now, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
 
-    /// Schedules an off-lock atomic write of `tab_titles.json` (+ `.bak`).
+    /// Schedules an off-lock atomic write of `tab_titles.json` (with 30s `.bak` throttle).
     pub fn schedule_save_tab_metadata(&self) {
         if let Ok(bytes) = self.serialize_tab_metadata_bytes() {
-            self.schedule_atomic_file_write(self.tab_titles_file_path(), bytes, true);
+            let now = unix_now();
+            let last_bak = LAST_TAB_META_BACKUP_UNIX.load(std::sync::atomic::Ordering::Acquire);
+            let write_bak = now.saturating_sub(last_bak) >= 30;
+            if write_bak {
+                LAST_TAB_META_BACKUP_UNIX.store(now, std::sync::atomic::Ordering::Release);
+            }
+            self.schedule_atomic_file_write(self.tab_titles_file_path(), bytes, write_bak);
         }
     }
 
@@ -2612,9 +2659,12 @@ impl RoamingSingularityStore {
         String::from_utf8(bytes).ok()
     }
 
-    fn write_tokens_unlocked(&self) -> Result<(), String> {
+    fn write_tokens_unlocked(&mut self) -> Result<(), String> {
+        self.last_merged_tokens_stamp = None;
         let encoded = encode_tokens_envelope(&self.tokens, &self.master_key)?;
-        write_tokens_encoded_with_backup(&self.root_dir, &encoded)
+        write_tokens_encoded_with_backup(&self.root_dir, &encoded)?;
+        self.last_merged_tokens_stamp = tokens_disk_stamp_from_bytes(&self.root_dir, &encoded);
+        Ok(())
     }
 
     /// Encrypts `self.tokens` with XChaCha20-Poly1305 AEAD OFF-LOCK and writes atomically to
@@ -2804,6 +2854,7 @@ impl RoamingSingularityStore {
 
         self.master_key.zeroize();
         self.master_key.copy_from_slice(&*new_key);
+        self.last_merged_tokens_stamp = tokens_disk_stamp_from_bytes(&self.root_dir, &encoded_new);
         Ok(())
     }
 
@@ -2887,7 +2938,6 @@ impl RoamingSingularityStore {
             || existing.domain != incoming.domain
             || existing.token_name != incoming.token_name
             || existing.kind != incoming.kind
-            || incoming.updated_unix > existing.updated_unix
     }
 
     fn apply_token_records_batch(&mut self, incoming: Vec<EncryptedAuthTokenRecord>) -> usize {
@@ -2928,8 +2978,14 @@ impl RoamingSingularityStore {
     fn merge_disk_tokens_unlocked(&mut self) -> bool {
         let now_unix = unix_now() as i64;
         let mut disk_needs_rewrite = false;
-        if let Ok(mut disk_tokens) =
-            load_encrypted_tokens_unlocked(&self.root_dir, &self.master_key)
+        // Skip redundant XChaCha20-Poly1305 decrypt only when `tokens.enc` (mtime, size, SHA-256)
+        // is unchanged since this store instance last merged or wrote it.
+        let stamp_opt = read_tokens_disk_stamp(&self.root_dir);
+        if stamp_opt.is_some() && self.last_merged_tokens_stamp == stamp_opt {
+            return false;
+        }
+        if let Ok((mut disk_tokens, loaded_from_primary)) =
+            load_encrypted_tokens_unlocked_with_source(&self.root_dir, &self.master_key)
         {
             let mut id_to_idx: HashMap<String, usize> =
                 HashMap::with_capacity(self.tokens.sessions.len());
@@ -2964,6 +3020,13 @@ impl RoamingSingularityStore {
             if self.tokens.saved_mullvad_account.is_none() {
                 self.tokens.saved_mullvad_account = disk_tokens.saved_mullvad_account.take();
             }
+            self.last_merged_tokens_stamp = if loaded_from_primary && !disk_needs_rewrite {
+                stamp_opt
+            } else {
+                None
+            };
+        } else {
+            self.last_merged_tokens_stamp = None;
         }
         disk_needs_rewrite
     }
@@ -3330,7 +3393,7 @@ impl Drop for InterProcessFileLock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn parse_lock_file_metadata(raw: &str) -> (u32, u64, Option<&str>) {
     let mut lines = raw.lines();
     let owner_pid = lines
@@ -3345,7 +3408,7 @@ fn parse_lock_file_metadata(raw: &str) -> (u32, u64, Option<&str>) {
     (owner_pid, created_unix, owner_token)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockOwnerCheck {
     Matches,
@@ -3354,7 +3417,7 @@ enum LockOwnerCheck {
     TransientIoError,
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn check_lock_file_owner(lock_path: &Path, expected_owner_token: &str) -> LockOwnerCheck {
     match std::fs::read_to_string(lock_path) {
         Ok(raw) => {
@@ -3370,7 +3433,7 @@ fn check_lock_file_owner(lock_path: &Path, expected_owner_token: &str) -> LockOw
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn lock_file_matches_owner(lock_path: &Path, expected_owner_token: &str) -> bool {
     check_lock_file_owner(lock_path, expected_owner_token) == LockOwnerCheck::Matches
 }
@@ -3405,8 +3468,8 @@ struct OwnedIntraProcessLock {
 #[cfg(not(unix))]
 impl OwnedIntraProcessLock {
     fn lock(lock_path: &Path) -> Self {
-        static LOCK_MAP: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<(Mutex<bool>, Condvar)>>>> =
-            OnceLock::new();
+        type IntraLockMap = HashMap<PathBuf, std::sync::Arc<(Mutex<bool>, Condvar)>>;
+        static LOCK_MAP: OnceLock<Mutex<IntraLockMap>> = OnceLock::new();
         let key = normalize_lock_path_key(lock_path);
         let state = {
             let map_mutex = LOCK_MAP.get_or_init(|| Mutex::new(HashMap::new()));
@@ -3435,7 +3498,7 @@ impl Drop for OwnedIntraProcessLock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn unique_lock_quarantine_path(lock_path: &Path, tag: &str) -> PathBuf {
     let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
     let name = lock_path
@@ -3453,7 +3516,7 @@ fn unique_lock_quarantine_path(lock_path: &Path, tag: &str) -> PathBuf {
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(target_os = "windows")))]
 fn is_lock_content_stale(raw: &str) -> bool {
     let (owner_pid, created_unix, _token) = parse_lock_file_metadata(raw);
     (owner_pid != 0 && !is_process_alive(owner_pid))
@@ -3462,12 +3525,13 @@ fn is_lock_content_stale(raw: &str) -> bool {
 
 #[cfg(not(unix))]
 struct InterProcessFileLock {
+    #[cfg(not(target_os = "windows"))]
     path: PathBuf,
+    #[cfg(not(target_os = "windows"))]
     owner_token: String,
     #[cfg(target_os = "windows")]
     handle: Option<std::fs::File>,
-    // Dropped AFTER `Drop::drop` removes the on-disk lock file, guaranteeing no intra-process
-    // waiter wakes until the `.lock` file has been fully cleaned up on disk.
+    // Dropped AFTER `Drop::drop` releases the OS lock, guaranteeing no intra-process waiter wakes early.
     _intra_guard: Option<OwnedIntraProcessLock>,
 }
 
@@ -3484,75 +3548,89 @@ impl InterProcessFileLock {
 
         let intra_guard = OwnedIntraProcessLock::lock(lock_path);
 
-        let mut nonce = [0u8; 16];
-        OsRng.fill_bytes(&mut nonce);
-        let owner_token = format!("{}:{}", std::process::id(), hex::encode(nonce));
-        let deadline = Instant::now() + Duration::from_secs(5);
-
-        loop {
-            let payload = format!("{}\n{}\n{}\n", std::process::id(), unix_now(), owner_token);
-
-            #[cfg(target_os = "windows")]
-            {
-                use std::io::Write;
-                use std::os::windows::fs::OpenOptionsExt;
-                // Grant FILE_SHARE_READ only (no FILE_SHARE_WRITE, no FILE_SHARE_DELETE):
-                // other processes may inspect the `pid:nonce` owner identity, while the Windows
-                // kernel prevents any concurrent process from overwriting, renaming, or deleting
-                // an actively held lock file.
-                const FILE_SHARE_READ: u32 = 0x0000_0001;
-                match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .share_mode(FILE_SHARE_READ)
-                    .open(lock_path)
-                {
-                    Ok(mut file) => {
-                        if let Err(e) = file.write_all(payload.as_bytes()).and_then(|_| file.flush())
-                        {
-                            drop(file);
-                            let _ = std::fs::remove_file(lock_path);
-                            return Err(format!(
-                                "Failed writing lock {}: {}",
-                                lock_path.display(),
-                                e
-                            ));
-                        }
-                        return Ok(Self {
-                            path: lock_path.to_path_buf(),
-                            owner_token,
-                            handle: Some(file),
-                            _intra_guard: Some(intra_guard),
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e)
-                        if matches!(e.raw_os_error(), Some(5) | Some(32))
-                            || e.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        if Instant::now() >= deadline {
-                            return Err(format!(
-                                "Timed out acquiring exclusive lock {} ({})",
-                                lock_path.display(),
-                                e
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(4));
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed creating exclusive lock {}: {}",
-                            lock_path.display(),
-                            e
-                        ));
-                    }
-                }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::AsRawHandle;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+            const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut core::ffi::c_void,
             }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LockFileEx(
+                    h_file: *mut core::ffi::c_void,
+                    dw_flags: u32,
+                    dw_reserved: u32,
+                    n_number_of_bytes_to_lock_low: u32,
+                    n_number_of_bytes_to_lock_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            // Open/create persistent 0-byte `.lock` file and NEVER unlink it on drop, avoiding
+            // NTFS create/rename/delete churn and sharing-violation storms.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(lock_path)
+                .map_err(|e| format!("Failed opening persistent lock {}: {}", lock_path.display(), e))?;
+            let raw = file.as_raw_handle();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: core::ptr::null_mut(),
+                };
+                // SAFETY: `raw` is a valid open file handle kept alive by `file`, and `ov` is stack-local.
+                let ok = unsafe {
+                    LockFileEx(
+                        raw,
+                        LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                        0,
+                        1,
+                        0,
+                        &mut ov,
+                    )
+                };
+                if ok != 0 {
+                    return Ok(Self {
+                        handle: Some(file),
+                        _intra_guard: Some(intra_guard),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out acquiring LockFileEx exclusive lock {}",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
 
-            #[cfg(not(target_os = "windows"))]
-            {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut nonce = [0u8; 16];
+            OsRng.fill_bytes(&mut nonce);
+            let owner_token = format!("{}:{}", std::process::id(), hex::encode(nonce));
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            loop {
+                let payload = format!("{}\n{}\n{}\n", std::process::id(), unix_now(), owner_token);
                 if atomic_write_create_new(lock_path, payload.as_bytes())? {
                     return Ok(Self {
                         path: lock_path.to_path_buf(),
@@ -3560,72 +3638,70 @@ impl InterProcessFileLock {
                         _intra_guard: Some(intra_guard),
                     });
                 }
-            }
 
-            // Detect stale locks owned by dead PIDs or expired (>30s) crash leftovers.
-            let mut expected_stale_raw: Option<String> = None;
-            let mut is_stale = false;
-            if let Ok(raw) = std::fs::read_to_string(lock_path) {
-                if is_lock_content_stale(&raw) {
-                    is_stale = true;
-                    expected_stale_raw = Some(raw);
-                }
-            } else if let Ok(meta) = std::fs::metadata(lock_path) {
-                if let Ok(modified) = meta.modified() {
-                    if modified
-                        .elapsed()
-                        .map(|d| d > Duration::from_secs(30))
-                        .unwrap_or(false)
-                    {
+                // Detect stale locks owned by dead PIDs or expired (>30s) crash leftovers.
+                let mut expected_stale_raw: Option<String> = None;
+                let mut is_stale = false;
+                if let Ok(raw) = std::fs::read_to_string(lock_path) {
+                    if is_lock_content_stale(&raw) {
                         is_stale = true;
+                        expected_stale_raw = Some(raw);
                     }
-                }
-            }
-
-            if is_stale {
-                // Re-verify expected stale owner identity right before attempting an atomic rename
-                // to a unique quarantine path so we never remove a freshly acquired live lock.
-                let identity_still_matches = match expected_stale_raw.as_deref() {
-                    Some(expected) => {
-                        std::fs::read_to_string(lock_path).ok().as_deref() == Some(expected)
-                    }
-                    None => std::fs::metadata(lock_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|d| d > Duration::from_secs(30)),
-                };
-                if identity_still_matches {
-                    let quarantine = unique_lock_quarantine_path(lock_path, "stale");
-                    if std::fs::rename(lock_path, &quarantine).is_ok() {
-                        let safe_to_delete = match expected_stale_raw.as_deref() {
-                            Some(expected) => {
-                                std::fs::read_to_string(&quarantine).ok().as_deref()
-                                    == Some(expected)
-                            }
-                            None => std::fs::read_to_string(&quarantine)
-                                .map(|raw| raw.is_empty() || is_lock_content_stale(&raw))
-                                .unwrap_or(true),
-                        };
-                        if safe_to_delete {
-                            let _ = std::fs::remove_file(&quarantine);
-                        } else {
-                            let _ = std::fs::hard_link(&quarantine, lock_path)
-                                .or_else(|_| std::fs::rename(&quarantine, lock_path));
-                            let _ = std::fs::remove_file(&quarantine);
+                } else if let Ok(meta) = std::fs::metadata(lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified
+                            .elapsed()
+                            .map(|d| d > Duration::from_secs(30))
+                            .unwrap_or(false)
+                        {
+                            is_stale = true;
                         }
-                        continue;
                     }
                 }
-            }
 
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "Timed out acquiring exclusive lock {}",
-                    lock_path.display()
-                ));
+                if is_stale {
+                    let identity_still_matches = match expected_stale_raw.as_deref() {
+                        Some(expected) => {
+                            std::fs::read_to_string(lock_path).ok().as_deref() == Some(expected)
+                        }
+                        None => std::fs::metadata(lock_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|d| d > Duration::from_secs(30)),
+                    };
+                    if identity_still_matches {
+                        let quarantine = unique_lock_quarantine_path(lock_path, "stale");
+                        if std::fs::rename(lock_path, &quarantine).is_ok() {
+                            let safe_to_delete = match expected_stale_raw.as_deref() {
+                                Some(expected) => {
+                                    std::fs::read_to_string(&quarantine).ok().as_deref()
+                                        == Some(expected)
+                                }
+                                None => std::fs::read_to_string(&quarantine)
+                                    .map(|raw| raw.is_empty() || is_lock_content_stale(&raw))
+                                    .unwrap_or(true),
+                            };
+                            if safe_to_delete {
+                                let _ = std::fs::remove_file(&quarantine);
+                            } else {
+                                let _ = std::fs::hard_link(&quarantine, lock_path)
+                                    .or_else(|_| std::fs::rename(&quarantine, lock_path));
+                                let _ = std::fs::remove_file(&quarantine);
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out acquiring exclusive lock {}",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(8));
             }
-            std::thread::sleep(Duration::from_millis(8));
         }
     }
 }
@@ -3634,11 +3710,43 @@ impl InterProcessFileLock {
 impl Drop for InterProcessFileLock {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
-        let _ = self.handle.take();
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut core::ffi::c_void,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn UnlockFileEx(
+                    h_file: *mut core::ffi::c_void,
+                    dw_reserved: u32,
+                    n_number_of_bytes_to_lock_low: u32,
+                    n_number_of_bytes_to_lock_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            if let Some(file) = self.handle.take() {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: core::ptr::null_mut(),
+                };
+                // SAFETY: `file` is valid and still open while `UnlockFileEx` releases the byte lock.
+                unsafe {
+                    let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut ov);
+                }
+                // File handle closes on drop without unlinking the persistent `.lock` file.
+            }
+        }
 
-        // Never delete a lock file that no longer belongs to this exact `pid:nonce` owner.
-        // Retry with bounded backoff (~500 ms total) so Windows Defender / transient NTFS
-        // sharing violations never leave behind an orphaned `.lock` file owned by our live PID.
+        #[cfg(not(target_os = "windows"))]
         for attempt in 0..40u64 {
             match check_lock_file_owner(&self.path, &self.owner_token) {
                 LockOwnerCheck::NotFound | LockOwnerCheck::ForeignOwner => return,
@@ -3735,6 +3843,19 @@ fn load_profile_unlocked(root_dir: &Path) -> UserProfile {
     for candidate in ["profile.json", "profile.json.bak"] {
         let path = root_dir.join(candidate);
         if let Ok(raw) = read_regular_file_bounded(&path, MAX_PROFILE_JSON_BYTES) {
+            // Single-pass streaming deserialization (avoids full serde_json::Value DOM double-parse).
+            if let Ok(parsed) = serde_json::from_slice::<UserProfile>(&raw) {
+                let has_known_key = KNOWN_PROFILE_KEYS.iter().any(|k| {
+                    let kb = k.as_bytes();
+                    let quoted_len = kb.len() + 2;
+                    raw.windows(quoted_len).any(|w| {
+                        w[0] == b'"' && w[quoted_len - 1] == b'"' && &w[1..quoted_len - 1] == kb
+                    })
+                });
+                if has_known_key {
+                    return parsed;
+                }
+            }
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
                 if val.as_object().is_some_and(|obj| {
                     obj.keys().any(|k| KNOWN_PROFILE_KEYS.contains(&k.as_str()))
@@ -3792,6 +3913,48 @@ fn file_bytes_equal(path: &Path, expected: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TokensDiskStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    sha256: [u8; 32],
+}
+
+fn tokens_disk_stamp_from_bytes(root_dir: &Path, encoded: &[u8]) -> Option<TokensDiskStamp> {
+    let meta = std::fs::symlink_metadata(root_dir.join("tokens.enc"))
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())?;
+    if meta.len() != encoded.len() as u64 {
+        return None;
+    }
+    let sha256: [u8; 32] = Sha256::digest(encoded).into();
+    Some(TokensDiskStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        sha256,
+    })
+}
+
+fn read_tokens_disk_stamp(root_dir: &Path) -> Option<TokensDiskStamp> {
+    let path = root_dir.join("tokens.enc");
+    let meta = std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())?;
+    if meta.len() > MAX_TOKENS_ENVELOPE_BYTES {
+        return None;
+    }
+    let bytes = read_regular_file_bounded(&path, MAX_TOKENS_ENVELOPE_BYTES).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    Some(TokensDiskStamp {
+        modified: meta.modified().ok(),
+        len: bytes.len() as u64,
+        sha256,
+    })
+}
+
 fn write_tokens_encoded_with_backup(root_dir: &Path, encoded: &[u8]) -> Result<(), String> {
     atomic_write(&root_dir.join("tokens.enc"), encoded)?;
     let _ = atomic_write(&root_dir.join("tokens.enc.bak"), encoded);
@@ -3813,24 +3976,24 @@ fn load_encrypted_tokens_from_path(
     )
 }
 
-fn load_encrypted_tokens_unlocked(
+fn load_encrypted_tokens_unlocked_with_source(
     root_dir: &Path,
     master_key: &[u8; 32],
-) -> Result<RoamingTokensPlaintext, String> {
+) -> Result<(RoamingTokensPlaintext, bool), String> {
     let candidates = [
-        root_dir.join("tokens.enc"),
-        root_dir.join("tokens.enc.bak"),
-        root_dir.join("tokens.pre-update.enc"),
+        (root_dir.join("tokens.enc"), true),
+        (root_dir.join("tokens.enc.bak"), false),
+        (root_dir.join("tokens.pre-update.enc"), false),
     ];
     let mut saw_any = false;
     let mut first_err: Option<String> = None;
-    for path in &candidates {
+    for (path, is_primary) in &candidates {
         if std::fs::symlink_metadata(path).is_err() {
             continue;
         }
         saw_any = true;
         match load_encrypted_tokens_from_path(path, master_key) {
-            Ok(tokens) => return Ok(tokens),
+            Ok(tokens) => return Ok((tokens, *is_primary)),
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -3839,9 +4002,16 @@ fn load_encrypted_tokens_unlocked(
         }
     }
     if !saw_any {
-        return Ok(RoamingTokensPlaintext::default());
+        return Ok((RoamingTokensPlaintext::default(), false));
     }
     Err(first_err.unwrap_or_else(|| "Failed to load encrypted tokens".to_string()))
+}
+
+fn load_encrypted_tokens_unlocked(
+    root_dir: &Path,
+    master_key: &[u8; 32],
+) -> Result<RoamingTokensPlaintext, String> {
+    load_encrypted_tokens_unlocked_with_source(root_dir, master_key).map(|(tokens, _)| tokens)
 }
 
 fn load_encrypted_tokens(

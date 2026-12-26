@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const HISTORY_STORE_FILENAME: &str = "history_store.json";
+pub const HISTORY_WAL_FILENAME: &str = "history_store.wal.jsonl";
 pub const DEFAULT_MAX_VISITS: usize = 100_000;
 pub const JOURNEY_INACTIVITY_WINDOW_SECS: u64 = 45 * 60;
 const HISTORY_SCHEMA_VERSION: u32 = 1;
@@ -313,6 +314,36 @@ struct HistoryStoreDiskFormatRef<'a> {
     visits: &'a [HistoryVisitRecord],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HistoryWalEntry {
+    url: String,
+    title: String,
+    #[serde(default)]
+    visit_time_unix: u64,
+    #[serde(default)]
+    transition_type: VisitTransitionType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    referrer_visit_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    favicon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_query: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HistoryWalEntryRef<'a> {
+    url: &'a str,
+    title: &'a str,
+    visit_time_unix: u64,
+    transition_type: VisitTransitionType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    referrer_visit_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    favicon_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_query: Option<&'a str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
     pub max_visits: usize,
@@ -326,6 +357,7 @@ pub struct HistoryStore {
     visits_sorted_by_id: bool,
     visits_sorted_by_time: bool,
     all_visits_have_urls: bool,
+    any_visit_has_search_query: bool,
 }
 
 impl Default for HistoryStore {
@@ -348,6 +380,7 @@ impl HistoryStore {
             visits_sorted_by_id: true,
             visits_sorted_by_time: true,
             all_visits_have_urls: true,
+            any_visit_has_search_query: false,
         }
     }
 
@@ -445,6 +478,7 @@ impl HistoryStore {
             .visits
             .windows(2)
             .all(|w| (w[0].visit_time_unix, w[0].id) < (w[1].visit_time_unix, w[1].id));
+        let any_visit_has_search_query = disk.visits.iter().any(|v| v.search_query.is_some());
         Ok(Self {
             max_visits: disk.max_visits.max(100),
             retention: disk.retention,
@@ -457,6 +491,7 @@ impl HistoryStore {
             visits_sorted_by_id,
             visits_sorted_by_time,
             all_visits_have_urls,
+            any_visit_has_search_query,
         })
     }
 
@@ -487,7 +522,114 @@ impl HistoryStore {
             visits: self.active_visits(),
         };
         atomic_write_with_backup(path, &disk)?;
+        Self::compact_wal(&Self::wal_path_for(path))?;
         Ok(())
+    }
+
+    /// Computes the companion append-only JSONL WAL path for a history store JSON file.
+    pub fn wal_path_for(store_path: &Path) -> PathBuf {
+        if store_path
+            .file_name()
+            .is_some_and(|n| n == HISTORY_STORE_FILENAME)
+        {
+            return store_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(HISTORY_WAL_FILENAME);
+        }
+        store_path.with_extension("wal.jsonl")
+    }
+
+    /// Appends a single recorded visit as one compact JSONL line (~120–180 B) to `wal_path`
+    /// instead of rewriting the full `history_store.json`.
+    pub fn append_visit_wal(&self, wal_path: &Path, visit_id: u64) -> Result<bool, HistoryStoreError> {
+        use std::io::Write as _;
+        let active = self.active_visits();
+        let visit_opt = if self.visits_sorted_by_id {
+            active
+                .binary_search_by_key(&visit_id, |v| v.id)
+                .ok()
+                .map(|idx| &active[idx])
+        } else {
+            active.iter().rev().find(|v| v.id == visit_id)
+        };
+        let Some(visit) = visit_opt else {
+            return Ok(false);
+        };
+        let Some(url_rec) = self.urls.get(&visit.url_id) else {
+            return Ok(false);
+        };
+        if let Some(parent) = wal_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let entry = HistoryWalEntryRef {
+            url: &url_rec.url,
+            title: &url_rec.title,
+            visit_time_unix: visit.visit_time_unix,
+            transition_type: visit.transition_type,
+            referrer_visit_id: visit.referrer_visit_id,
+            favicon_url: url_rec.favicon_url.as_deref(),
+            search_query: visit.search_query.as_deref(),
+        };
+        let mut line = Vec::with_capacity(192);
+        serde_json::to_writer(&mut line, &entry)?;
+        line.push(b'\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(wal_path)?;
+        file.write_all(&line)?;
+        file.flush()?;
+        Ok(true)
+    }
+
+    /// Replays all valid JSONL delta entries from `wal_path` into `self` if the file exists.
+    /// Blank lines and corrupted/truncated trailing lines are skipped safely for crash resilience.
+    pub fn replay_wal_if_present(&mut self, wal_path: &Path) -> Result<usize, HistoryStoreError> {
+        use std::io::{BufRead, BufReader};
+        let file = match std::fs::File::open(wal_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(HistoryStoreError::Io(e)),
+        };
+        let reader = BufReader::new(file);
+        let mut replayed = 0usize;
+        for line_res in reader.lines() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<HistoryWalEntry>(trimmed) else {
+                continue;
+            };
+            if self
+                .record_visit(
+                    &entry.url,
+                    &entry.title,
+                    entry.transition_type,
+                    entry.referrer_visit_id,
+                    entry.favicon_url,
+                    entry.search_query,
+                    entry.visit_time_unix,
+                )
+                .is_some()
+            {
+                replayed += 1;
+            }
+        }
+        Ok(replayed)
+    }
+
+    /// Removes the WAL file after a full snapshot save or privacy wipe.
+    pub fn compact_wal(wal_path: &Path) -> Result<(), HistoryStoreError> {
+        match std::fs::remove_file(wal_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HistoryStoreError::Io(e)),
+        }
     }
 
     pub fn url_count(&self) -> usize {
@@ -594,6 +736,9 @@ impl HistoryStore {
         let visit_id = self.next_visit_id;
         self.next_visit_id = next_visit_id_after;
         let inferred_search = search_query.or_else(|| infer_search_query_from_url(trimmed_url));
+        if inferred_search.is_some() {
+            self.any_visit_has_search_query = true;
+        }
 
         if self.visits_sorted_by_time {
             if let Some(last) = self.active_visits().last() {
@@ -716,6 +861,85 @@ impl HistoryStore {
     // ------------------------------------------------------------------------
     // Fuzzy Search + Operators (`site:`, `before:`, `after:`, `type:`) + Pagination
     // ------------------------------------------------------------------------
+
+    /// Fast O(|urls|) deduplicated search scanning `self.urls` directly without walking `self.visits`.
+    /// Supports free-text fuzzy terms and the `site:` operator; ignores time/type operators.
+    pub fn query_unique_urls(&self, query: &str, limit: usize) -> Vec<HistoryQueryItem> {
+        let parsed = parse_history_query(query);
+        let limit = if limit == 0 { 50 } else { limit.min(500) };
+        let prepared_terms: Vec<PreparedHistoryTerm> = parsed
+            .terms
+            .iter()
+            .map(|t| PreparedHistoryTerm::new(t))
+            .collect();
+        let mut hay_buf = String::new();
+        let mut matched: Vec<(&HistoryUrlRecord, i64)> =
+            Vec::with_capacity(self.urls.len().min(256));
+
+        for url_rec in self.urls.values() {
+            if let Some(ref site) = parsed.site {
+                if !domain_matches_ascii_ci(&url_rec.domain, site) {
+                    continue;
+                }
+            }
+            let mut total_score = 0i64;
+            if !prepared_terms.is_empty() {
+                let mut ok = true;
+                for term in &prepared_terms {
+                    let s_title = term
+                        .score_with_buf(&url_rec.title, &mut hay_buf)
+                        .map(|s| s + 25);
+                    let s_url = term.score_with_buf(&url_rec.url, &mut hay_buf);
+                    match s_title.max(s_url) {
+                        Some(sc) => total_score = total_score.saturating_add(sc),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+            }
+            matched.push((url_rec, total_score));
+        }
+
+        let end = limit.min(matched.len());
+        if end > 0 {
+            let cmp = |a: &(&HistoryUrlRecord, i64), b: &(&HistoryUrlRecord, i64)| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.0.last_visit_unix.cmp(&a.0.last_visit_unix))
+                    .then_with(|| b.0.id.cmp(&a.0.id))
+            };
+            if end < matched.len() {
+                matched.select_nth_unstable_by(end - 1, cmp);
+                matched[..end].sort_by(cmp);
+            } else {
+                matched.sort_by(cmp);
+            }
+        }
+
+        matched[..end]
+            .iter()
+            .map(|&(url_rec, match_score)| HistoryQueryItem {
+                visit_id: 0,
+                url_id: url_rec.id,
+                url: url_rec.url.clone(),
+                title: url_rec.title.clone(),
+                domain: url_rec.domain.clone(),
+                visit_time_unix: url_rec.last_visit_unix,
+                transition_type: VisitTransitionType::Link,
+                referrer_visit_id: None,
+                dwell_time_ms: url_rec.total_dwell_ms,
+                search_query: None,
+                visit_count: url_rec.visit_count,
+                typed_count: url_rec.typed_count,
+                favicon_url: url_rec.favicon_url.clone(),
+                match_score,
+            })
+            .collect()
+    }
 
     pub fn query(&self, params: &HistoryQueryParams) -> HistoryQueryPage {
         let parsed = parse_history_query(&params.query);
@@ -840,6 +1064,117 @@ impl HistoryStore {
                 limit,
                 has_more: end < total_matches,
             };
+        }
+
+        // Fast O(|urls|) deduplicated path when no time/type filters or per-visit search queries apply.
+        // Preserves exact `HistoryQueryPage` fields (including real `visit_id` and `transition_type`)
+        // by resolving only the paginated winning `url_id`s back to their newest visit.
+        if params.deduplicate_urls
+            && !prepared_terms.is_empty()
+            && effective_since.is_none()
+            && effective_until.is_none()
+            && effective_type.is_none()
+            && self.visits_sorted_by_time
+            && self.all_visits_have_urls
+            && !self.any_visit_has_search_query
+        {
+            let mut hay_buf = String::new();
+            let mut matched_urls: Vec<(&HistoryUrlRecord, i64)> =
+                Vec::with_capacity(self.urls.len().min(256));
+            for url_rec in self.urls.values() {
+                if let Some(ref site) = effective_site {
+                    if !domain_matches_ascii_ci(&url_rec.domain, site) {
+                        continue;
+                    }
+                }
+                let mut total_score = 0i64;
+                let mut ok = true;
+                for term in &prepared_terms {
+                    let s_title = term
+                        .score_with_buf(&url_rec.title, &mut hay_buf)
+                        .map(|s| s + 25);
+                    let s_url = term.score_with_buf(&url_rec.url, &mut hay_buf);
+                    match s_title.max(s_url) {
+                        Some(sc) => total_score = total_score.saturating_add(sc),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    matched_urls.push((url_rec, total_score));
+                }
+            }
+            let total_matches = matched_urls.len();
+            let start = params.offset.min(total_matches);
+            let end = start.saturating_add(limit).min(total_matches);
+            if start < end {
+                let cmp = |a: &(&HistoryUrlRecord, i64), b: &(&HistoryUrlRecord, i64)| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| b.0.last_visit_unix.cmp(&a.0.last_visit_unix))
+                        .then_with(|| b.0.id.cmp(&a.0.id))
+                };
+                if end < total_matches {
+                    matched_urls.select_nth_unstable_by(end - 1, cmp);
+                    matched_urls[..end].sort_by(cmp);
+                } else {
+                    matched_urls.sort_by(cmp);
+                }
+                // Only use the URL-first result directly when no `(score, last_visit_unix)` tie
+                // crosses the page window boundary (ties break by newest `visit.id` in full scan).
+                let has_internal_or_boundary_tie = (start..end).any(|i| {
+                    let (u, s) = matched_urls[i];
+                    (i > 0 && matched_urls[i - 1].1 == s && matched_urls[i - 1].0.last_visit_unix == u.last_visit_unix)
+                        || (i + 1 < total_matches
+                            && matched_urls[i + 1].1 == s
+                            && matched_urls[i + 1].0.last_visit_unix == u.last_visit_unix)
+                });
+                if !has_internal_or_boundary_tie {
+                    let mut needed: HashMap<u64, usize> =
+                        HashMap::with_capacity(end - start);
+                    let mut resolved: Vec<Option<&HistoryVisitRecord>> = vec![None; end - start];
+                    for (slot, &(url_rec, _)) in matched_urls[start..end].iter().enumerate() {
+                        needed.insert(url_rec.id, slot);
+                    }
+                    let mut remaining = needed.len();
+                    for visit in active.iter().rev() {
+                        if let Some(&slot) = needed.get(&visit.url_id) {
+                            if resolved[slot].is_none() {
+                                resolved[slot] = Some(visit);
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if remaining == 0 {
+                        let page_items: Vec<HistoryQueryItem> = matched_urls[start..end]
+                            .iter()
+                            .zip(resolved)
+                            .filter_map(|(&(url_rec, score), v_opt)| {
+                                v_opt.map(|v| build_query_item(v, url_rec, score))
+                            })
+                            .collect();
+                        return HistoryQueryPage {
+                            items: page_items,
+                            total_matches,
+                            offset: start,
+                            limit,
+                            has_more: end < total_matches,
+                        };
+                    }
+                }
+            } else {
+                return HistoryQueryPage {
+                    items: Vec::new(),
+                    total_matches,
+                    offset: start,
+                    limit,
+                    has_more: false,
+                };
+            }
         }
 
         // Collect lightweight references first and only clone Strings for the paginated slice
@@ -1382,6 +1717,7 @@ impl HistoryStore {
         self.visits_sorted_by_id = true;
         self.visits_sorted_by_time = true;
         self.all_visits_have_urls = true;
+        self.any_visit_has_search_query = false;
         self.urls.clear();
         self.url_to_id.clear();
     }
@@ -4127,6 +4463,104 @@ mod tests {
         assert!(!stats.daily_volume[0].date.starts_with("1969"));
         let csv = big_store.export_csv();
         assert!(!csv.contains("1969-"));
+    }
+
+    #[test]
+    fn test_query_unique_urls_and_wal_append_replay_compact() {
+        let dir = temp_test_dir("wal_and_unique");
+        let store_path = dir.join(HISTORY_STORE_FILENAME);
+        let wal_path = HistoryStore::wal_path_for(&store_path);
+        assert_eq!(wal_path, dir.join(HISTORY_WAL_FILENAME));
+
+        let mut store = HistoryStore::new(1_000);
+        let base_ts = 1_760_000_000u64;
+        let v1 = store
+            .record_visit(
+                "https://docs.rs/serde",
+                "Serde Docs",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                base_ts,
+            )
+            .unwrap();
+        let v2 = store
+            .record_visit(
+                "https://docs.rs/serde",
+                "Serde Docs Updated",
+                VisitTransitionType::Link,
+                Some(v1),
+                None,
+                None,
+                base_ts + 10,
+            )
+            .unwrap();
+        let _v3 = store
+            .record_visit(
+                "https://example.org/other",
+                "Other Site",
+                VisitTransitionType::Link,
+                None,
+                None,
+                None,
+                base_ts + 20,
+            )
+            .unwrap();
+
+        let unique = store.query_unique_urls("serde", 10);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].url, "https://docs.rs/serde");
+        assert_eq!(unique[0].visit_count, 2);
+
+        let via_query = store.query(&HistoryQueryParams {
+            query: "serde".into(),
+            limit: 10,
+            deduplicate_urls: true,
+            ..Default::default()
+        });
+        assert_eq!(via_query.total_matches, 1);
+        assert_eq!(via_query.items[0].visit_id, v2);
+        assert_eq!(via_query.items[0].transition_type, VisitTransitionType::Link);
+
+        // Save base snapshot, then append a single delta visit to WAL.
+        store.save_to_path(&store_path).unwrap();
+        assert!(!wal_path.exists());
+
+        let v4 = store
+            .record_visit(
+                "https://rust-lang.org/learn",
+                "Learn Rust",
+                VisitTransitionType::Typed,
+                None,
+                None,
+                None,
+                base_ts + 30,
+            )
+            .unwrap();
+        assert!(store.append_visit_wal(&wal_path, v4).unwrap());
+        let wal_len = std::fs::metadata(&wal_path).unwrap().len();
+        assert!(wal_len > 0 && wal_len < 512, "unexpected WAL entry size: {wal_len}");
+
+        // Append a truncated crash tail line; replay must ignore it gracefully.
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        f.write_all(b"{\"url\":\"https://broken").unwrap();
+        drop(f);
+
+        let mut recovered = HistoryStore::load_from_path(&store_path).unwrap();
+        assert_eq!(recovered.visit_count(), 3);
+        let replayed = recovered.replay_wal_if_present(&wal_path).unwrap();
+        assert_eq!(replayed, 1);
+        assert_eq!(recovered.visit_count(), 4);
+        assert_eq!(recovered.query_unique_urls("rust-lang", 5).len(), 1);
+
+        // Full save compacts (removes) the WAL automatically.
+        recovered.save_to_path(&store_path).unwrap();
+        assert!(!wal_path.exists());
+        assert_eq!(recovered.replay_wal_if_present(&wal_path).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

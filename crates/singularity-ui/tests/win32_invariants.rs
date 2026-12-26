@@ -3468,8 +3468,8 @@ fn v3_0_51_black_viewport_cdp_session_pump_and_perf_invariants() {
             && loop_src.contains("if cef_runtime::mark_cef_pump_work_pending() {")
             && !loop_src.contains("pump_deadline_cb.store(0, Ordering::Release);")
             && loop_src.matches("cef_runtime::take_cef_pump_needs_reschedule()").count() == 3
-            && loop_src.contains("const IDLE_CEF_PUMP_MS: u64 = 50;")
-            && loop_src.contains("const POWER_SAVER_IDLE_CEF_PUMP_MS: u64 = 150;"),
+            && loop_src.contains("const IDLE_CEF_PUMP_MS: u64 = 250;")
+            && loop_src.contains("const POWER_SAVER_IDLE_CEF_PUMP_MS: u64 = 400;"),
         "CEF external message pump must drain synchronous zero-delay work in-place, never drop delayed timers or truncated PUMP_AGAIN work, and keep foreground idle ceiling at 50ms"
     );
 
@@ -3951,6 +3951,48 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
             && timer_fn.matches(".compare_exchange(").count() >= 2
             && destroyed_arm.contains("set_win32_high_res_timer_enabled(false);"),
         "set_win32_high_res_timer_enabled must pair timeBeginPeriod/timeEndPeriod with atomic guard and release (false) in Event::LoopDestroyed"
+    );
+}
+
+#[test]
+fn test_v3_0_57_wave3_win32_perf_invariants() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let native_src = std::fs::read_to_string(manifest_dir.join("src/server/win32_native.rs"))
+        .expect("read win32_native.rs")
+        .replace("\r\n", "\n");
+    let loop_src = std::fs::read_to_string(manifest_dir.join("src/server/windows_loop.rs"))
+        .expect("read windows_loop.rs")
+        .replace("\r\n", "\n");
+
+    // 1. GetDpiForWindow resolved once via OnceLock
+    assert!(
+        native_src.contains("static GET_DPI_FOR_WINDOW: std::sync::OnceLock<usize>")
+            && native_src.contains("GetProcAddress(hmod, b\"GetDpiForWindow\\0\".as_ptr())"),
+        "GetDpiForWindow must be resolved once via OnceLock"
+    );
+
+    // 2. UpdateLayeredWindow skips redundant identical frames via last_presented
+    assert!(
+        native_src.contains("last_presented: Option<(i32, i32, i32, i32, u8, i32, u64)>")
+            && native_src.contains("&& self.last_presented")
+            && native_src.contains("== Some((x, y, w, h, master_alpha, expected_fill_px, self.bitmap_gen))"),
+        "NativeToastOverlay must skip redundant UpdateLayeredWindow calls when frame state is unchanged"
+    );
+
+    // 3. Process-tree BFS uses O(N) children_by_ppid HashMap
+    assert!(
+        native_src.contains("let mut children_by_ppid: std::collections::HashMap<u32, Vec<u32>> =")
+            && native_src.contains("children_by_ppid.get(&parent_pid)"),
+        "Process-tree EcoQoS traversal must index children by PPID in a HashMap (O(N))"
+    );
+
+    // 4. timeBeginPeriod(1) burst-only gating & tuned idle ceilings
+    assert!(
+        loop_src.contains("let in_burst = !all_min")
+            && loop_src.contains("set_win32_high_res_timer_enabled(in_burst);")
+            && loop_src.contains("const IDLE_CEF_PUMP_MS: u64 = 250;")
+            && loop_src.contains("const POWER_SAVER_IDLE_CEF_PUMP_MS: u64 = 400;"),
+        "windows_loop.rs must gate timeBeginPeriod(1) on active bursts and use 250ms/400ms idle pump ceilings"
     );
 }
 

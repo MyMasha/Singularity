@@ -462,6 +462,7 @@ fn verify_authenticode_signed_file(path: &Path) -> bool {
     const WTD_STATEACTION_VERIFY: u32 = 1;
     const WTD_STATEACTION_CLOSE: u32 = 2;
     const WTD_REVOCATION_CHECK_CHAIN: u32 = 0x0000_0040;
+    const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
     if !is_safe_regular_file(path, None, true) {
         return false;
     }
@@ -489,10 +490,11 @@ fn verify_authenticode_signed_file(path: &Path) -> bool {
         dw_state_action: WTD_STATEACTION_VERIFY,
         h_wvt_state_data: core::ptr::null_mut(),
         pwsz_url_reference: core::ptr::null(),
-        dw_prov_flags: WTD_REVOCATION_CHECK_CHAIN,
+        dw_prov_flags: WTD_REVOCATION_CHECK_CHAIN | WTD_CACHE_ONLY_URL_RETRIEVAL,
         dw_ui_context: 0,
         p_signature_settings: core::ptr::null_mut(),
     };
+    // SAFETY: `action`, `file_info`, and `data` remain pinned on stack for both VERIFY and CLOSE calls.
     let status = unsafe {
         let st = WinVerifyTrust(
             (-1isize) as *mut core::ffi::c_void,
@@ -760,24 +762,127 @@ fn bootstrap_windows_cef_widevine_cdm(cef_profile_dir: &Path) -> bool {
     false
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WidevineVerifiedStamp {
+    path: String,
+    size: u64,
+    mtime_secs: u64,
+    sha256: String,
+    prefs_patched: bool,
+}
+
+fn widevine_stamp_path(cef_profile_dir: &Path) -> PathBuf {
+    cef_profile_dir
+        .join("Default")
+        .join("widevine-verified-stamp.json")
+}
+
+fn file_size_and_mtime_secs(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+#[cfg(target_os = "windows")]
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn load_widevine_stamp(cef_profile_dir: &Path) -> Option<WidevineVerifiedStamp> {
+    let path = widevine_stamp_path(cef_profile_dir);
+    if !is_safe_regular_file(&path, Some(16_384), true) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_widevine_stamp(cef_profile_dir: &Path, stamp: &WidevineVerifiedStamp) {
+    let path = widevine_stamp_path(cef_profile_dir);
+    if let Ok(bytes) = serde_json::to_vec(stamp) {
+        let _ = atomic_write_regular_file(&path, &bytes);
+    }
+}
+
 /// Prepares the Chromium CEF profile for Widevine CDM playback:
-/// 1. Sets `profile.default_content_setting_values.protected_media_identifier = 1` in
+/// 1. Uses a verified stamp (`Default/widevine-verified-stamp.json`) on steady-state boots to
+///    skip `WinVerifyTrust` and full `Preferences` JSON DOM parsing when metadata is unchanged.
+/// 2. Sets `profile.default_content_setting_values.protected_media_identifier = 1` in
 ///    `<cef_profile_dir>/Default/Preferences` without clobbering existing JSON keys.
-/// 2. On Windows, verifies or atomically seeds `<cef_profile_dir>/WidevineCdm` from an existing
+/// 3. On Windows, verifies or atomically seeds `<cef_profile_dir>/WidevineCdm` from an existing
 ///    Chrome, Edge, or Brave Widevine CDM directory (refusing symlinks throughout).
 ///
 /// Returns `true` if Widevine CDM is ready/present or if the protected media preference was
 /// successfully configured.
 pub fn ensure_cef_widevine_ready(cef_profile_dir: &Path) -> bool {
-    let prefs_ok = ensure_cef_preferences_protected_media(cef_profile_dir);
     #[cfg(target_os = "windows")]
     {
+        let widevine_root = cef_profile_dir.join("WidevineCdm");
+        if let Some(stamp) = load_widevine_stamp(cef_profile_dir) {
+            if stamp.prefs_patched {
+                if let Some(existing_dir) = resolve_valid_cef_widevine_hint_dir(&widevine_root) {
+                    let dll_path = widevine_dll_path(&existing_dir);
+                    if let Some((size, mtime_secs)) = file_size_and_mtime_secs(&dll_path) {
+                        let clean_dir = strip_win_verbatim_prefix(&existing_dir);
+                        if stamp.path == clean_dir
+                            && stamp.size == size
+                            && stamp.mtime_secs == mtime_secs
+                            && !stamp.sha256.is_empty()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let prefs_ok = ensure_cef_preferences_protected_media(cef_profile_dir);
         let cdm_ok = bootstrap_windows_cef_widevine_cdm(cef_profile_dir);
+        if cdm_ok && prefs_ok {
+            if let Some(existing_dir) = resolve_valid_cef_widevine_hint_dir(&widevine_root) {
+                let dll_path = widevine_dll_path(&existing_dir);
+                if let (Some((size, mtime_secs)), Some(sha256)) = (
+                    file_size_and_mtime_secs(&dll_path),
+                    sha256_file_hex(&dll_path),
+                ) {
+                    save_widevine_stamp(
+                        cef_profile_dir,
+                        &WidevineVerifiedStamp {
+                            path: strip_win_verbatim_prefix(&existing_dir),
+                            size,
+                            mtime_secs,
+                            sha256,
+                            prefs_patched: true,
+                        },
+                    );
+                }
+            }
+        }
         cdm_ok || prefs_ok
     }
     #[cfg(not(target_os = "windows"))]
     {
-        prefs_ok
+        let _ = (load_widevine_stamp, save_widevine_stamp, file_size_and_mtime_secs);
+        ensure_cef_preferences_protected_media(cef_profile_dir)
     }
 }
 
@@ -944,10 +1049,9 @@ mod windows_drm {
             Some(Cow::Owned(format!("http://{rest}")))
         } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "wss://") {
             Some(Cow::Owned(format!("https://{rest}")))
-        } else if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "ws://") {
-            Some(Cow::Owned(format!("http://{rest}")))
         } else {
-            None
+            strip_prefix_ignore_ascii_case(trimmed, "ws://")
+                .map(|rest| Cow::Owned(format!("http://{rest}")))
         }
     }
 
@@ -1119,6 +1223,114 @@ mod windows_drm {
         let hr = ((*vtbl).query_interface)(raw_ptr, &IID_ICOREWEBVIEW2_8, &mut out_ptr);
         if hr >= 0 && !out_ptr.is_null() {
             Some(core::mem::transmute::<*mut core::ffi::c_void, ICoreWebView2_8>(out_ptr))
+        } else {
+            None
+        }
+    }
+
+    /// Queries `ICoreWebView2_3` from `ICoreWebView2` via COM `IUnknown::QueryInterface`
+    /// to support `TrySuspend` / `Resume` on idle non-audible DRM tabs.
+    unsafe fn query_webview2_3(
+        core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_3};
+        const _: () = assert!(
+            core::mem::size_of::<ICoreWebView2>() == core::mem::size_of::<*mut core::ffi::c_void>()
+        );
+        const _: () = assert!(
+            core::mem::size_of::<ICoreWebView2_3>()
+                == core::mem::size_of::<*mut core::ffi::c_void>()
+        );
+        #[repr(C)]
+        struct ComGuid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        #[repr(C)]
+        struct IUnknownVtblRaw {
+            query_interface: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *const ComGuid,
+                *mut *mut core::ffi::c_void,
+            ) -> i32,
+            _add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+            _release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+        }
+        // IID of ICoreWebView2_3: A0D6DF20-3B92-416D-AA0C-437A9C727857
+        const IID_ICOREWEBVIEW2_3: ComGuid = ComGuid {
+            data1: 0xa0d6_df20,
+            data2: 0x3b92,
+            data3: 0x416d,
+            data4: [0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57],
+        };
+        let raw_ptr = *(core_wv as *const ICoreWebView2 as *const *mut core::ffi::c_void);
+        if raw_ptr.is_null() {
+            return None;
+        }
+        let vtbl = *(raw_ptr as *const *const IUnknownVtblRaw);
+        if vtbl.is_null() {
+            return None;
+        }
+        let mut out_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let hr = ((*vtbl).query_interface)(raw_ptr, &IID_ICOREWEBVIEW2_3, &mut out_ptr);
+        if hr >= 0 && !out_ptr.is_null() {
+            Some(core::mem::transmute::<*mut core::ffi::c_void, ICoreWebView2_3>(out_ptr))
+        } else {
+            None
+        }
+    }
+
+    /// Queries `ICoreWebView2_19` from `ICoreWebView2` via COM `IUnknown::QueryInterface`
+    /// to support `SetMemoryUsageTargetLevel` (`LOW` / `NORMAL`) on background DRM tabs.
+    unsafe fn query_webview2_19(
+        core_wv: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_19> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_19};
+        const _: () = assert!(
+            core::mem::size_of::<ICoreWebView2>() == core::mem::size_of::<*mut core::ffi::c_void>()
+        );
+        const _: () = assert!(
+            core::mem::size_of::<ICoreWebView2_19>()
+                == core::mem::size_of::<*mut core::ffi::c_void>()
+        );
+        #[repr(C)]
+        struct ComGuid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        #[repr(C)]
+        struct IUnknownVtblRaw {
+            query_interface: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *const ComGuid,
+                *mut *mut core::ffi::c_void,
+            ) -> i32,
+            _add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+            _release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+        }
+        // IID of ICoreWebView2_19: 6921F954-79B0-437F-A997-C85811897C68
+        const IID_ICOREWEBVIEW2_19: ComGuid = ComGuid {
+            data1: 0x6921_f954,
+            data2: 0x79b0,
+            data3: 0x437f,
+            data4: [0xa9, 0x97, 0xc8, 0x58, 0x11, 0x89, 0x7c, 0x68],
+        };
+        let raw_ptr = *(core_wv as *const ICoreWebView2 as *const *mut core::ffi::c_void);
+        if raw_ptr.is_null() {
+            return None;
+        }
+        let vtbl = *(raw_ptr as *const *const IUnknownVtblRaw);
+        if vtbl.is_null() {
+            return None;
+        }
+        let mut out_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+        let hr = ((*vtbl).query_interface)(raw_ptr, &IID_ICOREWEBVIEW2_19, &mut out_ptr);
+        if hr >= 0 && !out_ptr.is_null() {
+            Some(core::mem::transmute::<*mut core::ffi::c_void, ICoreWebView2_19>(out_ptr))
         } else {
             None
         }
@@ -1819,6 +2031,53 @@ mod windows_drm {
         pub fn is_audio_muted(&self) -> bool {
             self.muted.load(Ordering::Acquire)
         }
+
+        /// Attempts to suspend this DRM WebView2 via `ICoreWebView2_3::TrySuspend`.
+        /// Refuses to suspend when `audible` or `pip_active` is `true` so live playback is never killed.
+        #[allow(dead_code)]
+        pub fn try_suspend(&self, audible: bool, pip_active: bool) -> bool {
+            if audible || pip_active {
+                return false;
+            }
+            // SAFETY: `query_webview2_3` returns an AddRef'd COM pointer checked for null before call.
+            unsafe {
+                query_webview2_3(&self.webview.webview())
+                    .and_then(|wv3| wv3.TrySuspend(None).ok())
+                    .is_some()
+            }
+        }
+
+        /// Resumes a previously suspended DRM WebView2 via `ICoreWebView2_3::Resume`.
+        #[allow(dead_code)]
+        pub fn resume(&self) -> bool {
+            // SAFETY: `query_webview2_3` returns an AddRef'd COM pointer checked for null before call.
+            unsafe {
+                query_webview2_3(&self.webview.webview())
+                    .and_then(|wv3| wv3.Resume().ok())
+                    .is_some()
+            }
+        }
+
+        /// Adjusts WebView2 memory usage target (`LOW` when `low == true`, `NORMAL` otherwise)
+        /// via `ICoreWebView2_19::SetMemoryUsageTargetLevel`.
+        #[allow(dead_code)]
+        pub fn set_memory_usage_target_low(&self, low: bool) -> bool {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+            };
+            let level = if low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            // SAFETY: `query_webview2_19` returns an AddRef'd COM pointer checked for null before call.
+            unsafe {
+                query_webview2_19(&self.webview.webview())
+                    .and_then(|wv19| wv19.SetMemoryUsageTargetLevel(level).ok())
+                    .is_some()
+            }
+        }
     }
 
     impl Drop for DrmWebViewHandle {
@@ -1877,11 +2136,9 @@ pub fn inspect_widevine_status(cef_profile_dir: &Path) -> WidevineStatusReport {
             if let Some((ver, valid_dir)) =
                 find_newest_widevine_candidate(std::slice::from_ref(cdm_root))
             {
-                if read_manifest_version(&valid_dir).is_some() {
-                    detected_version = Some(ver);
-                    ready_dir = Some(valid_dir);
-                    break;
-                }
+                detected_version = Some(ver);
+                ready_dir = Some(valid_dir);
+                break;
             }
         }
     }

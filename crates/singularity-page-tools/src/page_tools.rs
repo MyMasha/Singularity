@@ -1616,6 +1616,8 @@ pub struct ExtractedArticle {
     pub word_count: usize,
     pub reading_time_minutes: u32,
     pub toc: Vec<HeadingAnchor>,
+    #[serde(skip)]
+    pub(crate) pre_sanitized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1765,6 +1767,7 @@ impl ReaderModeExtractor {
             word_count,
             reading_time_minutes,
             toc,
+            pre_sanitized: true,
         }
     }
 
@@ -1819,12 +1822,13 @@ impl ReaderModeExtractor {
             toc_html.push_str("<nav class=\"toc\" aria-label=\"Table of Contents\"><strong>Contents</strong><ul>");
             for h in &article.toc {
                 let indent = (h.level.saturating_sub(1) as usize) * 12;
-                toc_html.push_str(&format!(
+                let _ = write!(
+                    toc_html,
                     "<li style=\"margin-left:{}px\"><a href=\"#{}\">{}</a></li>",
                     indent,
                     html_escape(&h.id),
                     html_escape(&h.text)
-                ));
+                );
             }
             toc_html.push_str("</ul></nav>");
         }
@@ -1841,6 +1845,14 @@ impl ReaderModeExtractor {
             )
         } else {
             String::new()
+        };
+
+        let sanitized_owned;
+        let content_html: &str = if article.pre_sanitized {
+            &article.content_html
+        } else {
+            sanitized_owned = sanitize_html_for_offline_archive(&article.content_html);
+            &sanitized_owned
         };
 
         format!(
@@ -1887,7 +1899,7 @@ impl ReaderModeExtractor {
             words = article.word_count,
             mins = article.reading_time_minutes,
             toc = toc_html,
-            content = sanitize_html_for_offline_archive(&article.content_html),
+            content = content_html,
         )
     }
 }
@@ -5720,6 +5732,7 @@ mod tests {
             word_count: 1,
             reading_time_minutes: 1,
             toc: Vec::new(),
+            pre_sanitized: false,
         };
         let reader_html = ReaderModeExtractor::render_reader_page_html(
             &malicious_article,

@@ -15,13 +15,17 @@ use singularity_settings_registry::schema::SettingValue;
 use singularity_ui::api_v3::apply_permission_prompt_decision;
 use singularity_ui::default_browser::is_safe_cli_launch_url;
 use singularity_ui::extensions::{
-    extension_allows_url, parse_omaha_update_xml, stage_extension_for_review, ExtensionMeta,
-    NativeMessagingHost, SiteAccessMode,
+    extension_allows_url, parse_omaha_update_xml, ExtensionMeta, NativeMessagingHost,
+    SiteAccessMode,
 };
+#[cfg(unix)]
+use singularity_ui::extensions::stage_extension_for_review;
 use singularity_ui::roaming_store::{
     apply_media_timestamp_to_url, classify_tracker_or_malicious_cookie, unix_now, CookieThreatKind,
-    EncryptedAuthTokenRecord, RoamingSingularityStore,
+    RoamingSingularityStore,
 };
+#[cfg(unix)]
+use singularity_ui::roaming_store::EncryptedAuthTokenRecord;
 use singularity_ui::server::{
     classify_external_protocol_url, parse_http_url_authority, sanitize_suggested_filename,
     spawn_headless_ipc_server, ExternalProtocolVerdict,
@@ -99,11 +103,13 @@ impl LiveTestServer {
         );
         assert_eq!(status, "200 OK", "bootstrap POST / must return 200 OK");
         let html = String::from_utf8_lossy(&html_bytes);
-        let marker = "const SINGULARITY_IPC_TOKEN = \"";
-        let start = html
-            .find(marker)
-            .expect("bootstrapped UI HTML must contain SINGULARITY_IPC_TOKEN")
-            + marker.len();
+        let start = [
+            "window.__SINGULARITY_IPC_TOKEN__=\"",
+            "const SINGULARITY_IPC_TOKEN = \"",
+        ]
+        .iter()
+        .find_map(|m| html.find(m).map(|idx| idx + m.len()))
+        .expect("bootstrapped UI HTML must contain SINGULARITY_IPC_TOKEN");
         let end = html[start..]
             .find('"')
             .expect("closing quote for SINGULARITY_IPC_TOKEN");

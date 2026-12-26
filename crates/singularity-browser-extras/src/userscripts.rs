@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Maximum single userscript size accepted on import (4 MiB).
 pub const MAX_USERSCRIPT_BYTES: usize = 4 * 1024 * 1024;
@@ -1496,19 +1497,178 @@ struct UserscriptExportBundle {
 }
 
 #[derive(Serialize)]
-struct UserscriptExportBundleRef<'a> {
+struct UserscriptExportBundleRefOwned {
     format: &'static str,
     exported_unix: u64,
-    scripts: Vec<&'a UserScriptRecord>,
+    scripts: Vec<UserScriptRecord>,
+}
+
+const MAX_SOURCE_LRU_ENTRIES: usize = 32;
+const MAX_SOURCE_LRU_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct SourceLruCache {
+    entries: VecDeque<(String, Arc<str>)>,
+    total_bytes: usize,
+}
+
+impl SourceLruCache {
+    fn get(&mut self, id: &str) -> Option<Arc<str>> {
+        let pos = self.entries.iter().position(|(k, _)| k == id)?;
+        let entry = self.entries.remove(pos)?;
+        let val = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, id: &str, source: Arc<str>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == id) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        let len = source.len();
+        if len > MAX_SOURCE_LRU_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_SOURCE_LRU_ENTRIES
+            || self.total_bytes.saturating_add(len) > MAX_SOURCE_LRU_BYTES
+        {
+            let Some((_, evicted)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back((id.to_string(), source));
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == id) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct HostScriptIndex {
+    exact_hosts: HashMap<String, Vec<String>>,
+    suffix_hosts: HashMap<String, Vec<String>>,
+    wildcard_ids: Vec<String>,
+}
+
+impl HostScriptIndex {
+    fn rebuild(scripts: &BTreeMap<String, UserScriptRecord>) -> Self {
+        let mut idx = Self::default();
+        for rec in scripts.values() {
+            if !rec.enabled {
+                continue;
+            }
+            let mut is_wildcard = !rec.meta.includes.is_empty();
+            for pat in &rec.meta.matches {
+                let p = pat.trim();
+                if p == "<all_urls>" {
+                    is_wildcard = true;
+                    continue;
+                }
+                let Some(sep) = p.find("://") else {
+                    is_wildcard = true;
+                    continue;
+                };
+                let scheme = &p[..sep];
+                if scheme.eq_ignore_ascii_case("file") {
+                    continue;
+                }
+                let rest = &p[sep + 3..];
+                let Some(slash_idx) = rest.find('/') else {
+                    is_wildcard = true;
+                    continue;
+                };
+                let Some(p_host) = extract_bracketed_or_plain_host(&rest[..slash_idx], true) else {
+                    is_wildcard = true;
+                    continue;
+                };
+                if p_host == "*" {
+                    is_wildcard = true;
+                } else if let Some(base) = p_host.strip_prefix("*.") {
+                    if base.is_empty() {
+                        is_wildcard = true;
+                    } else {
+                        let key = base.to_ascii_lowercase();
+                        let bucket = idx.suffix_hosts.entry(key).or_default();
+                        if bucket.last().map(String::as_str) != Some(rec.id.as_str()) {
+                            bucket.push(rec.id.clone());
+                        }
+                    }
+                } else {
+                    let key = p_host.to_ascii_lowercase();
+                    let bucket = idx.exact_hosts.entry(key).or_default();
+                    if bucket.last().map(String::as_str) != Some(rec.id.as_str()) {
+                        bucket.push(rec.id.clone());
+                    }
+                }
+            }
+            if is_wildcard {
+                idx.wildcard_ids.push(rec.id.clone());
+            }
+        }
+        idx
+    }
+
+    fn collect_candidates<'a>(&'a self, host_lower: &str, out: &mut BTreeSet<&'a str>) {
+        if let Some(ids) = self.exact_hosts.get(host_lower) {
+            for id in ids {
+                out.insert(id.as_str());
+            }
+        }
+        if let Some(ids) = self.suffix_hosts.get(host_lower) {
+            for id in ids {
+                out.insert(id.as_str());
+            }
+        }
+        let mut cursor = host_lower;
+        while let Some(dot) = cursor.find('.') {
+            let parent = &cursor[dot + 1..];
+            if parent.is_empty() {
+                break;
+            }
+            if let Some(ids) = self.suffix_hosts.get(parent) {
+                for id in ids {
+                    out.insert(id.as_str());
+                }
+            }
+            cursor = parent;
+        }
+        for id in &self.wildcard_ids {
+            out.insert(id.as_str());
+        }
+    }
 }
 
 /// Manages installed userscripts under `<root>/userscripts/`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UserscriptManager {
     root_dir: PathBuf,
     scripts: BTreeMap<String, UserScriptRecord>,
+    host_index: HostScriptIndex,
+    source_cache: Mutex<SourceLruCache>,
     index_dirty: bool,
     last_kv_save: Option<std::time::Instant>,
+}
+
+impl Clone for UserscriptManager {
+    fn clone(&self) -> Self {
+        Self {
+            root_dir: self.root_dir.clone(),
+            scripts: self.scripts.clone(),
+            host_index: self.host_index.clone(),
+            source_cache: Mutex::new(SourceLruCache::default()),
+            index_dirty: self.index_dirty,
+            last_kv_save: self.last_kv_save,
+        }
+    }
 }
 
 impl Drop for UserscriptManager {
@@ -1566,6 +1726,8 @@ impl UserscriptManager {
         let mut mgr = Self {
             root_dir: dir,
             scripts: BTreeMap::new(),
+            host_index: HostScriptIndex::default(),
+            source_cache: Mutex::new(SourceLruCache::default()),
             index_dirty: false,
             last_kv_save: None,
         };
@@ -1580,8 +1742,8 @@ impl UserscriptManager {
                     continue;
                 }
                 let src_path = mgr.root_dir.join(format!("{}.user.js", entry.id));
-                let source = fs::read_to_string(&src_path).unwrap_or_default();
-                if source.is_empty() {
+                let meta_ok = fs::metadata(&src_path).is_ok_and(|m| m.is_file() && m.len() > 0);
+                if !meta_ok {
                     continue;
                 }
                 mgr.scripts.insert(
@@ -1589,7 +1751,7 @@ impl UserscriptManager {
                     UserScriptRecord {
                         id: entry.id,
                         meta: entry.meta,
-                        source,
+                        source: String::new(),
                         enabled: entry.enabled,
                         kv_storage: entry.kv_storage,
                         granted_connect_hosts: entry.granted_connect_hosts,
@@ -1599,7 +1761,39 @@ impl UserscriptManager {
                 );
             }
         }
+        mgr.rebuild_host_index();
         Ok(mgr)
+    }
+
+    fn rebuild_host_index(&mut self) {
+        self.host_index = HostScriptIndex::rebuild(&self.scripts);
+    }
+
+    /// Lazily loads a userscript's `.user.js` source body using a bounded `Arc<str>` LRU cache.
+    pub fn load_source(&self, id: &str) -> Option<Arc<str>> {
+        if !is_valid_userscript_id(id) {
+            return None;
+        }
+        let rec = self.scripts.get(id)?;
+        if let Ok(mut cache) = self.source_cache.lock() {
+            if let Some(hit) = cache.get(id) {
+                return Some(hit);
+            }
+        }
+        let arc_src: Arc<str> = if !rec.source.is_empty() {
+            Arc::from(rec.source.as_str())
+        } else {
+            let src_path = self.root_dir.join(format!("{}.user.js", id));
+            let disk_src = fs::read_to_string(&src_path).ok()?;
+            if disk_src.is_empty() {
+                return None;
+            }
+            Arc::from(disk_src)
+        };
+        if let Ok(mut cache) = self.source_cache.lock() {
+            cache.insert(id, Arc::clone(&arc_src));
+        }
+        Some(arc_src)
     }
 
     pub fn storage_dir(&self) -> &Path {
@@ -1628,6 +1822,10 @@ impl UserscriptManager {
                 },
             );
         }
+        if let Ok(mut cache) = self.source_cache.lock() {
+            cache.insert(id, Arc::from(source));
+        }
+        self.rebuild_host_index();
     }
 
     /// Inserts or updates a parsed userscript in memory (preserving local enabled/KV/connect state on update)
@@ -1661,6 +1859,10 @@ impl UserscriptManager {
         }
         let existed = self.scripts.remove(id).is_some();
         if existed {
+            if let Ok(mut cache) = self.source_cache.lock() {
+                cache.remove(id);
+            }
+            self.rebuild_host_index();
             let _ = fs::remove_file(self.root_dir.join(format!("{}.user.js", id)));
             self.save_index()?;
         }
@@ -1674,6 +1876,12 @@ impl UserscriptManager {
             .ok_or_else(|| format!("Userscript '{}' not found", id))?;
         rec.enabled = enabled;
         rec.updated_unix = unix_now();
+        if !enabled {
+            if let Ok(mut cache) = self.source_cache.lock() {
+                cache.remove(id);
+            }
+        }
+        self.rebuild_host_index();
         self.save_index()
     }
 
@@ -1749,7 +1957,7 @@ impl UserscriptManager {
         self.scripts.values().collect()
     }
 
-    /// Returns all enabled userscripts matching `(url, is_main_frame, run_at)`.
+    /// Returns all enabled userscripts matching `(url, is_main_frame, run_at)` using O(1) host bucket lookup.
     pub fn scripts_for_url(
         &self,
         url: &str,
@@ -1759,8 +1967,17 @@ impl UserscriptManager {
         let Some(prepared) = PreparedWebUrl::parse(url) else {
             return Vec::new();
         };
-        self.scripts
-            .values()
+        let host_lower = if prepared.parts.host.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(prepared.parts.host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(prepared.parts.host)
+        };
+        let mut candidates: BTreeSet<&str> = BTreeSet::new();
+        self.host_index
+            .collect_candidates(host_lower.as_ref(), &mut candidates);
+        candidates
+            .into_iter()
+            .filter_map(|id| self.scripts.get(id))
             .filter(|rec| {
                 rec.enabled
                     && run_at.is_none_or(|r| rec.meta.run_at == r)
@@ -1769,12 +1986,22 @@ impl UserscriptManager {
             .collect()
     }
 
-    /// Exports all installed scripts + KV storage as portable JSON.
+    /// Exports all installed scripts + KV storage as portable JSON (lazily hydrating `.user.js` bodies).
     pub fn export_json(&self) -> Result<String, String> {
-        let bundle = UserscriptExportBundleRef {
+        let mut owned = Vec::with_capacity(self.scripts.len());
+        for rec in self.scripts.values() {
+            let mut copy = rec.clone();
+            if copy.source.is_empty() {
+                if let Some(src) = self.load_source(&rec.id) {
+                    copy.source = src.to_string();
+                }
+            }
+            owned.push(copy);
+        }
+        let bundle = UserscriptExportBundleRefOwned {
             format: "singularity-userscripts-v1",
             exported_unix: unix_now(),
-            scripts: self.scripts.values().collect(),
+            scripts: owned,
         };
         serde_json::to_string_pretty(&bundle)
             .map_err(|e| format!("Failed to serialize userscripts JSON: {}", e))
@@ -1861,7 +2088,12 @@ impl UserscriptManager {
 
             for rec in self.scripts.values() {
                 let stem = sanitize_filename_stem(&rec.meta.name, &rec.id);
-                write_entry(format!("{}.user.js", stem), rec.source.as_bytes())?;
+                let src_arc = self.load_source(&rec.id);
+                let src_bytes = src_arc
+                    .as_deref()
+                    .unwrap_or(rec.source.as_str())
+                    .as_bytes();
+                write_entry(format!("{}.user.js", stem), src_bytes)?;
 
                 let storage_payload = serde_json::json!({ "data": rec.kv_storage }).to_string();
                 write_entry(format!("{}.storage.json", stem), storage_payload.as_bytes())?;

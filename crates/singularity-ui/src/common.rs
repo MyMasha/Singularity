@@ -357,10 +357,56 @@ pub(crate) fn is_same_platform_ecosystem_normalized(doc: &str, req: &str) -> boo
         .any(|group| host_in_list(doc, group) && host_in_list(req, group))
 }
 
+/// Returns `true` when a subresource request belonging to a same-platform ecosystem is a
+/// dedicated ad, telemetry, or tracking endpoint that MUST remain subject to adblock filtering
+/// (never exempted by the same-ecosystem allowlist).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_same_ecosystem_ad_or_tracker_bypass_denied(req_host: &str, url: &str) -> bool {
+    const BLOCKED_HOSTS: &[&str] = &[
+        "analytics.tiktok.com",
+        "ads.tiktok.com",
+        "log-va.tiktokv.com",
+        "mon.tiktokv.com",
+        "pagead2.googlesyndication.com",
+        "googleads.g.doubleclick.net",
+        "adservice.google.com",
+        "www.googleadservices.com",
+        "securepubads.g.doubleclick.net",
+    ];
+    let host = normalize_domain_label(req_host);
+    if !host.is_empty()
+        && BLOCKED_HOSTS
+            .iter()
+            .any(|blocked| host_matches_domain_ci(&host, blocked))
+    {
+        return true;
+    }
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let Some((_, raw_path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or("");
+    if path_only.is_empty() {
+        return false;
+    }
+    let path_lower = format!("/{}", path_only.to_ascii_lowercase());
+    const BLOCKED_PATH_MARKERS: &[&str] = &[
+        "/log_event",
+        "/ptracking",
+        "/pagead/",
+        "/api/stats/ads",
+        "/pcs/activeview",
+        "/get_midroll_info",
+    ];
+    BLOCKED_PATH_MARKERS
+        .iter()
+        .any(|marker| path_lower.contains(marker))
+}
+
 /// Returns `true` when `doc_host` and `req_host` share either the same registrable site (eTLD+1)
 /// or belong to the same well-known first-party platform ecosystem (e.g. YouTube/Google, Meta,
 /// TikTok, Twitch, X, Discord, Proton, Canva) so SPA assets and logins remain functional.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub(crate) fn is_same_platform_ecosystem(doc_host: &str, req_host: &str) -> bool {
     let doc = normalize_domain_label(doc_host);
     let req = normalize_domain_label(req_host);
@@ -847,6 +893,26 @@ mod tests {
         assert!(is_same_platform_ecosystem("www.youtube.com", "rr1.googlevideo.com"));
         assert!(is_same_platform_ecosystem("proton.me", "account.protonmail.com"));
         assert!(!is_same_platform_ecosystem("example.com", "google.com"));
+        assert!(is_same_ecosystem_ad_or_tracker_bypass_denied(
+            "analytics.tiktok.com",
+            "https://analytics.tiktok.com/api/v2/pixel"
+        ));
+        assert!(is_same_ecosystem_ad_or_tracker_bypass_denied(
+            "googleads.g.doubleclick.net",
+            "https://googleads.g.doubleclick.net/pagead/viewthroughconversion/1"
+        ));
+        assert!(is_same_ecosystem_ad_or_tracker_bypass_denied(
+            "www.youtube.com",
+            "https://www.youtube.com/api/stats/ads?ns=yt"
+        ));
+        assert!(is_same_ecosystem_ad_or_tracker_bypass_denied(
+            "www.youtube.com",
+            "https://www.youtube.com/get_midroll_info?v=123"
+        ));
+        assert!(!is_same_ecosystem_ad_or_tracker_bypass_denied(
+            "rr1.googlevideo.com",
+            "https://rr1.googlevideo.com/videoplayback?itag=251"
+        ));
 
         assert_eq!(compact_ascii_lower("  JaVa\tScRiPt:\n1 "), "javascript:1");
         assert_eq!(

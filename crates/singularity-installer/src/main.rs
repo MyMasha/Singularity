@@ -2376,14 +2376,13 @@ mod win32_ops {
             if super::reject_symlink_or_reparse(&candidate).is_err() {
                 return true;
             }
-            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
-                if std::fs::OpenOptions::new()
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file())
+                && std::fs::OpenOptions::new()
                     .write(true)
                     .open(&candidate)
                     .is_err()
-                {
-                    return false;
-                }
+            {
+                return false;
             }
         }
         true
@@ -3194,6 +3193,8 @@ mod win32_gui {
                 .map_err(|e| format!("GetModuleHandleW: {e}"))?;
 
             let class_name = to_wide("SingularityNativeSetupWndClass");
+            // MAKEINTRESOURCEW(1): Win32 integer resource ID, not a dangling pointer.
+            #[allow(clippy::manual_dangling_ptr)]
             let app_icon = LoadIconW(Some(hinst.into()), PCWSTR(1usize as *const u16)).ok();
             let arrow_cur = LoadCursorW(None, IDC_ARROW).ok();
 
@@ -3883,6 +3884,7 @@ mod win32_gui {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_gradient_button(
         buf: &mut [u32],
         bw: usize,
@@ -3918,6 +3920,7 @@ mod win32_gui {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_circle(
         buf: &mut [u32],
         bw: usize,
@@ -3948,6 +3951,7 @@ mod win32_gui {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_segment_aa(
         buf: &mut [u32],
         bw: usize,

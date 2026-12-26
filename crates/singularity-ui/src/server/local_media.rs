@@ -1,8 +1,11 @@
 use super::*;
 
+const LOCAL_MEDIA_TTL: Duration = Duration::from_secs(8 * 60);
+
 pub(super) struct LocalMediaEntry {
     pub(super) bytes: Arc<[u8]>,
     pub(super) mime: &'static str,
+    pub(super) created_at: Instant,
 }
 
 /// Bounded in-memory LRU store for OS-verified local/data images served over `GET /api/local_media`.
@@ -15,8 +18,32 @@ pub(super) struct LocalMediaStore {
 }
 
 impl LocalMediaStore {
+    pub(super) fn prune_expired(&mut self) {
+        let now = Instant::now();
+        let mut evicted_bytes = 0usize;
+        self.entries.retain(|(_, entry)| {
+            let expired = now.saturating_duration_since(entry.created_at) >= LOCAL_MEDIA_TTL;
+            if expired {
+                evicted_bytes = evicted_bytes.saturating_add(entry.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        if evicted_bytes > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn total_bytes(&mut self) -> usize {
+        self.prune_expired();
+        self.total_bytes
+    }
+
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub(super) fn insert(&mut self, bytes: Vec<u8>, mime: &'static str, _name: String) -> Option<String> {
+        self.prune_expired();
         let len = bytes.len();
         if len == 0 || len > MAX_LOCAL_IMAGE_BYTES {
             return None;
@@ -34,12 +61,19 @@ impl LocalMediaStore {
         let id = hex::encode(raw);
         let shared: Arc<[u8]> = Arc::from(bytes);
         self.total_bytes = self.total_bytes.saturating_add(len);
-        self.entries
-            .push_back((id.clone(), LocalMediaEntry { bytes: shared, mime }));
+        self.entries.push_back((
+            id.clone(),
+            LocalMediaEntry {
+                bytes: shared,
+                mime,
+                created_at: Instant::now(),
+            },
+        ));
         Some(id)
     }
 
     pub(super) fn get(&mut self, id: &str) -> Option<(Arc<[u8]>, &'static str)> {
+        self.prune_expired();
         let pos = self.entries.iter().position(|(k, _)| k == id)?;
         let (k, entry) = self.entries.remove(pos)?;
         let out = (Arc::clone(&entry.bytes), entry.mime);

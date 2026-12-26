@@ -94,7 +94,6 @@ pub struct SingularityVault {
     active_dek: Option<DataEncryptionKey>,
     dek_slots: Vec<WrappedDekSlot>,
     reauth_guard: Option<ReauthTokenGuard>,
-    breach_filter: OfflineBreachBloomFilter,
 }
 
 impl Default for SingularityVault {
@@ -114,7 +113,6 @@ impl SingularityVault {
             active_dek: Some(DataEncryptionKey::generate()),
             dek_slots: Vec::new(),
             reauth_guard: None,
-            breach_filter: OfflineBreachBloomFilter::default(),
         }
     }
 
@@ -128,7 +126,6 @@ impl SingularityVault {
             active_dek: None,
             dek_slots: Vec::new(),
             reauth_guard: None,
-            breach_filter: OfflineBreachBloomFilter::default(),
         }
     }
 
@@ -274,7 +271,7 @@ impl SingularityVault {
     }
 
     pub fn audit_password_security(&self, password: &str) -> (bool, f64) {
-        let breached = self.breach_filter.is_likely_breached(password);
+        let breached = OfflineBreachBloomFilter::shared().is_likely_breached(password);
         let entropy = estimate_password_entropy_bits(password);
         (breached, entropy)
     }
@@ -909,10 +906,11 @@ impl SingularityVault {
 
     pub fn generate_health_report(&self, now_unix: u64) -> Result<VaultHealthReport, String> {
         let v2 = self.v2_payload()?;
+        let bloom = OfflineBreachBloomFilter::shared();
         Ok(generate_vault_health_report(
             &v2.items,
             &v2.passkeys,
-            &self.breach_filter,
+            &bloom,
             now_unix,
         ))
     }

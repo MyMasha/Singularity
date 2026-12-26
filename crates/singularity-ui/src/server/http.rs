@@ -77,153 +77,286 @@ struct SlowIoJob {
     _conn_guard: Option<ConnGuard>,
 }
 
-/// Bounded secondary worker pool for slow blocking outbound/CLI routes so `/`, `/api/state`,
-/// `/api/extensions/list`, and popovers never starve behind remote HTTP or daemon calls.
+const DEMAND_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const HTTP_BASELINE_WORKERS: usize = 4;
+const SLOW_IO_BASELINE_WORKERS: usize = 1;
+
+struct SlowIoQueueState {
+    jobs: VecDeque<SlowIoJob>,
+    idle_workers: usize,
+    live_workers: usize,
+}
+
+/// Bounded demand-spawn secondary worker pool for slow blocking outbound/CLI routes so `/`,
+/// `/api/state`, `/api/extensions/list`, and popovers never starve behind remote HTTP or daemon calls.
 pub(super) struct SlowIoThreadPool {
-    queue: Arc<(Mutex<VecDeque<SlowIoJob>>, Condvar)>,
+    queue: Arc<(Mutex<SlowIoQueueState>, Condvar)>,
+    shell: Arc<Mutex<SingularityBrowserShell>>,
+    cfg: ServerConfig,
+    baseline_workers: usize,
+    max_workers: usize,
 }
 
 impl SlowIoThreadPool {
     fn new(
-        workers: usize,
+        max_workers: usize,
         shell: Arc<Mutex<SingularityBrowserShell>>,
         cfg: ServerConfig,
     ) -> Self {
-        let queue: Arc<(Mutex<VecDeque<SlowIoJob>>, Condvar)> =
-            Arc::new((Mutex::new(VecDeque::with_capacity(MAX_SLOW_IO_QUEUE)), Condvar::new()));
-        for idx in 0..workers.max(2) {
-            let q = Arc::clone(&queue);
-            let s = Arc::clone(&shell);
-            let c = cfg.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("singularity-slow-io-{}", idx))
-                .stack_size(2 * 1024 * 1024)
-                .spawn(move || loop {
-                    let job = {
-                        let (lock, cvar) = &*q;
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.is_empty() {
+        let max_workers = max_workers.max(SLOW_IO_BASELINE_WORKERS);
+        let baseline_workers = SLOW_IO_BASELINE_WORKERS.min(max_workers);
+        let queue: Arc<(Mutex<SlowIoQueueState>, Condvar)> = Arc::new((
+            Mutex::new(SlowIoQueueState {
+                jobs: VecDeque::with_capacity(MAX_SLOW_IO_QUEUE),
+                idle_workers: 0,
+                live_workers: 0,
+            }),
+            Condvar::new(),
+        ));
+        let pool = Self {
+            queue,
+            shell,
+            cfg,
+            baseline_workers,
+            max_workers,
+        };
+        for _ in 0..baseline_workers {
+            let mut guard = pool.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.live_workers += 1;
+            drop(guard);
+            pool.spawn_worker();
+        }
+        pool
+    }
+
+    fn spawn_worker(&self) {
+        let q = Arc::clone(&self.queue);
+        let s = Arc::clone(&self.shell);
+        let c = self.cfg.clone();
+        let baseline = self.baseline_workers;
+        let spawn_res = std::thread::Builder::new()
+            .name("singularity-slow-io".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*q;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.idle_workers += 1;
+                    let mut should_exit = false;
+                    while guard.jobs.is_empty() {
+                        if guard.live_workers > baseline {
+                            let (next_guard, timeout_res) = cvar
+                                .wait_timeout(guard, DEMAND_WORKER_IDLE_TIMEOUT)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next_guard;
+                            if timeout_res.timed_out()
+                                && guard.jobs.is_empty()
+                                && guard.live_workers > baseline
+                            {
+                                should_exit = true;
+                                break;
+                            }
+                        } else {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
-                        guard.pop_front()
-                    };
-                    if let Some(SlowIoJob {
-                        stream,
-                        req,
-                        _conn_guard,
-                    }) = job
-                    {
-                        let mut stream_slot = Some(stream);
-                        let shell_clone = Arc::clone(&s);
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let resp = dispatch_http_request(&req, &c, &shell_clone);
-                            if let Some(s) = stream_slot.as_mut() {
-                                let _ = write_http_response(s, &resp, false);
-                            }
-                        }));
-                        if let Err(payload) = res {
-                            eprintln!(
-                                "[singularity-slow-io] request handler panicked: {}",
-                                panic_payload_message(&payload)
-                            );
-                            if let Some(mut s) = stream_slot.take() {
-                                write_panic_500(&mut s);
-                            }
-                        }
-                        drop(_conn_guard);
                     }
-                });
+                    guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                    if should_exit {
+                        guard.live_workers = guard.live_workers.saturating_sub(1);
+                        return;
+                    }
+                    guard.jobs.pop_front()
+                };
+                if let Some(SlowIoJob {
+                    stream,
+                    req,
+                    _conn_guard,
+                }) = job
+                {
+                    let mut stream_slot = Some(stream);
+                    let shell_clone = Arc::clone(&s);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let resp = dispatch_http_request(&req, &c, &shell_clone);
+                        if let Some(s) = stream_slot.as_mut() {
+                            let _ = write_http_response(s, &resp, false);
+                        }
+                    }));
+                    if let Err(payload) = res {
+                        eprintln!(
+                            "[singularity-slow-io] request handler panicked: {}",
+                            panic_payload_message(&payload)
+                        );
+                        if let Some(mut s) = stream_slot.take() {
+                            write_panic_500(&mut s);
+                        }
+                    }
+                    drop(_conn_guard);
+                }
+            });
+        if spawn_res.is_err() {
+            let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.live_workers = guard.live_workers.saturating_sub(1);
         }
-        Self { queue }
     }
 
     fn try_submit(&self, mut stream: TcpStream, req: ParsedHttpRequest, conn_guard: Option<ConnGuard>) {
-        let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_SLOW_IO_QUEUE {
-            drop(guard);
-            write_busy_503(&mut stream);
-            drop(conn_guard);
-            return;
+        let should_spawn = {
+            let (lock, cvar) = &*self.queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.jobs.len() >= MAX_SLOW_IO_QUEUE {
+                drop(guard);
+                write_busy_503(&mut stream);
+                drop(conn_guard);
+                return;
+            }
+            guard.jobs.push_back(SlowIoJob {
+                stream,
+                req,
+                _conn_guard: conn_guard,
+            });
+            let spawn = guard.idle_workers == 0 && guard.live_workers < self.max_workers;
+            if spawn {
+                guard.live_workers += 1;
+            }
+            cvar.notify_one();
+            spawn
+        };
+        if should_spawn {
+            self.spawn_worker();
         }
-        guard.push_back(SlowIoJob {
-            stream,
-            req,
-            _conn_guard: conn_guard,
-        });
-        cvar.notify_one();
     }
 }
 
-/// Fixed-size warm Rust worker pool for loopback HTTP/IPC requests — eliminates per-request
-/// Windows OS thread creation overhead (`CreateThread` + DLL_THREAD_ATTACH) while providing
-/// a safe 2 MiB stack for JSON, TLS, and crypto operations.
+pub(super) struct HttpQueueState {
+    pub(super) streams: VecDeque<TcpStream>,
+    pub(super) idle_workers: usize,
+    pub(super) live_workers: usize,
+}
+
+/// Demand-spawn Rust worker pool for loopback HTTP/IPC requests — keeps a small warm baseline
+/// while scaling up to `HTTP_WORKER_THREADS` on bursts and retiring idle excess workers after 45s.
 pub(super) struct HttpThreadPool {
-    pub(super) queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)>,
+    pub(super) queue: Arc<(Mutex<HttpQueueState>, Condvar)>,
+    shell: Arc<Mutex<SingularityBrowserShell>>,
+    cfg: ServerConfig,
+    active_conns: Arc<AtomicUsize>,
+    slow_pool: Arc<SlowIoThreadPool>,
+    baseline_workers: usize,
+    max_workers: usize,
 }
 
 impl HttpThreadPool {
     pub(super) fn new(
-        workers: usize,
+        max_workers: usize,
         shell: Arc<Mutex<SingularityBrowserShell>>,
         cfg: ServerConfig,
         active_conns: Arc<AtomicUsize>,
     ) -> Self {
+        let max_workers = max_workers.max(HTTP_BASELINE_WORKERS);
+        let baseline_workers = HTTP_BASELINE_WORKERS.min(max_workers);
         let slow_pool = Arc::new(SlowIoThreadPool::new(
             SLOW_IO_WORKER_THREADS,
             Arc::clone(&shell),
             cfg.clone(),
         ));
-        let queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)> =
-            Arc::new((Mutex::new(VecDeque::with_capacity(MAX_CONCURRENT_CONNECTIONS)), Condvar::new()));
-        for idx in 0..workers.max(2) {
-            let q = Arc::clone(&queue);
-            let s = Arc::clone(&shell);
-            let c = cfg.clone();
-            let conns = Arc::clone(&active_conns);
-            let slow = Arc::clone(&slow_pool);
-            let _ = std::thread::Builder::new()
-                .name(format!("singularity-http-{}", idx))
-                .stack_size(2 * 1024 * 1024)
-                .spawn(move || loop {
-                    let stream = {
-                        let (lock, cvar) = &*q;
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.is_empty() {
+        let queue: Arc<(Mutex<HttpQueueState>, Condvar)> = Arc::new((
+            Mutex::new(HttpQueueState {
+                streams: VecDeque::with_capacity(MAX_CONCURRENT_CONNECTIONS),
+                idle_workers: 0,
+                live_workers: 0,
+            }),
+            Condvar::new(),
+        ));
+        let pool = Self {
+            queue,
+            shell,
+            cfg,
+            active_conns,
+            slow_pool,
+            baseline_workers,
+            max_workers,
+        };
+        for _ in 0..baseline_workers {
+            let mut guard = pool.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.live_workers += 1;
+            drop(guard);
+            pool.spawn_worker();
+        }
+        pool
+    }
+
+    fn spawn_worker(&self) {
+        let q = Arc::clone(&self.queue);
+        let s = Arc::clone(&self.shell);
+        let c = self.cfg.clone();
+        let conns = Arc::clone(&self.active_conns);
+        let slow = Arc::clone(&self.slow_pool);
+        let baseline = self.baseline_workers;
+        let spawn_res = std::thread::Builder::new()
+            .name("singularity-http".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || loop {
+                let stream = {
+                    let (lock, cvar) = &*q;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.idle_workers += 1;
+                    let mut should_exit = false;
+                    while guard.streams.is_empty() {
+                        if guard.live_workers > baseline {
+                            let (next_guard, timeout_res) = cvar
+                                .wait_timeout(guard, DEMAND_WORKER_IDLE_TIMEOUT)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next_guard;
+                            if timeout_res.timed_out()
+                                && guard.streams.is_empty()
+                                && guard.live_workers > baseline
+                            {
+                                should_exit = true;
+                                break;
+                            }
+                        } else {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
-                        guard.pop_front()
-                    };
-                    if let Some(stream) = stream {
-                        let mut stream_slot = Some(stream);
-                        let mut guard_slot = Some(ConnGuard {
-                            counter: Arc::clone(&conns),
-                        });
-                        let shell_clone = Arc::clone(&s);
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _ = handle_ipc_connection(
-                                &mut stream_slot,
-                                &mut guard_slot,
-                                shell_clone,
-                                &c,
-                                &conns,
-                                &slow,
-                            );
-                        }));
-                        if let Err(payload) = res {
-                            eprintln!(
-                                "[singularity-http] request handler panicked: {}",
-                                panic_payload_message(&payload)
-                            );
-                            if let Some(mut s) = stream_slot.take() {
-                                write_panic_500(&mut s);
-                            }
-                        }
-                        drop(guard_slot);
                     }
-                });
+                    guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                    if should_exit {
+                        guard.live_workers = guard.live_workers.saturating_sub(1);
+                        return;
+                    }
+                    guard.streams.pop_front()
+                };
+                if let Some(stream) = stream {
+                    let mut stream_slot = Some(stream);
+                    let mut guard_slot = Some(ConnGuard {
+                        counter: Arc::clone(&conns),
+                    });
+                    let shell_clone = Arc::clone(&s);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = handle_ipc_connection(
+                            &mut stream_slot,
+                            &mut guard_slot,
+                            shell_clone,
+                            &c,
+                            &conns,
+                            &slow,
+                        );
+                    }));
+                    if let Err(payload) = res {
+                        eprintln!(
+                            "[singularity-http] request handler panicked: {}",
+                            panic_payload_message(&payload)
+                        );
+                        if let Some(mut s) = stream_slot.take() {
+                            write_panic_500(&mut s);
+                        }
+                    }
+                    drop(guard_slot);
+                }
+            });
+        if spawn_res.is_err() {
+            let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.live_workers = guard.live_workers.saturating_sub(1);
         }
-        Self { queue }
     }
 
     pub(super) fn submit(&self, stream: TcpStream, active_conns: &Arc<AtomicUsize>) {
@@ -237,10 +370,20 @@ impl HttpThreadPool {
             write_busy_503(&mut s);
             return;
         }
-        let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push_back(stream);
-        cvar.notify_one();
+        let should_spawn = {
+            let (lock, cvar) = &*self.queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.streams.push_back(stream);
+            let spawn = guard.idle_workers == 0 && guard.live_workers < self.max_workers;
+            if spawn {
+                guard.live_workers += 1;
+            }
+            cvar.notify_one();
+            spawn
+        };
+        if should_spawn {
+            self.spawn_worker();
+        }
     }
 }
 
@@ -253,7 +396,8 @@ pub(crate) struct ParsedHttpRequest {
 }
 
 pub(crate) enum HttpBody {
-    Owned(Zeroizing<Vec<u8>>),
+    Owned(Vec<u8>),
+    Secret(Zeroizing<Vec<u8>>),
     Shared(Arc<[u8]>),
     Static(&'static [u8]),
 }
@@ -263,6 +407,7 @@ impl HttpBody {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Owned(v) => v.as_slice(),
+            Self::Secret(v) => v.as_slice(),
             Self::Shared(b) => b.as_ref(),
             Self::Static(b) => b,
         }
@@ -303,7 +448,16 @@ impl HttpResponse {
             status,
             content_type,
             extra_headers: Vec::new(),
-            body: HttpBody::Owned(Zeroizing::new(body)),
+            body: HttpBody::Owned(body),
+        }
+    }
+
+    pub(crate) fn secret(status: &'static str, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type,
+            extra_headers: Vec::new(),
+            body: HttpBody::Secret(Zeroizing::new(body)),
         }
     }
 
@@ -335,6 +489,11 @@ impl HttpResponse {
 
     pub(crate) fn json(status: &'static str, val: &serde_json::Value) -> Self {
         Self::from_json_result(status, serde_json::to_vec(val))
+    }
+
+    pub(crate) fn json_secret<T: Serialize>(status: &'static str, val: &T) -> Self {
+        let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+        Self::secret(status, "application/json; charset=utf-8", body)
     }
 
     pub(crate) fn json_serialize<T: Serialize>(status: &'static str, val: &T) -> Self {
@@ -713,6 +872,30 @@ pub(super) fn read_http_request(
     }))
 }
 
+fn passes_inline_favicon_guards(req: &ParsedHttpRequest, cfg: &ServerConfig) -> bool {
+    if req.method != "GET" {
+        return false;
+    }
+    let Some(host_hdr) = req.headers.get("host") else {
+        return false;
+    };
+    if !cfg.is_valid_host(host_hdr) {
+        return false;
+    }
+    if let Some(origin) = req.headers.get("origin") {
+        if !cfg.is_valid_origin(origin) {
+            return false;
+        }
+    }
+    if let Some(sfs) = req.headers.get("sec-fetch-site") {
+        let s = sfs.trim();
+        if !s.eq_ignore_ascii_case("same-origin") && !s.eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+    cfg.verify_token_or_session_cookie(req)
+}
+
 pub(super) fn handle_ipc_connection(
     stream_slot: &mut Option<TcpStream>,
     guard_slot: &mut Option<ConnGuard>,
@@ -738,13 +921,6 @@ pub(super) fn handle_ipc_connection(
         };
         match read_res {
             Ok(Some(req)) => {
-                if is_slow_io_endpoint(&req.path) {
-                    if let Some(stream) = stream_slot.take() {
-                        let guard = guard_slot.take();
-                        slow_pool.try_submit(stream, req, guard);
-                    }
-                    break;
-                }
                 let client_wants_close = req
                     .headers
                     .get("connection")
@@ -758,6 +934,27 @@ pub(super) fn handle_ipc_connection(
                 let keep_alive = !client_wants_close
                     && pool_has_headroom
                     && (req_idx + 1 < MAX_KEEPALIVE_REQUESTS_PER_CONN);
+                if req.path == "/api/favicon"
+                    && !cfg.is_private_browsing_hint()
+                    && passes_inline_favicon_guards(&req, cfg)
+                {
+                    if let Some(resp) = favicon::try_serve_favicon_from_ram(&req) {
+                        if let Some(stream) = stream_slot.as_mut() {
+                            write_http_response(stream, &resp, keep_alive)?;
+                        }
+                        if !keep_alive {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if is_slow_io_endpoint(&req.path) {
+                    if let Some(stream) = stream_slot.take() {
+                        let guard = guard_slot.take();
+                        slow_pool.try_submit(stream, req, guard);
+                    }
+                    break;
+                }
                 let resp = dispatch_http_request(&req, cfg, &shell_mutex);
                 if let Some(stream) = stream_slot.as_mut() {
                     write_http_response(stream, &resp, keep_alive)?;

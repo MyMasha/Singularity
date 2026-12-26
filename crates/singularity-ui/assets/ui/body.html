@@ -363,7 +363,8 @@
   </div>
 
   <!-- FIRST-LAUNCH INTERACTIVE ONBOARDING WIZARD (STEP 1 MANDATORY: LANGUAGE & COLOR THEME) -->
-  <div id="onboarding-overlay" data-mandatory="true" role="dialog" aria-modal="true" aria-label="Welcome to Singularity">
+  <div id="onboarding-overlay" data-mandatory="true" role="dialog" aria-modal="true" aria-label="Welcome to Singularity" data-lazy-mount="1"></div>
+  <template id="tpl-onboarding-overlay">
     <div class="welcome-card">
       <div class="tuto-top-row">
         <div class="tuto-step-dots" id="tuto-step-dots">
@@ -538,10 +539,11 @@
         </div>
       </div>
     </div>
-  </div>
+  </template>
 
   <!-- FULL-PAGE SETTINGS TAB (`singularity://settings` — COSMIC OLED CRAFT / BRAVE 2-COLUMN LAYOUT) -->
-  <div id="settings-modal" role="region" aria-label="Settings" data-i18n-aria="settings_brand">
+  <div id="settings-modal" role="region" aria-label="Settings" data-i18n-aria="settings_brand" data-lazy-mount="1"></div>
+  <template id="tpl-settings-modal">
     <div class="glass-sheet">
       <aside class="settings-sidebar">
         <div class="settings-brand-head">
@@ -613,7 +615,7 @@
         </nav>
         <div class="settings-sidebar-footer" id="sg-sidebar-about-btn" role="button" tabindex="0">
           <div class="sg-footer-title" data-i18n="about_singularity">About Singularity</div>
-          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.56</div>
+          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.57</div>
         </div>
       </aside>
 
@@ -2057,7 +2059,7 @@
         </div>
       </div>
     </div>
-  </div>
+  </template>
 
   <!-- SINGULARITY v3.0 FLOATING OVERLAYS -->
   <div id="v3-overlay-scrim" aria-hidden="true"></div>

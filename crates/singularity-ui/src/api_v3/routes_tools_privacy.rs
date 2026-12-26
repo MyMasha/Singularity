@@ -129,8 +129,8 @@ pub(super) fn handle(
 fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
     let resp = match ctx.path {
         "/api/collections/list" => {
-            let shell = ctx.lock_shell();
-            ok_json(&serde_json::json!({ "collections": shell.collections.collections }))
+            let mut shell = ctx.lock_shell();
+            ok_json(&serde_json::json!({ "collections": shell.collections().collections }))
         }
         "/api/collections/create" => {
             let body = try_resp!(ctx.post_json());
@@ -159,7 +159,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let (id, save_fn) = {
                 let mut shell = ctx.lock_shell();
                 let id = shell
-                    .collections
+                    .collections()
                     .create_collection(title, description, color, unix_now());
                 (id, shell.take_collections_saver())
             };
@@ -245,7 +245,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .collections
+                    .collections()
                     .add_item(col_id, kind, color_tag, unix_now())
                     .map(|item_id| (item_id, shell.take_collections_saver()))
             };
@@ -263,7 +263,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let save_opt = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .collections
+                    .collections()
                     .delete_collection(id)
                     .then(|| shell.take_collections_saver())
             };
@@ -289,7 +289,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .collections
+                    .collections()
                     .remove_item(col_id, item_id, unix_now())
                     .map(|removed| (removed, removed.then(|| shell.take_collections_saver())))
             };
@@ -308,9 +308,9 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
         }
         "/api/notes/list" => {
-            let shell = ctx.lock_shell();
+            let mut shell = ctx.lock_shell();
             let notes: Vec<_> = shell
-                .notes
+                .notes()
                 .notes
                 .iter()
                 .filter(|n| n.trashed_unix.is_none())
@@ -347,7 +347,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             let (id, save_fn) = {
                 let mut shell = ctx.lock_shell();
-                let id = shell.notes.create_note(
+                let id = shell.notes().create_note(
                     title,
                     markdown,
                     None,
@@ -374,7 +374,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .notes
+                    .notes()
                     .update_note(id, title, markdown, None, unix_now())
                     .map(|()| shell.take_notes_saver())
             };
@@ -392,7 +392,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .notes
+                    .notes()
                     .trash_note(id, unix_now())
                     .map(|()| shell.take_notes_saver())
             };
@@ -415,9 +415,9 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             ok_json(&serde_json::json!({ "html": render_safe_markdown_html(markdown) }))
         }
         "/api/reading_list/list" => {
-            let shell = ctx.lock_shell();
+            let mut shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
-                "items": shell.reading_list.list(ctx.param_flag("unread"))
+                "items": shell.reading_list().list(ctx.param_flag("unread"))
             }))
         }
         "/api/reading_list/add" => {
@@ -439,7 +439,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let html = try_resp!(html);
             let (id, save_fn) = {
                 let mut shell = ctx.lock_shell();
-                let id = shell.reading_list.add_or_update(url, title, html, unix_now());
+                let id = shell.reading_list().add_or_update(url, title, html, unix_now());
                 (id, shell.take_reading_list_saver())
             };
             save_fn();
@@ -451,7 +451,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let save_opt = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .reading_list
+                    .reading_list()
                     .remove(id)
                     .then(|| shell.take_reading_list_saver())
             };
@@ -1405,6 +1405,9 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     if !shell.private_browsing_active {
                         let persistent = shell.core.download_manager.persistent_records();
                         let _ = shell.roaming.save_downloads_history(&persistent);
+                    }
+                    if removed > 0 {
+                        super::bump_downloads_revision();
                     }
                     removed
                 } else {

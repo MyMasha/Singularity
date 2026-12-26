@@ -19,7 +19,8 @@ use singularity_core::{is_blocked_open_download_path, is_safe_auto_open_filename
 use rand_core::{OsRng, RngCore};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -213,30 +214,81 @@ fn matches_security_exception_set(
         || (!url_lower.is_empty() && set.contains_fresh(url_lower))
 }
 
-fn threat_guard_has_exception(
-    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
-    host_norm: &str,
-    url_lower: &str,
-) -> bool {
-    let Ok(shell) = shared_shell.lock() else {
-        return false;
-    };
-    let exceptions = shell.core.threat_guard.session_exceptions();
-    if exceptions.is_empty() {
-        return false;
-    }
-    exceptions.iter().any(|ex| {
-        let ex_lower = ex.trim().to_ascii_lowercase();
-        let ex_host = normalize_security_exception_token(&ex_lower);
-        (!host_norm.is_empty() && (ex_lower == host_norm || ex_host == host_norm))
-            || (!url_lower.is_empty() && (ex_lower == url_lower || url_lower.starts_with(&ex_lower)))
-    })
+static DOWNLOADS_REVISION: AtomicU64 = AtomicU64::new(1);
+static HAS_ACTIVE_DOWNLOADS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn downloads_revision() -> u64 {
+    DOWNLOADS_REVISION.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_downloads_revision() -> u64 {
+    DOWNLOADS_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn has_active_downloads() -> bool {
+    HAS_ACTIVE_DOWNLOADS.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_has_active_downloads(active: bool) {
+    HAS_ACTIVE_DOWNLOADS.store(active, Ordering::Release);
+}
+
+static OMNIBOX_MIRROR_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn invalidate_omnibox_mirror() {
+    OMNIBOX_MIRROR_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+#[derive(Clone)]
+struct OmniboxMirrorHistoryItem {
+    url: String,
+    title: String,
+    visit_count: u32,
+    typed_count: u32,
+    last_visit_unix: u64,
+    favicon_url: Option<String>,
+}
+
+struct OmniboxMirrorBookmarkItem {
+    id: String,
+    url: String,
+    title: String,
+    nickname: Option<String>,
+    visit_count: u32,
+    last_visited_unix: Option<u64>,
+    canon: String,
+    host_lower: String,
+}
+
+struct OmniboxReadMirror {
+    #[allow(dead_code)]
+    root_dir: PathBuf,
+    generation: u64,
+    is_private: bool,
+    engine: crate::omnibox::OmniboxEngine,
+    saved_tabs: Vec<OmniboxOpenTab>,
+    history_items: Vec<OmniboxMirrorHistoryItem>,
+    profile_history: Vec<(String, String, u64)>,
+    store_bookmarks: Vec<OmniboxMirrorBookmarkItem>,
+    store_bookmark_canons: HashSet<String>,
+    profile_bookmarks: Vec<(String, String, String, String)>,
+}
+
+fn omnibox_read_mirror() -> &'static Arc<RwLock<Option<OmniboxReadMirror>>> {
+    static MIRROR: OnceLock<Arc<RwLock<Option<OmniboxReadMirror>>>> = OnceLock::new();
+    MIRROR.get_or_init(|| Arc::new(RwLock::new(None)))
+}
+
+#[inline]
+fn is_cached_http_exception(host_norm: &str, url_lower: &str) -> bool {
+    (!host_norm.is_empty() && crate::adblock_cache::is_http_exception_cached(host_norm))
+        || (!url_lower.is_empty() && crate::adblock_cache::is_http_exception_cached(url_lower))
 }
 
 /// Checks whether a session certificate bypass exception was granted for `host` or `url`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn is_cert_bypassed(
-    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    _shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     host: &str,
     url: &str,
 ) -> bool {
@@ -248,14 +300,14 @@ pub(crate) fn is_cert_bypassed(
             return true;
         }
     }
-    threat_guard_has_exception(shared_shell, &host_norm, &url_lower)
+    is_cached_http_exception(&host_norm, &url_lower)
 }
 
 /// Checks whether a session plaintext HTTP exception (`allow_http_once` / `threat_guard`)
 /// was granted for `host` or `url`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn is_http_allowed_for_host_or_url(
-    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    _shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     host: &str,
     url: &str,
 ) -> bool {
@@ -267,7 +319,7 @@ pub(crate) fn is_http_allowed_for_host_or_url(
             return true;
         }
     }
-    threat_guard_has_exception(shared_shell, &host_norm, &url_lower)
+    is_cached_http_exception(&host_norm, &url_lower)
 }
 
 /// Registers the live CEF cookie & cache control hook. Called by `windows_loop.rs` on Windows startup.
@@ -1625,6 +1677,322 @@ fn extract_raw_host_slice(raw_url: &str) -> &str {
     host.trim_end_matches('.')
 }
 
+#[allow(clippy::too_many_arguments)]
+fn query_omnibox_from_mirror(
+    mirror: &OmniboxReadMirror,
+    q: &str,
+    effective_q: &str,
+    active_scope: Option<crate::omnibox::OmniboxScope>,
+    subseq_filter: Option<&OmniboxSubseqFilter>,
+    max_results: usize,
+    exclude_tabs: bool,
+    include_recent_links: bool,
+) -> (crate::omnibox::OmniboxResponse, HashMap<String, u32>) {
+    let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs
+        || active_scope.is_some_and(|s| s != crate::omnibox::OmniboxScope::Tabs)
+    {
+        Vec::new()
+    } else {
+        mirror.saved_tabs.clone()
+    };
+
+    let mut visit_count_by_canon: HashMap<String, u32> = if include_recent_links {
+        HashMap::with_capacity(64)
+    } else {
+        HashMap::new()
+    };
+
+    let history: Vec<OmniboxHistoryCandidate> = if active_scope
+        .is_some_and(|s| s != crate::omnibox::OmniboxScope::History)
+    {
+        Vec::new()
+    } else {
+        let eff_lower = effective_q.to_ascii_lowercase();
+        let mut raw_items: Vec<&OmniboxMirrorHistoryItem> = mirror
+            .history_items
+            .iter()
+            .filter(|h| {
+                eff_lower.is_empty()
+                    || h.title.to_ascii_lowercase().contains(&eff_lower)
+                    || h.url.to_ascii_lowercase().contains(&eff_lower)
+            })
+            .take(128)
+            .collect();
+        raw_items.sort_by_key(|b| std::cmp::Reverse(b.last_visit_unix));
+        let will_merge_profile_hist = raw_items.is_empty() || effective_q.is_empty();
+        let mut seen_hist_canon: HashSet<String> = if will_merge_profile_hist {
+            HashSet::with_capacity(raw_items.len())
+        } else {
+            HashSet::new()
+        };
+        let mut history = Vec::with_capacity(raw_items.len() + mirror.profile_history.len());
+        for h in raw_items {
+            if will_merge_profile_hist || include_recent_links {
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(&h.url);
+                if !canon.is_empty() {
+                    if include_recent_links {
+                        visit_count_by_canon
+                            .entry(canon.clone())
+                            .and_modify(|v| *v = v.saturating_add(h.visit_count))
+                            .or_insert(h.visit_count);
+                    }
+                    if will_merge_profile_hist {
+                        seen_hist_canon.insert(canon);
+                    }
+                }
+            }
+            history.push(OmniboxHistoryCandidate {
+                url: h.url.clone(),
+                title: h.title.clone(),
+                visit_count: h.visit_count,
+                typed_count: h.typed_count,
+                last_visit_unix: h.last_visit_unix,
+                favicon_url: h.favicon_url.clone(),
+            });
+        }
+        if will_merge_profile_hist {
+            for (url, title, visited_unix) in &mirror.profile_history {
+                if let Some(f) = subseq_filter {
+                    if !f.matches(title) && !f.matches(url) {
+                        continue;
+                    }
+                }
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+                if canon.is_empty() || !seen_hist_canon.insert(canon.clone()) {
+                    continue;
+                }
+                if include_recent_links {
+                    visit_count_by_canon
+                        .entry(canon)
+                        .and_modify(|v| *v = v.saturating_add(1))
+                        .or_insert(1);
+                }
+                history.push(OmniboxHistoryCandidate {
+                    url: url.clone(),
+                    title: title.clone(),
+                    visit_count: 1,
+                    typed_count: 0,
+                    last_visit_unix: *visited_unix,
+                    favicon_url: None,
+                });
+            }
+        }
+        history
+    };
+
+    let bookmarks: Vec<OmniboxBookmarkCandidate> = if active_scope
+        .is_some_and(|s| s != crate::omnibox::OmniboxScope::Bookmarks)
+    {
+        Vec::new()
+    } else {
+        let has_profile_bms = !mirror.profile_bookmarks.is_empty();
+        let mut preserve_store_bm_canons: HashSet<String> = HashSet::new();
+        let mut preserve_store_bm_hosts: Vec<String> = Vec::new();
+        let mut preserve_prof_bm_canons: HashSet<String> = HashSet::new();
+        if subseq_filter.is_some() && active_scope.is_none() {
+            for url in history
+                .iter()
+                .map(|h| h.url.as_str())
+                .chain(open_tabs.iter().map(|t| t.url.as_str()))
+            {
+                let canon = crate::bookmarks_store::canonicalize_bookmark_url(url);
+                if !canon.is_empty() {
+                    if mirror.store_bookmark_canons.contains(&canon) {
+                        if preserve_store_bm_canons.insert(canon) {
+                            let host = extract_raw_host_slice(url);
+                            if !host.is_empty()
+                                && !preserve_store_bm_hosts
+                                    .iter()
+                                    .any(|h| h.eq_ignore_ascii_case(host))
+                            {
+                                preserve_store_bm_hosts.push(host.to_ascii_lowercase());
+                            }
+                        }
+                    } else if has_profile_bms {
+                        preserve_prof_bm_canons.insert(canon);
+                    }
+                }
+            }
+        }
+        let mut bookmarks = Vec::with_capacity(if subseq_filter.is_some() {
+            32
+        } else {
+            mirror.store_bookmarks.len() + mirror.profile_bookmarks.len()
+        });
+        for b in &mirror.store_bookmarks {
+            if let Some(f) = subseq_filter {
+                let nickname_exact = b
+                    .nickname
+                    .as_deref()
+                    .is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(effective_q));
+                let matched_query = nickname_exact || f.matches(&b.title) || f.matches(&b.url);
+                if !matched_query {
+                    let keep_for_is_bookmark = !preserve_store_bm_canons.is_empty()
+                        && preserve_store_bm_hosts
+                            .iter()
+                            .any(|h| h == &b.host_lower)
+                        && preserve_store_bm_canons.contains(&b.canon);
+                    if !keep_for_is_bookmark {
+                        continue;
+                    }
+                }
+            }
+            if include_recent_links && !b.canon.is_empty() {
+                visit_count_by_canon
+                    .entry(b.canon.clone())
+                    .and_modify(|v| *v = (*v).max(b.visit_count))
+                    .or_insert(b.visit_count);
+            }
+            bookmarks.push(OmniboxBookmarkCandidate {
+                id: b.id.clone(),
+                url: b.url.clone(),
+                title: b.title.clone(),
+                nickname: b.nickname.clone(),
+                tags: Vec::new(),
+                visit_count: b.visit_count,
+                last_visited_unix: b.last_visited_unix,
+            });
+        }
+        if has_profile_bms {
+            let mut seen_prof_bm: HashSet<&str> = HashSet::new();
+            for (id, url, title, canon) in &mirror.profile_bookmarks {
+                if let Some(f) = subseq_filter {
+                    let matched_query = f.matches(title) || f.matches(url);
+                    if !matched_query
+                        && (preserve_prof_bm_canons.is_empty()
+                            || !preserve_prof_bm_canons.contains(canon))
+                    {
+                        continue;
+                    }
+                }
+                if mirror.store_bookmark_canons.contains(canon) || canon.is_empty() {
+                    continue;
+                }
+                if !seen_prof_bm.insert(canon.as_str()) {
+                    continue;
+                }
+                if include_recent_links {
+                    visit_count_by_canon.entry(canon.clone()).or_insert(0);
+                }
+                bookmarks.push(OmniboxBookmarkCandidate {
+                    id: id.clone(),
+                    url: url.clone(),
+                    title: title.clone(),
+                    nickname: None,
+                    tags: Vec::new(),
+                    visit_count: 0,
+                    last_visited_unix: None,
+                });
+            }
+        }
+        bookmarks
+    };
+
+    let ctx = OmniboxQueryContext {
+        open_tabs,
+        history,
+        bookmarks,
+        settings: Vec::new(),
+        extensions: Vec::new(),
+        remote_suggestions: Vec::new(),
+        is_private: mirror.is_private,
+        now_unix: unix_now(),
+        max_results,
+    };
+    let result = mirror.engine.query(q, &ctx);
+    (result, visit_count_by_canon)
+}
+
+fn build_omnibox_mirror_snapshot(
+    shell: &SingularityBrowserShell,
+    generation: u64,
+) -> OmniboxReadMirror {
+    let saved_tabs = shell
+        .roaming
+        .profile
+        .saved_tabs
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| OmniboxOpenTab {
+            tab_id: (idx + 1).to_string(),
+            title: t.title.clone(),
+            url: t.url.clone(),
+            favicon_url: t.favicon_url.clone(),
+        })
+        .collect();
+    let history_items = shell
+        .history_store
+        .query(&HistoryQueryParams {
+            query: String::new(),
+            limit: 1024,
+            deduplicate_urls: true,
+            ..Default::default()
+        })
+        .items
+        .into_iter()
+        .map(|h| OmniboxMirrorHistoryItem {
+            url: h.url,
+            title: h.title,
+            visit_count: h.visit_count,
+            typed_count: h.typed_count,
+            last_visit_unix: h.visit_time_unix,
+            favicon_url: h.favicon_url,
+        })
+        .collect();
+    let profile_history = shell
+        .roaming
+        .profile
+        .history
+        .iter()
+        .map(|h| (h.url.clone(), h.title.clone(), h.visited_unix))
+        .collect();
+    let mut store_bookmark_canons = HashSet::new();
+    let store_bookmarks = shell
+        .bookmarks_store
+        .search("")
+        .into_iter()
+        .filter_map(|b| {
+            let u = b.url.as_ref()?;
+            let canon = crate::bookmarks_store::canonicalize_bookmark_url(u);
+            if !canon.is_empty() {
+                store_bookmark_canons.insert(canon.clone());
+            }
+            Some(OmniboxMirrorBookmarkItem {
+                id: b.id.clone(),
+                url: u.clone(),
+                title: b.title.clone(),
+                nickname: b.nickname.clone(),
+                visit_count: b.visit_count,
+                last_visited_unix: b.last_visited_unix,
+                canon,
+                host_lower: extract_raw_host_slice(u).to_ascii_lowercase(),
+            })
+        })
+        .collect();
+    let profile_bookmarks = shell
+        .roaming
+        .profile
+        .bookmarks
+        .iter()
+        .map(|b| {
+            let canon = crate::bookmarks_store::canonicalize_bookmark_url(&b.url);
+            (b.id.clone(), b.url.clone(), b.title.clone(), canon)
+        })
+        .collect();
+    OmniboxReadMirror {
+        root_dir: shell.roaming.root_dir().to_path_buf(),
+        generation,
+        is_private: shell.private_browsing_active,
+        engine: shell.omnibox.clone(),
+        saved_tabs,
+        history_items,
+        profile_history,
+        store_bookmarks,
+        store_bookmark_canons,
+        profile_bookmarks,
+    }
+}
+
 fn build_omnibox_response_and_recent_links(
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
     q: &str,
@@ -1646,7 +2014,52 @@ fn build_omnibox_response_and_recent_links(
         None
     };
 
-    let (result, visit_count_by_canon) = {
+    let needs_live_shell = active_scope == Some(crate::omnibox::OmniboxScope::Settings)
+        || trimmed_q.starts_with('>')
+        || active_scope == Some(crate::omnibox::OmniboxScope::Extensions);
+
+    let (result, visit_count_by_canon) = if !needs_live_shell {
+        let gen = OMNIBOX_MIRROR_GEN.load(Ordering::Acquire);
+        let mirror_lock = omnibox_read_mirror();
+        let fast_hit = {
+            let guard = mirror_lock.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().filter(|m| m.generation == gen).map(|m| {
+                query_omnibox_from_mirror(
+                    m,
+                    q,
+                    effective_q,
+                    active_scope,
+                    subseq_filter.as_ref(),
+                    max_results,
+                    exclude_tabs,
+                    include_recent_links,
+                )
+            })
+        };
+        if let Some(hit) = fast_hit {
+            hit
+        } else {
+            let snap = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                build_omnibox_mirror_snapshot(&shell, gen)
+            };
+            let res = query_omnibox_from_mirror(
+                &snap,
+                q,
+                effective_q,
+                active_scope,
+                subseq_filter.as_ref(),
+                max_results,
+                exclude_tabs,
+                include_recent_links,
+            );
+            let mut guard = mirror_lock.write().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_none_or(|m| m.generation <= snap.generation) {
+                *guard = Some(snap);
+            }
+            res
+        }
+    } else {
         let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
         let open_tabs: Vec<OmniboxOpenTab> = if exclude_tabs

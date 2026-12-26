@@ -226,6 +226,7 @@ impl DirectStreamRecorder {
 
     fn reset_session_counters(&mut self) {
         self.captured_packets.clear();
+        self.captured_packets.shrink_to_fit();
         self.total_bytes_captured = 0;
         self.total_payload_bytes_u64 = 0;
         self.packet_count = 0;

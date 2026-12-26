@@ -418,7 +418,7 @@ impl LiveCaptionsEngine {
         Self {
             config: config.sanitized(),
             vad: VoiceActivityDetector::default(),
-            segments: VecDeque::with_capacity(cap.min(1024)),
+            segments: VecDeque::new(),
             max_segments: cap,
             next_index: 1,
         }
@@ -492,6 +492,7 @@ impl LiveCaptionsEngine {
 
     pub fn clear(&mut self) {
         self.segments.clear();
+        self.segments.shrink_to_fit();
         self.next_index = 1;
         self.vad.reset();
     }

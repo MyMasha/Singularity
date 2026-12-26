@@ -609,6 +609,49 @@ impl EncryptedDnsResolver {
         entries
     }
 
+    /// Exports all non-expired cached DNS records as a lightweight sorted snapshot.
+    pub fn export_cached_snapshot(&self) -> Vec<DnsCacheEntrySnapshot> {
+        self.snapshot_cache_entries()
+    }
+
+    /// Imports non-expired DNS records from a previously exported snapshot, clamping TTL to
+    /// the remaining validity window. Returns the number of entries imported.
+    pub fn import_cached_snapshot(&mut self, entries: &[DnsCacheEntrySnapshot]) -> usize {
+        let now = now_unix_sec();
+        let mut imported = 0usize;
+        for entry in entries {
+            if entry.expires_at_unix <= now {
+                continue;
+            }
+            let remaining = entry.expires_at_unix.saturating_sub(now);
+            if remaining == 0 {
+                continue;
+            }
+            let mut rec = entry.record.clone();
+            if rec.query_hostname.trim().is_empty() {
+                rec.query_hostname = entry.hostname.clone();
+            }
+            let key = rec
+                .query_hostname
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            rec.query_hostname = key.clone();
+            let remaining_u32 = u32::try_from(remaining).unwrap_or(u32::MAX).max(1);
+            rec.ttl_seconds = remaining_u32;
+            self.insert_cached_record(rec);
+            if let Some(cached) = self.cache.get_mut(&key) {
+                cached.expires_at_unix = cached.expires_at_unix.min(entry.expires_at_unix);
+                self.min_expires_at_unix = self.min_expires_at_unix.min(cached.expires_at_unix);
+            }
+            imported += 1;
+        }
+        imported
+    }
+
     /// Clears all entries from the DNS cache and returns the number of entries removed.
     pub fn clear_cache(&mut self) -> usize {
         let n = self.cache.len();
@@ -3047,5 +3090,42 @@ mod tests {
             DnsResolutionOutcome::ResolutionFailed { ref reason, .. }
                 if reason.contains("AutomaticWithAlert")
         ));
+    }
+
+    #[test]
+    fn test_dns_export_and_import_cached_snapshot_skips_expired() {
+        let mut src = EncryptedDnsResolver::default();
+        src.insert_cached_record(EncryptedDnsRecord {
+            query_hostname: "example.org".into(),
+            canonical_cname_chain: vec![],
+            ipv4_addresses: vec!["93.184.216.34".into()],
+            ipv6_addresses: vec![],
+            ech_config_base64: None,
+            ttl_seconds: 300,
+        });
+        let mut snapshot = src.export_cached_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        // Add an already-expired record that must be ignored on import
+        snapshot.push(DnsCacheEntrySnapshot {
+            hostname: "expired.invalid".into(),
+            record: EncryptedDnsRecord {
+                query_hostname: "expired.invalid".into(),
+                canonical_cname_chain: vec![],
+                ipv4_addresses: vec!["198.51.100.1".into()],
+                ipv6_addresses: vec![],
+                ech_config_base64: None,
+                ttl_seconds: 60,
+            },
+            expires_at_unix: 1,
+            remaining_ttl_seconds: 0,
+        });
+
+        let mut dst = EncryptedDnsResolver::default();
+        let imported = dst.import_cached_snapshot(&snapshot);
+        assert_eq!(imported, 1);
+        let restored = dst.export_cached_snapshot();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].hostname, "example.org");
+        assert_eq!(restored[0].record.ipv4_addresses, vec!["93.184.216.34"]);
     }
 }

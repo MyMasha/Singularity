@@ -126,6 +126,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         // ====================================================================
         "/api/downloads/list" => {
             try_resp!(ctx.require_get());
+            let cur_rev = super::downloads_revision();
+            let client_rev = ctx.params.get("rev").and_then(|s| s.parse::<u64>().ok());
+            if client_rev == Some(cur_rev) && !super::has_active_downloads() {
+                return Some(ok_json(&serde_json::json!({
+                    "unchanged": true,
+                    "rev": cur_rev,
+                })));
+            }
             let (raw_records, active_count, queued_count, max_concurrent, rules) = {
                 let shell = ctx.lock_shell();
                 (
@@ -136,6 +144,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     shell.core.download_manager.routing_rules().to_vec(),
                 )
             };
+            super::set_has_active_downloads(active_count > 0 || queued_count > 0);
             #[derive(serde::Serialize)]
             struct EnrichedDownloadRecord<'a> {
                 id: u64,
@@ -164,6 +173,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
             #[derive(serde::Serialize)]
             struct DownloadsListResp<'a> {
+                rev: u64,
                 records: Vec<EnrichedDownloadRecord<'a>>,
                 active_count: usize,
                 queued_count: usize,
@@ -213,6 +223,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     .then_with(|| b.id.cmp(&a.id))
             });
             ok_json(&DownloadsListResp {
+                rev: cur_rev,
                 records: enriched,
                 active_count,
                 queued_count,
@@ -272,6 +283,11 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 core.download_manager.mark_ephemeral_private(id);
             }
             let rec = core.download_manager.get(id).cloned();
+            let active = core.download_manager.active_count() > 0
+                || core.download_manager.queued_count() > 0;
+            drop(shell);
+            super::set_has_active_downloads(active);
+            super::bump_downloads_revision();
             ok_json(&serde_json::json!({ "ok": true, "id": id, "record": rec, "danger": danger }))
         }
         "/api/downloads/action" => {
@@ -377,6 +393,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         if removed && !is_ephemeral {
                             schedule_downloads_if_persistent(&mut shell);
                         }
+                        if removed {
+                            let active = shell.core.download_manager.active_count() > 0
+                                || shell.core.download_manager.queued_count() > 0;
+                            super::set_has_active_downloads(active);
+                            super::bump_downloads_revision();
+                        }
                         (removed, cancel_cef_id)
                     };
                     if let (Some(cid), Some(hook)) = (cancel_cef_id, CEF_DOWNLOAD_CONTROL_HOOK.get())
@@ -390,6 +412,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         let mut shell = ctx.lock_shell();
                         let n = shell.core.download_manager.clear_completed();
                         schedule_downloads_if_persistent(&mut shell);
+                        if n > 0 {
+                            super::bump_downloads_revision();
+                        }
                         n
                     };
                     ok_json(&serde_json::json!({ "ok": true, "cleared": cleared }))
@@ -430,6 +455,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         if ok && !rec.ephemeral_private {
                             schedule_downloads_if_persistent(&mut shell);
                         }
+                        if ok {
+                            super::bump_downloads_revision();
+                        }
                         (ok, next)
                     };
                     ok_json(&serde_json::json!({ "ok": res.0, "auto_open": res.1 }))
@@ -463,6 +491,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                                 };
                                 if ok && !is_ephemeral {
                                     schedule_downloads_if_persistent(&mut shell);
+                                }
+                                if ok {
+                                    let active = shell.core.download_manager.active_count() > 0
+                                        || shell.core.download_manager.queued_count() > 0;
+                                    super::set_has_active_downloads(active);
+                                    super::bump_downloads_revision();
                                 }
                                 (ok, cef_id, false)
                             }
@@ -544,6 +578,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     ));
                 }
                 shell.core.download_manager.add_routing_rule(rule);
+                super::bump_downloads_revision();
                 ok_true()
             } else {
                 let shell = ctx.lock_shell();
@@ -782,12 +817,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }))
         }
         "/api/media/tts/state" => {
-            let shell = ctx.lock_shell();
+            let mut shell = ctx.lock_shell();
+            let tts = shell.tts_session();
             ok_json(&serde_json::json!({
-                "state": shell.tts_session.state(),
-                "progress": shell.tts_session.progress(),
-                "current_segment": shell.tts_session.current_segment(),
-                "config": shell.tts_session.config(),
+                "state": tts.state(),
+                "progress": tts.progress(),
+                "current_segment": tts.current_segment(),
+                "config": tts.config(),
             }))
         }
         "/api/media/tts/control" => {
@@ -803,38 +839,40 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                             "TTS text exceeds maximum size limit",
                         ));
                     }
-                    shell.tts_session.load_text(text);
+                    shell.tts_session().load_text(text);
                 }
                 "play" => {
-                    let _ = shell.tts_session.play();
+                    let _ = shell.tts_session().play();
                 }
-                "pause" => shell.tts_session.pause(),
-                "stop" => shell.tts_session.stop(),
+                "pause" => shell.tts_session().pause(),
+                "stop" => shell.tts_session().stop(),
                 "next" => {
-                    let _ = shell.tts_session.next_sentence();
+                    let _ = shell.tts_session().next_sentence();
                 }
                 "prev" => {
-                    let _ = shell.tts_session.prev_sentence();
+                    let _ = shell.tts_session().prev_sentence();
                 }
                 "config" => {
                     let cfg: TtsConfig =
                         try_resp!(deserialize_field(&body, "config", "Invalid TtsConfig"));
-                    *shell.tts_session.config_mut() = cfg.sanitized();
+                    *shell.tts_session().config_mut() = cfg.sanitized();
                 }
                 _ => return Some(err_json("400 Bad Request", "Unsupported TTS action")),
             }
+            let tts = shell.tts_session();
             ok_json(&serde_json::json!({
                 "ok": true,
-                "state": shell.tts_session.state(),
-                "progress": shell.tts_session.progress(),
-                "current_segment": shell.tts_session.current_segment(),
+                "state": tts.state(),
+                "progress": tts.progress(),
+                "current_segment": tts.current_segment(),
             }))
         }
         "/api/media/captions/state" => {
-            let shell = ctx.lock_shell();
+            let mut shell = ctx.lock_shell();
+            let lc = shell.live_captions();
             ok_json(&serde_json::json!({
-                "config": shell.live_captions.config,
-                "visible_lines": shell.live_captions.visible_lines(),
+                "config": lc.config,
+                "visible_lines": lc.visible_lines(),
             }))
         }
         "/api/media/captions/config" => {
@@ -844,15 +882,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             cfg.font_size_px = cfg.font_size_px.clamp(12, 72);
             cfg.bg_opacity_pct = cfg.bg_opacity_pct.min(100);
             cfg.max_lines = cfg.max_lines.clamp(1, 8);
-            ctx.lock_shell().live_captions.config = cfg;
+            ctx.lock_shell().live_captions().config = cfg;
             ok_true()
         }
         "/api/media/captions/export" => {
             let fmt = ctx.param("format").trim();
-            let shell = ctx.lock_shell();
+            let mut shell = ctx.lock_shell();
+            let lc = shell.live_captions();
             let out = match fmt {
-                "" | "srt" => shell.live_captions.export_srt(),
-                "txt" => shell.live_captions.export_txt(),
+                "" | "srt" => lc.export_srt(),
+                "txt" => lc.export_txt(),
                 _ => {
                     return Some(err_json(
                         "400 Bad Request",

@@ -20,15 +20,13 @@ use crate::cef_runtime::{
 use crate::extensions;
 #[cfg(target_os = "windows")]
 use crate::roaming_store::{
-    apply_media_timestamp_to_url, canonical_tab_metadata_key, is_placeholder_tab_title,
-    normalize_url_without_media_time,
+    canonical_tab_metadata_key, is_placeholder_tab_title, normalize_url_without_media_time,
 };
 use crate::roaming_store::{
     is_valid_language, is_valid_theme_id, is_valid_window_id, unix_now, BookmarkEntry,
     EncryptedAuthTokenRecord, SavedTabEntry, SavedTabGroup, TabHandoffPayload, WindowGeometry,
 };
 use crate::shell::SingularityBrowserShell;
-use crate::ui_app::SINGULARITY_UI_HTML;
 use rand_core::{OsRng, RngCore};
 #[cfg(target_os = "windows")]
 use serde::Deserialize;
@@ -47,14 +45,14 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 
-mod favicon;
+pub(crate) mod favicon;
 mod http;
 mod local_media;
 mod proxy;
@@ -214,6 +212,7 @@ pub(super) struct CachedStateJson {
     pub(super) rev: u64,
     pub(super) sessions_rev: u64,
     pub(super) wid: Option<String>,
+    pub(super) lite: bool,
     pub(super) vault_has_file: bool,
     pub(super) vault_locked: bool,
     pub(super) mullvad_pc_detected: bool,
@@ -224,7 +223,6 @@ pub(super) struct CachedStateJson {
 #[derive(Clone)]
 pub(super) struct ExtensionsQueryHint {
     pub(super) root: PathBuf,
-    pub(super) pinned: Vec<String>,
     pub(super) lang: String,
 }
 
@@ -241,12 +239,16 @@ pub(crate) struct ServerConfig {
     extra_bootstrap_nonces: Arc<Mutex<VecDeque<String>>>,
     window_sessions: Arc<Mutex<HashMap<String, WindowTabSession>>>,
     window_sessions_rev: Arc<AtomicU64>,
+    #[cfg_attr(debug_assertions, allow(dead_code))]
     rendered_html_template: Arc<String>,
     adopt_tab_tx: AdoptTabCallback,
     private_mode_tx: PrivateModeCallback,
     private_browsing_hint: Arc<AtomicBool>,
+    root_dir_cache: Arc<OnceLock<PathBuf>>,
+    kill_switch_cache: Arc<OnceLock<Arc<singularity_net_mullvad::AtomicSocketKillSwitch>>>,
     favicons_dir_cache: Arc<OnceLock<PathBuf>>,
     vault_file_path_cache: Arc<OnceLock<PathBuf>>,
+    vault_has_file_cache: Arc<AtomicU8>,
     pub(crate) vault_op_lock: Arc<Mutex<()>>,
     vault_session_cache: Arc<Mutex<Option<VaultSessionCache>>>,
     vault_unlocked_hint: Arc<AtomicBool>,
@@ -265,8 +267,9 @@ impl ServerConfig {
         let session_cookie = random_hex::<32>();
         let transfer_token = random_hex::<32>();
         let bootstrap_nonce = random_hex::<24>();
-        let rendered_html_template =
-            SINGULARITY_UI_HTML.replace("__SINGULARITY_IPC_TOKEN__", &token);
+        let quoted_token = Zeroizing::new(format!("\"{}\"", token));
+        let rendered_html_template = crate::ui_app::load_ui_shell_html()
+            .replace("\"__SINGULARITY_IPC_TOKEN__\"", &quoted_token);
         let allowed_hosts = Arc::new([
             format!("127.0.0.1:{}", bind_port),
             format!("localhost:{}", bind_port),
@@ -291,8 +294,11 @@ impl ServerConfig {
             adopt_tab_tx: Arc::new(Mutex::new(None)),
             private_mode_tx: Arc::new(Mutex::new(None)),
             private_browsing_hint: Arc::new(AtomicBool::new(false)),
+            root_dir_cache: Arc::new(OnceLock::new()),
+            kill_switch_cache: Arc::new(OnceLock::new()),
             favicons_dir_cache: Arc::new(OnceLock::new()),
             vault_file_path_cache: Arc::new(OnceLock::new()),
+            vault_has_file_cache: Arc::new(AtomicU8::new(0)),
             vault_op_lock: Arc::new(Mutex::new(())),
             vault_session_cache: Arc::new(Mutex::new(None)),
             vault_unlocked_hint: Arc::new(AtomicBool::new(false)),
@@ -319,6 +325,49 @@ impl ServerConfig {
 
     fn clear_vault_session_cache(&self) {
         *lock_recover(&self.vault_session_cache) = None;
+    }
+
+    pub(super) fn set_vault_has_file_cache(&self, has_file: bool) {
+        self.vault_has_file_cache
+            .store(if has_file { 2 } else { 1 }, Ordering::Release);
+    }
+
+    pub(super) fn cached_vault_has_file(&self) -> Option<bool> {
+        match self.vault_has_file_cache.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_vault_has_file(&self, vault_path: &Path) -> bool {
+        if let Some(cached) = self.cached_vault_has_file() {
+            return cached;
+        }
+        let exists = vault_path.is_file();
+        self.set_vault_has_file_cache(exists);
+        exists
+    }
+
+    pub(super) fn cached_root_dir(&self, shell_mutex: &Arc<Mutex<SingularityBrowserShell>>) -> PathBuf {
+        if let Some(dir) = self.root_dir_cache.get() {
+            return dir.clone();
+        }
+        let dir = lock_recover(shell_mutex).roaming.root_dir().to_path_buf();
+        let _ = self.root_dir_cache.set(dir.clone());
+        dir
+    }
+
+    pub(super) fn cached_kill_switch(
+        &self,
+        shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    ) -> Arc<singularity_net_mullvad::AtomicSocketKillSwitch> {
+        if let Some(ks) = self.kill_switch_cache.get() {
+            return Arc::clone(ks);
+        }
+        let ks = Arc::clone(lock_recover(shell_mutex).core.mullvad_vpn.kill_switch());
+        let _ = self.kill_switch_cache.set(Arc::clone(&ks));
+        ks
     }
 
     pub(super) fn set_private_browsing_hint(&self, active: bool) {
@@ -400,6 +449,7 @@ impl ServerConfig {
         rev: u64,
         sessions_rev: u64,
         wid: Option<&str>,
+        lite: bool,
         vault_has_file: bool,
         vault_locked: bool,
         mullvad_pc_detected: bool,
@@ -412,6 +462,7 @@ impl ServerConfig {
                 e.rev == rev
                     && e.sessions_rev == sessions_rev
                     && e.wid.as_deref() == wid
+                    && e.lite == lite
                     && e.vault_has_file == vault_has_file
                     && e.vault_locked == vault_locked
                     && e.mullvad_pc_detected == mullvad_pc_detected
@@ -425,7 +476,7 @@ impl ServerConfig {
         guard.retain(|e| {
             e.rev == entry.rev
                 && e.sessions_rev == entry.sessions_rev
-                && e.wid != entry.wid
+                && (e.wid != entry.wid || e.lite != entry.lite)
         });
         if guard.len() >= MAX_STATE_JSON_CACHE_ENTRIES {
             guard.remove(0);
@@ -440,7 +491,24 @@ impl ServerConfig {
     }
 
     fn render_index_html_with_nonce(&self, csp_nonce: &str) -> Vec<u8> {
-        inject_csp_nonce(&self.rendered_html_template, csp_nonce).into_bytes()
+        #[cfg(debug_assertions)]
+        {
+            let quoted_token = Zeroizing::new(format!("\"{}\"", self.ipc_token));
+            let raw = crate::ui_app::load_ui_shell_html();
+            let with_tok = raw.replace("\"__SINGULARITY_IPC_TOKEN__\"", &quoted_token);
+            inject_csp_nonce(&with_tok, csp_nonce).into_bytes()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            inject_csp_nonce(&self.rendered_html_template, csp_nonce).into_bytes()
+        }
+    }
+
+    fn render_popover_html_with_nonce(&self, csp_nonce: &str) -> Vec<u8> {
+        let quoted_token = Zeroizing::new(format!("\"{}\"", self.ipc_token));
+        let raw = crate::ui_app::load_ui_popover_html();
+        let with_tok = raw.replace("\"__SINGULARITY_IPC_TOKEN__\"", &quoted_token);
+        inject_csp_nonce(&with_tok, csp_nonce).into_bytes()
     }
 
     #[cfg(target_os = "windows")]
@@ -580,8 +648,14 @@ pub fn spawn_headless_ipc_server(shell: SingularityBrowserShell) -> Result<(u16,
     let cfg = ServerConfig::new(port);
     let initial_private = shell.private_browsing_active;
     cfg.set_private_browsing_hint(initial_private);
+    let _ = cfg.root_dir_cache.set(shell.roaming.root_dir().to_path_buf());
+    let _ = cfg
+        .kill_switch_cache
+        .set(Arc::clone(shell.core.mullvad_vpn.kill_switch()));
     let _ = cfg.favicons_dir_cache.set(shell.roaming.favicons_dir());
-    let _ = cfg.vault_file_path_cache.set(shell.roaming.vault_file_path());
+    let vault_path = shell.roaming.vault_file_path();
+    cfg.set_vault_has_file_cache(vault_path.is_file());
+    let _ = cfg.vault_file_path_cache.set(vault_path);
     cfg.sync_vault_hints_from_shell(&shell);
     let bootstrap_nonce = (*cfg.bootstrap_nonce).clone();
     let shared_shell = Arc::new(Mutex::new(shell));
@@ -620,8 +694,14 @@ pub fn run_interactive_browser_app_with_smoke(
                 .take_while(|a| a != "--")
                 .any(|a| a == "--private" || a == "--incognito"));
     cfg.set_private_browsing_hint(initial_private);
+    let _ = cfg.root_dir_cache.set(shell.roaming.root_dir().to_path_buf());
+    let _ = cfg
+        .kill_switch_cache
+        .set(Arc::clone(shell.core.mullvad_vpn.kill_switch()));
     let _ = cfg.favicons_dir_cache.set(shell.roaming.favicons_dir());
-    let _ = cfg.vault_file_path_cache.set(shell.roaming.vault_file_path());
+    let vault_path = shell.roaming.vault_file_path();
+    cfg.set_vault_has_file_cache(vault_path.is_file());
+    let _ = cfg.vault_file_path_cache.set(vault_path);
     cfg.sync_vault_hints_from_shell(&shell);
     if initial_private {
         cfg.set_private_browsing_hint(true);
@@ -686,7 +766,7 @@ pub fn run_interactive_browser_app_with_smoke(
                 std::thread::sleep(Duration::from_secs(3600));
             }
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1109,6 +1189,21 @@ fn check_navigation_policy(
             .map_err(|_| "Navigation blocked: security policy state unavailable.".to_string())?;
         Arc::clone(shell.core.mullvad_vpn.kill_switch())
     };
+    check_navigation_policy_lockfree(
+        raw_url,
+        None,
+        NetworkResourceType::MainFrameDocument,
+        &kill_switch,
+        shell_mutex,
+    )
+}
+
+pub(super) fn check_navigation_policy_with_cfg(
+    raw_url: &str,
+    cfg: &ServerConfig,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> Result<String, String> {
+    let kill_switch = cfg.cached_kill_switch(shell_mutex);
     check_navigation_policy_lockfree(
         raw_url,
         None,

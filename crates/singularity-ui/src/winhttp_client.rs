@@ -382,14 +382,31 @@ mod win32_impl {
     };
     use rand_core::{OsRng, RngCore};
     use std::borrow::Cow;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io::{BufWriter, Write};
     use std::net::{IpAddr, ToSocketAddrs};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     type HInternet = *mut c_void;
+    struct SharedSessionHandle(HInternet);
+    // SAFETY: WinHTTP session handles returned by `WinHttpOpen` are documented as thread-safe
+    // for concurrent `WinHttpConnect` calls across threads.
+    unsafe impl Send for SharedSessionHandle {}
+    unsafe impl Sync for SharedSessionHandle {}
+
+    const DNS_CACHE_TTL: Duration = Duration::from_secs(45);
+    const MAX_DNS_CACHE_ENTRIES: usize = 128;
+
+    type DnsCacheMap = HashMap<(String, u16), (IpAddr, Instant)>;
+
+    fn shared_dns_cache() -> &'static Mutex<DnsCacheMap> {
+        static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
     type WinHttpStatusCallback = Option<
         unsafe extern "system" fn(
             h_internet: HInternet,
@@ -408,6 +425,10 @@ mod win32_impl {
     const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
     const WINHTTP_OPTION_DECOMPRESSION: u32 = 118;
     const WINHTTP_DECOMPRESSION_FLAG_ALL: u32 = 0x0000_0003;
+    const WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: u32 = 133;
+    const WINHTTP_PROTOCOL_FLAG_HTTP2: u32 = 0x0000_0001;
+    const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+    const WINHTTP_DISABLE_COOKIES: u32 = 0x0000_0001;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
     const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
@@ -705,6 +726,22 @@ mod win32_impl {
             }
             return Ok(norm);
         }
+        // Short-TTL (45s) cache of validated public DNS answers (per-request
+        // `WINHTTP_OPTION_CONNECTION_INFO` peer-IP verification still runs on every hop).
+        let use_dns_cache = allowed_ip_check.is_none();
+        let cache_key = if use_dns_cache {
+            Some((bare.to_ascii_lowercase(), port))
+        } else {
+            None
+        };
+        if let Some(ref key) = cache_key {
+            let cache = shared_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(cached_ip, ts)) = cache.get(key) {
+                if ts.elapsed() < DNS_CACHE_TTL && is_allowed(cached_ip) {
+                    return Ok(cached_ip);
+                }
+            }
+        }
         let addrs_iter = (bare, port)
             .to_socket_addrs()
             .map_err(|e| format!("DNS resolution failed for {}: {}", bare, e))?;
@@ -712,6 +749,12 @@ mod win32_impl {
         for sa in addrs_iter {
             let norm = normalize_ip_addr(sa.ip());
             if !is_allowed(norm) {
+                if let Some(ref key) = cache_key {
+                    shared_dns_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(key);
+                }
                 return Err(format!(
                     "SSRF / DNS protection: host {} resolved to disallowed IP {}",
                     bare, norm
@@ -721,8 +764,20 @@ mod win32_impl {
                 first_allowed = Some(norm);
             }
         }
-        first_allowed
-            .ok_or_else(|| format!("DNS resolution returned no addresses for {}", bare))
+        let resolved = first_allowed
+            .ok_or_else(|| format!("DNS resolution returned no addresses for {}", bare))?;
+        if let Some(key) = cache_key {
+            let mut cache = shared_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                let now = Instant::now();
+                cache.retain(|_, (_, ts)| now.duration_since(*ts) < DNS_CACHE_TTL);
+                if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(key, (resolved, Instant::now()));
+        }
+        Ok(resolved)
     }
 
     struct TempFileGuard {
@@ -910,6 +965,7 @@ mod win32_impl {
                 err_code
             ));
         }
+        // SAFETY: `h_session` is valid; enable automatic gzip/deflate decompression and HTTP/2.
         unsafe {
             let decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
             let _ = WinHttpSetOption(
@@ -918,8 +974,35 @@ mod win32_impl {
                 &decomp as *const u32 as *const c_void,
                 4,
             );
+            let http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            let _ = WinHttpSetOption(
+                h_session,
+                WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                &http2 as *const u32 as *const c_void,
+                4,
+            );
         }
         Ok(session_guard)
+    }
+
+    /// Process-wide HTTP/2 `WinHttpOpen` session shared across non-private callers to reuse
+    /// TLS sessions and multiplexed HTTP/2 connections.
+    fn shared_winhttp_session() -> Result<HInternet, String> {
+        static SHARED: OnceLock<Result<SharedSessionHandle, String>> = OnceLock::new();
+        let res = SHARED.get_or_init(|| {
+            let guard = open_winhttp_session(
+                concat!("SingularityBrowser/", env!("CARGO_PKG_VERSION")),
+                10_000,
+                30_000,
+            )?;
+            let raw = guard.0;
+            core::mem::forget(guard);
+            Ok(SharedSessionHandle(raw))
+        });
+        match res {
+            Ok(h) => Ok(h.0),
+            Err(e) => Err(e.clone()),
+        }
     }
 
     /// Executes a single HTTP/HTTPS GET without following redirects, writing body chunks into `sink`.
@@ -944,11 +1027,50 @@ mod win32_impl {
     where
         F: FnMut(&[u8], u64, u64) -> Result<(), String>,
     {
-        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
-        single_hop_get_with_session(
-            session_guard.0,
+        let h_session = shared_winhttp_session()?;
+        let has_custom_ua = !user_agent.is_empty()
+            && !extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+        let mut combined_headers: Vec<(&str, &str)> =
+            Vec::with_capacity(extra_headers.len() + usize::from(has_custom_ua));
+        if has_custom_ua {
+            combined_headers.push(("User-Agent", user_agent));
+        }
+        combined_headers.extend_from_slice(extra_headers);
+        single_hop_get_with_session_timeouts(
+            h_session,
+            url,
+            &combined_headers,
+            connect_timeout_ms,
+            receive_timeout_ms,
+            max_bytes,
+            pinned_ip,
+            allowed_ip_check,
+            on_chunk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn single_hop_get_with_session_timeouts<F>(
+        h_session: HInternet,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        connect_timeout_ms: i32,
+        receive_timeout_ms: i32,
+        max_bytes: usize,
+        pinned_ip: Option<IpAddr>,
+        allowed_ip_check: Option<fn(IpAddr) -> bool>,
+        on_chunk: F,
+    ) -> Result<(u16, Option<String>, Option<String>), String>
+    where
+        F: FnMut(&[u8], u64, u64) -> Result<(), String>,
+    {
+        single_hop_get_with_session_inner(
+            h_session,
             url,
             extra_headers,
+            Some((connect_timeout_ms, receive_timeout_ms)),
             max_bytes,
             pinned_ip,
             allowed_ip_check,
@@ -960,6 +1082,32 @@ mod win32_impl {
         h_session: HInternet,
         url: &str,
         extra_headers: &[(&str, &str)],
+        max_bytes: usize,
+        pinned_ip: Option<IpAddr>,
+        allowed_ip_check: Option<fn(IpAddr) -> bool>,
+        on_chunk: F,
+    ) -> Result<(u16, Option<String>, Option<String>), String>
+    where
+        F: FnMut(&[u8], u64, u64) -> Result<(), String>,
+    {
+        single_hop_get_with_session_inner(
+            h_session,
+            url,
+            extra_headers,
+            None,
+            max_bytes,
+            pinned_ip,
+            allowed_ip_check,
+            on_chunk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn single_hop_get_with_session_inner<F>(
+        h_session: HInternet,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        timeouts: Option<(i32, i32)>,
         max_bytes: usize,
         pinned_ip: Option<IpAddr>,
         allowed_ip_check: Option<fn(IpAddr) -> bool>,
@@ -1114,7 +1262,15 @@ mod win32_impl {
         };
 
         let no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: `h_request` is a valid request handle and `no_redir` / `disable_cookies` are valid u32 buffers.
         let redir_ok = unsafe {
+            let disable_cookies = WINHTTP_DISABLE_COOKIES;
+            let _ = WinHttpSetOption(
+                h_request,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                &disable_cookies as *const u32 as *const c_void,
+                4,
+            );
             WinHttpSetOption(
                 h_request,
                 WINHTTP_OPTION_REDIRECT_POLICY,
@@ -1122,6 +1278,12 @@ mod win32_impl {
                 4,
             ) != 0
         };
+        if let Some((connect_ms, receive_ms)) = timeouts {
+            // SAFETY: `h_request` is a valid request handle; apply per-request timeouts on shared sessions.
+            unsafe {
+                let _ = WinHttpSetTimeouts(h_request, connect_ms, connect_ms, receive_ms, receive_ms);
+            }
+        }
         if !redir_ok {
             let err_code = unsafe { GetLastError() };
             return Err(format!(
@@ -1391,6 +1553,46 @@ mod win32_impl {
         })
     }
 
+    /// Single-hop GET using a strictly ephemeral `WinHttpOpen` session (for private browsing calls
+    /// that must not share HTTP/2 connections or TLS session state with the process-wide pool).
+    #[allow(dead_code)]
+    pub fn winhttp_get_no_redirect_private(
+        url: &str,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        connect_timeout_ms: i32,
+        receive_timeout_ms: i32,
+        max_bytes: usize,
+    ) -> Result<WinHttpResponse, String> {
+        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
+        let mut body = Vec::new();
+        let (status_code, location, content_type) = single_hop_get_with_session(
+            session_guard.0,
+            url,
+            extra_headers,
+            max_bytes,
+            None,
+            None,
+            |chunk, _, total| {
+                if body.is_empty() && total > 0 {
+                    let cap = usize::try_from(total)
+                        .unwrap_or(usize::MAX)
+                        .min(max_bytes)
+                        .min(4 * 1024 * 1024);
+                    body.reserve(cap);
+                }
+                body.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
+        Ok(WinHttpResponse {
+            status_code,
+            location,
+            content_type,
+            body,
+        })
+    }
+
     /// HTTPS-only GET following up to 6 redirects (strictly blocks downgrade to plaintext HTTP
     /// and strips `Authorization` headers when redirecting to a different `(scheme, host, port)` origin).
     pub fn winhttp_get_https_bytes(
@@ -1402,7 +1604,11 @@ mod win32_impl {
         max_bytes: usize,
     ) -> Result<Vec<u8>, String> {
         let initial = parse_http_url_parts(start_url)?;
-        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
+        let h_session = shared_winhttp_session()?;
+        let has_custom_ua = !user_agent.is_empty()
+            && !extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
         let mut current = start_url.to_string();
 
         for _ in 0..=6 {
@@ -1411,23 +1617,25 @@ mod win32_impl {
                 return Err("Refused non-HTTPS URL".into());
             }
             let same_origin = is_same_origin(&initial, &parsed);
-            let filtered_storage: Vec<(&str, &str)>;
-            let headers_slice: &[(&str, &str)] = if same_origin || extra_headers.is_empty() {
-                extra_headers
-            } else {
-                filtered_storage = extra_headers
-                    .iter()
-                    .copied()
-                    .filter(|(k, _)| !is_sensitive_cross_origin_header(k))
-                    .collect();
-                &filtered_storage
-            };
+            let mut filtered_storage: Vec<(&str, &str)> =
+                Vec::with_capacity(extra_headers.len() + usize::from(has_custom_ua));
+            if has_custom_ua {
+                filtered_storage.push(("User-Agent", user_agent));
+            }
+            for &(k, v) in extra_headers {
+                if same_origin || !is_sensitive_cross_origin_header(k) {
+                    filtered_storage.push((k, v));
+                }
+            }
+            let headers_slice: &[(&str, &str)] = &filtered_storage;
 
             let mut body = Vec::new();
-            let (status_code, location, _) = single_hop_get_with_session(
-                session_guard.0,
+            let (status_code, location, _) = single_hop_get_with_session_timeouts(
+                h_session,
                 &current,
                 headers_slice,
+                connect_timeout_ms,
+                receive_timeout_ms,
                 max_bytes,
                 None,
                 None,
@@ -1475,7 +1683,11 @@ mod win32_impl {
         F: FnMut(u64, u64),
     {
         let initial = parse_http_url_parts(start_url)?;
-        let session_guard = open_winhttp_session(user_agent, connect_timeout_ms, receive_timeout_ms)?;
+        let h_session = shared_winhttp_session()?;
+        let has_custom_ua = !user_agent.is_empty()
+            && !extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
         let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
         let base_name = dest_path
             .file_name()
@@ -1489,17 +1701,17 @@ mod win32_impl {
                 return Err("Refused non-HTTPS download URL".into());
             }
             let same_origin = is_same_origin(&initial, &parsed);
-            let filtered_storage: Vec<(&str, &str)>;
-            let headers_slice: &[(&str, &str)] = if same_origin || extra_headers.is_empty() {
-                extra_headers
-            } else {
-                filtered_storage = extra_headers
-                    .iter()
-                    .copied()
-                    .filter(|(k, _)| !is_sensitive_cross_origin_header(k))
-                    .collect();
-                &filtered_storage
-            };
+            let mut filtered_storage: Vec<(&str, &str)> =
+                Vec::with_capacity(extra_headers.len() + usize::from(has_custom_ua));
+            if has_custom_ua {
+                filtered_storage.push(("User-Agent", user_agent));
+            }
+            for &(k, v) in extra_headers {
+                if same_origin || !is_sensitive_cross_origin_header(k) {
+                    filtered_storage.push((k, v));
+                }
+            }
+            let headers_slice: &[(&str, &str)] = &filtered_storage;
 
             let mut rnd = [0u8; 8];
             OsRng.fill_bytes(&mut rnd);
@@ -1512,10 +1724,12 @@ mod win32_impl {
             let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
             let mut file_opt: Option<BufWriter<std::fs::File>> = None;
 
-            let (status_code, location, _content_type) = single_hop_get_with_session(
-                session_guard.0,
+            let (status_code, location, _content_type) = single_hop_get_with_session_timeouts(
+                h_session,
                 &current,
                 headers_slice,
+                connect_timeout_ms,
+                receive_timeout_ms,
                 max_bytes,
                 None,
                 None,
@@ -1608,6 +1822,7 @@ mod win32_impl {
 pub use win32_impl::{
     winhttp_download_https_to_file, winhttp_download_https_to_file_with_progress,
     winhttp_get_https_bytes, winhttp_get_no_redirect, winhttp_get_no_redirect_pinned,
+    winhttp_get_no_redirect_private,
 };
 
 #[cfg(target_os = "windows")]

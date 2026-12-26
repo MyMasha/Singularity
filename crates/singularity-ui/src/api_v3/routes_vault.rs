@@ -337,10 +337,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ok: bool,
                 password: &'a str,
             }
-            ok_json(&PromptRevealResp {
-                ok: true,
-                password: secret_pw.as_str(),
-            })
+            HttpResponse::json_secret(
+                "200 OK",
+                &PromptRevealResp {
+                    ok: true,
+                    password: secret_pw.as_str(),
+                },
+            )
         }
         "/api/vault/save_prompt_decision" => {
             let body = try_resp!(ctx.post_json());
@@ -1050,10 +1053,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 }
             };
             match res {
-                Ok(g) => ok_json(&serde_json::json!({
-                    "secret": g.value,
-                    "entropy_bits": g.entropy_bits,
-                })),
+                Ok(g) => HttpResponse::json_secret(
+                    "200 OK",
+                    &serde_json::json!({
+                        "secret": g.value,
+                        "entropy_bits": g.entropy_bits,
+                    }),
+                ),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
@@ -1219,10 +1225,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ok: bool,
                 recovery_key: &'a str,
             }
-            ok_json(&RecoveryKeyResp {
-                ok: true,
-                recovery_key: key_zero.as_str(),
-            })
+            HttpResponse::json_secret(
+                "200 OK",
+                &RecoveryKeyResp {
+                    ok: true,
+                    recovery_key: key_zero.as_str(),
+                },
+            )
         }
         "/api/vault/import_preview" => {
             let body = try_resp!(ctx.post_json());
@@ -1355,11 +1364,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         format: &'a str,
                         data: &'a str,
                     }
-                    ok_json(&VaultExportFormatResp {
-                        ok: true,
-                        format: fmt,
-                        data: data.as_str(),
-                    })
+                    HttpResponse::json_secret(
+                        "200 OK",
+                        &VaultExportFormatResp {
+                            ok: true,
+                            format: fmt,
+                            data: data.as_str(),
+                        },
+                    )
                 }
                 Err(e) => err_json("400 Bad Request", e),
             }

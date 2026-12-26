@@ -22,7 +22,7 @@ use singularity_core::{
 };
 use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 #[cfg(any(target_os = "windows", test))]
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "windows", test))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +32,97 @@ struct AdblockMirror {
     shell_key: usize,
     generation: u64,
     engine: Arc<UBlockNetworkEngine>,
+    #[cfg(any(target_os = "windows", test))]
+    generic_cosmetic_css: Arc<str>,
+}
+
+struct ThreatGuardMirror {
+    exceptions: HashSet<String>,
+    exception_hosts: HashSet<String>,
+}
+
+static THREAT_GUARD_MIRROR: OnceLock<RwLock<Option<Arc<ThreatGuardMirror>>>> = OnceLock::new();
+
+#[inline]
+fn threat_guard_lock() -> &'static RwLock<Option<Arc<ThreatGuardMirror>>> {
+    THREAT_GUARD_MIRROR.get_or_init(|| RwLock::new(None))
+}
+
+fn extract_exception_host_str(lower: &str) -> &str {
+    let candidate = lower
+        .split_once("://")
+        .map_or(lower, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if let Some(after_open) = candidate.strip_prefix('[') {
+        after_open
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+    } else if candidate.bytes().filter(|&b| b == b':').count() == 1 {
+        candidate
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+    } else {
+        candidate.trim_end_matches('.')
+    }
+}
+
+/// Publishes a lock-free read-mirror snapshot of [`singularity_core::ThreatGuard`]'s
+/// session exceptions so IO-thread checks never contend on `shell_mutex`.
+pub fn sync_threat_guard_from_engine(guard: &singularity_core::ThreatGuard) {
+    let mut exceptions = HashSet::new();
+    let mut exception_hosts = HashSet::new();
+    for raw in guard.session_exceptions() {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            let host = extract_exception_host_str(&trimmed);
+            if !host.is_empty() {
+                exception_hosts.insert(host.to_string());
+            }
+            exceptions.insert(trimmed);
+        }
+    }
+    let snapshot = Arc::new(ThreatGuardMirror {
+        exceptions,
+        exception_hosts,
+    });
+    *write_rwlock_recover(threat_guard_lock()) = Some(snapshot);
+}
+
+/// Zero-`shell_mutex` check returning `true` when `host_or_url` matches the mirrored
+/// [`singularity_core::ThreatGuard`] session exception set (with parity with
+/// `api_v3::threat_guard_has_exception`).
+pub fn is_http_exception_cached(host_or_url: &str) -> bool {
+    let trimmed = host_or_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let guard = read_rwlock_recover(threat_guard_lock());
+    let Some(ref mirror) = *guard else {
+        return false;
+    };
+    if mirror.exceptions.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if mirror.exceptions.contains(&lower) {
+        return true;
+    }
+    let host_part = extract_exception_host_str(&lower);
+    if !host_part.is_empty()
+        && (mirror.exceptions.contains(host_part) || mirror.exception_hosts.contains(host_part))
+    {
+        return true;
+    }
+    mirror.exceptions.iter().any(|ex| lower.starts_with(ex.as_str()))
 }
 
 static ADBLOCK_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -56,55 +147,117 @@ static FP_SESSION_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
 const MAX_COSMETIC_LRU_ENTRIES: usize = 256;
 
 #[cfg(any(target_os = "windows", test))]
+type CosmeticCssEntry = (Arc<str>, FingerprintProtectionLevel, bool);
+
+#[cfg(any(target_os = "windows", test))]
 #[derive(Default)]
 struct CosmeticCssLru {
-    map: HashMap<(u64, String), (String, FingerprintProtectionLevel, bool)>,
-    order: VecDeque<(u64, String)>,
+    stamp: u64,
+    map: HashMap<(u64, String), (u64, CosmeticCssEntry)>,
 }
 
 #[cfg(any(target_os = "windows", test))]
 impl CosmeticCssLru {
-    fn get(&mut self, key: &(u64, String)) -> Option<(String, FingerprintProtectionLevel, bool)> {
-        let val = self.map.get(key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            if let Some(k) = self.order.remove(pos) {
-                self.order.push_back(k);
-            }
-        }
-        Some(val)
+    fn get(&mut self, key: &(u64, String)) -> Option<(Arc<str>, FingerprintProtectionLevel, bool)> {
+        let next_stamp = self.stamp.wrapping_add(1);
+        let entry = self.map.get_mut(key)?;
+        self.stamp = next_stamp;
+        entry.0 = next_stamp;
+        Some(entry.1.clone())
     }
 
-    fn insert(&mut self, key: (u64, String), val: (String, FingerprintProtectionLevel, bool)) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-        } else {
-            while self.map.len() >= MAX_COSMETIC_LRU_ENTRIES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.map.remove(&oldest);
-                } else {
-                    break;
-                }
+    fn insert(&mut self, key: (u64, String), val: (Arc<str>, FingerprintProtectionLevel, bool)) {
+        if !self.map.contains_key(&key) && self.map.len() >= MAX_COSMETIC_LRU_ENTRIES {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest);
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, val);
+        self.stamp = self.stamp.wrapping_add(1);
+        self.map.insert(key, (self.stamp, val));
     }
 
     fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
+        self.stamp = 0;
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct ShieldsScriptLru {
+    stamp: u64,
+    map: HashMap<(u64, String, u8), (u64, Arc<str>)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ShieldsScriptLru {
+    fn get(&mut self, key: &(u64, String, u8)) -> Option<Arc<str>> {
+        let next_stamp = self.stamp.wrapping_add(1);
+        let entry = self.map.get_mut(key)?;
+        self.stamp = next_stamp;
+        entry.0 = next_stamp;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: (u64, String, u8), val: Arc<str>) {
+        if !self.map.contains_key(&key) && self.map.len() >= MAX_COSMETIC_LRU_ENTRIES {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        self.map.insert(key, (self.stamp, val));
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.stamp = 0;
     }
 }
 
 #[cfg(any(target_os = "windows", test))]
 static COSMETIC_CSS_LRU: OnceLock<Mutex<CosmeticCssLru>> = OnceLock::new();
+#[cfg(any(target_os = "windows", test))]
+static SHIELDS_SCRIPT_LRU: OnceLock<Mutex<ShieldsScriptLru>> = OnceLock::new();
 
 #[cfg(any(target_os = "windows", test))]
 #[inline]
 fn cosmetic_lru() -> &'static Mutex<CosmeticCssLru> {
     COSMETIC_CSS_LRU.get_or_init(|| Mutex::new(CosmeticCssLru::default()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn shields_script_lru() -> &'static Mutex<ShieldsScriptLru> {
+    SHIELDS_SCRIPT_LRU.get_or_init(|| Mutex::new(ShieldsScriptLru::default()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn prebuilt_generic_cookie_css() -> Arc<str> {
+    static CSS: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(CSS.get_or_init(|| {
+        let mut css = String::new();
+        for (i, &sel) in COOKIE_CONSENT_COSMETIC_SELECTORS.iter().enumerate() {
+            if i > 0 {
+                css.push_str(", ");
+            }
+            css.push_str(sel);
+        }
+        if !css.is_empty() {
+            css.push_str(" { display: none !important; visibility: hidden !important; }\n");
+        }
+        Arc::from(css)
+    }))
 }
 
 #[inline]
@@ -178,11 +331,15 @@ fn publish_mirror(shell_key: usize, generation: u64, engine: Arc<UBlockNetworkEn
     let mut guard = write_mirror();
     if guard.as_ref().is_none_or(|m| m.generation <= generation) {
         #[cfg(any(target_os = "windows", test))]
+        let generic_cosmetic_css = prebuilt_generic_cookie_css();
+        #[cfg(any(target_os = "windows", test))]
         COOKIE_BLOCKING_LEVEL_MIRROR.store(compute_cookie_level_mirror(&engine), Ordering::Release);
         *guard = Some(AdblockMirror {
             shell_key,
             generation,
             engine,
+            #[cfg(any(target_os = "windows", test))]
+            generic_cosmetic_css,
         });
     }
 }
@@ -228,6 +385,9 @@ pub(crate) fn invalidate() {
         if let Some(lru) = COSMETIC_CSS_LRU.get() {
             lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if let Some(lru) = SHIELDS_SCRIPT_LRU.get() {
+            lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 }
 
@@ -241,6 +401,9 @@ pub fn sync_from_engine(engine: &UBlockNetworkEngine) {
     #[cfg(any(target_os = "windows", test))]
     {
         if let Some(lru) = COSMETIC_CSS_LRU.get() {
+            lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(lru) = SHIELDS_SCRIPT_LRU.get() {
             lru.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
@@ -427,14 +590,15 @@ pub(crate) fn should_block_cookie_for_request(
 }
 
 /// Computes the cosmetic hiding CSS stylesheet (including cookie consent banner rules when enabled),
-/// the anti-fingerprinting protection level, and whether Singularity Shields are active for `doc_host`.
+/// the anti-fingerprinting protection level, and whether Singularity Shields are active for `doc_host`,
+/// returning a zero-copy `Arc<str>` cached per `(mirror_gen, host)`.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn cosmetic_css_and_fp_level_for_host(
+pub(crate) fn cosmetic_css_arc_and_fp_level_for_host(
     doc_host: &str,
-) -> (String, FingerprintProtectionLevel, bool) {
+) -> (Arc<str>, FingerprintProtectionLevel, bool) {
     let host = normalize_domain_label(doc_host);
     if host.is_empty() || is_localhost_or_loopback(&host) {
-        return (String::new(), FingerprintProtectionLevel::Off, false);
+        return (Arc::from(""), FingerprintProtectionLevel::Off, false);
     }
     let mirror_gen = {
         let guard = read_mirror();
@@ -450,7 +614,7 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
             return hit;
         }
     }
-    let (policy, cosmetic_res, actual_gen) = {
+    let (policy, cosmetic_res, generic_css, actual_gen) = {
         let guard = read_mirror();
         match guard.as_ref() {
             Some(m) => {
@@ -460,13 +624,23 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
                 } else {
                     None
                 };
-                (policy, res, m.generation)
+                (
+                    policy,
+                    res,
+                    Arc::clone(&m.generic_cosmetic_css),
+                    m.generation,
+                )
             }
-            None => (SiteShieldsPolicy::default(), None, 0),
+            None => (
+                SiteShieldsPolicy::default(),
+                None,
+                prebuilt_generic_cookie_css(),
+                0,
+            ),
         }
     };
     if !policy.enabled {
-        let res = (String::new(), FingerprintProtectionLevel::Off, false);
+        let res = (Arc::from(""), FingerprintProtectionLevel::Off, false);
         if actual_gen != 0 {
             cosmetic_lru()
                 .lock()
@@ -496,29 +670,41 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
         }
     }
 
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut css = String::new();
-    let mut in_chunk = 0usize;
+    let css_arc: Arc<str> = if cosmetic_res
+        .as_ref()
+        .is_none_or(|r| r.css_selectors.is_empty())
+    {
+        if policy.block_cookie_notices {
+            generic_css
+        } else {
+            Arc::from("")
+        }
+    } else {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut css = String::new();
+        let mut in_chunk = 0usize;
 
-    if let Some(ref res) = cosmetic_res {
-        for sel in &res.css_selectors {
-            if UBlockNetworkEngine::validate_custom_cosmetic_selector(sel).is_ok() {
-                push_selector(sel.as_str(), &mut seen, &mut css, &mut in_chunk);
+        if let Some(ref res) = cosmetic_res {
+            for sel in &res.css_selectors {
+                if UBlockNetworkEngine::validate_custom_cosmetic_selector(sel).is_ok() {
+                    push_selector(sel.as_str(), &mut seen, &mut css, &mut in_chunk);
+                }
             }
         }
-    }
 
-    if policy.block_cookie_notices {
-        for &sel in COOKIE_CONSENT_COSMETIC_SELECTORS {
-            push_selector(sel, &mut seen, &mut css, &mut in_chunk);
+        if policy.block_cookie_notices {
+            for &sel in COOKIE_CONSENT_COSMETIC_SELECTORS {
+                push_selector(sel, &mut seen, &mut css, &mut in_chunk);
+            }
         }
-    }
 
-    if in_chunk > 0 {
-        css.push_str(" { display: none !important; visibility: hidden !important; }\n");
-    }
+        if in_chunk > 0 {
+            css.push_str(" { display: none !important; visibility: hidden !important; }\n");
+        }
+        Arc::from(css)
+    };
 
-    let out = (css, policy.fingerprint_level, true);
+    let out = (css_arc, policy.fingerprint_level, true);
     if actual_gen != 0 {
         cosmetic_lru()
             .lock()
@@ -526,6 +712,58 @@ pub(crate) fn cosmetic_css_and_fp_level_for_host(
             .insert((actual_gen, cache_key.1), out.clone());
     }
     out
+}
+
+/// Computes the cosmetic hiding CSS stylesheet (including cookie consent banner rules when enabled),
+/// the anti-fingerprinting protection level, and whether Singularity Shields are active for `doc_host`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn cosmetic_css_and_fp_level_for_host(
+    doc_host: &str,
+) -> (String, FingerprintProtectionLevel, bool) {
+    let (css, fp, enabled) = cosmetic_css_arc_and_fp_level_for_host(doc_host);
+    (css.to_string(), fp, enabled)
+}
+
+/// Returns a cached finalized `shields_guard.js` payload as `Arc<str>` keyed by
+/// `(mirror_gen, host, effective_fp_level)` so `on_load_start` skips repeated JSON escaping,
+/// Sha256 hashing, and formatting.
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) fn cached_shields_injection_script(
+    doc_host: &str,
+    cosmetic_css: &str,
+    fp_level: FingerprintProtectionLevel,
+) -> Option<Arc<str>> {
+    if cosmetic_css.is_empty() && fp_level == FingerprintProtectionLevel::Off {
+        return None;
+    }
+    let host = normalize_domain_label(doc_host);
+    let fp_disc = match fp_level {
+        FingerprintProtectionLevel::Off => 0u8,
+        FingerprintProtectionLevel::Standard => 1u8,
+        FingerprintProtectionLevel::Strict => 2u8,
+    };
+    let mirror_gen = {
+        let guard = read_mirror();
+        guard.as_ref().map(|m| m.generation).unwrap_or(0)
+    };
+    if mirror_gen != 0 && !host.is_empty() {
+        let key = (mirror_gen, host.as_ref().to_string(), fp_disc);
+        if let Some(hit) = shields_script_lru()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Some(hit);
+        }
+        let built: Arc<str> = Arc::from(build_shields_injection_script(doc_host, cosmetic_css, fp_level)?);
+        shields_script_lru()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::clone(&built));
+        return Some(built);
+    }
+    build_shields_injection_script(doc_host, cosmetic_css, fp_level).map(Arc::from)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -823,6 +1061,97 @@ pub(crate) fn evaluate_request(
         publish_mirror(shell_key, gen, fresh_engine);
     }
     decision
+}
+
+/// Detailed variant of [`evaluate_request`] returning decision, `$redirect=` surrogate resource,
+/// `$csp=` headers, dynamic matrix outcome, and `$removeparam=` URL rewrite via the lock-free
+/// read mirror.
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn evaluate_request_detailed(
+    shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    request_url: &str,
+    request_host: &str,
+    first_party_host: &str,
+    resource_type: NetworkResourceType,
+) -> singularity_core::FilterEvaluationResult {
+    if LOGGER_ACTIVE.load(Ordering::Acquire) {
+        let shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        if !shell.core.adblocker.is_logger_enabled() {
+            LOGGER_ACTIVE.store(false, Ordering::Release);
+        }
+        return shell.core.adblocker.evaluate_request_detailed(
+            request_url,
+            request_host,
+            first_party_host,
+            resource_type,
+        );
+    }
+
+    let shell_key = Arc::as_ptr(shared_shell) as usize;
+    let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
+
+    {
+        let guard = read_mirror();
+        if let Some(ref m) = *guard {
+            if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
+                let result = m.engine.evaluate_request_detailed(
+                    request_url,
+                    request_host,
+                    first_party_host,
+                    resource_type,
+                );
+                record_decision_delta(&result.decision);
+                return result;
+            }
+        }
+    }
+
+    let _refresh_guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let gen = ADBLOCK_GENERATION.load(Ordering::Acquire);
+    {
+        let guard = read_mirror();
+        if let Some(ref m) = *guard {
+            if m.generation == gen && (m.shell_key == shell_key || m.shell_key == 0) {
+                let result = m.engine.evaluate_request_detailed(
+                    request_url,
+                    request_host,
+                    first_party_host,
+                    resource_type,
+                );
+                record_decision_delta(&result.decision);
+                return result;
+            }
+        }
+    }
+
+    let fresh_engine = {
+        let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
+        hydrate_persisted_profile_prefs(&mut shell);
+        if shell.core.adblocker.is_logger_enabled() {
+            LOGGER_ACTIVE.store(true, Ordering::Release);
+            return shell.core.adblocker.evaluate_request_detailed(
+                request_url,
+                request_host,
+                first_party_host,
+                resource_type,
+            );
+        }
+        Arc::new(shell.core.adblocker.clone())
+    };
+
+    let result = fresh_engine.evaluate_request_detailed(
+        request_url,
+        request_host,
+        first_party_host,
+        resource_type,
+    );
+    record_decision_delta(&result.decision);
+
+    if ADBLOCK_GENERATION.load(Ordering::Acquire) == gen {
+        publish_mirror(shell_key, gen, fresh_engine);
+    }
+    result
 }
 
 #[cfg(test)]

@@ -33,6 +33,48 @@ pub fn load_ui_html() -> Cow<'static, str> {
     Cow::Borrowed(SINGULARITY_UI_HTML)
 }
 
+#[cfg(not(debug_assertions))]
+pub const UI_STYLES_BYTES: &[u8] = include_bytes!("../assets/ui/styles.css");
+
+#[cfg(not(debug_assertions))]
+pub const UI_APP_JS_BYTES: &[u8] = include_bytes!("../assets/ui/app.js");
+
+#[cfg(not(debug_assertions))]
+pub const UI_SHELL_HTML_TEMPLATE: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/ui_shell_template.html"));
+
+#[cfg(not(debug_assertions))]
+pub const UI_POPOVER_HTML_TEMPLATE: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/ui_popover_template.html"));
+
+/// Returns the stylesheet bytes for `/assets/styles.css`.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn load_ui_styles_bytes() -> Cow<'static, [u8]> {
+    Cow::Borrowed(UI_STYLES_BYTES)
+}
+
+/// Returns the application script bytes for `/assets/app.js`.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn load_ui_app_js_bytes() -> Cow<'static, [u8]> {
+    Cow::Borrowed(UI_APP_JS_BYTES)
+}
+
+/// Returns the externalized shell HTML template linking `/assets/styles.css` and `/assets/app.js`.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn load_ui_shell_html() -> Cow<'static, str> {
+    Cow::Borrowed(UI_SHELL_HTML_TEMPLATE)
+}
+
+/// Returns the externalized popover HTML template linking `/assets/styles.css` and `/assets/app.js`.
+#[cfg(not(debug_assertions))]
+#[inline]
+pub fn load_ui_popover_html() -> Cow<'static, str> {
+    Cow::Borrowed(UI_POPOVER_HTML_TEMPLATE)
+}
+
 /// Fallible counterpart to [`load_ui_html`]. Always succeeds in release builds.
 #[cfg(not(debug_assertions))]
 #[inline]
@@ -102,9 +144,7 @@ mod dev_hot_reload {
         Ok(assembled)
     }
 
-    /// Fallible dev hot-reload loader returning an actionable error summary when no asset directory
-    /// is readable.
-    pub fn try_load_ui_html() -> Result<Cow<'static, str>, String> {
+    fn collect_candidate_dirs() -> (Vec<PathBuf>, Vec<String>) {
         let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
         let mut errors: Vec<String> = Vec::new();
 
@@ -151,6 +191,104 @@ mod dev_hot_reload {
                 }
             }
         }
+        (candidates, errors)
+    }
+
+    fn read_asset_bytes(name: &str) -> Result<Vec<u8>, String> {
+        let (candidates, mut errors) = collect_candidate_dirs();
+        for dir in &candidates {
+            let path = dir.join(name);
+            match std::fs::read(&path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => errors.push(format!("{} ({})", path.display(), e)),
+            }
+        }
+        Err(errors.join("; "))
+    }
+
+    fn read_asset_string(name: &str) -> Result<String, String> {
+        let bytes = read_asset_bytes(name)?;
+        String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in {}: {}", name, e))
+    }
+
+    fn build_head_prefix(head: &str) -> Result<String, String> {
+        let base = head
+            .trim_end()
+            .strip_suffix("<style>")
+            .ok_or_else(|| "assets/ui/head.html must end with <style>".to_string())?
+            .trim_end();
+        Ok(format!(
+            "{base}\n<link rel=\"stylesheet\" href=\"/assets/styles.css\">"
+        ))
+    }
+
+    pub fn load_ui_styles_bytes() -> Cow<'static, [u8]> {
+        match read_asset_bytes("styles.css") {
+            Ok(bytes) => Cow::Owned(bytes),
+            Err(err) => {
+                eprintln!("[singularity-ui] dev styles fallback: {}", err);
+                Cow::Borrowed(b"")
+            }
+        }
+    }
+
+    pub fn load_ui_app_js_bytes() -> Cow<'static, [u8]> {
+        match read_asset_bytes("app.js") {
+            Ok(bytes) => Cow::Owned(bytes),
+            Err(err) => {
+                eprintln!("[singularity-ui] dev app.js fallback: {}", err);
+                Cow::Borrowed(b"")
+            }
+        }
+    }
+
+    pub fn load_ui_shell_html() -> Cow<'static, str> {
+        let built = (|| -> Result<String, String> {
+            let head = read_asset_string("head.html")?;
+            let body = read_asset_string("body.html")?;
+            let head_prefix = build_head_prefix(&head)?;
+            let body_inner = body
+                .trim_start()
+                .strip_prefix("</style>")
+                .ok_or_else(|| "assets/ui/body.html must start with </style>".to_string())?
+                .trim_end()
+                .strip_suffix("<script>")
+                .ok_or_else(|| "assets/ui/body.html must end with <script>".to_string())?
+                .trim_end();
+            Ok(format!(
+                "{head_prefix}\n{body_inner}\n<script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
+            ))
+        })();
+        match built {
+            Ok(html) => Cow::Owned(html),
+            Err(err) => {
+                eprintln!("[singularity-ui] dev shell template fallback: {}", err);
+                Cow::Borrowed(DEV_FALLBACK_HTML)
+            }
+        }
+    }
+
+    pub fn load_ui_popover_html() -> Cow<'static, str> {
+        let built = (|| -> Result<String, String> {
+            let head = read_asset_string("head.html")?;
+            let head_prefix = build_head_prefix(&head)?;
+            Ok(format!(
+                "{head_prefix}\n</head>\n<body class=\"popover-mode\">\n  <div id=\"floating-popover-root\" role=\"dialog\" aria-label=\"Singularity Floating Popover\"></div>\n  <div id=\"toast\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"><span class=\"toast-msg\" id=\"toast-msg\"></span><button type=\"button\" id=\"toast-close\" class=\"toast-close-btn\" aria-label=\"Dismiss notification\" data-i18n-aria=\"btn_close\" title=\"Dismiss (Esc)\">&times;</button><span class=\"toast-progress-track\"><span class=\"toast-progress-fill\" id=\"toast-progress-fill\"></span></span></div>\n  <script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
+            ))
+        })();
+        match built {
+            Ok(html) => Cow::Owned(html),
+            Err(err) => {
+                eprintln!("[singularity-ui] dev popover template fallback: {}", err);
+                Cow::Borrowed(DEV_FALLBACK_HTML)
+            }
+        }
+    }
+
+    /// Fallible dev hot-reload loader returning an actionable error summary when no asset directory
+    /// is readable.
+    pub fn try_load_ui_html() -> Result<Cow<'static, str>, String> {
+        let (candidates, mut errors) = collect_candidate_dirs();
 
         for dir in &candidates {
             match read_ui_html_from_dir(dir) {
@@ -235,13 +373,159 @@ mod dev_hot_reload {
             self.as_str() == *other
         }
     }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct DevUiStylesBytes;
+
+    impl DevUiStylesBytes {
+        #[inline]
+        pub fn as_bytes(&self) -> &'static [u8] {
+            static CACHED: OnceLock<Vec<u8>> = OnceLock::new();
+            CACHED
+                .get_or_init(|| load_ui_styles_bytes().into_owned())
+                .as_slice()
+        }
+    }
+
+    impl Deref for DevUiStylesBytes {
+        type Target = [u8];
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_bytes()
+        }
+    }
+
+    impl AsRef<[u8]> for DevUiStylesBytes {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            self.as_bytes()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct DevUiAppJsBytes;
+
+    impl DevUiAppJsBytes {
+        #[inline]
+        pub fn as_bytes(&self) -> &'static [u8] {
+            static CACHED: OnceLock<Vec<u8>> = OnceLock::new();
+            CACHED
+                .get_or_init(|| load_ui_app_js_bytes().into_owned())
+                .as_slice()
+        }
+    }
+
+    impl Deref for DevUiAppJsBytes {
+        type Target = [u8];
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_bytes()
+        }
+    }
+
+    impl AsRef<[u8]> for DevUiAppJsBytes {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            self.as_bytes()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct DevUiShellHtmlTemplate;
+
+    impl DevUiShellHtmlTemplate {
+        #[inline]
+        pub fn as_str(&self) -> &'static str {
+            static CACHED: OnceLock<String> = OnceLock::new();
+            CACHED
+                .get_or_init(|| load_ui_shell_html().into_owned())
+                .as_str()
+        }
+    }
+
+    impl Deref for DevUiShellHtmlTemplate {
+        type Target = str;
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_str()
+        }
+    }
+
+    impl AsRef<str> for DevUiShellHtmlTemplate {
+        #[inline]
+        fn as_ref(&self) -> &str {
+            self.as_str()
+        }
+    }
+
+    impl AsRef<[u8]> for DevUiShellHtmlTemplate {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            self.as_str().as_bytes()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct DevUiPopoverHtmlTemplate;
+
+    impl DevUiPopoverHtmlTemplate {
+        #[inline]
+        pub fn as_str(&self) -> &'static str {
+            static CACHED: OnceLock<String> = OnceLock::new();
+            CACHED
+                .get_or_init(|| load_ui_popover_html().into_owned())
+                .as_str()
+        }
+    }
+
+    impl Deref for DevUiPopoverHtmlTemplate {
+        type Target = str;
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_str()
+        }
+    }
+
+    impl AsRef<str> for DevUiPopoverHtmlTemplate {
+        #[inline]
+        fn as_ref(&self) -> &str {
+            self.as_str()
+        }
+    }
+
+    impl AsRef<[u8]> for DevUiPopoverHtmlTemplate {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            self.as_str().as_bytes()
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
-pub use dev_hot_reload::{load_ui_html, try_load_ui_html, DevUiHtml};
+pub use dev_hot_reload::{
+    load_ui_app_js_bytes, load_ui_html, load_ui_popover_html, load_ui_shell_html,
+    load_ui_styles_bytes, try_load_ui_html, DevUiAppJsBytes, DevUiHtml, DevUiPopoverHtmlTemplate,
+    DevUiShellHtmlTemplate, DevUiStylesBytes,
+};
 
 #[cfg(debug_assertions)]
 pub const SINGULARITY_UI_HTML: &DevUiHtml = &DevUiHtml;
+
+#[cfg(debug_assertions)]
+pub const UI_STYLES_BYTES: &DevUiStylesBytes = &DevUiStylesBytes;
+
+#[cfg(debug_assertions)]
+pub const UI_APP_JS_BYTES: &DevUiAppJsBytes = &DevUiAppJsBytes;
+
+#[cfg(debug_assertions)]
+pub const UI_SHELL_HTML_TEMPLATE: &DevUiShellHtmlTemplate = &DevUiShellHtmlTemplate;
+
+#[cfg(debug_assertions)]
+pub const UI_POPOVER_HTML_TEMPLATE: &DevUiPopoverHtmlTemplate = &DevUiPopoverHtmlTemplate;
 
 #[cfg(test)]
 mod tests {

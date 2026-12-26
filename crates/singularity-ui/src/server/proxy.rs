@@ -1,8 +1,17 @@
 use super::*;
 
+#[allow(dead_code)]
 pub(super) fn handle_web_proxy(
     req: &ParsedHttpRequest,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+) -> HttpResponse {
+    handle_web_proxy_with_cfg(req, shell_mutex, None)
+}
+
+pub(super) fn handle_web_proxy_with_cfg(
+    req: &ParsedHttpRequest,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
 ) -> HttpResponse {
     const PROXY_SANDBOX_CSP: &str =
         "sandbox allow-scripts allow-forms allow-popups; base-uri https: http:;";
@@ -29,9 +38,12 @@ pub(super) fn handle_web_proxy(
 
     // Clone the lock-free Arc<AtomicSocketKillSwitch> and DROP `shell_mutex` before running
     // blocking DNS so slow DNS never stalls the main UI event loop!
-    let kill_switch = {
-        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        shell.core.mullvad_vpn.kill_switch().clone()
+    let kill_switch = match cfg {
+        Some(c) => c.cached_kill_switch(shell_mutex),
+        None => {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            shell.core.mullvad_vpn.kill_switch().clone()
+        }
     };
     let initial_ips = match kill_switch.authorize_outbound_host_and_dns(&host, port) {
         Ok(ips) => ips,
@@ -60,7 +72,7 @@ pub(super) fn handle_web_proxy(
     }
 
     let (body_bytes, content_type, is_html) =
-        fetch_and_rewrite_external_page(&scrubbed_url, initial_ips, shell_mutex);
+        fetch_and_rewrite_external_page(&scrubbed_url, initial_ips, shell_mutex, cfg);
     let csp = if is_html {
         PROXY_SANDBOX_CSP
     } else {
@@ -212,6 +224,7 @@ pub(super) fn fetch_and_rewrite_external_page(
     url: &str,
     initial_ips: Vec<IpAddr>,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
 ) -> (Vec<u8>, &'static str, bool) {
     let html_err = |u: &str, title: &str, detail: &str| {
         (
@@ -243,9 +256,12 @@ pub(super) fn fetch_and_rewrite_external_page(
             Some(ips) if !ips.is_empty() => ips,
             _ => {
                 // Drop `shell_mutex` BEFORE DNS resolution to avoid stalling the UI thread!
-                let ks = {
-                    let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    shell.core.mullvad_vpn.kill_switch().clone()
+                let ks = match cfg {
+                    Some(c) => c.cached_kill_switch(shell_mutex),
+                    None => {
+                        let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                        shell.core.mullvad_vpn.kill_switch().clone()
+                    }
                 };
                 let ips = match ks.authorize_outbound_host_and_dns(&host, port) {
                     Ok(ips) => ips,
@@ -519,7 +535,7 @@ pub(super) fn classify_safe_proxy_content_type(raw_ct: Option<&str>, body: &[u8]
             };
         }
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && serde_json::from_slice::<serde_json::Value>(body).is_ok()
+            && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
         {
             return ("application/json; charset=utf-8", false);
         }

@@ -58,12 +58,12 @@ pub struct SingularityBrowserShell {
     pub vault: SingularityVault,
     pub roaming: RoamingSingularityStore,
     pub equalizer: TenBandParametricEqualizer,
-    pub audio_dsp: PerTabAudioDspManager,
-    pub media_player: OledMediaPlayer,
-    pub stream_recorder: DirectStreamRecorder,
+    pub audio_dsp: Option<Box<PerTabAudioDspManager>>,
+    pub media_player: Option<Box<OledMediaPlayer>>,
+    pub stream_recorder: Option<Box<DirectStreamRecorder>>,
     pub media_sessions: MediaSessionRegistry,
-    pub tts_session: ReadAloudSession,
-    pub live_captions: LiveCaptionsEngine,
+    pub tts_session: Option<Box<ReadAloudSession>>,
+    pub live_captions: Option<Box<LiveCaptionsEngine>>,
     pub theme: SingularityThemeManifest,
     pub cursor_engine: CustomCursorEngine,
     pub vim_engine: VimModalEngine,
@@ -75,22 +75,22 @@ pub struct SingularityBrowserShell {
     pub omnibox: OmniboxEngine,
     pub history_store: HistoryStore,
     pub bookmarks_store: BookmarksStore,
-    pub collections: CollectionsStore,
-    pub notes: NotesStore,
-    pub reading_list: ReadingListStore,
+    pub collections: Option<CollectionsStore>,
+    pub notes: Option<NotesStore>,
+    pub reading_list: Option<ReadingListStore>,
     pub pdf_annotations: PdfAnnotationStore,
     pub commands: CommandRegistry,
     pub keybinds: KeymapTable,
-    pub command_chains: CommandChainStore,
+    pub command_chains: Option<CommandChainStore>,
     pub gestures: MouseGestureRecognizer,
     pub mru_cycler: MruTabCycler,
-    pub profiles: ProfileRegistry,
-    pub containers: ContainerRegistry,
-    pub workspaces: WorkspaceSessionStore,
+    pub profiles: Option<ProfileRegistry>,
+    pub containers: Option<ContainerRegistry>,
+    pub workspaces: Option<WorkspaceSessionStore>,
     pub permissions: SitePermissionsStore,
     pub customization: CustomizationStore,
-    pub userscripts: UserscriptManager,
-    pub pwas: PwaRegistry,
+    pub userscripts: Option<UserscriptManager>,
+    pub pwas: Option<PwaRegistry>,
     pub settings_search_query: String,
     pub settings_category_filter: Option<SettingCategory>,
     pub settings_scroll_offset_px: usize,
@@ -100,6 +100,8 @@ pub struct SingularityBrowserShell {
     /// Monotonic clock timestamp immune to wall-clock / NTP jumps.
     vault_last_activity: Instant,
     pub vault_auto_lock_secs: u64,
+    /// Buffered JSONL visit deltas awaiting async append to `history_store.wal.jsonl`.
+    pending_history_wal_bytes: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Extensible post-settings-sync observers invoked after `sync_runtime_from_settings()`.
     settings_sync_hooks: Vec<SettingsSyncHook>,
 }
@@ -163,33 +165,29 @@ impl SingularityBrowserShell {
             translate_engine,
             mut history_store,
             mut bookmarks_store,
-            collections,
-            notes,
-            reading_list,
             keybinds,
-            command_chains,
-            profiles,
-            containers,
-            workspaces,
             permissions,
             customization,
-            userscripts,
-            pwas,
             search_engines,
-            adblock_disk_data,
+            adblock_disk_load,
         ) = {
             let roaming_ref = &roaming;
             let root_ref = root_dir.as_path();
             std::thread::scope(|s| -> Result<_, String> {
                 let h_hist_bm = s.spawn(move || {
-                    let history_store = HistoryStore::load_from_dir(root_ref)
+                    let mut history_store = HistoryStore::load_from_dir(root_ref)
                         .unwrap_or_else(|_| HistoryStore::new(100_000));
+                    let wal_path = crate::history_store::HistoryStore::wal_path_for(
+                        &root_ref.join(crate::history_store::HISTORY_STORE_FILENAME),
+                    );
+                    let _ = history_store.replay_wal_if_present(&wal_path);
                     let bookmarks_store = BookmarksStore::load_from_dir(root_ref)
                         .unwrap_or_else(|_| BookmarksStore::new());
                     (history_store, bookmarks_store)
                 });
 
-                let h_adblock_disk = s.spawn(move || read_persisted_adblock_disk_data(root_ref));
+                let h_adblock_disk =
+                    s.spawn(move || read_persisted_adblock_disk_data_or_snapshot(root_ref));
 
                 let h_cfg_net = s.spawn(move || {
                     let saved_toml = roaming_ref.load_settings_toml();
@@ -205,68 +203,17 @@ impl SingularityBrowserShell {
                     (saved_toml, policy, persisted_downloads, flags, translate_engine)
                 });
 
-                let h_aux_stores = s.spawn(move || -> Result<_, String> {
-                    let collections =
-                        CollectionsStore::load_from_path(&root_ref.join("collections.json"))
-                            .unwrap_or_else(|_| CollectionsStore::new());
-                    let notes = NotesStore::load_from_path(&root_ref.join("notes.json"))
-                        .unwrap_or_else(|_| NotesStore::new());
-                    let reading_list =
-                        ReadingListStore::load_from_path(&root_ref.join("reading_list.json"))
-                            .unwrap_or_else(|_| ReadingListStore::new());
+                let h_aux_stores = s.spawn(move || {
                     let keybinds = KeymapTable::load_or_default(&root_ref.join("keybinds.json"));
                     let search_engines =
                         load_search_engines_or_default(&root_ref.join("search_engines.json"));
-                    let command_chains =
-                        CommandChainStore::load_from_path(&root_ref.join("command_chains.json"))
-                            .unwrap_or_else(|_| CommandChainStore::new());
-                    let profiles = ProfileRegistry::load_from_path(&root_ref.join("profiles.json"))
-                        .unwrap_or_else(|_| ProfileRegistry::new_default());
-                    let containers =
-                        ContainerRegistry::load_from_path(&root_ref.join("containers.json"))
-                            .unwrap_or_else(|_| ContainerRegistry::new());
-                    let workspaces =
-                        WorkspaceSessionStore::load_from_path(&root_ref.join("workspaces.json"))
-                            .unwrap_or_default();
                     let permissions =
                         SitePermissionsStore::load_from_path(&root_ref.join("permissions.json"))
                             .unwrap_or_else(|_| SitePermissionsStore::new_hardened());
                     let customization =
                         CustomizationStore::load_from_path(&root_ref.join("customization.json"))
                             .unwrap_or_default();
-                    let userscripts = UserscriptManager::open_at(root_ref).or_else(|_| {
-                        quarantine_corrupt_store_file(
-                            &root_ref.join("userscripts").join("index.json"),
-                        );
-                        UserscriptManager::open_at(root_ref).or_else(|_| {
-                            UserscriptManager::open_at(&root_ref.join("recovery-userscripts"))
-                        })
-                    })?;
-                    let pwas = PwaRegistry::open_at(root_ref)
-                        .or_else(|_| {
-                            quarantine_corrupt_store_file(
-                                &root_ref.join("apps").join("registry.json"),
-                            );
-                            PwaRegistry::open_at(root_ref).or_else(|_| {
-                                PwaRegistry::open_at(&root_ref.join("recovery-pwas"))
-                            })
-                        })
-                        .map_err(|e| format!("Failed to initialize PWA registry: {e}"))?;
-                    Ok((
-                        collections,
-                        notes,
-                        reading_list,
-                        keybinds,
-                        command_chains,
-                        profiles,
-                        containers,
-                        workspaces,
-                        permissions,
-                        customization,
-                        userscripts,
-                        pwas,
-                        search_engines,
-                    ))
+                    (keybinds, permissions, customization, search_engines)
                 });
 
                 let core = SingularityCoreOrchestrator::boot()?;
@@ -276,24 +223,10 @@ impl SingularityBrowserShell {
                 let (saved_toml, policy, persisted_downloads, flags, translate_engine) = h_cfg_net
                     .join()
                     .map_err(|_| "Config/flags boot thread panicked".to_string())?;
-                let (
-                    collections,
-                    notes,
-                    reading_list,
-                    keybinds,
-                    command_chains,
-                    profiles,
-                    containers,
-                    workspaces,
-                    permissions,
-                    customization,
-                    userscripts,
-                    pwas,
-                    search_engines,
-                ) = h_aux_stores
+                let (keybinds, permissions, customization, search_engines) = h_aux_stores
                     .join()
-                    .map_err(|_| "Aux stores boot thread panicked".to_string())??;
-                let adblock_disk_data = h_adblock_disk
+                    .map_err(|_| "Aux stores boot thread panicked".to_string())?;
+                let adblock_disk_load = h_adblock_disk
                     .join()
                     .map_err(|_| "Adblock disk boot thread panicked".to_string())?;
 
@@ -306,45 +239,36 @@ impl SingularityBrowserShell {
                     translate_engine,
                     history_store,
                     bookmarks_store,
-                    collections,
-                    notes,
-                    reading_list,
                     keybinds,
-                    command_chains,
-                    profiles,
-                    containers,
-                    workspaces,
                     permissions,
                     customization,
-                    userscripts,
-                    pwas,
                     search_engines,
-                    adblock_disk_data,
+                    adblock_disk_load,
                 ))
             })?
         };
 
         // Restore persisted user overrides across the 2,500+ settings registry from `%APPDATA%\.singularity\settings.toml`
-        // and inspect any explicit `mullvad.killswitch.*` entries with deterministic precedence:
-        // canonical key > legacy alias > `roaming.profile.strict_mullvad_killswitch`.
+        // with a single resilient parse and inspect any explicit `mullvad.killswitch.*` entries with
+        // deterministic precedence: canonical key > legacy alias > `roaming.profile.strict_mullvad_killswitch`.
         let mut toml_strict_override: Option<bool> = None;
         let mut toml_block_lan_override: Option<bool> = None;
         if let Some(saved_toml) = saved_toml {
-            if saved_toml.contains("mullvad.killswitch.") {
-                if let Ok(snap) = TomlSettingsSnapshot::from_toml_str(&saved_toml) {
-                    toml_strict_override = resolve_bool_setting_override(
-                        &snap.overrides,
-                        "mullvad.killswitch.strict_socket_drop",
-                        "mullvad.killswitch.strict_fail_closed",
-                    );
-                    toml_block_lan_override = resolve_bool_setting_override(
-                        &snap.overrides,
-                        "mullvad.killswitch.block_lan_traffic",
-                        "mullvad.killswitch.block_lan_rfc1918",
-                    );
-                }
+            if let Ok((snap, _corrupted_keys)) =
+                TomlSettingsSnapshot::from_toml_str_resilient(&saved_toml)
+            {
+                toml_strict_override = resolve_bool_setting_override(
+                    &snap.overrides,
+                    "mullvad.killswitch.strict_socket_drop",
+                    "mullvad.killswitch.strict_fail_closed",
+                );
+                toml_block_lan_override = resolve_bool_setting_override(
+                    &snap.overrides,
+                    "mullvad.killswitch.block_lan_traffic",
+                    "mullvad.killswitch.block_lan_rfc1918",
+                );
+                let _ = core.settings.import_snapshot_with_policy(snap, true);
             }
-            let _ = core.settings.import_toml_with_policy(&saved_toml, true);
         }
 
         // Apply enterprise/managed policy overlay (read-only if present)
@@ -586,7 +510,8 @@ impl SingularityBrowserShell {
         }
 
         let sync_engine = match roaming.load_sync_chain() {
-            Ok(Some(record)) => {
+            Ok(Some(mut record)) => {
+                let persisted_state_opt = record.state.take();
                 let platform = if record.platform.trim().is_empty() {
                     std::env::consts::OS
                 } else {
@@ -605,11 +530,9 @@ impl SingularityBrowserShell {
                 singularity_sync::SyncMnemonic::from_24_words(&record.permanent_phrase)
                     .ok()
                     .and_then(|mnemonic| {
-                        record
-                            .state
-                            .as_ref()
+                        persisted_state_opt
                             .and_then(|persisted_state| {
-                                SingularitySyncEngine::restore_from_persisted_state(
+                                SingularitySyncEngine::restore_from_persisted_state_owned(
                                     mnemonic,
                                     persisted_state,
                                 )
@@ -634,12 +557,12 @@ impl SingularityBrowserShell {
             vault,
             roaming,
             equalizer: TenBandParametricEqualizer::default(),
-            audio_dsp: PerTabAudioDspManager::new(48_000.0),
-            media_player: OledMediaPlayer::default(),
-            stream_recorder: DirectStreamRecorder::new(),
+            audio_dsp: None,
+            media_player: None,
+            stream_recorder: None,
             media_sessions: MediaSessionRegistry::new(),
-            tts_session: ReadAloudSession::new(TtsConfig::default()),
-            live_captions: LiveCaptionsEngine::new(LiveCaptionsConfig::default(), 256),
+            tts_session: None,
+            live_captions: None,
             theme: SingularityThemeManifest::default(),
             cursor_engine: CustomCursorEngine::default(),
             vim_engine: VimModalEngine::default(),
@@ -654,22 +577,22 @@ impl SingularityBrowserShell {
             },
             history_store,
             bookmarks_store,
-            collections,
-            notes,
-            reading_list,
+            collections: None,
+            notes: None,
+            reading_list: None,
             pdf_annotations: PdfAnnotationStore::new(),
             commands: CommandRegistry::new(),
             keybinds,
-            command_chains,
+            command_chains: None,
             gestures: MouseGestureRecognizer::default(),
             mru_cycler: MruTabCycler::new(),
-            profiles,
-            containers,
-            workspaces,
+            profiles: None,
+            containers: None,
+            workspaces: None,
             permissions,
             customization,
-            userscripts,
-            pwas,
+            userscripts: None,
+            pwas: None,
             settings_search_query: String::new(),
             settings_category_filter: None,
             settings_scroll_offset_px: 0,
@@ -677,9 +600,13 @@ impl SingularityBrowserShell {
             verified_vault_master: None,
             vault_last_activity: Instant::now(),
             vault_auto_lock_secs: DEFAULT_VAULT_AUTO_LOCK_SECS,
+            pending_history_wal_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
             settings_sync_hooks: Vec::new(),
         };
-        apply_persisted_adblock_disk_data(&mut shell.core.adblocker, adblock_disk_data);
+        apply_persisted_adblock_load(&mut shell.core.adblocker, adblock_disk_load, |bytes| {
+            let snap_path = adblock_snapshot_path(&root_dir);
+            shell.roaming.schedule_atomic_file_write(snap_path, bytes, false);
+        });
         shell.sync_runtime_from_settings();
         shell.sync_power_saver_runtime();
         #[cfg(not(test))]
@@ -928,12 +855,139 @@ impl SingularityBrowserShell {
         }
     }
 
+    /// Returns a mutable handle to the lazily initialized Read Aloud TTS session.
+    pub fn tts_session(&mut self) -> &mut ReadAloudSession {
+        self.tts_session
+            .get_or_insert_with(|| Box::new(ReadAloudSession::new(TtsConfig::default())))
+    }
+
+    /// Returns a mutable handle to the lazily initialized live captions engine.
+    pub fn live_captions(&mut self) -> &mut LiveCaptionsEngine {
+        self.live_captions
+            .get_or_insert_with(|| Box::new(LiveCaptionsEngine::new(LiveCaptionsConfig::default(), 256)))
+    }
+
+    /// Returns a mutable handle to the lazily loaded collections store.
+    pub fn collections(&mut self) -> &mut CollectionsStore {
+        if self.collections.is_none() {
+            let path = self.roaming_file_path("collections.json");
+            self.collections = Some(
+                CollectionsStore::load_from_path(&path).unwrap_or_else(|_| CollectionsStore::new()),
+            );
+        }
+        self.collections.as_mut().expect("collections initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded notes store.
+    pub fn notes(&mut self) -> &mut NotesStore {
+        if self.notes.is_none() {
+            let path = self.roaming_file_path("notes.json");
+            self.notes =
+                Some(NotesStore::load_from_path(&path).unwrap_or_else(|_| NotesStore::new()));
+        }
+        self.notes.as_mut().expect("notes initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded reading list store.
+    pub fn reading_list(&mut self) -> &mut ReadingListStore {
+        if self.reading_list.is_none() {
+            let path = self.roaming_file_path("reading_list.json");
+            self.reading_list = Some(
+                ReadingListStore::load_from_path(&path).unwrap_or_else(|_| ReadingListStore::new()),
+            );
+        }
+        self.reading_list.as_mut().expect("reading_list initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded command chains store.
+    pub fn command_chains(&mut self) -> &mut CommandChainStore {
+        if self.command_chains.is_none() {
+            let path = self.roaming_file_path("command_chains.json");
+            self.command_chains = Some(
+                CommandChainStore::load_from_path(&path)
+                    .unwrap_or_else(|_| CommandChainStore::new()),
+            );
+        }
+        self.command_chains
+            .as_mut()
+            .expect("command_chains initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded profiles registry.
+    pub fn profiles(&mut self) -> &mut ProfileRegistry {
+        if self.profiles.is_none() {
+            let path = self.roaming_file_path("profiles.json");
+            self.profiles = Some(
+                ProfileRegistry::load_from_path(&path)
+                    .unwrap_or_else(|_| ProfileRegistry::new_default()),
+            );
+        }
+        self.profiles.as_mut().expect("profiles initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded container tabs registry.
+    pub fn containers(&mut self) -> &mut ContainerRegistry {
+        if self.containers.is_none() {
+            let path = self.roaming_file_path("containers.json");
+            self.containers = Some(
+                ContainerRegistry::load_from_path(&path)
+                    .unwrap_or_else(|_| ContainerRegistry::new()),
+            );
+        }
+        self.containers.as_mut().expect("containers initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded workspace session store.
+    pub fn workspaces(&mut self) -> &mut WorkspaceSessionStore {
+        if self.workspaces.is_none() {
+            let path = self.roaming_file_path("workspaces.json");
+            self.workspaces =
+                Some(WorkspaceSessionStore::load_from_path(&path).unwrap_or_default());
+        }
+        self.workspaces.as_mut().expect("workspaces initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded userscripts manager (with corrupt-JSON quarantine).
+    pub fn userscripts(&mut self) -> &mut UserscriptManager {
+        if self.userscripts.is_none() {
+            let root = self.roaming.root_dir().to_path_buf();
+            let loaded = UserscriptManager::open_at(&root)
+                .or_else(|_| {
+                    quarantine_corrupt_store_file(&root.join("userscripts").join("index.json"));
+                    UserscriptManager::open_at(&root)
+                        .or_else(|_| UserscriptManager::open_at(&root.join("recovery-userscripts")))
+                })
+                .expect("Failed to initialize userscripts manager");
+            self.userscripts = Some(loaded);
+        }
+        self.userscripts.as_mut().expect("userscripts initialized")
+    }
+
+    /// Returns a mutable handle to the lazily loaded PWA registry (with corrupt-JSON quarantine).
+    pub fn pwas(&mut self) -> &mut PwaRegistry {
+        if self.pwas.is_none() {
+            let root = self.roaming.root_dir().to_path_buf();
+            let loaded = PwaRegistry::open_at(&root)
+                .or_else(|_| {
+                    quarantine_corrupt_store_file(&root.join("apps").join("registry.json"));
+                    PwaRegistry::open_at(&root)
+                        .or_else(|_| PwaRegistry::open_at(&root.join("recovery-pwas")))
+                })
+                .expect("Failed to initialize PWA registry");
+            self.pwas = Some(loaded);
+        }
+        self.pwas.as_mut().expect("pwas initialized")
+    }
+
     /// Restores persisted filter-list subscription states, cached `.singularity/filter_lists/*.txt`
     /// downloads, and `.singularity/custom_adblock_rules.txt` into `core.adblocker`.
     pub fn load_persisted_adblock_lists_and_rules(&mut self) {
         let root = self.roaming.root_dir().to_path_buf();
-        let data = read_persisted_adblock_disk_data(&root);
-        apply_persisted_adblock_disk_data(&mut self.core.adblocker, data);
+        let load = read_persisted_adblock_disk_data_or_snapshot(&root);
+        apply_persisted_adblock_load(&mut self.core.adblocker, load, |bytes| {
+            let snap_path = adblock_snapshot_path(&root);
+            self.roaming.schedule_atomic_file_write(snap_path, bytes, false);
+        });
     }
 
     /// Snapshots everything needed to rebuild `core.adblocker` from disk completely off `shell_mutex`.
@@ -967,7 +1021,24 @@ impl SingularityBrowserShell {
             let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
         }
         self.core.adblocker = fresh;
-        crate::adblock_cache::invalidate();
+        let root = self.roaming.root_dir();
+        let states_raw = read_regular_file_bytes_bounded(
+            &root.join("filter_lists").join("subscriptions_state.json"),
+            256 * 1024,
+        )
+        .map(|(raw, _)| raw);
+        let states_map = states_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_slice::<HashMap<String, bool>>(raw).ok());
+        let fp = compute_adblock_snapshot_fingerprint(
+            root,
+            states_raw.as_deref(),
+            states_map.as_ref(),
+        );
+        let snap_bytes = self.core.adblocker.serialize_compiled_snapshot(&fp);
+        self.roaming
+            .schedule_atomic_file_write(adblock_snapshot_path(root), snap_bytes, false);
+        crate::adblock_cache::sync_from_engine(&self.core.adblocker);
     }
 
     /// Rebuilds `core.adblocker` from scratch while preserving live global/per-site shields
@@ -1085,6 +1156,7 @@ impl SingularityBrowserShell {
             .adblocker
             .set_bounce_tracking_auto_purge(bounce_auto_purge);
         crate::adblock_cache::sync_from_engine(&self.core.adblocker);
+        crate::adblock_cache::sync_threat_guard_from_engine(&self.core.threat_guard);
         #[cfg(target_os = "windows")]
         crate::cef_runtime::invalidate_privacy_flags_cache();
 
@@ -1178,6 +1250,12 @@ impl SingularityBrowserShell {
             .roaming
             .root_dir()
             .join(crate::history_store::HISTORY_STORE_FILENAME);
+        let wal_path = crate::history_store::HistoryStore::wal_path_for(&path);
+        self.pending_history_wal_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.roaming.invalidate_atomic_file_write(&wal_path);
         self.roaming.invalidate_atomic_file_write(&path);
         self.history_store
             .save_to_dir(self.roaming.root_dir())
@@ -1185,11 +1263,106 @@ impl SingularityBrowserShell {
             .map_err(|e| e.to_string())
     }
 
+    /// Appends a single recorded visit as a JSONL delta to `history_store.wal.jsonl` off-lock
+    /// without rewriting or cloning the full `history_store.json`.
+    pub fn schedule_append_history_wal(&self, visit_id: u64) {
+        const MAX_PENDING_WAL_BYTES: usize = 4 * 1024 * 1024;
+        let Some(visit) = self
+            .history_store
+            .all_visits()
+            .iter()
+            .rev()
+            .find(|v| v.id == visit_id)
+        else {
+            return;
+        };
+        let Some(url_rec) = self.history_store.get_url_record(visit.url_id) else {
+            return;
+        };
+        #[derive(serde::Serialize)]
+        struct WalEntryRef<'a> {
+            url: &'a str,
+            title: &'a str,
+            visit_time_unix: u64,
+            transition_type: crate::history_store::VisitTransitionType,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            referrer_visit_id: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            favicon_url: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            search_query: Option<&'a str>,
+        }
+        let entry = WalEntryRef {
+            url: &url_rec.url,
+            title: &url_rec.title,
+            visit_time_unix: visit.visit_time_unix,
+            transition_type: visit.transition_type,
+            referrer_visit_id: visit.referrer_visit_id,
+            favicon_url: url_rec.favicon_url.as_deref(),
+            search_query: visit.search_query.as_deref(),
+        };
+        let mut line = Vec::with_capacity(192);
+        if serde_json::to_writer(&mut line, &entry).is_err() {
+            return;
+        }
+        line.push(b'\n');
+        {
+            let mut buf = self
+                .pending_history_wal_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if buf.len().saturating_add(line.len()) > MAX_PENDING_WAL_BYTES {
+                return;
+            }
+            buf.extend_from_slice(&line);
+        }
+        let wal_path = crate::history_store::HistoryStore::wal_path_for(
+            &self
+                .roaming
+                .root_dir()
+                .join(crate::history_store::HISTORY_STORE_FILENAME),
+        );
+        let pending = Arc::clone(&self.pending_history_wal_bytes);
+        let wal_path_for_save = wal_path.clone();
+        self.roaming.schedule_file_save_fn(
+            wal_path,
+            Box::new(move || {
+                use std::io::Write as _;
+                let batch = {
+                    let mut buf = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    if buf.is_empty() {
+                        return;
+                    }
+                    std::mem::take(&mut *buf)
+                };
+                if let Some(parent) = wal_path_for_save.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal_path_for_save)
+                {
+                    let _ = file.write_all(&batch);
+                    let _ = file.flush();
+                }
+            }),
+        );
+    }
+
     /// Snapshots `history_store` under `shell_mutex` and returns a strictly ordered off-lock
     /// synchronous saver closure so `f.sync_all()` never blocks `shell_mutex`.
     pub(crate) fn take_history_store_saver(&self) -> impl FnOnce() + Send + 'static {
         let root = self.roaming.root_dir().to_path_buf();
         let path = root.join(crate::history_store::HISTORY_STORE_FILENAME);
+        let wal_path = crate::history_store::HistoryStore::wal_path_for(&path);
+        self.pending_history_wal_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.roaming.invalidate_atomic_file_write(&wal_path);
         self.roaming.invalidate_atomic_file_write(&path);
         let snap = self.history_store.clone();
         let seq = next_off_lock_store_save_seq();
@@ -1262,7 +1435,10 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_collections(&self) -> Result<(), String> {
-        self.collections
+        let Some(ref collections) = self.collections else {
+            return Ok(());
+        };
+        collections
             .save_to_path(&self.roaming_file_path("collections.json"))
             .map_err(|e| e.to_string())
     }
@@ -1273,6 +1449,9 @@ impl SingularityBrowserShell {
         let snap = self.collections.clone();
         let seq = next_off_lock_store_save_seq();
         move || {
+            let Some(snap) = snap else {
+                return;
+            };
             let p = path.clone();
             run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_path(&p);
@@ -1281,7 +1460,10 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_notes(&self) -> Result<(), String> {
-        self.notes
+        let Some(ref notes) = self.notes else {
+            return Ok(());
+        };
+        notes
             .save_to_path(&self.roaming_file_path("notes.json"))
             .map_err(|e| e.to_string())
     }
@@ -1292,6 +1474,9 @@ impl SingularityBrowserShell {
         let snap = self.notes.clone();
         let seq = next_off_lock_store_save_seq();
         move || {
+            let Some(snap) = snap else {
+                return;
+            };
             let p = path.clone();
             run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_path(&p);
@@ -1300,7 +1485,10 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_reading_list(&self) -> Result<(), String> {
-        self.reading_list
+        let Some(ref reading_list) = self.reading_list else {
+            return Ok(());
+        };
+        reading_list
             .save_to_path(&self.roaming_file_path("reading_list.json"))
             .map_err(|e| e.to_string())
     }
@@ -1311,6 +1499,9 @@ impl SingularityBrowserShell {
         let snap = self.reading_list.clone();
         let seq = next_off_lock_store_save_seq();
         move || {
+            let Some(snap) = snap else {
+                return;
+            };
             let p = path.clone();
             run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_path(&p);
@@ -1373,13 +1564,19 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_command_chains(&self) -> Result<(), String> {
-        self.command_chains
+        let Some(ref command_chains) = self.command_chains else {
+            return Ok(());
+        };
+        command_chains
             .save_to_path(&self.roaming_file_path("command_chains.json"))
             .map_err(|e| e.to_string())
     }
 
     pub fn save_profiles(&self) -> Result<(), String> {
-        self.profiles
+        let Some(ref profiles) = self.profiles else {
+            return Ok(());
+        };
+        profiles
             .save_to_path(&self.roaming_file_path("profiles.json"))
             .map_err(|e| e.to_string())
     }
@@ -1390,6 +1587,9 @@ impl SingularityBrowserShell {
         let snap = self.profiles.clone();
         let seq = next_off_lock_store_save_seq();
         move || {
+            let Some(snap) = snap else {
+                return;
+            };
             let p = path.clone();
             run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_path(&p);
@@ -1398,7 +1598,10 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_containers(&self) -> Result<(), String> {
-        self.containers
+        let Some(ref containers) = self.containers else {
+            return Ok(());
+        };
+        containers
             .save_to_path(&self.roaming_file_path("containers.json"))
             .map_err(|e| e.to_string())
     }
@@ -1409,6 +1612,9 @@ impl SingularityBrowserShell {
         let snap = self.containers.clone();
         let seq = next_off_lock_store_save_seq();
         move || {
+            let Some(snap) = snap else {
+                return;
+            };
             let p = path.clone();
             run_ordered_off_lock_save(path, seq, || {
                 let _ = snap.save_to_path(&p);
@@ -1417,7 +1623,10 @@ impl SingularityBrowserShell {
     }
 
     pub fn save_workspaces(&self) -> Result<(), String> {
-        self.workspaces
+        let Some(ref workspaces) = self.workspaces else {
+            return Ok(());
+        };
+        workspaces
             .save_to_path(&self.roaming_file_path("workspaces.json"))
             .map_err(|e| e.to_string())
     }
@@ -1488,27 +1697,145 @@ fn run_ordered_off_lock_save(path: std::path::PathBuf, seq: u64, write_fn: impl 
     map.insert(path, seq);
 }
 
+const ADBLOCK_COMPILED_SNAPSHOT_FILENAME: &str = "compiled_rules.bin";
+const ADBLOCK_COMPILED_SNAPSHOT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 struct PersistedAdblockDiskData {
     states: Option<HashMap<String, bool>>,
     lists: Vec<(String, String, u64)>,
     custom_rules: Option<String>,
 }
 
-/// Snapshot of `core.adblocker` configuration used to rebuild filter engines off `shell_mutex`.
-pub struct AdblockRebuildSnapshot {
-    root: std::path::PathBuf,
-    global_policy: singularity_core::SiteShieldsPolicy,
-    https_upgrade_mode: String,
-    site_policies: Vec<(String, singularity_core::SiteShieldsPolicy)>,
-    logger_enabled: bool,
-    prev_subs: Vec<singularity_core::FilterListSubscription>,
+enum PersistedAdblockLoad {
+    Snapshot {
+        states: Option<HashMap<String, bool>>,
+        tables: Box<singularity_core::blocker::CompiledFilterTables>,
+    },
+    Raw {
+        fingerprint: [u8; 32],
+        data: PersistedAdblockDiskData,
+    },
 }
 
-fn read_persisted_adblock_disk_data(root: &std::path::Path) -> PersistedAdblockDiskData {
+#[inline]
+fn adblock_snapshot_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("filter_lists")
+        .join(ADBLOCK_COMPILED_SNAPSHOT_FILENAME)
+}
+
+fn file_stat_fingerprint_tuple(path: &std::path::Path) -> Option<(u64, u64, u32)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some((meta.len(), secs, nanos))
+}
+
+fn compute_adblock_snapshot_fingerprint(
+    root: &std::path::Path,
+    states_raw: Option<&[u8]>,
+    states_map: Option<&HashMap<String, bool>>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let defaults = singularity_core::DEFAULT_UBLOCK_FILTER_RULES.as_bytes();
+    hasher.update((defaults.len() as u64).to_le_bytes());
+    hasher.update(defaults);
+    hasher.update([0x1eu8]);
+    let st_bytes = states_raw.unwrap_or(&[]);
+    hasher.update((st_bytes.len() as u64).to_le_bytes());
+    hasher.update(st_bytes);
+    hasher.update([0x1eu8]);
+
+    let lists_dir = root.join("filter_lists");
+    let mut enabled_lists: Vec<(String, u64, u64, u32)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&lists_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.is_empty()
+                || !stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                continue;
+            }
+            if states_map.and_then(|m| m.get(stem)).copied() == Some(false) {
+                continue;
+            }
+            if let Some((len, secs, nanos)) = file_stat_fingerprint_tuple(&path) {
+                enabled_lists.push((stem.to_string(), len, secs, nanos));
+            }
+        }
+    }
+    enabled_lists.sort_by(|a, b| a.0.cmp(&b.0));
+    hasher.update((enabled_lists.len() as u64).to_le_bytes());
+    for (stem, len, secs, nanos) in enabled_lists {
+        hasher.update((stem.len() as u64).to_le_bytes());
+        hasher.update(stem.as_bytes());
+        hasher.update(len.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+    }
+    hasher.update([0x1eu8]);
+    let custom_path = root.join("custom_adblock_rules.txt");
+    if let Some((len, secs, nanos)) = file_stat_fingerprint_tuple(&custom_path) {
+        hasher.update([1u8]);
+        hasher.update(len.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    hasher.finalize().into()
+}
+
+fn read_persisted_adblock_disk_data_or_snapshot(root: &std::path::Path) -> PersistedAdblockLoad {
     let lists_dir = root.join("filter_lists");
     let state_path = lists_dir.join("subscriptions_state.json");
-    let states = read_regular_file_bytes_bounded(&state_path, 256 * 1024)
-        .and_then(|(raw, _)| serde_json::from_slice::<HashMap<String, bool>>(&raw).ok());
+    let states_raw =
+        read_regular_file_bytes_bounded(&state_path, 256 * 1024).map(|(raw, _)| raw);
+    let states = states_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_slice::<HashMap<String, bool>>(raw).ok());
+    let fingerprint =
+        compute_adblock_snapshot_fingerprint(root, states_raw.as_deref(), states.as_ref());
+
+    let snap_path = adblock_snapshot_path(root);
+    if let Some((snap_bytes, _)) =
+        read_regular_file_bytes_bounded(&snap_path, ADBLOCK_COMPILED_SNAPSHOT_MAX_BYTES)
+    {
+        if let Some(tables) =
+            singularity_core::UBlockNetworkEngine::deserialize_compiled_snapshot(
+                &snap_bytes,
+                &fingerprint,
+            )
+        {
+            return PersistedAdblockLoad::Snapshot {
+                states,
+                tables: Box::new(tables),
+            };
+        }
+    }
 
     let mut lists = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&lists_dir) {
@@ -1553,11 +1880,69 @@ fn read_persisted_adblock_disk_data(root: &std::path::Path) -> PersistedAdblockD
     let custom_rules = read_regular_file_bytes_bounded(&custom_path, 512 * 1024)
         .and_then(|(raw, _)| String::from_utf8(raw).ok());
 
-    PersistedAdblockDiskData {
-        states,
-        lists,
-        custom_rules,
+    PersistedAdblockLoad::Raw {
+        fingerprint,
+        data: PersistedAdblockDiskData {
+            states,
+            lists,
+            custom_rules,
+        },
     }
+}
+
+fn apply_persisted_adblock_load(
+    adblocker: &mut singularity_core::UBlockNetworkEngine,
+    load: PersistedAdblockLoad,
+    persist_snapshot: impl FnOnce(Vec<u8>),
+) {
+    match load {
+        PersistedAdblockLoad::Snapshot { states, tables } => {
+            let global_policy = adblocker.global_policy().clone();
+            let https_upgrade_mode = adblocker.https_upgrade_mode().to_string();
+            let site_policies: Vec<_> = adblocker
+                .site_policies()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let logger_enabled = adblocker.is_logger_enabled();
+            let prev_subs = adblocker.subscriptions().to_vec();
+
+            let mut fresh = singularity_core::UBlockNetworkEngine::from_compiled_tables(*tables);
+            fresh.set_global_policy(global_policy);
+            fresh.set_https_upgrade_mode(https_upgrade_mode);
+            for (site, pol) in site_policies {
+                fresh.set_site_policy(&site, pol);
+            }
+            fresh.set_logger_enabled(logger_enabled);
+            for sub in prev_subs {
+                if !fresh.set_subscription_enabled(&sub.id, sub.enabled) {
+                    fresh.add_custom_subscription(&sub.id, &sub.name, &sub.source_url);
+                    let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
+                }
+            }
+            if let Some(map) = states {
+                for (id, enabled) in map {
+                    let _ = fresh.set_subscription_enabled(&id, enabled);
+                }
+            }
+            *adblocker = fresh;
+        }
+        PersistedAdblockLoad::Raw { fingerprint, data } => {
+            apply_persisted_adblock_disk_data(adblocker, data);
+            let bytes = adblocker.serialize_compiled_snapshot(&fingerprint);
+            persist_snapshot(bytes);
+        }
+    }
+}
+
+/// Snapshot of `core.adblocker` configuration used to rebuild filter engines off `shell_mutex`.
+pub struct AdblockRebuildSnapshot {
+    root: std::path::PathBuf,
+    global_policy: singularity_core::SiteShieldsPolicy,
+    https_upgrade_mode: String,
+    site_policies: Vec<(String, singularity_core::SiteShieldsPolicy)>,
+    logger_enabled: bool,
+    prev_subs: Vec<singularity_core::FilterListSubscription>,
 }
 
 fn apply_persisted_adblock_disk_data(
@@ -1602,8 +1987,10 @@ pub fn rebuild_adblocker_from_snapshot(
             let _ = fresh.set_subscription_enabled(&sub.id, sub.enabled);
         }
     }
-    let data = read_persisted_adblock_disk_data(&snapshot.root);
-    apply_persisted_adblock_disk_data(&mut fresh, data);
+    let load = read_persisted_adblock_disk_data_or_snapshot(&snapshot.root);
+    apply_persisted_adblock_load(&mut fresh, load, |bytes| {
+        let _ = atomic_write_file(&adblock_snapshot_path(&snapshot.root), &bytes);
+    });
     fresh
 }
 
@@ -2017,14 +2404,14 @@ mod tests {
         std::fs::write(root.join("apps").join("registry.json"), b"{corrupt json")
             .expect("write corrupt pwa registry");
 
-        let shell = SingularityBrowserShell::launch_at_dir(root.clone())
+        let mut shell = SingularityBrowserShell::launch_at_dir(root.clone())
             .expect("launch_at_dir must recover corrupt JSON stores without panicking");
         assert!(
-            shell.userscripts.storage_dir().starts_with(&root),
+            shell.userscripts().storage_dir().starts_with(&root),
             "userscripts store must remain inside root_dir"
         );
         assert!(
-            shell.pwas.registry_path().starts_with(&root),
+            shell.pwas().registry_path().starts_with(&root),
             "pwa registry must remain inside root_dir"
         );
 

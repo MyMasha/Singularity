@@ -84,7 +84,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         // DOMAIN 10: PROFILES, CONTAINERS, WORKSPACES, PALETTE, KEYBINDS, CHAINS,
         // GESTURES, CUSTOMIZATION, OFFLINE TRANSLATE & ZERO-KNOWLEDGE P2P SYNC
         // ====================================================================
-        "/api/profiles/list" => ok_json(&ctx.lock_shell().profiles),
+        "/api/profiles/list" => ok_json(ctx.lock_shell().profiles()),
         "/api/profiles/create" => {
             let body = try_resp!(ctx.post_json());
             let id = match jstr_opt(&body, "id").map(str::trim).filter(|s| !s.is_empty()) {
@@ -116,7 +116,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .profiles
+                    .profiles()
                     .create_profile(id, name, avatar, color, theme)
                     .map(|prof| (prof, shell.take_profiles_saver()))
             };
@@ -138,7 +138,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .profiles
+                    .profiles()
                     .switch_profile(id)
                     .cloned()
                     .map(|prof| (prof, shell.take_profiles_saver()))
@@ -151,7 +151,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
-        "/api/containers/list" => ok_json(&ctx.lock_shell().containers),
+        "/api/containers/list" => ok_json(ctx.lock_shell().containers()),
         "/api/containers/upsert" => {
             let body = try_resp!(ctx.post_json());
             let container: ContainerTabProfile =
@@ -160,7 +160,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let res = {
                 let mut shell = ctx.lock_shell();
                 shell
-                    .containers
+                    .containers()
                     .upsert_custom(container)
                     .map(|()| shell.take_containers_saver())
             };
@@ -172,7 +172,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
-        "/api/workspaces/list" => ok_json(&ctx.lock_shell().workspaces),
+        "/api/workspaces/list" => ok_json(ctx.lock_shell().workspaces()),
         "/api/workspaces/upsert" => {
             let body = try_resp!(ctx.post_json());
             let ws: WorkspaceRecord = try_resp!(deserialize_json(body, "Invalid WorkspaceRecord"));
@@ -198,7 +198,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 }
             }
             let mut shell = ctx.lock_shell();
-            match shell.workspaces.upsert_workspace(ws) {
+            match shell.workspaces().upsert_workspace(ws) {
                 Ok(()) => {
                     let _ = shell.save_workspaces();
                     ok_true()
@@ -207,9 +207,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
         }
         "/api/workspaces/closed_stack" => {
-            let shell = ctx.lock_shell();
+            let mut shell = ctx.lock_shell();
             ok_json(&serde_json::json!({
-                "entries": shell.workspaces.closed_stack.as_slice()
+                "entries": shell.workspaces().closed_stack.as_slice()
             }))
         }
         "/api/palette/query" => {
@@ -476,15 +476,15 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             ok_json(&serde_json::json!({ "ok": true, "preset": preset }))
         }
         "/api/command_chains/list" => {
-            let shell = ctx.lock_shell();
-            ok_json(&serde_json::json!({ "chains": shell.command_chains.list() }))
+            let mut shell = ctx.lock_shell();
+            ok_json(&serde_json::json!({ "chains": shell.command_chains().list() }))
         }
         "/api/command_chains/upsert" => {
             let body = try_resp!(ctx.post_json());
             let chain: CommandChain = try_resp!(deserialize_json(body, "Invalid CommandChain"));
             try_resp!(validate_nonempty_str(&chain.id, "id", 128));
             let mut shell = ctx.lock_shell();
-            match shell.command_chains.upsert(chain) {
+            match shell.command_chains().upsert(chain) {
                 Ok(()) => {
                     let _ = shell.save_command_chains();
                     ok_true()
@@ -737,10 +737,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ok: bool,
                 daily_25_word_phrase: &'a str,
             }
-            ok_json(&DailySyncPhraseResp {
-                ok: true,
-                daily_25_word_phrase: phrase.as_str(),
-            })
+            HttpResponse::json_secret(
+                "200 OK",
+                &DailySyncPhraseResp {
+                    ok: true,
+                    daily_25_word_phrase: phrase.as_str(),
+                },
+            )
         }
         "/api/sync/create_chain" => {
             let body = try_resp!(ctx.post_json());
@@ -774,13 +777,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 permanent_24_words: &'a str,
                 daily_25_words: &'a str,
             }
-            ok_json(&CreateSyncChainResp {
-                ok: true,
-                chain_id: &chain_id,
-                device_id: &device_id,
-                permanent_24_words: permanent_words.as_str(),
-                daily_25_words: daily_words.as_str(),
-            })
+            HttpResponse::json_secret(
+                "200 OK",
+                &CreateSyncChainResp {
+                    ok: true,
+                    chain_id: &chain_id,
+                    device_id: &device_id,
+                    permanent_24_words: permanent_words.as_str(),
+                    daily_25_words: daily_words.as_str(),
+                },
+            )
         }
         "/api/sync/join_chain" => {
             try_resp!(ctx.require_post());

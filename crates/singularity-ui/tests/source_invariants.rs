@@ -8,6 +8,7 @@ mod common;
 
 use common::{read_crate_file as read_repo_file, unique_temp_dir};
 use singularity_ui::*;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{Once, OnceLock};
 
@@ -636,11 +637,11 @@ fn test_v100_public_release_english_i18n_mandatory_onboarding_ed25519_and_zero_p
     assert!(roaming_store::is_valid_language("en"));
     assert!(roaming_store::is_valid_language("fr"));
     assert!(!roaming_store::is_valid_language("xx"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
 
     // 4. English HTML default, live EN/FR i18n, mandatory Step 1 language+theme gate, and zero bundled brand SVGs
     assert!(SINGULARITY_UI_HTML.contains("<html lang=\"en\">"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
     assert!(SINGULARITY_UI_HTML.contains("function applyLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function selectLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function pickOnboardLanguage("));
@@ -1041,7 +1042,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
     assert!(SINGULARITY_UI_HTML.contains("focus_active_web"));
     assert!(SINGULARITY_UI_HTML.contains("toggle_media_play"));
     assert!(SINGULARITY_UI_HTML.contains("restored_windows_count"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }
@@ -1303,7 +1304,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     let txt = rep.format_copyable_text();
     assert!(txt.contains("=== SINGULARITY BROWSER CRASH REPORT ==="));
     assert!(txt.contains("simulated crash line"));
-    assert!(txt.contains("v3.0.56"));
+    assert!(txt.contains("v3.0.57"));
 
     // Clean shutdown clears running.lock sentinel
     crash_guard::mark_clean_shutdown(&tmp_dir);
@@ -1337,7 +1338,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     assert!(SINGULARITY_UI_HTML.contains("copyCrashReport"));
     assert!(SINGULARITY_UI_HTML.contains("closeCrashReportModal"));
     assert!(SINGULARITY_UI_HTML.contains("copy_text"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
 }
 
 #[test]
@@ -1813,8 +1814,8 @@ fn test_v207_manifest_json_local_extension_loading_and_restart() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 7. Verify UI, IPC, Win32 picker, and clean --wait-pid restart invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-file\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-folder\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"ext-restart-banner\""));
@@ -1923,8 +1924,8 @@ fn test_v208_stable_tabs_update_progress_and_dynamic_extensions() {
     assert!(prog_json.get("speed_bps").is_some());
 
     // 6. Verify v3.0.1 UI, tab-stability, update progress bar, and zero-restart dynamic extension invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
     assert!(SINGULARITY_UI_HTML.contains("if ((ev.buttons & 1) === 0)"));
     assert!(SINGULARITY_UI_HTML.contains("window.addEventListener(\"pointerup\""));
     assert!(SINGULARITY_UI_HTML.contains("lostpointercapture"));
@@ -2346,7 +2347,7 @@ fn test_v3014_brave_downloads_ui_zero_native_win32_menus_and_fast_cef_pipeline()
     //    preserved delayed timers, 5-minute extension domain cache, and 512 MiB disk cache.
     assert!(cef.contains("crate::adblock_cache::evaluate_request"));
     assert!(cef.contains("EXT_DOMAINS_TTL_MS: u64 = 300_000"));
-    assert!(cef.contains("(\"disk-cache-size\", \"536870912\")"));
+    assert!(cef.contains("(\"disk-cache-size\", \"2147483647\")"));
     assert!(cef.contains("BackForwardCache,FedCm,CalculateNativeWinOcclusion,ViewTransitionDelayUnpauseOnTeardown,"));
     assert!(server.contains("LOADING_CEF_PUMP_MS"));
     assert!(server.contains("scheduled_cef_pump"));
@@ -3508,9 +3509,9 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
         "crash_guard.rs must provide record_runtime_diagnostic with <= 256 KiB rotating log"
     );
 
-    // 4. Version stays pinned at 3.0.56 / v3.0.56 until Wave 4 bump
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    // 4. Version pinned at 3.0.57 / v3.0.57
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
 }
 
 #[test]
@@ -3537,9 +3538,9 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
         "cookie_access_filter() must fast-return None via adblock_cache::is_cookie_blocking_allow_all()"
     );
 
-    // 2. Keep 3.0.56 / v3.0.56 version pins intact until bump step
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.56");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.56"));
+    // 2. Version pinned at 3.0.57 / v3.0.57
+    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
+    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
 
     // 3. Zero fetch_update in cef_runtime.rs / tab_snapshot.rs (portable compare_exchange_weak)
     assert!(
@@ -3553,5 +3554,83 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
     assert!(
         cef_src.contains("compare_exchange_weak(") && snap_src.contains("compare_exchange_weak("),
         "cef_runtime.rs and tab_snapshot.rs must use compare_exchange_weak for saturating/bounded atomic updates"
+    );
+}
+
+#[test]
+fn test_v3_0_57_wave3_phase2_phase3_invariants() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cef = read_repo_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let routes = read_repo_file("src/server/routes.rs").replace("\r\n", "\n");
+    let http = read_repo_file("src/server/http.rs").replace("\r\n", "\n");
+    let proxy = read_repo_file("src/server/proxy.rs").replace("\r\n", "\n");
+    let favicon = read_repo_file("src/server/favicon.rs").replace("\r\n", "\n");
+    let local_media = read_repo_file("src/server/local_media.rs").replace("\r\n", "\n");
+    let exts = read_repo_file("src/extensions.rs").replace("\r\n", "\n");
+    let flags = std::fs::read_to_string(manifest_dir.join("../singularity-settings-registry/src/flags.rs"))
+        .expect("read flags.rs")
+        .replace("\r\n", "\n");
+
+    // 1. Chromium 150 switches, disabled prefix intact, no media-cache-size, guarded forbidden flags
+    assert!(
+        cef.contains("let mut disable_feats = \"BackForwardCache,FedCm,CalculateNativeWinOcclusion,ViewTransitionDelayUnpauseOnTeardown,")
+            && cef.contains("(\"disk-cache-size\", \"2147483647\")")
+            && !cef.contains("media-cache-size")
+            && cef.contains("if low == \"vulkan\"")
+            && cef.contains("key.eq_ignore_ascii_case(\"enable-unsafe-swiftshader\")")
+            && cef.contains("root.join(\"ui_cache\")"),
+        "cef_runtime.rs must keep disabled prefix, 2 GiB disk-cache-size, zero media-cache-size, guarded forbidden flags, and ui_cache"
+    );
+
+    // 2. SkiaGraphite decoupled from Vulkan in flags registry
+    let graphite_pos = flags
+        .find("\"enable-skia-graphite\"")
+        .expect("enable-skia-graphite spec");
+    let graphite_chunk = &flags[graphite_pos..(graphite_pos + 320).min(flags.len())];
+    assert!(
+        graphite_chunk.contains("Some(\"SkiaGraphite\")")
+            && !graphite_chunk.contains("Some(\"Vulkan\")")
+            && flags.contains("\"enable-vulkan\""),
+        "SkiaGraphite flag must be decoupled from Vulkan"
+    );
+
+    // 3. Raw _cef_response_filter_t (no wrap_response_filter!) & non-script ShardedStaticAssetCache
+    assert!(
+        cef.contains("sys::_cef_response_filter_t")
+            && !cef.contains("wrap_response_filter!")
+            && cef.contains("ShardedStaticAssetCache fast-path (STRICTLY non-script static CDN assets only).")
+            && cef.contains("is_cacheable_static_resource_type_and_url(rtype, &url)"),
+        "StaticAssetTapFilter must use raw _cef_response_filter_t and ShardedStaticAssetCache must exclude scripts"
+    );
+
+    // 4. Server routes, ETag/304, /popover, HttpBody::Secret, IgnoredAny, favicon dedup, preconnect, TTL
+    assert!(
+        routes.contains("fn compute_asset_etag(")
+            && routes.contains("\"304 Not Modified\"")
+            && routes.contains("\"/popover\"")
+            && cef.contains("\"/popover\"")
+            && http.contains("HttpBody::Secret(Zeroizing::new(body))")
+            && proxy.contains("serde_json::from_slice::<serde::de::IgnoredAny>(body)")
+            && favicon.contains("blobs: HashMap<[u8; 32], (Arc<[u8]>, usize)>")
+            && routes.contains("singularity_core::preconnect::extract_preconnect_host(&scrubbed_url)")
+            && routes.contains("shell.core.speculation_gate.evaluate_speculation(")
+            && local_media.contains("const LOCAL_MEDIA_TTL: Duration = Duration::from_secs(8 * 60);"),
+        "Server must maintain ETag/304, /popover, HttpBody::Secret, IgnoredAny, favicon blob dedup, SpeculationPolicyGate preconnect, and 8-min LocalMediaStore TTL"
+    );
+
+    // 5. ExtensionStateSummary omits inline icon_data_url while ChromeExtensionInfo retains it
+    let summary_pos = exts
+        .find("pub struct ExtensionStateSummary {")
+        .expect("ExtensionStateSummary");
+    let summary_end = exts[summary_pos..].find('}').map(|r| summary_pos + r).unwrap();
+    let summary_block = &exts[summary_pos..summary_end];
+    let info_pos = exts
+        .find("pub struct ChromeExtensionInfo {")
+        .expect("ChromeExtensionInfo");
+    let info_end = exts[info_pos..].find('}').map(|r| info_pos + r).unwrap();
+    let info_block = &exts[info_pos..info_end];
+    assert!(
+        !summary_block.contains("icon_data_url") && info_block.contains("pub icon_data_url: Option<String>,"),
+        "ExtensionStateSummary must omit icon_data_url while ChromeExtensionInfo keeps it"
     );
 }

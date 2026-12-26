@@ -1,5 +1,5 @@
 use singularity_chromium_ffi::{
-    apply_chromium_telemetry_strip, scrub_source_buffer, CBrowserViewHandle, CChromiumInitParams,
+    scrub_source_buffer, CBrowserViewHandle, CChromiumInitParams,
     ChromiumEngineBridge, HardeningFlags, HardeningPipeline,
 };
 #[cfg(unix)]

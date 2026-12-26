@@ -7,12 +7,14 @@ use crate::net_util::{
     host_is_or_subdomain, normalize_host, normalize_host_cow, strip_ascii_prefix_ci,
     strip_url_scheme, to_ascii_lowercase_cow,
 };
+use aho_corasick::{AhoCorasick, MatchKind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard cap on buffered real-time shield log events to bound memory footprint.
@@ -572,14 +574,7 @@ const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Default)]
-struct RuleOptions {
-    third_party_only: bool,
-    first_party_only: bool,
-    important: bool,
-    badfilter: bool,
-    has_unsupported_option: bool,
-    resource_type_mask: u8,
-    excluded_resource_type_mask: u8,
+struct ExtraRuleOptions {
     include_domains: Vec<String>,
     exclude_domains: Vec<String>,
     csp: Option<String>,
@@ -588,12 +583,67 @@ struct RuleOptions {
     canonical_key: String,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RuleOptions {
+    third_party_only: bool,
+    first_party_only: bool,
+    important: bool,
+    badfilter: bool,
+    has_unsupported_option: bool,
+    resource_type_mask: u8,
+    excluded_resource_type_mask: u8,
+    extra: Option<Box<ExtraRuleOptions>>,
+}
+
 impl RuleOptions {
+    #[inline]
+    fn extra_mut(&mut self) -> &mut ExtraRuleOptions {
+        self.extra
+            .get_or_insert_with(|| Box::new(ExtraRuleOptions::default()))
+    }
+
+    #[inline]
+    fn canonical_key(&self) -> &str {
+        self.extra
+            .as_deref()
+            .map_or("", |e| e.canonical_key.as_str())
+    }
+
+    #[inline]
+    fn include_domains(&self) -> &[String] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.include_domains.as_slice())
+    }
+
+    #[inline]
+    fn redirect(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|e| e.redirect.as_deref())
+    }
+
+    #[inline]
+    fn is_pure_optionless(&self) -> bool {
+        !self.third_party_only
+            && !self.first_party_only
+            && !self.important
+            && !self.badfilter
+            && !self.has_unsupported_option
+            && self.resource_type_mask == 0
+            && self.excluded_resource_type_mask == 0
+            && self.extra.as_deref().is_none_or(|e| {
+                e.include_domains.is_empty()
+                    && e.exclude_domains.is_empty()
+                    && e.csp.is_none()
+                    && e.removeparam.is_none()
+                    && e.redirect.is_none()
+            })
+    }
+
     fn parse(raw: &str, canonical_key: String) -> Self {
-        let mut opts = Self {
-            canonical_key,
-            ..Self::default()
-        };
+        let mut opts = Self::default();
+        if !canonical_key.is_empty() {
+            opts.extra_mut().canonical_key = canonical_key;
+        }
         for tok in split_options_preserving_values(raw) {
             let trimmed = tok.trim();
             if trimmed.is_empty() {
@@ -603,12 +653,17 @@ impl RuleOptions {
                 let mut parsed_any = false;
                 for dom in dom_list.split('|') {
                     let raw_dom = dom.trim();
-                    let (target, clean) = match raw_dom.strip_prefix('~') {
-                        Some(exc) => (&mut opts.exclude_domains, exc.trim_end_matches('.')),
-                        None => (&mut opts.include_domains, raw_dom.trim_end_matches('.')),
+                    let (is_exc, clean) = match raw_dom.strip_prefix('~') {
+                        Some(exc) => (true, exc.trim_end_matches('.')),
+                        None => (false, raw_dom.trim_end_matches('.')),
                     };
                     if !clean.is_empty() {
-                        target.push(clean.to_ascii_lowercase());
+                        let extra = opts.extra_mut();
+                        if is_exc {
+                            extra.exclude_domains.push(clean.to_ascii_lowercase());
+                        } else {
+                            extra.include_domains.push(clean.to_ascii_lowercase());
+                        }
                         parsed_any = true;
                     }
                 }
@@ -620,7 +675,7 @@ impl RuleOptions {
             if let Some(csp_val) = strip_ascii_prefix_ci(trimmed, "csp=") {
                 let v = csp_val.trim();
                 if !v.is_empty() {
-                    opts.csp = Some(v.to_string());
+                    opts.extra_mut().csp = Some(v.to_string());
                 } else {
                     opts.has_unsupported_option = true;
                 }
@@ -628,7 +683,7 @@ impl RuleOptions {
             }
             if let Some(rp_val) = strip_ascii_prefix_ci(trimmed, "removeparam=") {
                 if let Some(matcher) = parse_removeparam_matcher(rp_val.trim()) {
-                    opts.removeparam = Some(matcher);
+                    opts.extra_mut().removeparam = Some(matcher);
                 } else {
                     opts.has_unsupported_option = true;
                 }
@@ -639,7 +694,7 @@ impl RuleOptions {
             {
                 let v = redir.trim();
                 if !v.is_empty() {
-                    opts.redirect = Some(v.to_string());
+                    opts.extra_mut().redirect = Some(v.to_string());
                 } else {
                     opts.has_unsupported_option = true;
                 }
@@ -652,8 +707,8 @@ impl RuleOptions {
                 "~third-party" | "first-party" | "1p" => opts.first_party_only = true,
                 "important" => opts.important = true,
                 "badfilter" => opts.badfilter = true,
-                "csp" => opts.csp = Some("*".to_string()),
-                "removeparam" => opts.removeparam = Some(RemoveParamMatcher::All),
+                "csp" => opts.extra_mut().csp = Some("*".to_string()),
+                "removeparam" => opts.extra_mut().removeparam = Some(RemoveParamMatcher::All),
                 "script" => opts.resource_type_mask |= NetworkResourceType::Script.bit(),
                 "~script" => opts.excluded_resource_type_mask |= NetworkResourceType::Script.bit(),
                 "stylesheet" | "css" => {
@@ -721,24 +776,26 @@ impl RuleOptions {
         if (self.excluded_resource_type_mask & rt_bit) != 0 {
             return false;
         }
-        if !self.include_domains.is_empty() || !self.exclude_domains.is_empty() {
-            if fp_hierarchy.is_empty() {
-                return self.include_domains.is_empty();
-            }
-            if self
-                .exclude_domains
-                .iter()
-                .any(|exc| fp_hierarchy.contains(&exc.as_str()))
-            {
-                return false;
-            }
-            if !self.include_domains.is_empty()
-                && !self
-                    .include_domains
+        if let Some(extra) = self.extra.as_deref() {
+            if !extra.include_domains.is_empty() || !extra.exclude_domains.is_empty() {
+                if fp_hierarchy.is_empty() {
+                    return extra.include_domains.is_empty();
+                }
+                if extra
+                    .exclude_domains
                     .iter()
-                    .any(|inc| fp_hierarchy.contains(&inc.as_str()))
-            {
-                return false;
+                    .any(|exc| fp_hierarchy.contains(&exc.as_str()))
+                {
+                    return false;
+                }
+                if !extra.include_domains.is_empty()
+                    && !extra
+                        .include_domains
+                        .iter()
+                        .any(|inc| fp_hierarchy.contains(&inc.as_str()))
+                {
+                    return false;
+                }
             }
         }
         true
@@ -1640,14 +1697,36 @@ fn matches_substring_candidate(url_lower: &str, pat: &str, exact_start: Option<u
     }
 }
 
-/// Pure-Rust 64-Kbit dual-hash L1 bitset + rarest-4-gram inverted index with exact offset verification
-/// for substring network rules.
-/// Preserves exact linear-scan precedence (always returns the smallest matching `rule_idx`).
-#[derive(Debug, Clone)]
+/// Substring rule index powered by `aho_corasick::AhoCorasick` (ASCII case-insensitive,
+/// overlapping standard match) while retaining the compact 4-gram structural fields for
+/// diagnostic invariants. Always preserves exact linear-scan precedence (smallest `rule_idx`).
+#[derive(Debug)]
 struct SubstringRuleIndex {
     short_indices: Vec<usize>,
     by_gram: HashMap<u32, Vec<GramPosting>, GramHashBuilder>,
     gram_bitset: Box<[u64; 1024]>,
+    patterns: Vec<String>,
+    pattern_to_bucket: HashMap<String, usize>,
+    bucket_rules: Vec<Vec<usize>>,
+    ac: OnceLock<Option<Arc<AhoCorasick>>>,
+}
+
+impl Clone for SubstringRuleIndex {
+    fn clone(&self) -> Self {
+        let cloned_ac = OnceLock::new();
+        if let Some(opt) = self.ac.get() {
+            let _ = cloned_ac.set(opt.clone());
+        }
+        Self {
+            short_indices: self.short_indices.clone(),
+            by_gram: self.by_gram.clone(),
+            gram_bitset: self.gram_bitset.clone(),
+            patterns: self.patterns.clone(),
+            pattern_to_bucket: self.pattern_to_bucket.clone(),
+            bucket_rules: self.bucket_rules.clone(),
+            ac: cloned_ac,
+        }
+    }
 }
 
 impl Default for SubstringRuleIndex {
@@ -1662,10 +1741,27 @@ impl SubstringRuleIndex {
             short_indices: Vec::new(),
             by_gram: HashMap::with_hasher(GramHashBuilder),
             gram_bitset: Box::new([0u64; 1024]),
+            patterns: Vec::new(),
+            pattern_to_bucket: HashMap::new(),
+            bucket_rules: Vec::new(),
+            ac: OnceLock::new(),
         }
     }
 
     fn insert(&mut self, pattern: &str, rule_idx: usize) {
+        if let Some(&bucket_idx) = self.pattern_to_bucket.get(pattern) {
+            let bucket = &mut self.bucket_rules[bucket_idx];
+            if bucket.last().copied() != Some(rule_idx) {
+                bucket.push(rule_idx);
+            }
+        } else {
+            let bucket_idx = self.patterns.len();
+            self.patterns.push(pattern.to_string());
+            self.pattern_to_bucket.insert(pattern.to_string(), bucket_idx);
+            self.bucket_rules.push(vec![rule_idx]);
+            self.ac = OnceLock::new();
+        }
+
         let bytes = pattern.as_bytes();
         if bytes.len() < 4 || rule_idx > u32::MAX as usize || bytes.len() > u32::MAX as usize {
             self.short_indices.push(rule_idx);
@@ -1695,13 +1791,73 @@ impl SubstringRuleIndex {
         self.gram_bitset[b2 >> 6] |= 1u64 << (b2 & 63);
     }
 
-    fn find_first_match<F>(&self, url_lower: &str, mut predicate: F) -> Option<usize>
+    fn ensure_ac(&self) -> Option<&Arc<AhoCorasick>> {
+        self.ac
+            .get_or_init(|| {
+                if self.patterns.is_empty() {
+                    return None;
+                }
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .match_kind(MatchKind::Standard)
+                    .build(&self.patterns)
+                    .ok()
+                    .map(Arc::new)
+            })
+            .as_ref()
+    }
+
+    fn find_first_match<F>(&self, url: &str, mut predicate: F) -> Option<usize>
+    where
+        F: FnMut(usize, Option<usize>) -> bool,
+    {
+        if self.patterns.is_empty() {
+            return None;
+        }
+        let mut best_idx = usize::MAX;
+        if let Some(ac) = self.ensure_ac() {
+            for mat in ac.find_overlapping_iter(url) {
+                let bucket = &self.bucket_rules[mat.pattern().as_usize()];
+                for &idx in bucket {
+                    if idx >= best_idx {
+                        break;
+                    }
+                    if predicate(idx, Some(mat.start())) {
+                        best_idx = idx;
+                        if best_idx == 0 {
+                            return Some(0);
+                        }
+                        break;
+                    }
+                }
+            }
+            return (best_idx != usize::MAX).then_some(best_idx);
+        }
+
+        // Fallback if automaton construction ever failed on pathological input.
+        for bucket in &self.bucket_rules {
+            for &idx in bucket {
+                if idx >= best_idx {
+                    break;
+                }
+                if predicate(idx, None) {
+                    best_idx = idx;
+                    if best_idx == 0 {
+                        return Some(0);
+                    }
+                    break;
+                }
+            }
+        }
+        (best_idx != usize::MAX).then_some(best_idx)
+    }
+
+    #[cfg(test)]
+    fn find_first_match_4gram<F>(&self, url_lower: &str, mut predicate: F) -> Option<usize>
     where
         F: FnMut(usize, Option<usize>) -> bool,
     {
         let mut best_idx = usize::MAX;
-
-        // Short patterns (< 4 bytes) are in ascending rule_idx order; stop at first match.
         for &idx in &self.short_indices {
             if predicate(idx, None) {
                 best_idx = idx;
@@ -1711,7 +1867,6 @@ impl SubstringRuleIndex {
         if best_idx == 0 {
             return Some(0);
         }
-
         let url_bytes = url_lower.as_bytes();
         if !self.by_gram.is_empty() && url_bytes.len() >= 4 {
             for (win_pos, win) in url_bytes.windows(4).enumerate() {
@@ -1742,12 +1897,7 @@ impl SubstringRuleIndex {
                 }
             }
         }
-
-        if best_idx == usize::MAX {
-            None
-        } else {
-            Some(best_idx)
-        }
+        (best_idx != usize::MAX).then_some(best_idx)
     }
 }
 
@@ -1827,8 +1977,11 @@ fn collect_indexed_candidates<'m, 'h>(
     }
 }
 
-/// Thread-safe Rust network + cosmetic filter engine evaluating uBlock Origin rules at wire speed.
-pub struct UBlockNetworkEngine {
+/// Immutable compiled network and cosmetic filter tables shared behind `Arc` so cloning
+/// [`UBlockNetworkEngine`] is O(1) with copy-on-write mutation via `Arc::make_mut`.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledFilterTables {
+    blocked_pure_domains: HashSet<Box<str>>,
     blocked_domains: HashMap<String, Vec<RuleOptions>>,
     blocked_domain_paths: HashMap<String, Vec<DomainPathRule>>,
     exception_domains: HashMap<String, Vec<RuleOptions>>,
@@ -1861,6 +2014,11 @@ pub struct UBlockNetworkEngine {
     scriptlet_rules: Vec<ScriptletEntry>,
     scriptlet_by_domain: HashMap<String, Vec<usize>>,
     generic_scriptlet_indices: Vec<usize>,
+}
+
+/// Thread-safe Rust network + cosmetic filter engine evaluating uBlock Origin rules at wire speed.
+pub struct UBlockNetworkEngine {
+    tables: Arc<CompiledFilterTables>,
     subscriptions: Vec<FilterListSubscription>,
     dynamic_matrix: DynamicRuleMatrix,
     global_policy: SiteShieldsPolicy,
@@ -1875,38 +2033,7 @@ pub struct UBlockNetworkEngine {
 impl Clone for UBlockNetworkEngine {
     fn clone(&self) -> Self {
         Self {
-            blocked_domains: self.blocked_domains.clone(),
-            blocked_domain_paths: self.blocked_domain_paths.clone(),
-            exception_domains: self.exception_domains.clone(),
-            exception_domain_paths: self.exception_domain_paths.clone(),
-            url_substrings: self.url_substrings.clone(),
-            url_substrings_index: self.url_substrings_index.clone(),
-            important_url_substring_indices: self.important_url_substring_indices.clone(),
-            exception_substrings: self.exception_substrings.clone(),
-            exception_substrings_index: self.exception_substrings_index.clone(),
-            badfilter_keys: self.badfilter_keys.clone(),
-            has_important_rules: self.has_important_rules,
-            csp_rules: self.csp_rules.clone(),
-            csp_by_domain: self.csp_by_domain.clone(),
-            csp_by_fp_domain: self.csp_by_fp_domain.clone(),
-            generic_csp_indices: self.generic_csp_indices.clone(),
-            has_csp_exceptions: self.has_csp_exceptions,
-            removeparam_rules: self.removeparam_rules.clone(),
-            removeparam_by_domain: self.removeparam_by_domain.clone(),
-            removeparam_by_fp_domain: self.removeparam_by_fp_domain.clone(),
-            generic_removeparam_indices: self.generic_removeparam_indices.clone(),
-            cosmetic_rules: self.cosmetic_rules.clone(),
-            cosmetic_by_domain: self.cosmetic_by_domain.clone(),
-            generic_cosmetic_indices: self.generic_cosmetic_indices.clone(),
-            cosmetic_exceptions: self.cosmetic_exceptions.clone(),
-            cosmetic_exc_by_domain: self.cosmetic_exc_by_domain.clone(),
-            generic_cosmetic_exc_indices: self.generic_cosmetic_exc_indices.clone(),
-            procedural_rules: self.procedural_rules.clone(),
-            procedural_by_domain: self.procedural_by_domain.clone(),
-            generic_procedural_indices: self.generic_procedural_indices.clone(),
-            scriptlet_rules: self.scriptlet_rules.clone(),
-            scriptlet_by_domain: self.scriptlet_by_domain.clone(),
-            generic_scriptlet_indices: self.generic_scriptlet_indices.clone(),
+            tables: Arc::clone(&self.tables),
             subscriptions: self.subscriptions.clone(),
             dynamic_matrix: self.dynamic_matrix.clone(),
             global_policy: self.global_policy.clone(),
@@ -1975,39 +2102,13 @@ pub const DEFAULT_UBLOCK_FILTER_RULES: &str = r#"
 
 impl UBlockNetworkEngine {
     pub fn new() -> Self {
+        Self::from_compiled_tables(CompiledFilterTables::default())
+    }
+
+    /// Constructs an engine from pre-compiled or deserialized [`CompiledFilterTables`].
+    pub fn from_compiled_tables(tables: CompiledFilterTables) -> Self {
         Self {
-            blocked_domains: HashMap::new(),
-            blocked_domain_paths: HashMap::new(),
-            exception_domains: HashMap::new(),
-            exception_domain_paths: HashMap::new(),
-            url_substrings: Vec::new(),
-            url_substrings_index: SubstringRuleIndex::new(),
-            important_url_substring_indices: Vec::new(),
-            exception_substrings: Vec::new(),
-            exception_substrings_index: SubstringRuleIndex::new(),
-            badfilter_keys: HashSet::new(),
-            has_important_rules: false,
-            csp_rules: Vec::new(),
-            csp_by_domain: HashMap::new(),
-            csp_by_fp_domain: HashMap::new(),
-            generic_csp_indices: Vec::new(),
-            has_csp_exceptions: false,
-            removeparam_rules: Vec::new(),
-            removeparam_by_domain: HashMap::new(),
-            removeparam_by_fp_domain: HashMap::new(),
-            generic_removeparam_indices: Vec::new(),
-            cosmetic_rules: Vec::new(),
-            cosmetic_by_domain: HashMap::new(),
-            generic_cosmetic_indices: Vec::new(),
-            cosmetic_exceptions: Vec::new(),
-            cosmetic_exc_by_domain: HashMap::new(),
-            generic_cosmetic_exc_indices: Vec::new(),
-            procedural_rules: Vec::new(),
-            procedural_by_domain: HashMap::new(),
-            generic_procedural_indices: Vec::new(),
-            scriptlet_rules: Vec::new(),
-            scriptlet_by_domain: HashMap::new(),
-            generic_scriptlet_indices: Vec::new(),
+            tables: Arc::new(tables),
             subscriptions: Self::default_subscriptions(),
             dynamic_matrix: DynamicRuleMatrix::new(),
             global_policy: SiteShieldsPolicy::default(),
@@ -2018,6 +2119,11 @@ impl UBlockNetworkEngine {
             log_buffer: Mutex::new(VecDeque::new()),
             blocked_count: AtomicU64::new(0),
         }
+    }
+
+    /// Returns a shared handle to the immutable compiled filter tables.
+    pub fn compiled_tables(&self) -> Arc<CompiledFilterTables> {
+        Arc::clone(&self.tables)
     }
 
     fn try_add_procedural_rule(
@@ -2038,15 +2144,16 @@ impl UBlockNetworkEngine {
         if !(base_ok && styles_ok && is_safe_procedural_raw_selector(&parsed.raw_selector)) {
             return false;
         }
-        let idx = self.procedural_rules.len();
+        let tables = Arc::make_mut(&mut self.tables);
+        let idx = tables.procedural_rules.len();
         if include_domains.is_empty() {
-            self.generic_procedural_indices.push(idx);
+            tables.generic_procedural_indices.push(idx);
         } else {
             for dom in &include_domains {
-                push_unique_domain_index(&mut self.procedural_by_domain, dom, idx);
+                push_unique_domain_index(&mut tables.procedural_by_domain, dom, idx);
             }
         }
-        self.procedural_rules.push(ProceduralCosmeticEntry {
+        tables.procedural_rules.push(ProceduralCosmeticEntry {
             include_domains,
             exclude_domains,
             rule: parsed,
@@ -2185,15 +2292,16 @@ impl UBlockNetworkEngine {
                 let sel = selector.trim();
                 if !sel.is_empty() {
                     let (inc, exc) = parse_cosmetic_domains(dom_part);
-                    let idx = self.cosmetic_exceptions.len();
+                    let tables = Arc::make_mut(&mut self.tables);
+                    let idx = tables.cosmetic_exceptions.len();
                     if inc.is_empty() {
-                        self.generic_cosmetic_exc_indices.push(idx);
+                        tables.generic_cosmetic_exc_indices.push(idx);
                     } else {
                         for dom in &inc {
-                            push_unique_domain_index(&mut self.cosmetic_exc_by_domain, dom, idx);
+                            push_unique_domain_index(&mut tables.cosmetic_exc_by_domain, dom, idx);
                         }
                     }
-                    self.cosmetic_exceptions.push(CosmeticEntry {
+                    tables.cosmetic_exceptions.push(CosmeticEntry {
                         include_domains: inc,
                         exclude_domains: exc,
                         selector: sel.to_string(),
@@ -2225,15 +2333,16 @@ impl UBlockNetworkEngine {
                     let mut parts = split_scriptlet_args(js_inner);
                     if !parts.is_empty() {
                         let name = parts.remove(0);
-                        let idx = self.scriptlet_rules.len();
+                        let tables = Arc::make_mut(&mut self.tables);
+                        let idx = tables.scriptlet_rules.len();
                         if inc.is_empty() {
-                            self.generic_scriptlet_indices.push(idx);
+                            tables.generic_scriptlet_indices.push(idx);
                         } else {
                             for dom in &inc {
-                                push_unique_domain_index(&mut self.scriptlet_by_domain, dom, idx);
+                                push_unique_domain_index(&mut tables.scriptlet_by_domain, dom, idx);
                             }
                         }
-                        self.scriptlet_rules.push(ScriptletEntry {
+                        tables.scriptlet_rules.push(ScriptletEntry {
                             include_domains: inc,
                             exclude_domains: exc,
                             name,
@@ -2252,15 +2361,16 @@ impl UBlockNetworkEngine {
                     continue;
                 }
                 if Self::validate_custom_cosmetic_selector(sel).is_ok() {
-                    let idx = self.cosmetic_rules.len();
+                    let tables = Arc::make_mut(&mut self.tables);
+                    let idx = tables.cosmetic_rules.len();
                     if inc.is_empty() {
-                        self.generic_cosmetic_indices.push(idx);
+                        tables.generic_cosmetic_indices.push(idx);
                     } else {
                         for dom in &inc {
-                            push_unique_domain_index(&mut self.cosmetic_by_domain, dom, idx);
+                            push_unique_domain_index(&mut tables.cosmetic_by_domain, dom, idx);
                         }
                     }
-                    self.cosmetic_rules.push(CosmeticEntry {
+                    tables.cosmetic_rules.push(CosmeticEntry {
                         include_domains: inc,
                         exclude_domains: exc,
                         selector: sel.to_string(),
@@ -2284,13 +2394,11 @@ impl UBlockNetworkEngine {
                 }
                 None => {
                     let key = canonical_network_rule_key_with_options(rule, None);
-                    (
-                        rule,
-                        RuleOptions {
-                            canonical_key: key,
-                            ..RuleOptions::default()
-                        },
-                    )
+                    let mut opts = RuleOptions::default();
+                    if !key.is_empty() {
+                        opts.extra_mut().canonical_key = key;
+                    }
+                    (rule, opts)
                 }
             };
 
@@ -2299,14 +2407,16 @@ impl UBlockNetworkEngine {
             }
 
             if options.badfilter {
-                self.badfilter_keys.insert(options.canonical_key);
+                let key = options.canonical_key().to_string();
+                Arc::make_mut(&mut self.tables).badfilter_keys.insert(key);
                 stats.badfilter_rules_added += 1;
                 stats.total_added += 1;
                 continue;
             }
 
             // Handle `$csp=...` directives (document header injection, does not block request itself)
-            if let Some(directive) = options.csp.take() {
+            let csp_opt = options.extra.as_deref_mut().and_then(|e| e.csp.take());
+            if let Some(directive) = csp_opt {
                 let is_exception = rule_body.starts_with("@@");
                 if !is_exception && directive == "*" {
                     continue;
@@ -2315,19 +2425,20 @@ impl UBlockNetworkEngine {
                 let Some(target) = RuleTarget::parse(cleaned_body) else {
                     continue;
                 };
-                let idx = self.csp_rules.len();
+                let tables = Arc::make_mut(&mut self.tables);
+                let idx = tables.csp_rules.len();
                 if is_exception {
-                    self.has_csp_exceptions = true;
+                    tables.has_csp_exceptions = true;
                 }
                 index_rule_target(
                     &target,
-                    &options.include_domains,
-                    &mut self.csp_by_domain,
-                    &mut self.csp_by_fp_domain,
-                    &mut self.generic_csp_indices,
+                    options.include_domains(),
+                    &mut tables.csp_by_domain,
+                    &mut tables.csp_by_fp_domain,
+                    &mut tables.generic_csp_indices,
                     idx,
                 );
-                self.csp_rules.push(CspRule {
+                tables.csp_rules.push(CspRule {
                     target,
                     directive,
                     options,
@@ -2339,22 +2450,27 @@ impl UBlockNetworkEngine {
             }
 
             // Handle `$removeparam=...` URL query parameter stripping rules
-            if let Some(matcher) = options.removeparam.take() {
+            let rp_opt = options
+                .extra
+                .as_deref_mut()
+                .and_then(|e| e.removeparam.take());
+            if let Some(matcher) = rp_opt {
                 let is_exception = rule_body.starts_with("@@");
                 let cleaned_body = rule_body.strip_prefix("@@").unwrap_or(rule_body);
                 let Some(target) = RuleTarget::parse(cleaned_body) else {
                     continue;
                 };
-                let idx = self.removeparam_rules.len();
+                let tables = Arc::make_mut(&mut self.tables);
+                let idx = tables.removeparam_rules.len();
                 index_rule_target(
                     &target,
-                    &options.include_domains,
-                    &mut self.removeparam_by_domain,
-                    &mut self.removeparam_by_fp_domain,
-                    &mut self.generic_removeparam_indices,
+                    options.include_domains(),
+                    &mut tables.removeparam_by_domain,
+                    &mut tables.removeparam_by_fp_domain,
+                    &mut tables.generic_removeparam_indices,
                     idx,
                 );
-                self.removeparam_rules.push(RemoveParamRule {
+                tables.removeparam_rules.push(RemoveParamRule {
                     target,
                     matcher,
                     options,
@@ -2365,20 +2481,23 @@ impl UBlockNetworkEngine {
                 continue;
             }
 
-            let has_redirect = options.redirect.is_some();
+            let has_redirect = options.redirect().is_some();
             let is_important = options.important;
+            let tables = Arc::make_mut(&mut self.tables);
 
             if let Some(exc) = rule_body.strip_prefix("@@||") {
                 if let Some(parsed) = parse_domain_anchored_rule(exc, options) {
                     match parsed {
                         ParsedDomainRule::DomainPath(domain, path_rule) => {
-                            self.exception_domain_paths
+                            tables
+                                .exception_domain_paths
                                 .entry(domain)
                                 .or_default()
                                 .push(path_rule);
                         }
                         ParsedDomainRule::DomainOnly(domain, opts) => {
-                            self.exception_domains
+                            tables
+                                .exception_domains
                                 .entry(domain)
                                 .or_default()
                                 .push(opts);
@@ -2390,29 +2509,37 @@ impl UBlockNetworkEngine {
             } else if let Some(exc_pat) = rule_body.strip_prefix("@@") {
                 let pattern = exc_pat.to_ascii_lowercase();
                 if !pattern.is_empty() {
-                    let idx = self.exception_substrings.len();
-                    self.exception_substrings_index.insert(&pattern, idx);
-                    self.exception_substrings.push((pattern, options));
+                    let idx = tables.exception_substrings.len();
+                    tables.exception_substrings_index.insert(&pattern, idx);
+                    tables.exception_substrings.push((pattern, options));
                     stats.exception_rules_added += 1;
                     stats.total_added += 1;
                 }
             } else if let Some(dom_rule) = rule_body.strip_prefix("||") {
                 if let Some(parsed) = parse_domain_anchored_rule(dom_rule, options) {
                     if is_important {
-                        self.has_important_rules = true;
+                        tables.has_important_rules = true;
                     }
                     match parsed {
                         ParsedDomainRule::DomainPath(domain, path_rule) => {
-                            self.blocked_domain_paths
+                            tables
+                                .blocked_domain_paths
                                 .entry(domain)
                                 .or_default()
                                 .push(path_rule);
                         }
                         ParsedDomainRule::DomainOnly(domain, opts) => {
-                            self.blocked_domains
-                                .entry(domain)
-                                .or_default()
-                                .push(opts);
+                            if opts.is_pure_optionless() {
+                                tables
+                                    .blocked_pure_domains
+                                    .insert(domain.into_boxed_str());
+                            } else {
+                                tables
+                                    .blocked_domains
+                                    .entry(domain)
+                                    .or_default()
+                                    .push(opts);
+                            }
                         }
                     }
                     stats.network_rules_added += 1;
@@ -2424,13 +2551,13 @@ impl UBlockNetworkEngine {
             } else {
                 let pattern = rule_body.to_ascii_lowercase();
                 if !pattern.is_empty() {
-                    let idx = self.url_substrings.len();
+                    let idx = tables.url_substrings.len();
                     if is_important {
-                        self.has_important_rules = true;
-                        self.important_url_substring_indices.push(idx);
+                        tables.has_important_rules = true;
+                        tables.important_url_substring_indices.push(idx);
                     }
-                    self.url_substrings_index.insert(&pattern, idx);
-                    self.url_substrings.push((pattern, options));
+                    tables.url_substrings_index.insert(&pattern, idx);
+                    tables.url_substrings.push((pattern, options));
                     stats.network_rules_added += 1;
                     if has_redirect {
                         stats.redirect_rules_added += 1;
@@ -2521,6 +2648,85 @@ impl UBlockNetworkEngine {
             };
         }
 
+        // Fast path for pure optionless `||domain^` rules checked BEFORE lowercasing `request_url`.
+        if !include_details
+            && !self.tables.blocked_pure_domains.is_empty()
+            && !self.tables.has_important_rules
+            && !effective_policy.block_all_scripts
+            && self.tables.exception_domain_paths.is_empty()
+            && self.tables.exception_substrings.is_empty()
+        {
+            let dynamic_action = self.dynamic_matrix.evaluate_hierarchies(
+                fp_slice,
+                hierarchy,
+                is_third_party,
+                resource_type,
+            );
+            if !matches!(dynamic_action, Some(DynamicRuleAction::Allow | DynamicRuleAction::Block))
+                && !self.tables.exception_domains.is_empty()
+            {
+                let has_badfilter = !self.tables.badfilter_keys.is_empty();
+                let mut exempted = false;
+                for &candidate in hierarchy {
+                    if let Some(opts_list) = self.tables.exception_domains.get(candidate) {
+                        if opts_list.iter().any(|opts| {
+                            (!has_badfilter || !self.is_badfiltered(opts.canonical_key()))
+                                && opts.matches(is_third_party, resource_type, fp_slice)
+                        }) {
+                            exempted = true;
+                            break;
+                        }
+                    }
+                }
+                if !exempted {
+                    if let Some(blocked_dom) = self.match_pure_blocked_domain(hierarchy, has_badfilter) {
+                        let decision = FilterDecision::BlockedByDomainRule(blocked_dom.to_string());
+                        self.blocked_count.fetch_add(1, Ordering::Relaxed);
+                        self.record_log_if_enabled(
+                            &fp_lower,
+                            &host_lower,
+                            request_url,
+                            resource_type,
+                            &decision,
+                            None,
+                            false,
+                        );
+                        return FilterEvaluationResult {
+                            decision,
+                            redirect_resource: None,
+                            csp_directives: Vec::new(),
+                            dynamic_action,
+                            rewritten_url: None,
+                        };
+                    }
+                }
+            } else if !matches!(dynamic_action, Some(DynamicRuleAction::Allow | DynamicRuleAction::Block))
+                && self.tables.exception_domains.is_empty()
+            {
+                let has_badfilter = !self.tables.badfilter_keys.is_empty();
+                if let Some(blocked_dom) = self.match_pure_blocked_domain(hierarchy, has_badfilter) {
+                    let decision = FilterDecision::BlockedByDomainRule(blocked_dom.to_string());
+                    self.blocked_count.fetch_add(1, Ordering::Relaxed);
+                    self.record_log_if_enabled(
+                        &fp_lower,
+                        &host_lower,
+                        request_url,
+                        resource_type,
+                        &decision,
+                        None,
+                        false,
+                    );
+                    return FilterEvaluationResult {
+                        decision,
+                        redirect_resource: None,
+                        csp_directives: Vec::new(),
+                        dynamic_action,
+                        rewritten_url: None,
+                    };
+                }
+            }
+        }
+
         let url_lower = to_ascii_lowercase_cow(request_url);
         let req_path_lower = extract_url_path_lower(&url_lower);
         let ctx = RequestContext {
@@ -2599,7 +2805,7 @@ impl UBlockNetworkEngine {
         }
 
         // 2. `$important` blocking rules take precedence even over `@@` exceptions and dynamic rules
-        if self.has_important_rules {
+        if self.tables.has_important_rules {
             if let Some((decision, redir)) = self.match_static_block_rules(&ctx, true) {
                 self.blocked_count.fetch_add(1, Ordering::Relaxed);
                 return finish(decision, redir, None, false);
@@ -2647,14 +2853,14 @@ impl UBlockNetworkEngine {
             );
         }
 
-        let has_badfilter = !self.badfilter_keys.is_empty();
+        let has_badfilter = !self.tables.badfilter_keys.is_empty();
 
         // 5. Static exception rules (`@@||domain^`, `@@||domain/path`, `@@pattern`)
-        if !self.exception_domains.is_empty() || !self.exception_domain_paths.is_empty() {
+        if !self.tables.exception_domains.is_empty() || !self.tables.exception_domain_paths.is_empty() {
             for &candidate in hierarchy {
-                if let Some(opts_list) = self.exception_domains.get(candidate) {
+                if let Some(opts_list) = self.tables.exception_domains.get(candidate) {
                     if opts_list.iter().any(|opts| {
-                        (!has_badfilter || !self.is_badfiltered(&opts.canonical_key))
+                        (!has_badfilter || !self.is_badfiltered(opts.canonical_key()))
                             && opts.matches(is_third_party, resource_type, fp_slice)
                     }) {
                         return finish(
@@ -2665,9 +2871,9 @@ impl UBlockNetworkEngine {
                         );
                     }
                 }
-                if let Some(path_rules) = self.exception_domain_paths.get(candidate) {
+                if let Some(path_rules) = self.tables.exception_domain_paths.get(candidate) {
                     for rule in path_rules {
-                        if (!has_badfilter || !self.is_badfiltered(&rule.options.canonical_key))
+                        if (!has_badfilter || !self.is_badfiltered(rule.options.canonical_key()))
                             && rule
                                 .options
                                 .matches(is_third_party, resource_type, fp_slice)
@@ -2687,18 +2893,20 @@ impl UBlockNetworkEngine {
                 }
             }
         }
-        if !self.exception_substrings.is_empty() {
-            if let Some(idx) = self.exception_substrings_index.find_first_match(
-                ctx.url_lower,
+        if !self.tables.exception_substrings.is_empty() {
+            if let Some(idx) = self.tables.exception_substrings_index.find_first_match(
+                ctx.request_url,
                 |idx, exact_start| {
-                    let (pat, opts) = &self.exception_substrings[idx];
+                    let (pat, opts) = &self.tables.exception_substrings[idx];
                     opts.matches(is_third_party, resource_type, fp_slice)
                         && matches_substring_candidate(ctx.url_lower, pat, exact_start)
-                        && (!has_badfilter || !self.is_badfiltered(&opts.canonical_key))
+                        && (!has_badfilter || !self.is_badfiltered(opts.canonical_key()))
                 },
             ) {
                 return finish(
-                    FilterDecision::AllowByExceptionRule(self.exception_substrings[idx].0.clone()),
+                    FilterDecision::AllowByExceptionRule(
+                        self.tables.exception_substrings[idx].0.clone(),
+                    ),
                     None,
                     dynamic_action,
                     false,
@@ -2721,12 +2929,37 @@ impl UBlockNetworkEngine {
     }
 
     #[inline]
+    fn is_badfiltered_pure_domain(&self, domain: &str) -> bool {
+        if self.tables.badfilter_keys.is_empty() {
+            return false;
+        }
+        let key_caret = format!("||{domain}^");
+        if self.tables.badfilter_keys.contains(&key_caret) {
+            return true;
+        }
+        let key_bare = format!("||{domain}");
+        self.tables.badfilter_keys.contains(&key_bare)
+    }
+
+    #[inline]
+    fn match_pure_blocked_domain<'a>(
+        &self,
+        hierarchy: &[&'a str],
+        has_badfilter: bool,
+    ) -> Option<&'a str> {
+        hierarchy.iter().copied().find(|&candidate| {
+            self.tables.blocked_pure_domains.contains(candidate)
+                && (!has_badfilter || !self.is_badfiltered_pure_domain(candidate))
+        })
+    }
+
+    #[inline]
     fn is_badfiltered(&self, canonical_key: &str) -> bool {
-        if self.badfilter_keys.contains(canonical_key) {
+        if self.tables.badfilter_keys.contains(canonical_key) {
             return true;
         }
         if let Some((body, _opts)) = canonical_key.split_once('$') {
-            if !body.is_empty() && self.badfilter_keys.contains(body) {
+            if !body.is_empty() && self.tables.badfilter_keys.contains(body) {
                 return true;
             }
         }
@@ -2738,22 +2971,31 @@ impl UBlockNetworkEngine {
         ctx: &RequestContext<'_>,
         only_important: bool,
     ) -> Option<(FilterDecision, Option<&'a str>)> {
-        let has_badfilter = !self.badfilter_keys.is_empty();
+        let has_badfilter = !self.tables.badfilter_keys.is_empty();
 
-        if !self.blocked_domains.is_empty() {
+        if !only_important && !self.tables.blocked_pure_domains.is_empty() {
+            if let Some(candidate) = self.match_pure_blocked_domain(ctx.hierarchy, has_badfilter) {
+                return Some((
+                    FilterDecision::BlockedByDomainRule(candidate.to_string()),
+                    None,
+                ));
+            }
+        }
+
+        if !self.tables.blocked_domains.is_empty() {
             for &candidate in ctx.hierarchy {
-                if let Some(opts_list) = self.blocked_domains.get(candidate) {
+                if let Some(opts_list) = self.tables.blocked_domains.get(candidate) {
                     for opts in opts_list {
                         if only_important && !opts.important {
                             continue;
                         }
-                        if has_badfilter && self.is_badfiltered(&opts.canonical_key) {
+                        if has_badfilter && self.is_badfiltered(opts.canonical_key()) {
                             continue;
                         }
                         if opts.matches(ctx.is_third_party, ctx.resource_type, ctx.fp_hierarchy) {
                             return Some((
                                 FilterDecision::BlockedByDomainRule(candidate.to_string()),
-                                opts.redirect.as_deref(),
+                                opts.redirect(),
                             ));
                         }
                     }
@@ -2761,14 +3003,14 @@ impl UBlockNetworkEngine {
             }
         }
 
-        if !self.blocked_domain_paths.is_empty() {
+        if !self.tables.blocked_domain_paths.is_empty() {
             for &candidate in ctx.hierarchy {
-                if let Some(path_rules) = self.blocked_domain_paths.get(candidate) {
+                if let Some(path_rules) = self.tables.blocked_domain_paths.get(candidate) {
                     for rule in path_rules {
                         if only_important && !rule.options.important {
                             continue;
                         }
-                        if has_badfilter && self.is_badfiltered(&rule.options.canonical_key) {
+                        if has_badfilter && self.is_badfiltered(rule.options.canonical_key()) {
                             continue;
                         }
                         if rule.options.matches(
@@ -2782,7 +3024,7 @@ impl UBlockNetworkEngine {
                                     "||{}{}",
                                     candidate, rule.path_prefix
                                 )),
-                                rule.options.redirect.as_deref(),
+                                rule.options.redirect(),
                             ));
                         }
                     }
@@ -2791,9 +3033,9 @@ impl UBlockNetworkEngine {
         }
 
         if only_important {
-            for &idx in &self.important_url_substring_indices {
-                let (pat, opts) = &self.url_substrings[idx];
-                if has_badfilter && self.is_badfiltered(&opts.canonical_key) {
+            for &idx in &self.tables.important_url_substring_indices {
+                let (pat, opts) = &self.tables.url_substrings[idx];
+                if has_badfilter && self.is_badfiltered(opts.canonical_key()) {
                     continue;
                 }
                 if opts.matches(ctx.is_third_party, ctx.resource_type, ctx.fp_hierarchy)
@@ -2801,24 +3043,25 @@ impl UBlockNetworkEngine {
                 {
                     return Some((
                         FilterDecision::BlockedByPatternRule(pat.clone()),
-                        opts.redirect.as_deref(),
+                        opts.redirect(),
                     ));
                 }
             }
-        } else if !self.url_substrings.is_empty() {
+        } else if !self.tables.url_substrings.is_empty() {
             if let Some(idx) =
-                self.url_substrings_index
-                    .find_first_match(ctx.url_lower, |idx, exact_start| {
-                        let (pat, opts) = &self.url_substrings[idx];
+                self.tables
+                    .url_substrings_index
+                    .find_first_match(ctx.request_url, |idx, exact_start| {
+                        let (pat, opts) = &self.tables.url_substrings[idx];
                         opts.matches(ctx.is_third_party, ctx.resource_type, ctx.fp_hierarchy)
                             && matches_substring_candidate(ctx.url_lower, pat, exact_start)
-                            && (!has_badfilter || !self.is_badfiltered(&opts.canonical_key))
+                            && (!has_badfilter || !self.is_badfiltered(opts.canonical_key()))
                     })
             {
-                let (pat, opts) = &self.url_substrings[idx];
+                let (pat, opts) = &self.tables.url_substrings[idx];
                 return Some((
                     FilterDecision::BlockedByPatternRule(pat.clone()),
-                    opts.redirect.as_deref(),
+                    opts.redirect(),
                 ));
             }
         }
@@ -2827,27 +3070,27 @@ impl UBlockNetworkEngine {
     }
 
     fn csp_directives_for_request(&self, ctx: &RequestContext<'_>) -> Vec<String> {
-        if self.csp_rules.is_empty() {
+        if self.tables.csp_rules.is_empty() {
             return Vec::new();
         }
         let candidates = collect_indexed_candidates(
-            &self.generic_csp_indices,
+            &self.tables.generic_csp_indices,
             &[
-                (&self.csp_by_domain, ctx.hierarchy),
-                (&self.csp_by_fp_domain, ctx.fp_hierarchy),
+                (&self.tables.csp_by_domain, ctx.hierarchy),
+                (&self.tables.csp_by_fp_domain, ctx.fp_hierarchy),
             ],
         );
         if candidates.is_empty() {
             return Vec::new();
         }
-        let has_badfilter = !self.badfilter_keys.is_empty();
+        let has_badfilter = !self.tables.badfilter_keys.is_empty();
 
         let mut excluded_directives: HashSet<&str> = HashSet::new();
-        if self.has_csp_exceptions {
+        if self.tables.has_csp_exceptions {
             for &idx in candidates.iter() {
-                let rule = &self.csp_rules[idx];
+                let rule = &self.tables.csp_rules[idx];
                 if !rule.is_exception
-                    || (has_badfilter && self.is_badfiltered(&rule.options.canonical_key))
+                    || (has_badfilter && self.is_badfiltered(rule.options.canonical_key()))
                 {
                     continue;
                 }
@@ -2862,9 +3105,9 @@ impl UBlockNetworkEngine {
 
         let mut directives = Vec::new();
         for &idx in candidates.iter() {
-            let rule = &self.csp_rules[idx];
+            let rule = &self.tables.csp_rules[idx];
             if rule.is_exception
-                || (has_badfilter && self.is_badfiltered(&rule.options.canonical_key))
+                || (has_badfilter && self.is_badfiltered(rule.options.canonical_key()))
                 || (!excluded_directives.is_empty()
                     && excluded_directives.contains(rule.directive.as_str()))
             {
@@ -2880,7 +3123,7 @@ impl UBlockNetworkEngine {
     }
 
     fn apply_removeparam_rules(&self, ctx: &RequestContext<'_>) -> Option<String> {
-        if self.removeparam_rules.is_empty() {
+        if self.tables.removeparam_rules.is_empty() {
             return None;
         }
         // RFC 3986: split fragment (`#...`) BEFORE query (`?...`) so `?` inside a SPA hash
@@ -2891,21 +3134,21 @@ impl UBlockNetworkEngine {
         };
         let (base, query) = before_frag.split_once('?')?;
         let candidates = collect_indexed_candidates(
-            &self.generic_removeparam_indices,
+            &self.tables.generic_removeparam_indices,
             &[
-                (&self.removeparam_by_domain, ctx.hierarchy),
-                (&self.removeparam_by_fp_domain, ctx.fp_hierarchy),
+                (&self.tables.removeparam_by_domain, ctx.hierarchy),
+                (&self.tables.removeparam_by_fp_domain, ctx.fp_hierarchy),
             ],
         );
         if candidates.is_empty() {
             return None;
         }
-        let has_badfilter = !self.badfilter_keys.is_empty();
+        let has_badfilter = !self.tables.badfilter_keys.is_empty();
         let mut excluded_matchers: Vec<&RemoveParamMatcher> = Vec::new();
         let mut matchers_to_remove: Vec<&RemoveParamMatcher> = Vec::new();
         for &idx in candidates.iter() {
-            let rule = &self.removeparam_rules[idx];
-            if has_badfilter && self.is_badfiltered(&rule.options.canonical_key) {
+            let rule = &self.tables.removeparam_rules[idx];
+            if has_badfilter && self.is_badfiltered(rule.options.canonical_key()) {
                 continue;
             }
             if rule.target.matches(&rule.options, ctx) {
@@ -2952,6 +3195,84 @@ impl UBlockNetworkEngine {
         Some(out)
     }
 
+    /// Renders all unconditional (generic) CSS cosmetic hiding selectors as a single stylesheet
+    /// suitable for 1x-per-generation `Arc<str>` caching.
+    pub fn generic_cosmetic_css(&self) -> String {
+        if self.tables.generic_cosmetic_indices.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut seen = HashSet::new();
+        for &idx in &self.tables.generic_cosmetic_indices {
+            let entry = &self.tables.cosmetic_rules[idx];
+            if !entry.exclude_domains.is_empty() {
+                continue;
+            }
+            if seen.insert(entry.selector.as_str()) {
+                if !out.is_empty() {
+                    out.push(',');
+                }
+                out.push_str(&entry.selector);
+            }
+        }
+        if !out.is_empty() {
+            out.push_str("{display:none!important}");
+        }
+        out
+    }
+
+    /// Returns only CSS hiding selectors matching `host` without building procedural rules or scriptlets.
+    pub fn cosmetic_css_selectors_for_host(&self, host: &str) -> Vec<String> {
+        let host_lower = normalize_host_cow(host);
+        if host_lower.is_empty() || !self.global_policy.enabled {
+            return Vec::new();
+        }
+        let host_hierarchy = DomainHierarchy::from_host(&host_lower);
+        let hierarchy = host_hierarchy.as_slice();
+        let effective_policy = self
+            .lookup_site_policy(hierarchy)
+            .unwrap_or(&self.global_policy);
+        if !effective_policy.enabled || effective_policy.adblock_level == AdblockLevel::Off {
+            return Vec::new();
+        }
+
+        let mut excluded_selectors: HashSet<&str> = HashSet::new();
+        let exc_buckets = std::iter::once(self.tables.generic_cosmetic_exc_indices.as_slice()).chain(
+            hierarchy
+                .iter()
+                .filter_map(|&c| self.tables.cosmetic_exc_by_domain.get(c).map(Vec::as_slice)),
+        );
+        for indices in exc_buckets {
+            for &idx in indices {
+                let exc = &self.tables.cosmetic_exceptions[idx];
+                if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, hierarchy) {
+                    excluded_selectors.insert(exc.selector.as_str());
+                }
+            }
+        }
+
+        let has_excluded = !excluded_selectors.is_empty();
+        let mut css_selectors = Vec::new();
+        let mut seen_css = HashSet::new();
+        let css_buckets = std::iter::once(self.tables.generic_cosmetic_indices.as_slice()).chain(
+            hierarchy
+                .iter()
+                .filter_map(|&c| self.tables.cosmetic_by_domain.get(c).map(Vec::as_slice)),
+        );
+        for indices in css_buckets {
+            for &idx in indices {
+                let entry = &self.tables.cosmetic_rules[idx];
+                if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
+                    && (!has_excluded || !excluded_selectors.contains(entry.selector.as_str()))
+                    && seen_css.insert(entry.selector.as_str())
+                {
+                    css_selectors.push(entry.selector.clone());
+                }
+            }
+        }
+        css_selectors
+    }
+
     /// Computes CSS hiding selectors, procedural cosmetic rules, and scriptlet injections for `host`.
     pub fn cosmetic_resources_for_host(&self, host: &str) -> CosmeticResources {
         let host_lower = normalize_host_cow(host);
@@ -2968,14 +3289,14 @@ impl UBlockNetworkEngine {
         }
 
         let mut excluded_selectors: HashSet<&str> = HashSet::new();
-        let exc_buckets = std::iter::once(self.generic_cosmetic_exc_indices.as_slice()).chain(
+        let exc_buckets = std::iter::once(self.tables.generic_cosmetic_exc_indices.as_slice()).chain(
             hierarchy
                 .iter()
-                .filter_map(|&c| self.cosmetic_exc_by_domain.get(c).map(Vec::as_slice)),
+                .filter_map(|&c| self.tables.cosmetic_exc_by_domain.get(c).map(Vec::as_slice)),
         );
         for indices in exc_buckets {
             for &idx in indices {
-                let exc = &self.cosmetic_exceptions[idx];
+                let exc = &self.tables.cosmetic_exceptions[idx];
                 if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, hierarchy) {
                     excluded_selectors.insert(exc.selector.as_str());
                 }
@@ -2985,14 +3306,14 @@ impl UBlockNetworkEngine {
         let has_excluded = !excluded_selectors.is_empty();
         let mut css_selectors = Vec::new();
         let mut seen_css = HashSet::new();
-        let css_buckets = std::iter::once(self.generic_cosmetic_indices.as_slice()).chain(
+        let css_buckets = std::iter::once(self.tables.generic_cosmetic_indices.as_slice()).chain(
             hierarchy
                 .iter()
-                .filter_map(|&c| self.cosmetic_by_domain.get(c).map(Vec::as_slice)),
+                .filter_map(|&c| self.tables.cosmetic_by_domain.get(c).map(Vec::as_slice)),
         );
         for indices in css_buckets {
             for &idx in indices {
-                let entry = &self.cosmetic_rules[idx];
+                let entry = &self.tables.cosmetic_rules[idx];
                 if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
                     && (!has_excluded || !excluded_selectors.contains(entry.selector.as_str()))
                     && seen_css.insert(entry.selector.as_str())
@@ -3003,13 +3324,13 @@ impl UBlockNetworkEngine {
         }
 
         let mut procedural_rules = Vec::new();
-        if !self.procedural_rules.is_empty() {
+        if !self.tables.procedural_rules.is_empty() {
             let candidates = collect_indexed_candidates(
-                &self.generic_procedural_indices,
-                &[(&self.procedural_by_domain, hierarchy)],
+                &self.tables.generic_procedural_indices,
+                &[(&self.tables.procedural_by_domain, hierarchy)],
             );
             for &idx in candidates.iter() {
-                let entry = &self.procedural_rules[idx];
+                let entry = &self.tables.procedural_rules[idx];
                 if cosmetic_domains_match(&entry.include_domains, &entry.exclude_domains, hierarchy)
                     && (!has_excluded
                         || !excluded_selectors.contains(entry.rule.raw_selector.as_str()))
@@ -3020,7 +3341,7 @@ impl UBlockNetworkEngine {
         }
 
         let mut scriptlets = Vec::new();
-        if !self.scriptlet_rules.is_empty() {
+        if !self.tables.scriptlet_rules.is_empty() {
             let mut exclude_all_scriptlets = false;
             let mut excluded_scriptlets: Vec<(String, Vec<String>)> = Vec::new();
             if has_excluded {
@@ -3041,11 +3362,11 @@ impl UBlockNetworkEngine {
             }
             if !exclude_all_scriptlets {
                 let candidates = collect_indexed_candidates(
-                    &self.generic_scriptlet_indices,
-                    &[(&self.scriptlet_by_domain, hierarchy)],
+                    &self.tables.generic_scriptlet_indices,
+                    &[(&self.tables.scriptlet_by_domain, hierarchy)],
                 );
                 for &idx in candidates.iter() {
-                    let entry = &self.scriptlet_rules[idx];
+                    let entry = &self.tables.scriptlet_rules[idx];
                     if cosmetic_domains_match(
                         &entry.include_domains,
                         &entry.exclude_domains,
@@ -3074,6 +3395,70 @@ impl UBlockNetworkEngine {
             procedural_rules,
             scriptlets,
         }
+    }
+
+    /// Serializes the compiled filter tables into a versioned, SHA-256-verified binary snapshot
+    /// bound to `fingerprint`.
+    pub fn serialize_compiled_snapshot(&self, fingerprint: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        encode_compiled_tables(&self.tables, &mut payload);
+
+        let fp_digest = Sha256::digest(fingerprint);
+        let mut out = Vec::with_capacity(8 + 4 + 32 + 8 + payload.len() + 32);
+        out.extend_from_slice(COMPILED_SNAPSHOT_MAGIC);
+        out.extend_from_slice(&COMPILED_SNAPSHOT_VERSION.to_le_bytes());
+        out.extend_from_slice(&fp_digest);
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&payload);
+        let body_digest = Sha256::digest(&out);
+        out.extend_from_slice(&body_digest);
+        out
+    }
+
+    /// Deserializes and verifies a versioned binary snapshot created by
+    /// [`Self::serialize_compiled_snapshot`], returning `None` on magic, version,
+    /// fingerprint, or SHA-256 mismatch.
+    pub fn deserialize_compiled_snapshot(
+        bytes: &[u8],
+        expected_fingerprint: &[u8],
+    ) -> Option<CompiledFilterTables> {
+        const HEADER_LEN: usize = 8 + 4 + 32 + 8;
+        const DIGEST_LEN: usize = 32;
+        if bytes.len() < HEADER_LEN + DIGEST_LEN {
+            return None;
+        }
+        let content_end = bytes.len() - DIGEST_LEN;
+        let actual_digest = Sha256::digest(&bytes[..content_end]);
+        if actual_digest.as_slice() != &bytes[content_end..] {
+            return None;
+        }
+        if &bytes[..8] != COMPILED_SNAPSHOT_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != COMPILED_SNAPSHOT_VERSION {
+            return None;
+        }
+        let expected_fp_digest = Sha256::digest(expected_fingerprint);
+        if expected_fp_digest.as_slice() != &bytes[12..44] {
+            return None;
+        }
+        let payload_len = u64::from_le_bytes([
+            bytes[44], bytes[45], bytes[46], bytes[47], bytes[48], bytes[49], bytes[50], bytes[51],
+        ]) as usize;
+        let payload = &bytes[HEADER_LEN..content_end];
+        if payload.len() != payload_len {
+            return None;
+        }
+        let mut r = BinReader {
+            bytes: payload,
+            pos: 0,
+        };
+        let tables = decode_compiled_tables(&mut r)?;
+        if r.pos != payload.len() {
+            return None;
+        }
+        Some(tables)
     }
 
     /// Validates a user-authored custom CSS or procedural cosmetic selector before injection.
@@ -4251,6 +4636,612 @@ impl<'a> DomainHierarchy<'a> {
     }
 }
 
+const COMPILED_SNAPSHOT_MAGIC: &[u8; 8] = b"SGLBFLT1";
+const COMPILED_SNAPSHOT_VERSION: u32 = 1;
+
+struct BinReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_bool(&mut self) -> Option<bool> {
+        match self.read_u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn read_u16(&mut self) -> Option<u16> {
+        let end = self.pos.checked_add(2)?;
+        let s = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let end = self.pos.checked_add(4)?;
+        let s = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_usize(&mut self) -> Option<usize> {
+        let n = self.read_u32()? as usize;
+        // Sanity bound to reject corrupted lengths
+        (n <= 10_000_000).then_some(n)
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = self.read_usize()?;
+        let end = self.pos.checked_add(len)?;
+        let s = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(s).ok().map(str::to_string)
+    }
+
+    fn read_char(&mut self) -> Option<char> {
+        char::from_u32(self.read_u32()?)
+    }
+
+    fn read_opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        match self.read_u8()? {
+            0 => Some(None),
+            1 => Some(Some(f(self)?)),
+            _ => None,
+        }
+    }
+
+    fn read_vec<T>(&mut self, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.read_usize()?;
+        let mut out = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            out.push(f(self)?);
+        }
+        Some(out)
+    }
+}
+
+#[inline]
+fn wr_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+#[inline]
+fn wr_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(u8::from(v));
+}
+
+#[inline]
+fn wr_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn wr_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn wr_str(out: &mut Vec<u8>, s: &str) {
+    wr_u32(out, u32::try_from(s.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn wr_opt<T>(out: &mut Vec<u8>, v: &Option<T>, f: impl FnOnce(&mut Vec<u8>, &T)) {
+    match v {
+        None => wr_u8(out, 0),
+        Some(inner) => {
+            wr_u8(out, 1);
+            f(out, inner);
+        }
+    }
+}
+
+fn wr_vec<T>(out: &mut Vec<u8>, slice: &[T], mut f: impl FnMut(&mut Vec<u8>, &T)) {
+    wr_u32(out, u32::try_from(slice.len()).unwrap_or(u32::MAX));
+    for item in slice {
+        f(out, item);
+    }
+}
+
+fn wr_map<V>(out: &mut Vec<u8>, map: &HashMap<String, V>, mut f: impl FnMut(&mut Vec<u8>, &V)) {
+    wr_u32(out, u32::try_from(map.len()).unwrap_or(u32::MAX));
+    for (k, v) in map {
+        wr_str(out, k);
+        f(out, v);
+    }
+}
+
+fn rd_map<V>(r: &mut BinReader<'_>, mut f: impl FnMut(&mut BinReader<'_>) -> Option<V>) -> Option<HashMap<String, V>> {
+    let n = r.read_usize()?;
+    let mut map = HashMap::with_capacity(n.min(4096));
+    for _ in 0..n {
+        let k = r.read_str()?;
+        let v = f(r)?;
+        map.insert(k, v);
+    }
+    Some(map)
+}
+
+fn wr_char_class_item(out: &mut Vec<u8>, item: &CharClassItem) {
+    match *item {
+        CharClassItem::Single(c) => {
+            wr_u8(out, 0);
+            wr_u32(out, c as u32);
+        }
+        CharClassItem::Range(a, b) => {
+            wr_u8(out, 1);
+            wr_u32(out, a as u32);
+            wr_u32(out, b as u32);
+        }
+        CharClassItem::Digit => wr_u8(out, 2),
+        CharClassItem::NonDigit => wr_u8(out, 3),
+        CharClassItem::Word => wr_u8(out, 4),
+        CharClassItem::NonWord => wr_u8(out, 5),
+        CharClassItem::Space => wr_u8(out, 6),
+        CharClassItem::NonSpace => wr_u8(out, 7),
+    }
+}
+
+fn rd_char_class_item(r: &mut BinReader<'_>) -> Option<CharClassItem> {
+    Some(match r.read_u8()? {
+        0 => CharClassItem::Single(r.read_char()?),
+        1 => CharClassItem::Range(r.read_char()?, r.read_char()?),
+        2 => CharClassItem::Digit,
+        3 => CharClassItem::NonDigit,
+        4 => CharClassItem::Word,
+        5 => CharClassItem::NonWord,
+        6 => CharClassItem::Space,
+        7 => CharClassItem::NonSpace,
+        _ => return None,
+    })
+}
+
+fn wr_regex_atom(out: &mut Vec<u8>, atom: &RegexAtom) {
+    match atom {
+        RegexAtom::Any => wr_u8(out, 0),
+        RegexAtom::Literal(c) => {
+            wr_u8(out, 1);
+            wr_u32(out, *c as u32);
+        }
+        RegexAtom::Digit => wr_u8(out, 2),
+        RegexAtom::NonDigit => wr_u8(out, 3),
+        RegexAtom::Word => wr_u8(out, 4),
+        RegexAtom::NonWord => wr_u8(out, 5),
+        RegexAtom::Space => wr_u8(out, 6),
+        RegexAtom::NonSpace => wr_u8(out, 7),
+        RegexAtom::CharClass { negated, items } => {
+            wr_u8(out, 8);
+            wr_bool(out, *negated);
+            wr_vec(out, items, wr_char_class_item);
+        }
+    }
+}
+
+fn rd_regex_atom(r: &mut BinReader<'_>) -> Option<RegexAtom> {
+    Some(match r.read_u8()? {
+        0 => RegexAtom::Any,
+        1 => RegexAtom::Literal(r.read_char()?),
+        2 => RegexAtom::Digit,
+        3 => RegexAtom::NonDigit,
+        4 => RegexAtom::Word,
+        5 => RegexAtom::NonWord,
+        6 => RegexAtom::Space,
+        7 => RegexAtom::NonSpace,
+        8 => RegexAtom::CharClass {
+            negated: r.read_bool()?,
+            items: r.read_vec(rd_char_class_item)?,
+        },
+        _ => return None,
+    })
+}
+
+fn wr_simple_regex(out: &mut Vec<u8>, re: &SimpleRegex) {
+    wr_u32(out, re.start as u32);
+    wr_bool(out, re.case_insensitive);
+    wr_vec(out, &re.states, |o, st| match st {
+        NfaState::Match => wr_u8(o, 0),
+        NfaState::Nop(n) => {
+            wr_u8(o, 1);
+            wr_u32(o, *n as u32);
+        }
+        NfaState::Atom { atom, next } => {
+            wr_u8(o, 2);
+            wr_regex_atom(o, atom);
+            wr_u32(o, *next as u32);
+        }
+        NfaState::Split(a, b) => {
+            wr_u8(o, 3);
+            wr_u32(o, *a as u32);
+            wr_u32(o, *b as u32);
+        }
+        NfaState::StartAnchor(n) => {
+            wr_u8(o, 4);
+            wr_u32(o, *n as u32);
+        }
+        NfaState::EndAnchor(n) => {
+            wr_u8(o, 5);
+            wr_u32(o, *n as u32);
+        }
+    });
+}
+
+fn rd_simple_regex(r: &mut BinReader<'_>) -> Option<SimpleRegex> {
+    let start = r.read_usize()?;
+    let case_insensitive = r.read_bool()?;
+    let states = r.read_vec(|rr| {
+        Some(match rr.read_u8()? {
+            0 => NfaState::Match,
+            1 => NfaState::Nop(rr.read_usize()?),
+            2 => NfaState::Atom {
+                atom: rd_regex_atom(rr)?,
+                next: rr.read_usize()?,
+            },
+            3 => NfaState::Split(rr.read_usize()?, rr.read_usize()?),
+            4 => NfaState::StartAnchor(rr.read_usize()?),
+            5 => NfaState::EndAnchor(rr.read_usize()?),
+            _ => return None,
+        })
+    })?;
+    Some(SimpleRegex {
+        states,
+        start,
+        case_insensitive,
+    })
+}
+
+fn wr_removeparam_matcher(out: &mut Vec<u8>, m: &RemoveParamMatcher) {
+    match m {
+        RemoveParamMatcher::All => wr_u8(out, 0),
+        RemoveParamMatcher::Exact(s) => {
+            wr_u8(out, 1);
+            wr_str(out, s);
+        }
+        RemoveParamMatcher::Prefix(s) => {
+            wr_u8(out, 2);
+            wr_str(out, s);
+        }
+        RemoveParamMatcher::Regex(re) => {
+            wr_u8(out, 3);
+            wr_simple_regex(out, re);
+        }
+        RemoveParamMatcher::Negated(inner) => {
+            wr_u8(out, 4);
+            wr_removeparam_matcher(out, inner);
+        }
+    }
+}
+
+fn rd_removeparam_matcher(r: &mut BinReader<'_>) -> Option<RemoveParamMatcher> {
+    Some(match r.read_u8()? {
+        0 => RemoveParamMatcher::All,
+        1 => RemoveParamMatcher::Exact(r.read_str()?),
+        2 => RemoveParamMatcher::Prefix(r.read_str()?),
+        3 => RemoveParamMatcher::Regex(rd_simple_regex(r)?),
+        4 => RemoveParamMatcher::Negated(Box::new(rd_removeparam_matcher(r)?)),
+        _ => return None,
+    })
+}
+
+fn wr_rule_options(out: &mut Vec<u8>, o: &RuleOptions) {
+    let flags = (u8::from(o.third_party_only))
+        | (u8::from(o.first_party_only) << 1)
+        | (u8::from(o.important) << 2)
+        | (u8::from(o.badfilter) << 3)
+        | (u8::from(o.has_unsupported_option) << 4)
+        | (u8::from(o.extra.is_some()) << 5);
+    wr_u8(out, flags);
+    wr_u8(out, o.resource_type_mask);
+    wr_u8(out, o.excluded_resource_type_mask);
+    if let Some(extra) = o.extra.as_deref() {
+        wr_vec(out, &extra.include_domains, |b, s| wr_str(b, s));
+        wr_vec(out, &extra.exclude_domains, |b, s| wr_str(b, s));
+        wr_opt(out, &extra.csp, |b, s| wr_str(b, s));
+        wr_opt(out, &extra.removeparam, wr_removeparam_matcher);
+        wr_opt(out, &extra.redirect, |b, s| wr_str(b, s));
+        wr_str(out, &extra.canonical_key);
+    }
+}
+
+fn rd_rule_options(r: &mut BinReader<'_>) -> Option<RuleOptions> {
+    let flags = r.read_u8()?;
+    let resource_type_mask = r.read_u8()?;
+    let excluded_resource_type_mask = r.read_u8()?;
+    let extra = if (flags & (1 << 5)) != 0 {
+        Some(Box::new(ExtraRuleOptions {
+            include_domains: r.read_vec(BinReader::read_str)?,
+            exclude_domains: r.read_vec(BinReader::read_str)?,
+            csp: r.read_opt(BinReader::read_str)?,
+            removeparam: r.read_opt(rd_removeparam_matcher)?,
+            redirect: r.read_opt(BinReader::read_str)?,
+            canonical_key: r.read_str()?,
+        }))
+    } else {
+        None
+    };
+    Some(RuleOptions {
+        third_party_only: (flags & 1) != 0,
+        first_party_only: (flags & (1 << 1)) != 0,
+        important: (flags & (1 << 2)) != 0,
+        badfilter: (flags & (1 << 3)) != 0,
+        has_unsupported_option: (flags & (1 << 4)) != 0,
+        resource_type_mask,
+        excluded_resource_type_mask,
+        extra,
+    })
+}
+
+fn wr_domain_path_rule(out: &mut Vec<u8>, rule: &DomainPathRule) {
+    wr_str(out, &rule.path_prefix);
+    wr_bool(out, rule.require_separator_end);
+    wr_rule_options(out, &rule.options);
+}
+
+fn rd_domain_path_rule(r: &mut BinReader<'_>) -> Option<DomainPathRule> {
+    Some(DomainPathRule {
+        path_prefix: r.read_str()?,
+        require_separator_end: r.read_bool()?,
+        options: rd_rule_options(r)?,
+    })
+}
+
+fn wr_rule_target(out: &mut Vec<u8>, t: &RuleTarget) {
+    wr_opt(out, &t.domain_anchor, |b, s| wr_str(b, s));
+    wr_opt(out, &t.path_prefix, |b, (p, sep)| {
+        wr_str(b, p);
+        wr_bool(b, *sep);
+    });
+    wr_opt(out, &t.url_pattern, |b, s| wr_str(b, s));
+}
+
+fn rd_rule_target(r: &mut BinReader<'_>) -> Option<RuleTarget> {
+    Some(RuleTarget {
+        domain_anchor: r.read_opt(BinReader::read_str)?,
+        path_prefix: r.read_opt(|rr| Some((rr.read_str()?, rr.read_bool()?)))?,
+        url_pattern: r.read_opt(BinReader::read_str)?,
+    })
+}
+
+fn wr_cosmetic(out: &mut Vec<u8>, c: &CosmeticEntry) {
+    wr_vec(out, &c.include_domains, |b, s| wr_str(b, s));
+    wr_vec(out, &c.exclude_domains, |b, s| wr_str(b, s));
+    wr_str(out, &c.selector);
+}
+
+fn rd_cosmetic(r: &mut BinReader<'_>) -> Option<CosmeticEntry> {
+    Some(CosmeticEntry {
+        include_domains: r.read_vec(BinReader::read_str)?,
+        exclude_domains: r.read_vec(BinReader::read_str)?,
+        selector: r.read_str()?,
+    })
+}
+
+fn wr_usize_vec(out: &mut Vec<u8>, v: &[usize]) {
+    wr_vec(out, v, |b, &x| wr_u32(b, x as u32));
+}
+
+fn rd_usize_vec(r: &mut BinReader<'_>) -> Option<Vec<usize>> {
+    r.read_vec(BinReader::read_usize)
+}
+
+fn encode_compiled_tables(t: &CompiledFilterTables, out: &mut Vec<u8>) {
+    wr_u32(out, t.blocked_pure_domains.len() as u32);
+    for d in &t.blocked_pure_domains {
+        wr_str(out, d);
+    }
+    wr_map(out, &t.blocked_domains, |b, v| wr_vec(b, v, wr_rule_options));
+    wr_map(out, &t.blocked_domain_paths, |b, v| wr_vec(b, v, wr_domain_path_rule));
+    wr_map(out, &t.exception_domains, |b, v| wr_vec(b, v, wr_rule_options));
+    wr_map(out, &t.exception_domain_paths, |b, v| wr_vec(b, v, wr_domain_path_rule));
+    wr_vec(out, &t.url_substrings, |b, (p, o)| {
+        wr_str(b, p);
+        wr_rule_options(b, o);
+    });
+    wr_usize_vec(out, &t.important_url_substring_indices);
+    wr_vec(out, &t.exception_substrings, |b, (p, o)| {
+        wr_str(b, p);
+        wr_rule_options(b, o);
+    });
+    wr_u32(out, t.badfilter_keys.len() as u32);
+    for k in &t.badfilter_keys {
+        wr_str(out, k);
+    }
+    wr_bool(out, t.has_important_rules);
+    wr_vec(out, &t.csp_rules, |b, c| {
+        wr_rule_target(b, &c.target);
+        wr_str(b, &c.directive);
+        wr_rule_options(b, &c.options);
+        wr_bool(b, c.is_exception);
+    });
+    wr_map(out, &t.csp_by_domain, |b, v| wr_usize_vec(b, v));
+    wr_map(out, &t.csp_by_fp_domain, |b, v| wr_usize_vec(b, v));
+    wr_usize_vec(out, &t.generic_csp_indices);
+    wr_bool(out, t.has_csp_exceptions);
+    wr_vec(out, &t.removeparam_rules, |b, rp| {
+        wr_rule_target(b, &rp.target);
+        wr_removeparam_matcher(b, &rp.matcher);
+        wr_rule_options(b, &rp.options);
+        wr_bool(b, rp.is_exception);
+    });
+    wr_map(out, &t.removeparam_by_domain, |b, v| wr_usize_vec(b, v));
+    wr_map(out, &t.removeparam_by_fp_domain, |b, v| wr_usize_vec(b, v));
+    wr_usize_vec(out, &t.generic_removeparam_indices);
+    wr_vec(out, &t.cosmetic_rules, wr_cosmetic);
+    wr_map(out, &t.cosmetic_by_domain, |b, v| wr_usize_vec(b, v));
+    wr_usize_vec(out, &t.generic_cosmetic_indices);
+    wr_vec(out, &t.cosmetic_exceptions, wr_cosmetic);
+    wr_map(out, &t.cosmetic_exc_by_domain, |b, v| wr_usize_vec(b, v));
+    wr_usize_vec(out, &t.generic_cosmetic_exc_indices);
+    wr_vec(out, &t.procedural_rules, |b, p| {
+        wr_vec(b, &p.include_domains, |bb, s| wr_str(bb, s));
+        wr_vec(b, &p.exclude_domains, |bb, s| wr_str(bb, s));
+        wr_str(b, &p.rule.base_selector);
+        wr_vec(b, &p.rule.operators, |bb, op| match op {
+            ProceduralOperator::HasText(s) => {
+                wr_u8(bb, 0);
+                wr_str(bb, s);
+            }
+            ProceduralOperator::Upward(s) => {
+                wr_u8(bb, 1);
+                wr_str(bb, s);
+            }
+            ProceduralOperator::Style(s) => {
+                wr_u8(bb, 2);
+                wr_str(bb, s);
+            }
+            ProceduralOperator::Remove => wr_u8(bb, 3),
+        });
+        wr_str(b, &p.rule.raw_selector);
+    });
+    wr_map(out, &t.procedural_by_domain, |b, v| wr_usize_vec(b, v));
+    wr_usize_vec(out, &t.generic_procedural_indices);
+    wr_vec(out, &t.scriptlet_rules, |b, sc| {
+        wr_vec(b, &sc.include_domains, |bb, s| wr_str(bb, s));
+        wr_vec(b, &sc.exclude_domains, |bb, s| wr_str(bb, s));
+        wr_str(b, &sc.name);
+        wr_vec(b, &sc.args, |bb, s| wr_str(bb, s));
+    });
+    wr_map(out, &t.scriptlet_by_domain, |b, v| wr_usize_vec(b, v));
+    wr_usize_vec(out, &t.generic_scriptlet_indices);
+    wr_u16(out, 0xA55A);
+}
+
+fn decode_compiled_tables(r: &mut BinReader<'_>) -> Option<CompiledFilterTables> {
+    let pure_len = r.read_usize()?;
+    let mut blocked_pure_domains = HashSet::with_capacity(pure_len.min(4096));
+    for _ in 0..pure_len {
+        blocked_pure_domains.insert(r.read_str()?.into_boxed_str());
+    }
+    let blocked_domains = rd_map(r, |rr| rr.read_vec(rd_rule_options))?;
+    let blocked_domain_paths = rd_map(r, |rr| rr.read_vec(rd_domain_path_rule))?;
+    let exception_domains = rd_map(r, |rr| rr.read_vec(rd_rule_options))?;
+    let exception_domain_paths = rd_map(r, |rr| rr.read_vec(rd_domain_path_rule))?;
+    let url_substrings = r.read_vec(|rr| Some((rr.read_str()?, rd_rule_options(rr)?)))?;
+    let mut url_substrings_index = SubstringRuleIndex::new();
+    for (idx, (pat, _)) in url_substrings.iter().enumerate() {
+        url_substrings_index.insert(pat, idx);
+    }
+    let important_url_substring_indices = rd_usize_vec(r)?;
+    let exception_substrings = r.read_vec(|rr| Some((rr.read_str()?, rd_rule_options(rr)?)))?;
+    let mut exception_substrings_index = SubstringRuleIndex::new();
+    for (idx, (pat, _)) in exception_substrings.iter().enumerate() {
+        exception_substrings_index.insert(pat, idx);
+    }
+    let bf_len = r.read_usize()?;
+    let mut badfilter_keys = HashSet::with_capacity(bf_len.min(4096));
+    for _ in 0..bf_len {
+        badfilter_keys.insert(r.read_str()?);
+    }
+    let has_important_rules = r.read_bool()?;
+    let csp_rules = r.read_vec(|rr| {
+        Some(CspRule {
+            target: rd_rule_target(rr)?,
+            directive: rr.read_str()?,
+            options: rd_rule_options(rr)?,
+            is_exception: rr.read_bool()?,
+        })
+    })?;
+    let csp_by_domain = rd_map(r, rd_usize_vec)?;
+    let csp_by_fp_domain = rd_map(r, rd_usize_vec)?;
+    let generic_csp_indices = rd_usize_vec(r)?;
+    let has_csp_exceptions = r.read_bool()?;
+    let removeparam_rules = r.read_vec(|rr| {
+        Some(RemoveParamRule {
+            target: rd_rule_target(rr)?,
+            matcher: rd_removeparam_matcher(rr)?,
+            options: rd_rule_options(rr)?,
+            is_exception: rr.read_bool()?,
+        })
+    })?;
+    let removeparam_by_domain = rd_map(r, rd_usize_vec)?;
+    let removeparam_by_fp_domain = rd_map(r, rd_usize_vec)?;
+    let generic_removeparam_indices = rd_usize_vec(r)?;
+    let cosmetic_rules = r.read_vec(rd_cosmetic)?;
+    let cosmetic_by_domain = rd_map(r, rd_usize_vec)?;
+    let generic_cosmetic_indices = rd_usize_vec(r)?;
+    let cosmetic_exceptions = r.read_vec(rd_cosmetic)?;
+    let cosmetic_exc_by_domain = rd_map(r, rd_usize_vec)?;
+    let generic_cosmetic_exc_indices = rd_usize_vec(r)?;
+    let procedural_rules = r.read_vec(|rr| {
+        Some(ProceduralCosmeticEntry {
+            include_domains: rr.read_vec(BinReader::read_str)?,
+            exclude_domains: rr.read_vec(BinReader::read_str)?,
+            rule: ProceduralCosmeticRule {
+                base_selector: rr.read_str()?,
+                operators: rr.read_vec(|rrr| {
+                    Some(match rrr.read_u8()? {
+                        0 => ProceduralOperator::HasText(rrr.read_str()?),
+                        1 => ProceduralOperator::Upward(rrr.read_str()?),
+                        2 => ProceduralOperator::Style(rrr.read_str()?),
+                        3 => ProceduralOperator::Remove,
+                        _ => return None,
+                    })
+                })?,
+                raw_selector: rr.read_str()?,
+            },
+        })
+    })?;
+    let procedural_by_domain = rd_map(r, rd_usize_vec)?;
+    let generic_procedural_indices = rd_usize_vec(r)?;
+    let scriptlet_rules = r.read_vec(|rr| {
+        Some(ScriptletEntry {
+            include_domains: rr.read_vec(BinReader::read_str)?,
+            exclude_domains: rr.read_vec(BinReader::read_str)?,
+            name: rr.read_str()?,
+            args: rr.read_vec(BinReader::read_str)?,
+        })
+    })?;
+    let scriptlet_by_domain = rd_map(r, rd_usize_vec)?;
+    let generic_scriptlet_indices = rd_usize_vec(r)?;
+    if r.read_u16()? != 0xA55A {
+        return None;
+    }
+
+    Some(CompiledFilterTables {
+        blocked_pure_domains,
+        blocked_domains,
+        blocked_domain_paths,
+        exception_domains,
+        exception_domain_paths,
+        url_substrings,
+        url_substrings_index,
+        important_url_substring_indices,
+        exception_substrings,
+        exception_substrings_index,
+        badfilter_keys,
+        has_important_rules,
+        csp_rules,
+        csp_by_domain,
+        csp_by_fp_domain,
+        generic_csp_indices,
+        has_csp_exceptions,
+        removeparam_rules,
+        removeparam_by_domain,
+        removeparam_by_fp_domain,
+        generic_removeparam_indices,
+        cosmetic_rules,
+        cosmetic_by_domain,
+        generic_cosmetic_indices,
+        cosmetic_exceptions,
+        cosmetic_exc_by_domain,
+        generic_cosmetic_exc_indices,
+        procedural_rules,
+        procedural_by_domain,
+        generic_procedural_indices,
+        scriptlet_rules,
+        scriptlet_by_domain,
+        generic_scriptlet_indices,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5029,32 +6020,32 @@ mod tests {
         rules.push_str("/badfiltered-$script,redirect=google-analytics_analytics.js\n");
 
         let stats = engine.load_filter_list_text(&rules);
-        assert!(engine.url_substrings.len() >= 3_015);
-        assert!(engine.exception_substrings.len() >= 304);
+        assert!(engine.tables.url_substrings.len() >= 3_015);
+        assert!(engine.tables.exception_substrings.len() >= 304);
         assert!(stats.network_rules_added >= 3_015);
 
         // Structural invariants on SubstringRuleIndex
-        assert!(engine.url_substrings_index.short_indices.len() >= 4);
-        for &idx in &engine.url_substrings_index.short_indices {
+        assert!(engine.tables.url_substrings_index.short_indices.len() >= 4);
+        for &idx in &engine.tables.url_substrings_index.short_indices {
             assert!(
-                engine.url_substrings[idx].0.len() < 4,
+                engine.tables.url_substrings[idx].0.len() < 4,
                 "short_indices must only hold patterns < 4 bytes"
             );
         }
         // Rarest-4-gram selection must distribute the 3,000 rules across many buckets
         assert!(
-            engine.url_substrings_index.by_gram.len() >= 500,
+            engine.tables.url_substrings_index.by_gram.len() >= 500,
             "rarest-gram index should fan out across many distinct 4-gram buckets"
         );
-        for &gram in engine.url_substrings_index.by_gram.keys() {
+        for &gram in engine.tables.url_substrings_index.by_gram.keys() {
             let (b1, b2) = hash4_pair(gram);
             assert_ne!(
-                engine.url_substrings_index.gram_bitset[b1 >> 6] & (1u64 << (b1 & 63)),
+                engine.tables.url_substrings_index.gram_bitset[b1 >> 6] & (1u64 << (b1 & 63)),
                 0,
                 "L1 gram_bitset must have first dual-hash bit set for every indexed 4-gram"
             );
             assert_ne!(
-                engine.url_substrings_index.gram_bitset[b2 >> 6] & (1u64 << (b2 & 63)),
+                engine.tables.url_substrings_index.gram_bitset[b2 >> 6] & (1u64 << (b2 & 63)),
                 0,
                 "L1 gram_bitset must have second dual-hash bit set for every indexed 4-gram"
             );
@@ -5072,24 +6063,24 @@ mod tests {
             let fp_h = DomainHierarchy::from_host(&fp_lower);
             let fp_slice = fp_h.as_slice();
             let url_lower = to_ascii_lowercase_cow(url);
-            let has_bf = !engine.badfilter_keys.is_empty();
+            let has_bf = !engine.tables.badfilter_keys.is_empty();
 
             // 1. $important substrings
-            for &idx in &engine.important_url_substring_indices {
-                let (pat, opts) = &engine.url_substrings[idx];
-                if has_bf && engine.is_badfiltered(&opts.canonical_key) {
+            for &idx in &engine.tables.important_url_substring_indices {
+                let (pat, opts) = &engine.tables.url_substrings[idx];
+                if has_bf && engine.is_badfiltered(opts.canonical_key()) {
                     continue;
                 }
                 if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
                     return (
                         FilterDecision::BlockedByPatternRule(pat.clone()),
-                        opts.redirect.as_deref().and_then(lookup_surrogate_resource),
+                        opts.redirect().and_then(lookup_surrogate_resource),
                     );
                 }
             }
             // 2. Exception substrings
-            for (pat, opts) in &engine.exception_substrings {
-                if has_bf && engine.is_badfiltered(&opts.canonical_key) {
+            for (pat, opts) in &engine.tables.exception_substrings {
+                if has_bf && engine.is_badfiltered(opts.canonical_key()) {
                     continue;
                 }
                 if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
@@ -5097,14 +6088,14 @@ mod tests {
                 }
             }
             // 3. Standard substring blocking rules
-            for (pat, opts) in &engine.url_substrings {
-                if has_bf && engine.is_badfiltered(&opts.canonical_key) {
+            for (pat, opts) in &engine.tables.url_substrings {
+                if has_bf && engine.is_badfiltered(opts.canonical_key()) {
                     continue;
                 }
                 if opts.matches(is_third_party, rt, fp_slice) && url_lower.contains(pat.as_str()) {
                     return (
                         FilterDecision::BlockedByPatternRule(pat.clone()),
-                        opts.redirect.as_deref().and_then(lookup_surrogate_resource),
+                        opts.redirect().and_then(lookup_surrogate_resource),
                     );
                 }
             }
@@ -5316,7 +6307,7 @@ mod tests {
             ||disabled.example.test^$badfilter
             "#,
         );
-        assert!(!csp_no_exc.has_csp_exceptions);
+        assert!(!csp_no_exc.tables.has_csp_exceptions);
 
         let r1 = csp_no_exc.evaluate_request_detailed(
             "https://sub.app.example.test/embed/player",
@@ -5381,7 +6372,7 @@ mod tests {
             video.test,~vip.video.test##+js(abort-on-property-read, adBlockDetected)
             "#,
         );
-        assert!(engine.has_csp_exceptions);
+        assert!(engine.tables.has_csp_exceptions);
 
         // Linear-scan reference for CSP rules
         let linear_csp = |url: &str, req_host: &str, fp_host: &str, rt: NetworkResourceType| {
@@ -5403,13 +6394,13 @@ mod tests {
                 is_third_party: is_tp,
                 resource_type: rt,
             };
-            let has_bf = !engine.badfilter_keys.is_empty();
+            let has_bf = !engine.tables.badfilter_keys.is_empty();
             let mut exc = HashSet::new();
-            for rule in &engine.csp_rules {
+            for rule in &engine.tables.csp_rules {
                 if !rule.is_exception {
                     continue;
                 }
-                if has_bf && engine.is_badfiltered(&rule.options.canonical_key) {
+                if has_bf && engine.is_badfiltered(rule.options.canonical_key()) {
                     continue;
                 }
                 if rule.target.matches(&rule.options, &ctx) {
@@ -5420,11 +6411,11 @@ mod tests {
                 }
             }
             let mut out = Vec::new();
-            for rule in &engine.csp_rules {
+            for rule in &engine.tables.csp_rules {
                 if rule.is_exception || exc.contains(rule.directive.as_str()) {
                     continue;
                 }
-                if has_bf && engine.is_badfiltered(&rule.options.canonical_key) {
+                if has_bf && engine.is_badfiltered(rule.options.canonical_key()) {
                     continue;
                 }
                 if rule.target.matches(&rule.options, &ctx)
@@ -5551,12 +6542,13 @@ mod tests {
             let hierarchy = h.as_slice();
 
             let mut excluded = HashSet::new();
-            for exc in &engine.cosmetic_exceptions {
+            for exc in &engine.tables.cosmetic_exceptions {
                 if cosmetic_domains_match(&exc.include_domains, &exc.exclude_domains, hierarchy) {
                     excluded.insert(exc.selector.as_str());
                 }
             }
             let expected_proc: Vec<ProceduralCosmeticRule> = engine
+                .tables
                 .procedural_rules
                 .iter()
                 .filter(|e| {
@@ -5566,6 +6558,7 @@ mod tests {
                 .map(|e| e.rule.clone())
                 .collect();
             let expected_scriptlets: Vec<ScriptletInjection> = engine
+                .tables
                 .scriptlet_rules
                 .iter()
                 .filter(|e| {
@@ -6031,7 +7024,7 @@ mod tests {
         // and the predicate must NOT be invoked at all for rule 8.
         let mut predicate_calls_for_target = 0usize;
         let underflow_url = "aa_xyz/no_match";
-        let res = idx_only.find_first_match(underflow_url, |idx, exact_start| {
+        let res = idx_only.find_first_match_4gram(underflow_url, |idx, exact_start| {
             if idx == target_rule {
                 predicate_calls_for_target += 1;
             }
@@ -6047,7 +7040,7 @@ mod tests {
         // and once at offset 28 (real match starting at byte 20), exact_start must recover the real match.
         let recovery_url = "_xyz/wrong/_xyz/pad//prefix/_xyz/tail";
         let mut observed_starts = Vec::new();
-        let res = idx_only.find_first_match(recovery_url, |idx, exact_start| {
+        let res = idx_only.find_first_match_4gram(recovery_url, |idx, exact_start| {
             if idx == target_rule {
                 observed_starts.push(exact_start);
             }
@@ -6062,7 +7055,7 @@ mod tests {
 
         // Short pattern (<4 bytes) at idx 9 must invoke predicate with exact_start == None.
         let mut short_exact_start = Some(999);
-        let short_res = idx_only.find_first_match("xxabyy", |idx, exact_start| {
+        let short_res = idx_only.find_first_match_4gram("xxabyy", |idx, exact_start| {
             if idx == 9 {
                 short_exact_start = exact_start;
             }
@@ -6070,6 +7063,19 @@ mod tests {
         });
         assert_eq!(short_res, Some(9));
         assert_eq!(short_exact_start, None);
+        // Also verify Aho-Corasick production path yields identical exact matches.
+        assert_eq!(
+            idx_only.find_first_match(underflow_url, |idx, s| matches_substring_candidate(underflow_url, seeded_patterns[idx], s)),
+            None
+        );
+        assert_eq!(
+            idx_only.find_first_match(recovery_url, |idx, s| matches_substring_candidate(recovery_url, seeded_patterns[idx], s)),
+            Some(target_rule)
+        );
+        assert_eq!(
+            idx_only.find_first_match("xxabyy", |idx, s| matches_substring_candidate("xxabyy", seeded_patterns[idx], s)),
+            Some(9)
+        );
     }
 
     #[test]
@@ -6314,5 +7320,86 @@ mod tests {
             ),
             FilterDecision::AllowByExceptionRule(_)
         ));
+    }
+
+    #[test]
+    fn test_arc_clone_o1_compact_rule_options_cosmetic_helpers_and_snapshot() {
+        assert!(
+            std::mem::size_of::<RuleOptions>() <= 24,
+            "RuleOptions inline size should be compact, got {}",
+            std::mem::size_of::<RuleOptions>()
+        );
+        let mut engine = UBlockNetworkEngine::default();
+        engine.load_filter_list_text(
+            "##.global-ad-banner\n\
+             example.org##.site-specific-ad\n\
+             example.org#?#article:has-text(Sponsored):remove()\n\
+             example.org##+js(noopjs)\n\
+             ||pure-blocked.invalid^\n\
+             /track-aho-case-test/$script\n",
+        );
+
+        // O(1) Arc clone shares compiled tables
+        let cloned = engine.clone();
+        assert!(Arc::ptr_eq(&engine.compiled_tables(), &cloned.compiled_tables()));
+
+        // Pure optionless ||domain^ rule fast path & Aho-Corasick ASCII CI matching
+        assert!(matches!(
+            engine.evaluate_request(
+                "https://sub.pure-blocked.invalid/ANY/CASE",
+                "sub.pure-blocked.invalid",
+                "example.org",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByDomainRule(ref d) if d == "pure-blocked.invalid"
+        ));
+        assert!(matches!(
+            engine.evaluate_request(
+                "https://cdn.example.net/TRACK-AHO-CASE-TEST/x.js",
+                "cdn.example.net",
+                "example.org",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByPatternRule(ref p) if p == "/track-aho-case-test/"
+        ));
+
+        // Cosmetic CSS-only helpers
+        let generic_css = engine.generic_cosmetic_css();
+        assert!(generic_css.contains(".global-ad-banner"));
+        assert!(generic_css.ends_with("{display:none!important}"));
+        let host_css = engine.cosmetic_css_selectors_for_host("example.org");
+        assert!(host_css.iter().any(|s| s == ".global-ad-banner"));
+        assert!(host_css.iter().any(|s| s == ".site-specific-ad"));
+
+        // Compiled binary snapshot roundtrip + tamper & fingerprint rejection
+        let fp = b"list-gen-42";
+        let snap = engine.serialize_compiled_snapshot(fp);
+        assert!(UBlockNetworkEngine::deserialize_compiled_snapshot(&snap, b"wrong-fp").is_none());
+        let mut tampered = snap.clone();
+        tampered[snap.len() / 2] ^= 0x5A;
+        assert!(UBlockNetworkEngine::deserialize_compiled_snapshot(&tampered, fp).is_none());
+
+        let tables = UBlockNetworkEngine::deserialize_compiled_snapshot(&snap, fp)
+            .expect("valid snapshot should deserialize");
+        let restored = UBlockNetworkEngine::from_compiled_tables(tables);
+        assert!(matches!(
+            restored.evaluate_request(
+                "https://doubleclick.net/ad.js",
+                "doubleclick.net",
+                "news.test",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByDomainRule(ref d) if d == "doubleclick.net"
+        ));
+        assert!(matches!(
+            restored.evaluate_request(
+                "https://cdn.example.net/TRACK-AHO-CASE-TEST/x.js",
+                "cdn.example.net",
+                "example.org",
+                NetworkResourceType::Script,
+            ),
+            FilterDecision::BlockedByPatternRule(_)
+        ));
+        assert_eq!(restored.generic_cosmetic_css(), generic_css);
     }
 }

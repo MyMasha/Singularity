@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.56"
+version = "3.0.57"
 edition = "2021"
 authors = ["Singularity Browser Architecture Team"]
 license = "MPL-2.0"
@@ -93,6 +93,39 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.singularity-vault]
 opt-level = 3
+
+# Targeted opt-level = "z" for cross-platform cold crates present in both Linux & Windows graphs
+[profile.release.package.singularity-settings-registry]
+opt-level = "z"
+[profile.release.package.singularity-page-tools]
+opt-level = "z"
+[profile.release.package.singularity-browser-extras]
+opt-level = "z"
+[profile.release.package.singularity-cast]
+opt-level = "z"
+[profile.release.package.singularity-translate]
+opt-level = "z"
+[profile.release.package.singularity-browser-stores]
+opt-level = "z"
+[profile.release.package.singularity-omnibox]
+opt-level = "z"
+[profile.release.package.singularity-sync]
+opt-level = "z"
+[profile.release.package.singularity-installer]
+opt-level = "z"
+[profile.release.package.toml]
+opt-level = "z"
+
+# Maximum-optimization distribution profile (fat LTO, single CGU, stripped symbols)
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = 0
+overflow-checks = true
 
 # Fast local release profile for CEF smoke tests and quick benchmarks (~2x faster than release)
 [profile.release-fast]

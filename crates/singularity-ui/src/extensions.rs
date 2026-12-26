@@ -618,6 +618,36 @@ pub struct ChromeExtensionInfo {
     pub action_state: ExtensionActionState,
 }
 
+/// Lightweight extension metadata summary emitted on `/api/state` without inline base64 icons.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtensionStateSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub pinned: bool,
+    pub has_icon: bool,
+    pub popup_path: Option<String>,
+    pub options_path: Option<String>,
+    pub side_panel_path: Option<String>,
+}
+
+impl From<&ChromeExtensionInfo> for ExtensionStateSummary {
+    fn from(info: &ChromeExtensionInfo) -> Self {
+        Self {
+            id: info.id.clone(),
+            name: info.name.clone(),
+            version: info.version.clone(),
+            enabled: info.enabled,
+            pinned: info.pinned,
+            has_icon: info.has_icon,
+            popup_path: info.popup_path.clone(),
+            options_path: info.options_path.clone(),
+            side_panel_path: info.side_panel_path.clone(),
+        }
+    }
+}
+
 /// Out-of-band Singularity metadata stored in `%APPDATA%\.singularity\extensions_meta\<dir_id>.json`
 /// (outside the extension directory so Chromium never sees extra files inside the unpacked root).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1385,16 +1415,6 @@ fn parse_extension_dir(
     )
 }
 
-fn parse_extension_dir_with_meta(
-    ext_dir: &Path,
-    id: &str,
-    enabled: bool,
-    pinned_ids: &[String],
-    meta: ExtensionMeta,
-) -> Option<ChromeExtensionInfo> {
-    parse_extension_dir_with_meta_and_lang(ext_dir, id, enabled, pinned_ids, meta, None)
-}
-
 fn parse_extension_dir_with_meta_and_lang(
     ext_dir: &Path,
     id: &str,
@@ -1402,6 +1422,26 @@ fn parse_extension_dir_with_meta_and_lang(
     pinned_ids: &[String],
     meta: ExtensionMeta,
     preferred_lang: Option<&str>,
+) -> Option<ChromeExtensionInfo> {
+    parse_extension_dir_with_meta_and_lang_opts(
+        ext_dir,
+        id,
+        enabled,
+        pinned_ids,
+        meta,
+        preferred_lang,
+        true,
+    )
+}
+
+fn parse_extension_dir_with_meta_and_lang_opts(
+    ext_dir: &Path,
+    id: &str,
+    enabled: bool,
+    pinned_ids: &[String],
+    meta: ExtensionMeta,
+    preferred_lang: Option<&str>,
+    include_icon: bool,
 ) -> Option<ChromeExtensionInfo> {
     let manifest = read_manifest_json(ext_dir)?;
 
@@ -1563,7 +1603,11 @@ fn parse_extension_dir_with_meta_and_lang(
         }
     }
 
-    let icon_opt = read_extension_icon_from_dir(ext_dir, &manifest);
+    let icon_opt = if include_icon {
+        read_extension_icon_from_dir(ext_dir, &manifest)
+    } else {
+        None
+    };
     let has_icon = icon_opt.is_some();
     let icon_data_url = icon_opt.and_then(|(bytes, mime)| {
         if bytes.len() <= 96 * 1024 {
@@ -1684,6 +1728,18 @@ type ExtensionsCacheEntry = (PathBuf, Option<String>, Vec<String>, Arc<[ChromeEx
 
 static EXTENSIONS_CACHE: OnceLock<RwLock<Option<ExtensionsCacheEntry>>> = OnceLock::new();
 
+type ExtensionSummariesCacheEntry = (PathBuf, String, Arc<[ExtensionStateSummary]>);
+
+static EXTENSION_SUMMARIES_CACHE: OnceLock<RwLock<Option<ExtensionSummariesCacheEntry>>> =
+    OnceLock::new();
+
+type ExternalBrowsersScanCacheEntry = (std::time::Instant, Vec<DetectedExternalExtension>);
+
+static EXTERNAL_BROWSERS_SCAN_CACHE: OnceLock<RwLock<Option<ExternalBrowsersScanCacheEntry>>> =
+    OnceLock::new();
+
+const EXTERNAL_BROWSERS_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 type ExtensionHostDomainsCacheEntry = (PathBuf, Arc<[String]>);
 
 static EXTENSION_HOST_DOMAINS_CACHE: OnceLock<RwLock<Option<ExtensionHostDomainsCacheEntry>>> =
@@ -1747,6 +1803,44 @@ pub fn list_extensions_cached_shared_for_lang(
         ));
     }
     shared
+}
+
+/// Returns installed extensions from RAM as a shared `Arc<[ExtensionStateSummary]>` (without
+/// base64 icon payloads) for hot `/api/state` polling.
+pub fn list_extension_state_summaries_cached_shared_for_lang(
+    roaming_root: &Path,
+    lang: &str,
+) -> Arc<[ExtensionStateSummary]> {
+    let lock = EXTENSION_SUMMARIES_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read() {
+        if let Some((ref cached_root, ref cached_lang, ref items)) = *guard {
+            if cached_root == roaming_root && cached_lang == lang {
+                return Arc::clone(items);
+            }
+        }
+    }
+    let preferred_lang = if lang.is_empty() { None } else { Some(lang) };
+    let reused_full = EXTENSIONS_CACHE.get().and_then(|ext_lock| {
+        let guard = ext_lock.read().ok()?;
+        let (cached_root, cached_lang, _, items) = guard.as_ref()?;
+        if cached_root == roaming_root && cached_lang.as_deref() == preferred_lang {
+            Some(Arc::clone(items))
+        } else {
+            None
+        }
+    });
+    let full = reused_full
+        .unwrap_or_else(|| list_extensions_cached_shared_for_lang(roaming_root, &[], preferred_lang));
+    let summaries: Arc<[ExtensionStateSummary]> =
+        full.iter().map(ExtensionStateSummary::from).collect();
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((
+            roaming_root.to_path_buf(),
+            lang.to_string(),
+            Arc::clone(&summaries),
+        ));
+    }
+    summaries
 }
 
 /// Returns installed extensions from RAM when unchanged (zero directory scans on `/api/state`).
@@ -2000,6 +2094,12 @@ pub fn host_matches_extension_domains(host: &str, ext_domains: &[String]) -> boo
 /// Invalidates the cached extensions snapshot after any install, uninstall, toggle, or pin mutation.
 pub fn invalidate_extensions_cache() {
     if let Some(lock) = EXTENSIONS_CACHE.get() {
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if let Some(lock) = EXTENSION_SUMMARIES_CACHE.get() {
+        *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if let Some(lock) = EXTERNAL_BROWSERS_SCAN_CACHE.get() {
         *lock.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if let Some(lock) = EXTENSION_HOST_DOMAINS_CACHE.get() {
@@ -4427,6 +4527,15 @@ pub fn remove_extension(roaming_root: &Path, id: &str) -> Result<(), String> {
 /// Scans locally installed Chrome, Brave, and Edge profiles so users can import their
 /// existing Chrome extensions into Singularity in 1 click.
 pub fn scan_installed_browsers_extensions() -> Vec<DetectedExternalExtension> {
+    let cache = EXTERNAL_BROWSERS_SCAN_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some((scanned_at, ref items)) = *guard {
+            if scanned_at.elapsed() < EXTERNAL_BROWSERS_SCAN_TTL {
+                return items.clone();
+            }
+        }
+    }
+
     let mut roots: Vec<(&'static str, PathBuf)> = Vec::new();
 
     #[cfg(target_os = "windows")]
@@ -4499,9 +4608,15 @@ pub fn scan_installed_browsers_extensions() -> Vec<DetectedExternalExtension> {
             let Some(ver_dir) = pick_latest_version_subdir(&p) else {
                 continue;
             };
-            if let Some(info) =
-                parse_extension_dir_with_meta(&ver_dir, id, true, &[], ExtensionMeta::default())
-            {
+            if let Some(info) = parse_extension_dir_with_meta_and_lang_opts(
+                &ver_dir,
+                id,
+                true,
+                &[],
+                ExtensionMeta::default(),
+                None,
+                false,
+            ) {
                 // Skip Chromium internal component helpers without human-readable names
                 if info.name.starts_with("__MSG_") {
                     continue;
@@ -4519,6 +4634,9 @@ pub fn scan_installed_browsers_extensions() -> Vec<DetectedExternalExtension> {
         }
     }
     found.sort_by_cached_key(|e| e.name.to_lowercase());
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((std::time::Instant::now(), found.clone()));
+    }
     found
 }
 

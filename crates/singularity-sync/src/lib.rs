@@ -449,7 +449,7 @@ impl SingularitySyncEngine {
         Self::restore_from_persisted_state_owned(mnemonic, state.clone())
     }
 
-    fn restore_from_persisted_state_owned(
+    pub fn restore_from_persisted_state_owned(
         mnemonic: SyncMnemonic,
         mut state: PersistedSyncState,
     ) -> Result<Self, SyncError> {

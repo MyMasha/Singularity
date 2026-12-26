@@ -500,6 +500,23 @@ fn run_wasapi_loopback_thread(
         fn CoTaskMemFree(pv: *mut c_void);
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const *mut c_void,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
     const COINIT_MULTITHREADED: u32 = 0x0;
     const CLSCTX_ALL: u32 = 0x17;
     const E_RENDER: u32 = 0;
@@ -508,6 +525,7 @@ fn run_wasapi_loopback_thread(
     const DEVICE_STATE_ACTIVE: u32 = 0x0000_0001;
     const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
     const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+    const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
     const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
     const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
@@ -616,6 +634,19 @@ fn run_wasapi_loopback_thread(
         }
     }
 
+    struct EventHandle(*mut c_void);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `CreateEventW` and is closed exactly once on drop.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = core::ptr::null_mut();
+            }
+        }
+    }
+
     struct LoopbackStream {
         // Declared BEFORE `audio_client` so Rust drops `IAudioCaptureClient` before `IAudioClient`.
         capture_client: ComPtr,
@@ -624,6 +655,7 @@ fn run_wasapi_loopback_thread(
         channels: u16,
         block_align: usize,
         encoding: WasapiSampleEncoding,
+        event_mode: bool,
     }
 
     unsafe fn probe_device_peak(device_ptr: *mut c_void) -> f32 {
@@ -822,7 +854,63 @@ fn run_wasapi_loopback_thread(
         Ok(ComPtr(raw_cap))
     }
 
-    unsafe fn initialize_loopback_client(device_ptr: *mut c_void) -> Result<LoopbackStream, String> {
+    unsafe fn try_init_client(
+        device_ptr: *mut c_void,
+        flags: u32,
+        buf_duration: i64,
+        fmt: *const WaveFormatEx,
+        audio_event: *mut c_void,
+    ) -> Result<(ComPtr, ComPtr, bool), i32> {
+        let try_event = !audio_event.is_null();
+        if try_event {
+            if let Ok(client) = activate_audio_client(device_ptr) {
+                let vtbl = *(client.0 as *const *const IAudioClientVtbl);
+                if !vtbl.is_null() {
+                    let init_hr = ((*vtbl).initialize)(
+                        client.0,
+                        AUDCLNT_SHAREMODE_SHARED,
+                        flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        buf_duration,
+                        0,
+                        fmt,
+                        core::ptr::null(),
+                    );
+                    if init_hr >= 0 {
+                        let ev_hr = ((*vtbl).set_event_handle)(client.0, audio_event);
+                        if ev_hr >= 0 {
+                            if let Ok(cap) = open_capture_client(&client) {
+                                return Ok((client, cap, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let client = activate_audio_client(device_ptr).map_err(|_| -1)?;
+        let vtbl = *(client.0 as *const *const IAudioClientVtbl);
+        if vtbl.is_null() {
+            return Err(-1);
+        }
+        let init_hr = ((*vtbl).initialize)(
+            client.0,
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            buf_duration,
+            0,
+            fmt,
+            core::ptr::null(),
+        );
+        if init_hr < 0 {
+            return Err(init_hr);
+        }
+        let cap = open_capture_client(&client).map_err(|_| -1)?;
+        Ok((client, cap, false))
+    }
+
+    unsafe fn initialize_loopback_client(
+        device_ptr: *mut c_void,
+        audio_event: *mut c_void,
+    ) -> Result<LoopbackStream, String> {
         let buf_duration = REFTIMES_PER_SEC / 5; // 200ms shared loopback buffer
         let autoconvert_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -851,38 +939,35 @@ fn run_wasapi_loopback_thread(
             None
         };
 
-        // Fast path: native format is already <=48kHz and supported (most standard headsets/speakers).
+        // Fast path: native format is already <=48kHz and supported (preferring EVENTCALLBACK).
         if let Some((sr, ch, align, Some(enc))) = native_info {
             if !needs_wasapi_autoconvert_fallback(sr, ch, align, true) {
-                let vtbl = *(initial_client.0 as *const *const IAudioClientVtbl);
-                if !vtbl.is_null() {
-                    let init_hr = ((*vtbl).initialize)(
-                        initial_client.0,
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        buf_duration,
-                        0,
-                        raw_fmt,
-                        core::ptr::null(),
-                    );
-                    if init_hr >= 0 {
-                        let capture_client = open_capture_client(&initial_client)?;
-                        return Ok(LoopbackStream {
-                            capture_client,
-                            audio_client: initial_client,
-                            sample_rate: sr,
-                            channels: ch,
-                            block_align: align,
-                            encoding: enc,
-                        });
-                    }
+                drop(initial_client);
+                if let Ok((audio_client, capture_client, event_mode)) = try_init_client(
+                    device_ptr,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    buf_duration,
+                    raw_fmt,
+                    audio_event,
+                ) {
+                    return Ok(LoopbackStream {
+                        capture_client,
+                        audio_client,
+                        sample_rate: sr,
+                        channels: ch,
+                        block_align: align,
+                        encoding: enc,
+                        event_mode,
+                    });
                 }
+            } else {
+                drop(initial_client);
             }
+        } else {
+            drop(initial_client);
         }
-        drop(initial_client);
 
-        // Fallback 1: 48kHz stereo 32-bit IEEE Float with Windows WASAPI AUTOCONVERTPCM
-        // (handles 96kHz/192kHz DACs, Dolby Atmos, Windows Sonic, 7.1 surround, etc.).
+        // Fallback 1: 48kHz stereo 32-bit IEEE Float with Windows WASAPI AUTOCONVERTPCM.
         let fmt_f32 = WaveFormatEx {
             w_format_tag: WAVE_FORMAT_IEEE_FLOAT,
             n_channels: 2,
@@ -892,30 +977,18 @@ fn run_wasapi_loopback_thread(
             w_bits_per_sample: 32,
             cb_size: 0,
         };
-        if let Ok(client_f32) = activate_audio_client(device_ptr) {
-            let vtbl = *(client_f32.0 as *const *const IAudioClientVtbl);
-            if !vtbl.is_null() {
-                let init_hr = ((*vtbl).initialize)(
-                    client_f32.0,
-                    AUDCLNT_SHAREMODE_SHARED,
-                    autoconvert_flags,
-                    buf_duration,
-                    0,
-                    &fmt_f32,
-                    core::ptr::null(),
-                );
-                if init_hr >= 0 {
-                    let capture_client = open_capture_client(&client_f32)?;
-                    return Ok(LoopbackStream {
-                        capture_client,
-                        audio_client: client_f32,
-                        sample_rate: WASAPI_FALLBACK_SAMPLE_RATE,
-                        channels: 2,
-                        block_align: 8,
-                        encoding: WasapiSampleEncoding::Float32,
-                    });
-                }
-            }
+        if let Ok((audio_client, capture_client, event_mode)) =
+            try_init_client(device_ptr, autoconvert_flags, buf_duration, &fmt_f32, audio_event)
+        {
+            return Ok(LoopbackStream {
+                capture_client,
+                audio_client,
+                sample_rate: WASAPI_FALLBACK_SAMPLE_RATE,
+                channels: 2,
+                block_align: 8,
+                encoding: WasapiSampleEncoding::Float32,
+                event_mode,
+            });
         }
 
         // Fallback 2: 48kHz stereo 16-bit PCM with Windows WASAPI AUTOCONVERTPCM.
@@ -928,65 +1001,48 @@ fn run_wasapi_loopback_thread(
             w_bits_per_sample: 16,
             cb_size: 0,
         };
-        if let Ok(client_i16) = activate_audio_client(device_ptr) {
-            let vtbl = *(client_i16.0 as *const *const IAudioClientVtbl);
-            if !vtbl.is_null() {
-                let init_hr = ((*vtbl).initialize)(
-                    client_i16.0,
-                    AUDCLNT_SHAREMODE_SHARED,
-                    autoconvert_flags,
-                    buf_duration,
-                    0,
-                    &fmt_i16,
-                    core::ptr::null(),
-                );
-                if init_hr >= 0 {
-                    let capture_client = open_capture_client(&client_i16)?;
-                    return Ok(LoopbackStream {
-                        capture_client,
-                        audio_client: client_i16,
-                        sample_rate: WASAPI_FALLBACK_SAMPLE_RATE,
-                        channels: 2,
-                        block_align: 4,
-                        encoding: WasapiSampleEncoding::Pcm16,
-                    });
-                }
-            }
+        if let Ok((audio_client, capture_client, event_mode)) =
+            try_init_client(device_ptr, autoconvert_flags, buf_duration, &fmt_i16, audio_event)
+        {
+            return Ok(LoopbackStream {
+                capture_client,
+                audio_client,
+                sample_rate: WASAPI_FALLBACK_SAMPLE_RATE,
+                channels: 2,
+                block_align: 4,
+                encoding: WasapiSampleEncoding::Pcm16,
+                event_mode,
+            });
         }
 
-        // Fallback 3: Legacy driver fallback — accept raw native format even if >48kHz
-        // (WebAudio in the extension shim resamples to 48kHz cleanly).
+        // Fallback 3: Legacy driver fallback — accept raw native format even if >48kHz.
         if let Some((sr, ch, align, Some(enc))) = native_info {
             if ch > 0 && align > 0 && (8_000..=384_000).contains(&sr) && !raw_fmt.is_null() {
-                let client_raw = activate_audio_client(device_ptr)?;
-                let vtbl = *(client_raw.0 as *const *const IAudioClientVtbl);
-                if vtbl.is_null() {
-                    return Err("IAudioClient vtable is null".to_string());
-                }
-                let init_hr = ((*vtbl).initialize)(
-                    client_raw.0,
-                    AUDCLNT_SHAREMODE_SHARED,
+                match try_init_client(
+                    device_ptr,
                     AUDCLNT_STREAMFLAGS_LOOPBACK,
                     buf_duration,
-                    0,
                     raw_fmt,
-                    core::ptr::null(),
-                );
-                if init_hr >= 0 {
-                    let capture_client = open_capture_client(&client_raw)?;
-                    return Ok(LoopbackStream {
-                        capture_client,
-                        audio_client: client_raw,
-                        sample_rate: sr,
-                        channels: ch,
-                        block_align: align,
-                        encoding: enc,
-                    });
+                    audio_event,
+                ) {
+                    Ok((audio_client, capture_client, event_mode)) => {
+                        return Ok(LoopbackStream {
+                            capture_client,
+                            audio_client,
+                            sample_rate: sr,
+                            channels: ch,
+                            block_align: align,
+                            encoding: enc,
+                            event_mode,
+                        });
+                    }
+                    Err(init_hr) => {
+                        return Err(format!(
+                            "IAudioClient::Initialize(LOOPBACK) failed on all modes (last=0x{:08X})",
+                            init_hr as u32
+                        ));
+                    }
                 }
-                return Err(format!(
-                    "IAudioClient::Initialize(LOOPBACK) failed on all modes (last=0x{:08X})",
-                    init_hr as u32
-                ));
             }
         }
 
@@ -1014,6 +1070,9 @@ fn run_wasapi_loopback_thread(
     }
     let enumerator = ComPtr(raw_enum);
 
+    // SAFETY: Creating unnamed auto-reset Win32 events for event-driven WASAPI wakeup.
+    let audio_event = EventHandle(unsafe { CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) });
+    let stop_event = EventHandle(unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null()) });
     let started = std::time::Instant::now();
     let max_dur = std::time::Duration::from_secs(MAX_CAPTURE_DURATION_SECS);
     let mut pending_device: Option<ComPtr> = None;
@@ -1036,7 +1095,7 @@ fn run_wasapi_loopback_thread(
             },
         };
 
-        let stream = match unsafe { initialize_loopback_client(device.0) } {
+        let stream = match unsafe { initialize_loopback_client(device.0, audio_event.0) } {
             Ok(s) => s,
             Err(err) => {
                 reopen_attempts += 1;
@@ -1072,10 +1131,13 @@ fn run_wasapi_loopback_thread(
         let channels = stream.channels;
         let block_align = stream.block_align;
         let encoding = stream.encoding;
+        let event_mode = stream.event_mode && !audio_event.0.is_null() && !stop_event.0.is_null();
         let chunk_frames =
             ((sample_rate as u64 * TARGET_CHUNK_MS as u64) / 1000).max(256) as usize;
         let chunk_target_bytes = chunk_frames * 4; // stereo i16 LE
+        let silent_chunk_b64 = BASE64.encode(vec![0u8; chunk_target_bytes]);
         let mut pcm_accum: Vec<u8> = Vec::with_capacity(chunk_target_bytes * 2);
+        let mut chunk_all_silent = true;
         let mut last_emit = std::time::Instant::now();
         let mut last_signal_at = std::time::Instant::now();
         let mut last_reprobe_at = std::time::Instant::now();
@@ -1129,6 +1191,9 @@ fn run_wasapi_loopback_thread(
                 if frames_read > 0 {
                     drained_any = true;
                     let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null();
+                    if !is_silent {
+                        chunk_all_silent = false;
+                    }
                     let byte_len = (frames_read as usize).saturating_mul(block_align);
                     let raw_slice = if is_silent {
                         &[][..]
@@ -1152,18 +1217,24 @@ fn run_wasapi_loopback_thread(
                 }
 
                 if pcm_accum.len() >= chunk_target_bytes {
-                    if pcm_i16_stereo_has_signal(&pcm_accum) {
+                    if !chunk_all_silent && pcm_i16_stereo_has_signal(&pcm_accum) {
                         last_signal_at = std::time::Instant::now();
                     }
                     // Backpressure: drop stale PCM chunks when the CDP pipe write queue is >50% full
                     // so audio capture never starves critical extension/tab lifecycle RPCs.
                     if crate::cef_runtime::is_cdp_write_queue_over_half() {
                         pcm_accum.clear();
+                        chunk_all_silent = true;
                         last_emit = std::time::Instant::now();
                         continue;
                     }
-                    let b64 = BASE64.encode(&pcm_accum);
+                    let b64 = if chunk_all_silent && pcm_accum.len() == chunk_target_bytes {
+                        silent_chunk_b64.clone()
+                    } else {
+                        BASE64.encode(&pcm_accum)
+                    };
                     pcm_accum.clear();
+                    chunk_all_silent = true;
                     last_emit = std::time::Instant::now();
                     if !on_chunk(sample_rate, 2, b64) {
                         stop_flag.store(true, Ordering::Release);
@@ -1200,8 +1271,7 @@ fn run_wasapi_loopback_thread(
                 && !drained_any
                 && last_emit.elapsed() >= std::time::Duration::from_millis(80)
             {
-                let silent_bytes = vec![0u8; chunk_target_bytes];
-                let b64 = BASE64.encode(&silent_bytes);
+                let b64 = silent_chunk_b64.clone();
                 last_emit = std::time::Instant::now();
                 if !on_chunk(sample_rate, 2, b64) {
                     stop_flag.store(true, Ordering::Release);
@@ -1210,7 +1280,15 @@ fn run_wasapi_loopback_thread(
             }
 
             if !stop_flag.load(Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(12));
+                if event_mode {
+                    let handles = [audio_event.0, stop_event.0];
+                    // SAFETY: Both event handles remain valid for the duration of `run_wasapi_loopback_thread`.
+                    unsafe {
+                        let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, 80);
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
             }
         }
 

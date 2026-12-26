@@ -250,6 +250,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     cache_bytes,
                 )
             };
+            #[cfg(target_os = "windows")]
+            let cef_cache_bytes = crate::cef_runtime::static_asset_cache_bytes();
+            #[cfg(not(target_os = "windows"))]
+            let cef_cache_bytes: usize = 0;
+            let ram_cache_bytes = cache_bytes
+                .saturating_add(crate::server::favicon::favicon_ram_cache_bytes())
+                .saturating_add(cef_cache_bytes);
             ok_json(&serde_json::json!({
                 "browser_process": {
                     "pid": std::process::id(),
@@ -260,7 +267,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "tasks": tasks,
                 "system_memory": mem,
                 "reclaimed_ram_bytes": reclaimed_ram_bytes,
-                "ram_cache_bytes": cache_bytes,
+                "ram_cache_bytes": ram_cache_bytes,
             }))
         }
         "/api/internal/net-internals" => {
@@ -677,9 +684,9 @@ fn populate_internal_diff_entries(shell: &SingularityBrowserShell, ctx: &mut Int
         .collect();
 }
 
-fn populate_internal_pwa_apps(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
+fn populate_internal_pwa_apps(shell: &mut SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.pwa_apps = shell
-        .pwas
+        .pwas()
         .list()
         .into_iter()
         .map(|p| PwaSummaryEntry {
@@ -693,9 +700,9 @@ fn populate_internal_pwa_apps(shell: &SingularityBrowserShell, ctx: &mut Interna
         .collect();
 }
 
-fn populate_internal_userscripts(shell: &SingularityBrowserShell, ctx: &mut InternalPageContext) {
+fn populate_internal_userscripts(shell: &mut SingularityBrowserShell, ctx: &mut InternalPageContext) {
     ctx.userscripts = shell
-        .userscripts
+        .userscripts()
         .list()
         .into_iter()
         .map(|u| UserscriptSummaryEntry {
@@ -779,7 +786,7 @@ pub(crate) fn handle_browser_internal_page(
     let mut roaming_root_opt: Option<PathBuf> = None;
     let mut cef_profile_dir_opt: Option<PathBuf> = None;
     {
-        let shell = lock_shell(shell_mutex);
+        let mut shell = lock_shell(shell_mutex);
         ctx.language = if is_valid_language(&shell.roaming.profile.language) {
             shell.roaming.profile.language.clone()
         } else {
@@ -793,8 +800,8 @@ pub(crate) fn handle_browser_internal_page(
             "process-manager" => populate_internal_processes(&shell, &mut ctx),
             "policy" => populate_internal_policies(&shell, &mut ctx),
             "diff" => populate_internal_diff_entries(&shell, &mut ctx),
-            "apps" => populate_internal_pwa_apps(&shell, &mut ctx),
-            "userscripts" => populate_internal_userscripts(&shell, &mut ctx),
+            "apps" => populate_internal_pwa_apps(&mut shell, &mut ctx),
+            "userscripts" => populate_internal_userscripts(&mut shell, &mut ctx),
             "crashes" => roaming_root_opt = Some(shell.roaming.root_dir().to_path_buf()),
             "components" => cef_profile_dir_opt = Some(shell.roaming.chromium_profile_dir()),
             _ => {}

@@ -918,9 +918,10 @@ mod win_impl {
         }
     }
 
-    fn read_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
+    fn read_reg_dword(subkey: &str, value_name: &str) -> Option<u32> {
         let sub_w = to_wide(subkey);
         let mut hkey: Hkey = core::ptr::null_mut();
+        // SAFETY: `sub_w` is null-terminated UTF-16 and `hkey` is valid stack storage.
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -936,11 +937,54 @@ mod win_impl {
         let guard = RegKeyGuard(hkey);
         let name_w = to_wide(value_name);
         let mut reg_type: u32 = 0;
-        let mut cb_data: u32 = 0;
-        let q1 = unsafe {
+        let mut data: u32 = 0;
+        let mut cb_data: u32 = 4;
+        // SAFETY: `guard.0` is an open HKCU key, `name_w` is null-terminated UTF-16, and `data` is 4 bytes.
+        let q = unsafe {
             RegQueryValueExW(
                 guard.0,
                 name_w.as_ptr(),
+                core::ptr::null_mut(),
+                &mut reg_type,
+                &mut data as *mut u32 as *mut u8,
+                &mut cb_data,
+            )
+        };
+        if q == 0 && reg_type == REG_DWORD && cb_data == 4 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    fn read_reg_sz_opt(subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let sub_w = to_wide(subkey);
+        let mut hkey: Hkey = core::ptr::null_mut();
+        // SAFETY: `sub_w` is null-terminated UTF-16 and `hkey` is valid stack storage.
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey.is_null() {
+            return None;
+        }
+        let guard = RegKeyGuard(hkey);
+        let name_w = value_name.map(to_wide);
+        let name_ptr = name_w
+            .as_ref()
+            .map_or(core::ptr::null(), |v| v.as_ptr());
+        let mut reg_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        // SAFETY: `guard.0` is valid and querying size with null output buffer is documented by Win32.
+        let q1 = unsafe {
+            RegQueryValueExW(
+                guard.0,
+                name_ptr,
                 core::ptr::null_mut(),
                 &mut reg_type,
                 core::ptr::null_mut(),
@@ -953,10 +997,11 @@ mod win_impl {
         let u16_len = (cb_data as usize).div_ceil(2);
         let mut buf = vec![0u16; u16_len];
         let mut actual = (buf.len() * 2) as u32;
+        // SAFETY: `buf` has capacity `actual` bytes for `RegQueryValueExW`.
         let q2 = unsafe {
             RegQueryValueExW(
                 guard.0,
-                name_w.as_ptr(),
+                name_ptr,
                 core::ptr::null_mut(),
                 &mut reg_type,
                 buf.as_mut_ptr() as *mut u8,
@@ -972,6 +1017,10 @@ mod win_impl {
             buf.pop();
         }
         Some(String::from_utf16_lossy(&buf))
+    }
+
+    fn read_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
+        read_reg_sz_opt(subkey, Some(value_name))
     }
 
     fn read_url_assoc_prog_id(scheme: &str) -> String {
@@ -1051,7 +1100,15 @@ mod win_impl {
         let _ = set_reg_sz(&format!(r"{}\shell\open\command", cls), None, open_cmd);
     }
 
+    const REGISTRATION_SCHEMA_VERSION: u32 = 2;
+    static DEFAULT_BROWSER_REGISTERED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     pub fn register_default_browser_capabilities() -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if DEFAULT_BROWSER_REGISTERED.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (exe, icon) = resolve_exe_and_icon()?;
         let exe_quoted = format!("\"{}\"", exe.display());
         let open_cmd = format!("\"{}\" -- \"%1\"", exe.display());
@@ -1062,12 +1119,43 @@ mod win_impl {
         );
         let cap_key = WINDOWS_CAPABILITIES_SUBKEY;
 
+        // Fast idempotency check: skip all HKCU writes and SHChangeNotify when the current
+        // executable path, icon, and registration schema version already match on disk.
+        let already_current = read_reg_sz(r"Software\RegisteredApplications", WINDOWS_APP_REG_NAME)
+            .as_deref()
+            == Some(cap_key)
+            && read_reg_dword(cap_key, "RegistrationVersion") == Some(REGISTRATION_SCHEMA_VERSION)
+            && read_reg_sz_opt(
+                &format!(r"Software\Classes\{}\shell\open\command", WINDOWS_PROG_ID_HTML),
+                None,
+            )
+            .as_deref()
+                == Some(open_cmd.as_str())
+            && read_reg_sz(cap_key, "ApplicationIcon").as_deref() == Some(icon.as_str());
+        if already_current {
+            let _ = DEFAULT_BROWSER_REGISTERED.compare_exchange(
+                false,
+                true,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Ok(());
+        }
+
+        if DEFAULT_BROWSER_REGISTERED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+
         // 1. RegisteredApplications entry so Windows Settings → Default apps discovers Singularity
         if !set_reg_sz(
             r"Software\RegisteredApplications",
             Some(WINDOWS_APP_REG_NAME),
             cap_key,
         ) {
+            DEFAULT_BROWSER_REGISTERED.store(false, Ordering::Release);
             return Err("Failed writing HKCU\\Software\\RegisteredApplications.".to_string());
         }
 
@@ -1187,7 +1275,10 @@ mod win_impl {
             let _ = set_reg_sz(app_paths, Some("Path"), &dir.display().to_string());
         }
 
+        let _ = set_reg_dword(cap_key, "RegistrationVersion", REGISTRATION_SCHEMA_VERSION);
+
         // 5. Notify Windows Shell immediately so Default Apps reflects Singularity without restart
+        // SAFETY: `SHChangeNotify` with `SHCNE_ASSOCCHANGED | SHCNF_IDLIST` takes null item pointers.
         unsafe {
             SHChangeNotify(
                 SHCNE_ASSOCCHANGED,
@@ -1200,6 +1291,7 @@ mod win_impl {
     }
 
     pub fn unregister_default_browser_capabilities() {
+        DEFAULT_BROWSER_REGISTERED.store(false, std::sync::atomic::Ordering::Release);
         delete_reg_value(r"Software\RegisteredApplications", WINDOWS_APP_REG_NAME);
         for ext in SUPPORTED_HTML_FILE_EXTENSIONS {
             delete_reg_value(

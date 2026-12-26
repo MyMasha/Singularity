@@ -115,6 +115,23 @@ fn push_unique_str(target: &mut Vec<String>, value: &str) {
     }
 }
 
+fn normalize_use_angle_backend(raw: &str) -> Option<&'static str> {
+    match raw {
+        "d3d11" => Some("d3d11"),
+        "d3d11on12" => Some("d3d11on12"),
+        "gl" => Some("gl"),
+        "gl-egl" => Some("gl-egl"),
+        "opengl" => Some("opengl"),
+        "opengles" => Some("opengles"),
+        "vulkan" => Some("vulkan"),
+        "swiftshader" => Some("swiftshader"),
+        "swiftshader-webgl" => Some("swiftshader-webgl"),
+        "metal" => Some("metal"),
+        "warp" => Some("warp"),
+        _ => None,
+    }
+}
+
 /// Persistent in-memory store for `browser://flags` with search, pinning, TOML persistence,
 /// restart tracking, and Chromium CLI compilation.
 #[derive(Debug, Clone)]
@@ -398,7 +415,14 @@ impl FlagsStore {
                 if is_enabled {
                     if let Some(ref sw) = flag.chromium_switch {
                         if is_safe_flag_token(sw) {
-                            let arg = if let Some(ref slug) = mode_slug {
+                            let arg = if sw == "use-angle" {
+                                let Some(backend) =
+                                    mode_slug.as_deref().and_then(normalize_use_angle_backend)
+                                else {
+                                    continue;
+                                };
+                                format!("--use-angle={}", backend)
+                            } else if let Some(ref slug) = mode_slug {
                                 format!("--{}={}", sw, slug)
                             } else {
                                 format!("--{}", sw)
@@ -413,7 +437,7 @@ impl FlagsStore {
                     && flag.chromium_disable_feature.is_none()
                 {
                     if let Some(ref sw) = flag.chromium_switch {
-                        if is_safe_flag_token(sw) {
+                        if is_safe_flag_token(sw) && sw != "use-angle" {
                             let arg = if let Some(rest) = sw.strip_prefix("enable-") {
                                 format!("--disable-{}", rest)
                             } else {
@@ -492,7 +516,10 @@ static DEFAULT_FLAGS_SPECS: &[StaticFlagSpec] = &[
         FlagOrigin::Chromium,
         ALL_DESKTOP,
         TRI_STATE,
+        #[cfg(target_os = "linux")]
         Some("VaapiVideoDecodeLinuxGL"),
+        #[cfg(not(target_os = "linux"))]
+        None,
         None,
         Some("enable-accelerated-video-decode"),
     ),
@@ -525,9 +552,27 @@ static DEFAULT_FLAGS_SPECS: &[StaticFlagSpec] = &[
         FlagOrigin::Chromium,
         ALL_DESKTOP,
         TRI_STATE,
-        Some("GpuRasterization"),
+        None,
         None,
         Some("enable-gpu-rasterization"),
+    ),
+    StaticFlagSpec(
+        "use-angle",
+        "ANGLE Graphics Backend",
+        "Selects the ANGLE rendering backend used by WebGL, canvas, and GPU compositing.",
+        FlagOrigin::Chromium,
+        ALL_DESKTOP,
+        &[
+            "Default",
+            "Enabled (d3d11)",
+            "Enabled (d3d11on12)",
+            "Enabled (gl)",
+            "Enabled (vulkan)",
+            "Enabled (swiftshader)",
+        ],
+        None,
+        None,
+        Some("use-angle"),
     ),
     StaticFlagSpec(
         "enable-force-dark",
@@ -1085,5 +1130,30 @@ version = "1.0.0"
 
         // Unrelated non-snapshot TOML still returns Err
         assert!(store.import_toml("foo = 123\n").is_err());
+    }
+
+    #[test]
+    fn test_chromium_150_flag_mappings() {
+        let mut store = FlagsStore::new();
+        store.set_flag("enable-accelerated-video-decode", 1).unwrap();
+        store.set_flag("enable-gpu-rasterization", 1).unwrap();
+        store.set_flag("use-angle", 1).unwrap(); // d3d11
+
+        let (enable_feats, _disable_feats, switches) = store.compile_chromium_args();
+        assert!(!enable_feats.contains(&"GpuRasterization".to_string()));
+        assert!(switches.contains(&"--enable-gpu-rasterization".to_string()));
+        assert!(switches.contains(&"--enable-accelerated-video-decode".to_string()));
+        assert!(switches.contains(&"--use-angle=d3d11".to_string()));
+
+        #[cfg(target_os = "linux")]
+        assert!(enable_feats.contains(&"VaapiVideoDecodeLinuxGL".to_string()));
+        #[cfg(not(target_os = "linux"))]
+        assert!(!enable_feats.contains(&"VaapiVideoDecodeLinuxGL".to_string()));
+
+        // Invalid ANGLE value must never be emitted
+        assert!(normalize_use_angle_backend("bogus-backend").is_none());
+        assert_eq!(normalize_use_angle_backend("d3d11on12"), Some("d3d11on12"));
+        assert_eq!(normalize_use_angle_backend("vulkan"), Some("vulkan"));
+        assert_eq!(normalize_use_angle_backend("swiftshader"), Some("swiftshader"));
     }
 }

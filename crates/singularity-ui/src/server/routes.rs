@@ -950,7 +950,7 @@ fn ensure_download_fs_hooks_registered() {
                         tracked_paths,
                     )
                 }),
-                Arc::new(|custom_dir| super::win32_native::open_downloads_folder(custom_dir)),
+                Arc::new(super::win32_native::open_downloads_folder),
             );
         });
     }
@@ -1225,7 +1225,7 @@ pub(super) fn dispatch_http_request(
     // 2. Reject cross-origin requests and non-same-origin fetches (blocks CSRF & localhost cross-port exfiltration).
     // Local `file://` ephemeral bootstrap forms on `/` send `Origin: null` and `Sec-Fetch-Site: cross-site`,
     // which are strictly gated by the one-time 192-bit CSPRNG bootstrap nonce below.
-    let is_root_bootstrap = matches!(req.path.as_str(), "/" | "/index.html");
+    let is_root_bootstrap = matches!(req.path.as_str(), "/" | "/index.html" | "/popover");
     if let Some(origin) = req.headers.get("origin") {
         let allow_null_bootstrap = is_root_bootstrap && origin.trim().eq_ignore_ascii_case("null");
         if !allow_null_bootstrap && !cfg.is_valid_origin(origin) {
@@ -1247,6 +1247,9 @@ pub(super) fn dispatch_http_request(
     match req.path.as_str() {
         "/"
         | "/index.html"
+        | "/popover"
+        | "/assets/styles.css"
+        | "/assets/app.js"
         | "/api/logo.png"
         | "/api/favicon"
         | "/api/tab_snapshot"
@@ -1290,12 +1293,83 @@ pub(super) fn dispatch_http_request(
         if req.path.starts_with("/api/extensions/") {
             extensions::invalidate_extensions_cache();
         }
+        if req.path.starts_with("/api/bookmarks/")
+            || req.path.starts_with("/api/history/")
+            || req.path.starts_with("/api/omnibox/engines")
+            || req.path == "/api/profile/save_tabs"
+            || req.path == "/api/private_browsing/set"
+        {
+            crate::api_v3::invalidate_omnibox_mirror();
+        }
         if route_affects_state_snapshot(&req.path) {
             bump_state_revision();
         }
     }
 
     resp
+}
+
+fn resolve_host(
+    kill_switch: &singularity_net_mullvad::AtomicSocketKillSwitch,
+    host: &str,
+    port: u16,
+) -> bool {
+    kill_switch.authorize_outbound_host_and_dns(host, port).is_ok()
+}
+
+fn schedule_preconnect_dns_warmup(
+    kill_switch: Arc<singularity_net_mullvad::AtomicSocketKillSwitch>,
+    host: String,
+    port: u16,
+) {
+    struct DnsWarmupJob {
+        kill_switch: Arc<singularity_net_mullvad::AtomicSocketKillSwitch>,
+        host: String,
+        port: u16,
+    }
+    const DNS_DEDUP_TTL: Duration = Duration::from_secs(30);
+    const MAX_DEDUP_HOSTS: usize = 256;
+
+    static DEDUP_MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let norm = host.to_ascii_lowercase();
+    {
+        let mut map = DEDUP_MAP
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(&ts) = map.get(&norm) {
+            if now.saturating_duration_since(ts) < DNS_DEDUP_TTL {
+                return;
+            }
+        }
+        if map.len() >= MAX_DEDUP_HOSTS {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < DNS_DEDUP_TTL);
+            if map.len() >= MAX_DEDUP_HOSTS {
+                return;
+            }
+        }
+        map.insert(norm, now);
+    }
+
+    static WARMUP_TX: OnceLock<std::sync::mpsc::SyncSender<DnsWarmupJob>> = OnceLock::new();
+    let tx = WARMUP_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DnsWarmupJob>(64);
+        let _ = std::thread::Builder::new()
+            .name("singularity-preconnect-dns".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = resolve_host(&job.kill_switch, &job.host, job.port);
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(DnsWarmupJob {
+        kill_switch,
+        host,
+        port,
+    });
 }
 
 fn route_affects_state_snapshot(path: &str) -> bool {
@@ -1362,13 +1436,69 @@ fn require_get_authed(req: &ParsedHttpRequest, cfg: &ServerConfig) -> Result<(),
     Ok(())
 }
 
+fn compute_asset_etag(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    format!("\"{}\"", hex::encode(&digest[..16]))
+}
+
+fn if_none_match_matches(req: &ParsedHttpRequest, etag: &str) -> bool {
+    let Some(header) = req.headers.get("if-none-match") else {
+        return false;
+    };
+    let clean_etag = etag.trim();
+    header.split(',').any(|part| {
+        let tok = part.trim();
+        tok == "*" || tok == clean_etag || tok.strip_prefix("W/") == Some(clean_etag)
+    })
+}
+
+fn serve_ui_asset(
+    req: &ParsedHttpRequest,
+    cfg: &ServerConfig,
+    content_type: &'static str,
+    bytes: std::borrow::Cow<'static, [u8]>,
+    #[cfg(not(debug_assertions))] etag_cache: &'static OnceLock<String>,
+) -> HttpResponse {
+    if let Err(r) = require_get_authed(req, cfg) {
+        return r;
+    }
+    #[cfg(not(debug_assertions))]
+    let etag = etag_cache
+        .get_or_init(|| compute_asset_etag(bytes.as_ref()))
+        .as_str();
+    #[cfg(debug_assertions)]
+    let etag_owned = compute_asset_etag(bytes.as_ref());
+    #[cfg(debug_assertions)]
+    let etag = etag_owned.as_str();
+
+    #[cfg(not(debug_assertions))]
+    let cache_ctrl = "private, max-age=31536000, immutable";
+    #[cfg(debug_assertions)]
+    let cache_ctrl = "no-cache";
+
+    if if_none_match_matches(req, etag) {
+        return HttpResponse::static_bytes("304 Not Modified", content_type, &[])
+            .with_header("ETag", etag.to_string())
+            .with_header("Cache-Control", cache_ctrl);
+    }
+
+    let resp = match bytes {
+        std::borrow::Cow::Borrowed(slice) => HttpResponse::static_bytes("200 OK", content_type, slice),
+        std::borrow::Cow::Owned(vec) => HttpResponse::new("200 OK", content_type, vec),
+    };
+    resp.with_header("ETag", etag.to_string())
+        .with_header("Cache-Control", cache_ctrl)
+}
+
 fn dispatch_static_routes(
     req: &ParsedHttpRequest,
     cfg: &ServerConfig,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
 ) -> HttpResponse {
     match req.path.as_str() {
-        "/" | "/index.html" => {
+        "/" | "/index.html" | "/popover" => {
             if req.method != "GET" && req.method != "POST" {
                 return HttpResponse::text("405 Method Not Allowed", "Method Not Allowed");
             }
@@ -1395,14 +1525,39 @@ fn dispatch_static_routes(
                 "singularity_sid={}; HttpOnly; SameSite=Strict; Path=/",
                 cfg.session_cookie
             );
-            HttpResponse::new(
-                "200 OK",
-                "text/html; charset=utf-8",
-                cfg.render_index_html_with_nonce(&csp_nonce),
+            let html = if req.path == "/popover" {
+                cfg.render_popover_html_with_nonce(&csp_nonce)
+            } else {
+                cfg.render_index_html_with_nonce(&csp_nonce)
+            };
+            HttpResponse::secret("200 OK", "text/html; charset=utf-8", html)
+                .with_header("X-Frame-Options", "DENY")
+                .with_header("Set-Cookie", session_cookie_hdr)
+                .with_header("Content-Security-Policy", csp_header)
+        }
+        "/assets/styles.css" => {
+            #[cfg(not(debug_assertions))]
+            static STYLES_ETAG: OnceLock<String> = OnceLock::new();
+            serve_ui_asset(
+                req,
+                cfg,
+                "text/css; charset=utf-8",
+                crate::ui_app::load_ui_styles_bytes(),
+                #[cfg(not(debug_assertions))]
+                &STYLES_ETAG,
             )
-            .with_header("X-Frame-Options", "DENY")
-            .with_header("Set-Cookie", session_cookie_hdr)
-            .with_header("Content-Security-Policy", csp_header)
+        }
+        "/assets/app.js" => {
+            #[cfg(not(debug_assertions))]
+            static APP_JS_ETAG: OnceLock<String> = OnceLock::new();
+            serve_ui_asset(
+                req,
+                cfg,
+                "application/javascript; charset=utf-8",
+                crate::ui_app::load_ui_app_js_bytes(),
+                #[cfg(not(debug_assertions))]
+                &APP_JS_ETAG,
+            )
         }
         "/api/logo.png" => {
             if req.method != "GET" {
@@ -1428,13 +1583,9 @@ fn dispatch_static_routes(
             {
                 return HttpResponse::text("400 Bad Request", "Invalid snapshot URL");
             }
-            let (root, is_private) = {
-                let shell = lock_recover(shell_mutex);
-                (
-                    shell.roaming.root_dir().to_path_buf(),
-                    shell.private_browsing_active,
-                )
-            };
+            let root = cfg.cached_root_dir(shell_mutex);
+            let is_private = cfg.is_private_browsing_hint()
+                || lock_recover(shell_mutex).private_browsing_active;
             if is_private {
                 return HttpResponse::text("404 Not Found", "Snapshots disabled in private mode");
             }
@@ -1455,10 +1606,7 @@ fn dispatch_static_routes(
             if !extensions::is_valid_extension_dir_id(ext_id) {
                 return HttpResponse::text("400 Bad Request", "Invalid extension ID");
             }
-            let root = {
-                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                shell.roaming.root_dir().to_path_buf()
-            };
+            let root = cfg.cached_root_dir(shell_mutex);
             if let Some((bytes, mime)) = extensions::read_extension_icon(&root, ext_id) {
                 let csp = if mime == "image/svg+xml" {
                     "default-src 'none'; style-src 'unsafe-inline'; sandbox"
@@ -1497,7 +1645,7 @@ fn dispatch_static_routes(
             if let Err(r) = require_get_authed(req, cfg) {
                 return r;
             }
-            handle_web_proxy(req, shell_mutex)
+            handle_web_proxy_with_cfg(req, shell_mutex, Some(cfg))
         }
         p if p == "/browser" || p.starts_with("/browser/") => {
             if let Err(r) = require_get_authed(req, cfg) {
@@ -1585,6 +1733,9 @@ fn dispatch_state_and_profile_routes(
                 Ok(w) => w,
                 Err(resp) => return Some(resp),
             };
+            let lite = params
+                .get("lite")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let client_rev = params.get("rev").and_then(|s| s.parse::<u64>().ok());
             let fast_rev = STATE_REVISION.load(Ordering::Acquire);
             let vault_unlocked_hint = cfg.is_vault_unlocked_hint();
@@ -1601,13 +1752,20 @@ fn dispatch_state_and_profile_routes(
             // `Arc<[u8]>` BEFORE acquiring `shell_mutex`.
             let (mullvad_pc_detected, mullvad_pc_path) = detect_local_mullvad_vpn_cached();
             let fast_sessions_rev = cfg.window_sessions_rev();
-            let cached_vault_has_file = cfg.vault_file_path_cache.get().map(|p| p.is_file());
+            let cached_vault_has_file = cfg.cached_vault_has_file().or_else(|| {
+                cfg.vault_file_path_cache.get().map(|p| {
+                    let exists = p.is_file();
+                    cfg.set_vault_has_file_cache(exists);
+                    exists
+                })
+            });
             if vault_safe_lockfree {
                 if let Some(vhf) = cached_vault_has_file {
                     if let Some(shared_bytes) = cfg.get_cached_state_json(
                         fast_rev,
                         fast_sessions_rev,
                         validated_wid.as_deref(),
+                        lite,
                         vhf,
                         !vault_unlocked_hint,
                         mullvad_pc_detected,
@@ -1622,19 +1780,18 @@ fn dispatch_state_and_profile_routes(
                 }
             }
 
-            // Pre-warm `extensions` off-lock using our last-known `(root, pinned, lang)` hint so
+            // Pre-warm `extensions` off-lock using our last-known `(root, lang)` hint so
             // steady-state `/api/state` builds borrow directly from `shell` under `shell_mutex`
             // without cloning bookmarks or running directory scans under lock.
             let mut prepared_ext: Option<(
                 ExtensionsQueryHint,
-                Arc<[extensions::ChromeExtensionInfo]>,
+                Arc<[extensions::ExtensionStateSummary]>,
             )> = lock_recover(&cfg.ext_query_hint)
                 .clone()
                 .map(|hint| {
-                    let exts = extensions::list_extensions_cached_shared_for_lang(
+                    let exts = extensions::list_extension_state_summaries_cached_shared_for_lang(
                         &hint.root,
-                        &hint.pinned,
-                        Some(hint.lang.as_str()),
+                        &hint.lang,
                     );
                     (hint, exts)
                 });
@@ -1689,7 +1846,8 @@ fn dispatch_state_and_profile_routes(
                 tab_unload_mode: String,
                 tab_unload_custom_minutes: u64,
                 tab_unload_effective_seconds: u64,
-                extensions: Arc<[extensions::ChromeExtensionInfo]>,
+                extensions: Arc<[extensions::ExtensionStateSummary]>,
+                boot_settings: std::collections::BTreeMap<String, serde_json::Value>,
                 saved_tabs: Vec<SavedTabEntry>,
                 saved_tab_groups: Vec<SavedTabGroup>,
                 merged_windows_count: usize,
@@ -1698,8 +1856,10 @@ fn dispatch_state_and_profile_routes(
                 is_detached_handoff: bool,
                 active_tab_index: usize,
                 private_browsing: bool,
-                bookmarks: Vec<BookmarkEntry>,
-                bookmarks_bar_tree: Vec<OwnedBookmarksBarTreeNode>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                bookmarks: Option<Vec<BookmarkEntry>>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                bookmarks_bar_tree: Option<Vec<OwnedBookmarksBarTreeNode>>,
                 mullvad_authenticated: bool,
                 mullvad_connected: bool,
                 mullvad_real_tunnel: bool,
@@ -1754,8 +1914,6 @@ fn dispatch_state_and_profile_routes(
 
                         let ext_matches = prepared_ext.as_ref().is_some_and(|(h, _)| {
                             h.root.as_path() == ext_root
-                                && h.pinned.as_slice()
-                                    == shell.roaming.profile.pinned_extensions.as_slice()
                                 && h.lang.as_str() == shell.roaming.profile.language.as_str()
                         });
 
@@ -1763,32 +1921,29 @@ fn dispatch_state_and_profile_routes(
                             StateBuildStep::NeedPrepare {
                                 hint: ExtensionsQueryHint {
                                     root: ext_root.to_path_buf(),
-                                    pinned: shell.roaming.profile.pinned_extensions.clone(),
                                     lang: shell.roaming.profile.language.clone(),
                                 },
                                 vault_path: vault_path_cached.clone(),
                             }
                         } else {
-                            let installed_exts: Arc<[extensions::ChromeExtensionInfo]> =
+                            let installed_exts: Arc<[extensions::ExtensionStateSummary]> =
                                 if let Some((_, ref exts)) = prepared_ext {
                                     if ext_matches {
                                         Arc::clone(exts)
                                     } else {
-                                        extensions::list_extensions_cached_shared_for_lang(
+                                        extensions::list_extension_state_summaries_cached_shared_for_lang(
                                             ext_root,
-                                            &shell.roaming.profile.pinned_extensions,
-                                            Some(shell.roaming.profile.language.as_str()),
+                                            shell.roaming.profile.language.as_str(),
                                         )
                                     }
                                 } else {
-                                    extensions::list_extensions_cached_shared_for_lang(
+                                    extensions::list_extension_state_summaries_cached_shared_for_lang(
                                         ext_root,
-                                        &shell.roaming.profile.pinned_extensions,
-                                        Some(shell.roaming.profile.language.as_str()),
+                                        shell.roaming.profile.language.as_str(),
                                     )
                                 };
                             let vault_has_file = prepared_vault_has_file
-                                .unwrap_or_else(|| vault_path_cached.is_file());
+                                .unwrap_or_else(|| cfg.resolve_vault_has_file(vault_path_cached));
 
                             let (
                                 saved_tabs,
@@ -1831,10 +1986,33 @@ fn dispatch_state_and_profile_routes(
                                 *provider_counts.entry(s.provider.clone()).or_insert(0) += 1;
                             }
 
-                            let bookmarks_bar_tree = own_bookmarks_tree(build_bookmarks_bar_tree(
-                                &shell.bookmarks_store,
-                                &shell.roaming.profile.bookmarks,
-                            ));
+                            let (bookmarks, bookmarks_bar_tree) = if lite {
+                                (None, None)
+                            } else {
+                                (
+                                    Some(shell.roaming.profile.bookmarks.clone()),
+                                    Some(own_bookmarks_tree(build_bookmarks_bar_tree(
+                                        &shell.bookmarks_store,
+                                        &shell.roaming.profile.bookmarks,
+                                    ))),
+                                )
+                            };
+                            let mut boot_settings: std::collections::BTreeMap<
+                                String,
+                                serde_json::Value,
+                            > = std::collections::BTreeMap::new();
+                            for entry in shell.core.settings.all_entries() {
+                                let k = entry.key.as_str();
+                                if k.starts_with("ui.")
+                                    || k.starts_with("omnibox.")
+                                    || k.starts_with("bookmarks.")
+                                    || k.starts_with("performance.")
+                                {
+                                    if let Ok(v) = serde_json::to_value(&entry.current_value) {
+                                        boot_settings.insert(entry.key.clone(), v);
+                                    }
+                                }
+                            }
                             let eff_download_dir = effective_download_dir_cow(&shell).into_owned();
                             let vault_locked = shell.vault.is_locked();
 
@@ -1883,6 +2061,7 @@ fn dispatch_state_and_profile_routes(
                                     .roaming
                                     .effective_tab_unload_seconds(),
                                 extensions: installed_exts,
+                                boot_settings,
                                 saved_tabs,
                                 saved_tab_groups,
                                 merged_windows_count: shell.roaming.merged_windows_count,
@@ -1891,7 +2070,7 @@ fn dispatch_state_and_profile_routes(
                                 is_detached_handoff,
                                 active_tab_index,
                                 private_browsing: shell.private_browsing_active,
-                                bookmarks: shell.roaming.profile.bookmarks.clone(),
+                                bookmarks,
                                 bookmarks_bar_tree,
                                 mullvad_authenticated: shell.core.mullvad_vpn.is_authenticated(),
                                 mullvad_connected: mv_connected,
@@ -1954,14 +2133,14 @@ fn dispatch_state_and_profile_routes(
                 match step {
                     StateBuildStep::Unchanged(cur_rev) => return Some(unchanged_state_resp(cur_rev)),
                     StateBuildStep::NeedPrepare { hint, vault_path } => {
-                        let exts = extensions::list_extensions_cached_shared_for_lang(
+                        let exts = extensions::list_extension_state_summaries_cached_shared_for_lang(
                             &hint.root,
-                            &hint.pinned,
-                            Some(hint.lang.as_str()),
+                            hint.lang.as_str(),
                         );
                         *lock_recover(&cfg.ext_query_hint) = Some(hint.clone());
                         prepared_ext = Some((hint, exts));
-                        prepared_vault_has_file = Some(vault_path.is_file());
+                        let exists = cfg.resolve_vault_has_file(&vault_path);
+                        prepared_vault_has_file = Some(exists);
                     }
                     StateBuildStep::ReadyToSerialize {
                         rev,
@@ -1995,6 +2174,7 @@ fn dispatch_state_and_profile_routes(
                             rev,
                             sessions_rev: cur_sessions_rev,
                             wid: validated_wid,
+                            lite,
                             vault_has_file,
                             vault_locked,
                             mullvad_pc_detected,
@@ -4000,7 +4180,7 @@ fn dispatch_vault_and_misc_routes(
             HttpResponse::json_serialize(
                 "200 OK",
                 &VaultStatusResp {
-                    has_file: vault_path.is_file(),
+                    has_file: cfg.resolve_vault_has_file(&vault_path),
                     vault_path: vault_path.to_string_lossy(),
                     locked,
                     count,
@@ -4161,6 +4341,7 @@ fn dispatch_vault_and_misc_routes(
 
                 match write_res {
                     Ok(()) => {
+                        cfg.set_vault_has_file_cache(true);
                         cache_master_and_finish(master.as_bytes());
                         HttpResponse::json_bytes("200 OK", b"{\"ok\":true,\"created\":true}")
                     }
@@ -4273,7 +4454,7 @@ fn dispatch_vault_and_misc_routes(
                     secret: secret.as_str(),
                 })
                 .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-                return Some(HttpResponse::new(
+                return Some(HttpResponse::secret(
                     "200 OK",
                     "application/json; charset=utf-8",
                     json_bytes,
@@ -4485,7 +4666,7 @@ fn dispatch_vault_and_misc_routes(
                     .map_err(|e| e.to_string());
 
             match export_res {
-                Ok(exported) => HttpResponse::new(
+                Ok(exported) => HttpResponse::secret(
                     "200 OK",
                     "text/plain; charset=utf-8",
                     exported.as_bytes().to_vec(),
@@ -4505,20 +4686,61 @@ fn dispatch_vault_and_misc_routes(
                 Err(r) => return Some(r),
             };
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let Ok(scrubbed_url) = check_navigation_policy(url, shell_mutex) else {
+            let Ok(scrubbed_url) = check_navigation_policy_with_cfg(url, cfg, shell_mutex) else {
                 return Some(json_ok_err(
                     "403 Forbidden",
                     "Preconnect blocked by navigation security policy.",
                 ));
             };
-            let mut shell = lock_recover(shell_mutex);
-            let _ = shell.core.preconnect_pool.evaluate_link_intent(
-                &scrubbed_url,
-                HoverIntentSignal::MouseOver {
-                    dwell_ms: 80,
-                    velocity_px_per_sec: 50.0,
-                },
-            );
+            let Some(host) = singularity_core::preconnect::extract_preconnect_host(&scrubbed_url)
+            else {
+                return Some(json_ok_err("400 Bad Request", "Invalid preconnect URL."));
+            };
+            let port = parse_http_url_authority(&scrubbed_url)
+                .map(|(_, p)| p)
+                .unwrap_or(443);
+            let fp_host = body
+                .get("first_party_host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(host.as_str())
+                .to_string();
+            let (allowed, warmed) = {
+                let mut shell = lock_recover(shell_mutex);
+                let decision = shell.core.speculation_gate.evaluate_speculation(
+                    singularity_core::SpeculationPurpose::Preconnect,
+                    &scrubbed_url,
+                    &host,
+                    &fp_host,
+                    &shell.core.adblocker,
+                );
+                if !decision.is_allowed() {
+                    (false, false)
+                } else {
+                    let session = shell.core.preconnect_pool.evaluate_link_intent(
+                        &host,
+                        HoverIntentSignal::MouseOver {
+                            dwell_ms: 80,
+                            velocity_px_per_sec: 50.0,
+                        },
+                    );
+                    (true, session.is_some())
+                }
+            };
+            if !allowed {
+                return Some(HttpResponse::json_bytes(
+                    "200 OK",
+                    b"{\"ok\":false,\"skipped\":true}",
+                ));
+            }
+            if warmed
+                && !cfg.is_private_browsing_hint()
+                && !crate::offline_debug::is_offline_debug_mode()
+            {
+                let ks = cfg.cached_kill_switch(shell_mutex);
+                schedule_preconnect_dns_warmup(ks, host, port);
+            }
             HttpResponse::json_ok_true()
         }
         "/api/open_isolated_window" => {
@@ -4527,7 +4749,7 @@ fn dispatch_vault_and_misc_routes(
                 Err(r) => return Some(r),
             };
             let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            match check_navigation_policy(url, shell_mutex) {
+            match check_navigation_policy_with_cfg(url, cfg, shell_mutex) {
                 Ok(scrubbed_url) => {
                     if !is_safe_launch_url(&scrubbed_url) {
                         return Some(json_ok_err(
@@ -4556,7 +4778,7 @@ fn dispatch_vault_and_misc_routes(
             } else {
                 raw_url.to_string()
             };
-            match check_navigation_policy(&effective_url, shell_mutex) {
+            match check_navigation_policy_with_cfg(&effective_url, cfg, shell_mutex) {
                 Ok(allowed_url) => HttpResponse::json(
                     "200 OK",
                     &serde_json::json!({

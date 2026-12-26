@@ -5263,7 +5263,14 @@ impl OmniboxEngine {
                     } else {
                         format!("{}://{}", scheme, target)
                     };
-                    seen_urls.insert(Cow::Owned(canonical_dedup_key(&full)));
+                    let canon_key = if full.trim().len() == full.len()
+                        && !full.bytes().any(|b| b.is_ascii_uppercase())
+                    {
+                        full.clone()
+                    } else {
+                        canonical_dedup_key_cow(&full).into_owned()
+                    };
+                    seen_urls.insert(Cow::Owned(canon_key));
                     push_owned(
                         &mut candidates,
                         OmniboxItem::simple(
@@ -5321,7 +5328,8 @@ impl OmniboxEngine {
         for m in &matched_tabs {
             let tab = &ctx.open_tabs[m.idx];
             let is_bm = !bookmark_urls.is_empty()
-                && bookmark_urls.contains(canonical_dedup_key_cow(&tab.url).as_ref());
+                && (bookmark_urls.contains(tab.url.as_str())
+                    || bookmark_urls.contains(canonical_dedup_key_cow(&tab.url).as_ref()));
             push_cand(
                 &mut candidates,
                 4_500.0 + m.fscore as f64,
@@ -5859,6 +5867,7 @@ fn canonical_dedup_key_cow(raw_url: &str) -> Cow<'_, str> {
     }
 }
 
+#[cfg(test)]
 fn canonical_dedup_key(raw_url: &str) -> String {
     canonical_dedup_key_cow(raw_url).into_owned()
 }

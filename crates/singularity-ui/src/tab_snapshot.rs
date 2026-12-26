@@ -16,9 +16,11 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_DIR_NAME: &str = "tab_snapshots";
@@ -37,6 +39,57 @@ static SAVES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
 static ESTIMATED_SNAPSHOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 const PRUNE_INTERVAL_SECS: u64 = 60;
 const PRUNE_EVERY_N_SAVES: u64 = 16;
+
+#[derive(Default)]
+struct SnapshotMetaLru {
+    stamp: u64,
+    map: HashMap<(PathBuf, String), (u64, TabDiskSnapshot)>,
+}
+
+impl SnapshotMetaLru {
+    fn get(&mut self, root_dir: &Path, key: &str) -> Option<TabDiskSnapshot> {
+        let lookup = (root_dir.to_path_buf(), key.to_string());
+        let next_stamp = self.stamp.wrapping_add(1);
+        let entry = self.map.get_mut(&lookup)?;
+        self.stamp = next_stamp;
+        entry.0 = next_stamp;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, root_dir: &Path, key: &str, snap: TabDiskSnapshot) {
+        let map_key = (root_dir.to_path_buf(), key.to_string());
+        if !self.map.contains_key(&map_key) && self.map.len() >= MAX_SNAPSHOT_ENTRIES {
+            if let Some(oldest_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest_key);
+            }
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        self.map.insert(map_key, (self.stamp, snap));
+    }
+
+    fn remove(&mut self, root_dir: &Path, key: &str) {
+        self.map.remove(&(root_dir.to_path_buf(), key.to_string()));
+    }
+
+    fn clear_root(&mut self, root_dir: &Path) {
+        self.map.retain(|(r, _), _| r != root_dir);
+    }
+
+    fn remove_root_since(&mut self, root_dir: &Path, cutoff_unix: u64) {
+        self.map
+            .retain(|(r, _), (_, snap)| r != root_dir || snap.saved_at_unix < cutoff_unix);
+    }
+}
+
+fn snapshot_meta_cache() -> &'static Mutex<SnapshotMetaLru> {
+    static CACHE: OnceLock<Mutex<SnapshotMetaLru>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SnapshotMetaLru::default()))
+}
 
 /// Strictly non-sensitive JS probe evaluated in a background tab right before Stage 2 freeze.
 /// Skips `password`, `hidden`, `file`, credit-card, OTP/2FA, and token fields at capture time.
@@ -350,6 +403,10 @@ pub fn save_tab_snapshot(
     if write_file_atomic_private(&json_path, &json_bytes).is_err() {
         return false;
     }
+    snapshot_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(root_dir, &key, snap);
     if let Some(jpg) = jpeg_bytes.filter(|b| validate_jpeg_bytes(b)) {
         let jpg_path = dir.join(format!("{key}.jpg"));
         let _ = write_file_atomic_private(&jpg_path, jpg);
@@ -368,7 +425,7 @@ pub fn save_tab_snapshot(
     {
         SAVES_SINCE_PRUNE.store(0, Ordering::Relaxed);
         LAST_PRUNE_UNIX_SECS.store(now_s, Ordering::Relaxed);
-        prune_old_snapshots(&dir);
+        prune_old_snapshots(root_dir, &dir);
     }
     true
 }
@@ -411,6 +468,32 @@ pub fn save_tab_scroll_fallback(
 /// Loads non-expired metadata (scroll offset + sanitized form drafts) for `url`.
 pub fn load_tab_snapshot_meta(root_dir: &Path, url: &str) -> Option<TabDiskSnapshot> {
     let key = snapshot_key_for_url(url)?;
+    let now = now_unix_secs();
+    let wanted_canon = crate::roaming_store::canonical_tab_metadata_key(url);
+
+    // Fast path: serve from bounded in-memory LRU cache without blocking the UI thread on fs::read.
+    if let Some(cached) = snapshot_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root_dir, &key)
+    {
+        if now.saturating_sub(cached.saved_at_unix) > SNAPSHOT_TTL_SECS {
+            snapshot_meta_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(root_dir, &key);
+            let dir = snapshots_dir(root_dir);
+            let _ = fs::remove_file(dir.join(format!("{key}.json")));
+            let _ = fs::remove_file(dir.join(format!("{key}.jpg")));
+            return None;
+        }
+        let stored_canon = crate::roaming_store::canonical_tab_metadata_key(&cached.url);
+        if !wanted_canon.is_empty() && wanted_canon != stored_canon {
+            return None;
+        }
+        return Some(cached);
+    }
+
     let path = snapshots_dir(root_dir).join(format!("{key}.json"));
     let raw = fs::read(&path).ok()?;
     if raw.len() > MAX_SNAPSHOT_JSON_BYTES {
@@ -420,18 +503,20 @@ pub fn load_tab_snapshot_meta(root_dir: &Path, url: &str) -> Option<TabDiskSnaps
     if snap.version != SNAPSHOT_VERSION {
         return None;
     }
-    let now = now_unix_secs();
     if now.saturating_sub(snap.saved_at_unix) > SNAPSHOT_TTL_SECS {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(snapshots_dir(root_dir).join(format!("{key}.jpg")));
         return None;
     }
-    let wanted_canon = crate::roaming_store::canonical_tab_metadata_key(url);
     let stored_canon = crate::roaming_store::canonical_tab_metadata_key(&snap.url);
     if !wanted_canon.is_empty() && wanted_canon != stored_canon {
         return None;
     }
     snap.form_fields = sanitize_form_fields(snap.form_fields);
+    snapshot_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(root_dir, &key, snap.clone());
     Some(snap)
 }
 
@@ -450,6 +535,10 @@ pub fn load_tab_snapshot_image(root_dir: &Path, url: &str) -> Option<Vec<u8>> {
 
 /// Removes all saved tab snapshots from disk (e.g., on Clear Browsing Data).
 pub fn clear_all_tab_snapshots(root_dir: &Path) {
+    snapshot_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_root(root_dir);
     let dir = snapshots_dir(root_dir);
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
@@ -488,6 +577,10 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
         clear_all_tab_snapshots(root_dir);
         return;
     };
+    snapshot_meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_root_since(root_dir, cutoff);
     let dir = snapshots_dir(root_dir);
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
@@ -507,6 +600,10 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
             .map(|snap| snap.saved_at_unix >= cutoff)
             .unwrap_or(true);
         if should_delete {
+            snapshot_meta_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(root_dir, stem);
             if fs::remove_file(&path).is_ok() {
                 removed_json += 1;
             }
@@ -531,12 +628,13 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
     }
 }
 
-fn prune_old_snapshots(dir: &Path) {
+fn prune_old_snapshots(root_dir: &Path, dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let now = now_unix_secs();
     let mut meta_entries: Vec<(u64, String)> = Vec::new();
+    let mut removed_stems: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
@@ -553,6 +651,7 @@ fn prune_old_snapshots(dir: &Path) {
             if now.saturating_sub(mtime) > SNAPSHOT_TTL_SECS {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(dir.join(format!("{stem}.jpg")));
+                removed_stems.push(stem.to_string());
             } else {
                 meta_entries.push((mtime, stem.to_string()));
             }
@@ -565,11 +664,20 @@ fn prune_old_snapshots(dir: &Path) {
         for (_, stem) in meta_entries.into_iter().take(to_drop) {
             let _ = fs::remove_file(dir.join(format!("{stem}.json")));
             let _ = fs::remove_file(dir.join(format!("{stem}.jpg")));
+            removed_stems.push(stem);
         }
         remaining
     } else {
         meta_entries.len()
     };
+    if !removed_stems.is_empty() {
+        let mut cache = snapshot_meta_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for stem in &removed_stems {
+            cache.remove(root_dir, stem);
+        }
+    }
     ESTIMATED_SNAPSHOT_COUNT.store(remaining_count, Ordering::Release);
 }
 

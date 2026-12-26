@@ -21,6 +21,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECT_ADDRS: usize = 4;
 const RELAY_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+const RELAY_IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(1000);
+const RELAY_IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(2);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -3222,7 +3224,8 @@ fn relay_bidirectional(
     let mut killed = false;
     let mut last_activity = Instant::now();
 
-    let poll_timeout_ms = RELAY_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
+    let active_poll_ms = RELAY_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
+    let idle_poll_ms = RELAY_IDLE_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
     let flush_counters = |c2u: &mut RelayHalf<'_>, u2c: &mut RelayHalf<'_>| {
         if c2u.batch_bytes > 0 {
             state.bytes_sent.0.fetch_add(c2u.batch_bytes, Ordering::Relaxed);
@@ -3279,6 +3282,17 @@ fn relay_bidirectional(
         if nfds == 0 {
             break;
         }
+
+        // Keep kill-switch polling fast (250ms) during active traffic and back off to 1000ms
+        // once a tunnel has been idle to avoid excessive wakeup overhead per idle connection.
+        let has_pending_io = c2u.has_pending() || u2c.has_pending();
+        let poll_timeout_ms = if !has_pending_io
+            && Instant::now().saturating_duration_since(last_activity) >= RELAY_IDLE_BACKOFF_AFTER
+        {
+            idle_poll_ms
+        } else {
+            active_poll_ms
+        };
 
         match sys_poll::poll_fds(&mut fds[..nfds], poll_timeout_ms) {
             Ok(ready) => {

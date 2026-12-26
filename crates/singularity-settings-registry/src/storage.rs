@@ -54,6 +54,9 @@ impl TomlSettingsSnapshot {
     /// - Recovers all valid tagged or plain-scalar overrides even if one or more individual
     ///   entries in `[overrides]` are malformed, returning `(snapshot, corrupted_keys)`.
     pub fn from_toml_str_resilient(raw: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        if let Ok(snap) = Self::from_toml_str(raw) {
+            return Ok((snap, Vec::new()));
+        }
         let root: toml::Value = toml::from_str(raw)?;
         let Some(table) = root.as_table() else {
             return Self::from_toml_str(raw).map(|snap| (snap, Vec::new()));

@@ -8,8 +8,10 @@ use crate::net_util::now_unix_sec;
 use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Fixed per-entry metadata overhead (B-Tree node, sequence counter, SHA-256 digest, Arc header)
 /// so even 0-byte payload entries are strictly bounded and evicted under LRU pressure.
@@ -808,6 +810,485 @@ impl SubsystemDiagnostics for BTreeRamAssetCache {
     }
 }
 
+/// Number of independent shards inside [`ShardedStaticAssetCache`].
+pub const STATIC_CACHE_SHARDS: usize = 64;
+
+/// Default total byte cap for [`ShardedStaticAssetCache`] (256 MiB).
+pub const DEFAULT_STATIC_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Immutable HTTP response metadata stored alongside a zero-copy static asset body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticAssetMetadata {
+    pub content_type: Arc<str>,
+    pub etag: Option<Arc<str>>,
+    pub cache_control: Option<Arc<str>>,
+    pub acao: Option<Arc<str>>,
+    pub corp: Option<Arc<str>>,
+    pub status_code: u16,
+    pub created_unix: u64,
+    pub ttl_secs: u64,
+}
+
+impl StaticAssetMetadata {
+    #[inline]
+    pub fn is_expired(&self, now_unix: u64) -> bool {
+        self.created_unix.saturating_add(self.ttl_secs) <= now_unix
+    }
+}
+
+/// Cached immutable static asset returned by [`ShardedStaticAssetCache::get`].
+#[derive(Debug, Clone)]
+pub struct StaticAssetEntry {
+    pub body: Arc<[u8]>,
+    pub meta: StaticAssetMetadata,
+    pub compressed: bool,
+}
+
+struct SieveStaticSlot {
+    body: Arc<[u8]>,
+    meta: StaticAssetMetadata,
+    compressed: bool,
+    accounted_bytes: usize,
+    visited: bool,
+    gen_id: u64,
+}
+
+type StaticCacheKey = (Arc<str>, Arc<str>);
+type StaticCacheQueue = VecDeque<(StaticCacheKey, u64)>;
+
+struct StaticCacheShard {
+    max_bytes: usize,
+    current_bytes: usize,
+    next_gen: u64,
+    hand: usize,
+    map: HashMap<StaticCacheKey, SieveStaticSlot>,
+    queue: StaticCacheQueue,
+}
+
+impl StaticCacheShard {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            next_gen: 1,
+            hand: 0,
+            map: HashMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn evict_one_sieve(&mut self) -> Option<usize> {
+        if self.map.is_empty() || self.queue.is_empty() {
+            self.queue.clear();
+            self.hand = 0;
+            return None;
+        }
+        let mut steps = 0usize;
+        let max_steps = self.queue.len().saturating_mul(2).saturating_add(1);
+        while steps < max_steps && !self.queue.is_empty() {
+            steps += 1;
+            if self.hand >= self.queue.len() {
+                self.hand = 0;
+            }
+            let (key, gen_id) = match self.queue.get(self.hand) {
+                Some(entry) => (entry.0.clone(), entry.1),
+                None => {
+                    self.hand = 0;
+                    continue;
+                }
+            };
+            let Some(slot) = self.map.get_mut(&key) else {
+                self.queue.remove(self.hand);
+                continue;
+            };
+            if slot.gen_id != gen_id {
+                self.queue.remove(self.hand);
+                continue;
+            }
+            if slot.visited {
+                slot.visited = false;
+                self.hand += 1;
+                continue;
+            }
+            self.queue.remove(self.hand);
+            if let Some(removed) = self.map.remove(&key) {
+                let freed = removed.accounted_bytes;
+                self.current_bytes = self.current_bytes.saturating_sub(freed);
+                return Some(freed);
+            }
+        }
+        None
+    }
+
+    fn compact_queue_if_needed(&mut self) {
+        if self.queue.len() > self.map.len().saturating_mul(2).saturating_add(64) {
+            self.queue.retain(|(k, g)| {
+                self.map.get(k).is_some_and(|slot| slot.gen_id == *g)
+            });
+            if self.hand >= self.queue.len() {
+                self.hand = 0;
+            }
+        }
+    }
+}
+
+#[inline]
+fn static_shard_index(first_party_etld: &str, canonical_url: &str) -> usize {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    first_party_etld.hash(&mut h);
+    0xFFu8.hash(&mut h);
+    canonical_url.hash(&mut h);
+    (h.finish() as usize) & (STATIC_CACHE_SHARDS - 1)
+}
+
+/// 64-shard concurrent, partitioned static CDN asset cache using SIEVE eviction,
+/// zero-copy `Arc<[u8]>` bodies for already-compressed formats, and optional SLZ1
+/// compression for compressible text/CSS/SVG/JSON payloads.
+pub struct ShardedStaticAssetCache {
+    shards: Box<[Mutex<StaticCacheShard>]>,
+    max_total_bytes: usize,
+    total_bytes: AtomicUsize,
+    entry_count: AtomicUsize,
+}
+
+impl Default for ShardedStaticAssetCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_STATIC_CACHE_MAX_BYTES)
+    }
+}
+
+impl ShardedStaticAssetCache {
+    pub fn new(max_total_bytes: usize) -> Self {
+        let base = max_total_bytes / STATIC_CACHE_SHARDS;
+        let rem = max_total_bytes % STATIC_CACHE_SHARDS;
+        let mut shards = Vec::with_capacity(STATIC_CACHE_SHARDS);
+        for i in 0..STATIC_CACHE_SHARDS {
+            let cap = base.saturating_add(usize::from(i < rem));
+            shards.push(Mutex::new(StaticCacheShard::new(cap)));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+            max_total_bytes,
+            total_bytes: AtomicUsize::new(0),
+            entry_count: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entry_count.load(Ordering::Relaxed)
+    }
+
+    pub fn get(
+        &self,
+        first_party_etld: &str,
+        canonical_url: &str,
+        now_unix: u64,
+    ) -> Option<StaticAssetEntry> {
+        let idx = static_shard_index(first_party_etld, canonical_url);
+        let mut shard = self.shards[idx].lock().ok()?;
+        let lookup_key = (
+            Arc::<str>::from(first_party_etld),
+            Arc::<str>::from(canonical_url),
+        );
+        let (expired, entry_opt) = match shard.map.get_mut(&lookup_key) {
+            Some(slot) if slot.meta.is_expired(now_unix) => (true, None),
+            Some(slot) => {
+                slot.visited = true;
+                let body = if slot.compressed {
+                    match decompress_lossless(&slot.body) {
+                        Ok(raw) => Arc::from(raw),
+                        Err(_) => return None,
+                    }
+                } else {
+                    Arc::clone(&slot.body)
+                };
+                (
+                    false,
+                    Some(StaticAssetEntry {
+                        body,
+                        meta: slot.meta.clone(),
+                        compressed: slot.compressed,
+                    }),
+                )
+            }
+            None => (false, None),
+        };
+        if expired {
+            if let Some(removed) = shard.map.remove(&lookup_key) {
+                shard.current_bytes = shard.current_bytes.saturating_sub(removed.accounted_bytes);
+                self.total_bytes
+                    .fetch_sub(removed.accounted_bytes, Ordering::Relaxed);
+                self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                shard.compact_queue_if_needed();
+            }
+            return None;
+        }
+        entry_opt
+    }
+
+    pub fn put(
+        &self,
+        first_party_etld: &str,
+        canonical_url: &str,
+        body: Arc<[u8]>,
+        meta: StaticAssetMetadata,
+    ) -> bool {
+        if self.max_total_bytes == 0 {
+            return false;
+        }
+        let raw_len = body.len();
+        // Skip compression for already-compressed formats (images, video, woff2, wasm, etc.)
+        // and store the caller's Arc<[u8]> zero-copy.
+        let (stored_body, compressed) = if is_compressible_mime(&meta.content_type)
+            && (MIN_COMPRESS_PAYLOAD_BYTES..=MAX_DECOMPRESSED_BYTES).contains(&raw_len)
+        {
+            match compress_lossless(&body) {
+                Ok(c) if c.len() < raw_len => (Arc::from(c), true),
+                _ => (body, false),
+            }
+        } else {
+            (body, false)
+        };
+
+        let accounted = accounted_entry_bytes(first_party_etld, canonical_url, stored_body.len());
+        let idx = static_shard_index(first_party_etld, canonical_url);
+        let Ok(mut shard) = self.shards[idx].lock() else {
+            return false;
+        };
+        if accounted > shard.max_bytes {
+            return false;
+        }
+
+        let key = (
+            Arc::<str>::from(first_party_etld),
+            Arc::<str>::from(canonical_url),
+        );
+        if let Some(old) = shard.map.remove(&key) {
+            shard.current_bytes = shard.current_bytes.saturating_sub(old.accounted_bytes);
+            self.total_bytes
+                .fetch_sub(old.accounted_bytes, Ordering::Relaxed);
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        while shard.current_bytes.saturating_add(accounted) > shard.max_bytes {
+            let Some(freed) = shard.evict_one_sieve() else {
+                break;
+            };
+            self.total_bytes.fetch_sub(freed, Ordering::Relaxed);
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        if shard.current_bytes.saturating_add(accounted) > shard.max_bytes {
+            return false;
+        }
+
+        let gen_id = shard.next_gen;
+        shard.next_gen = shard.next_gen.wrapping_add(1).max(1);
+        shard.queue.push_back((key.clone(), gen_id));
+        shard.map.insert(
+            key,
+            SieveStaticSlot {
+                body: stored_body,
+                meta,
+                compressed,
+                accounted_bytes: accounted,
+                visited: false,
+                gen_id,
+            },
+        );
+        shard.current_bytes = shard.current_bytes.saturating_add(accounted);
+        self.total_bytes.fetch_add(accounted, Ordering::Relaxed);
+        self.entry_count.fetch_add(1, Ordering::Relaxed);
+        shard.compact_queue_if_needed();
+        true
+    }
+
+    pub fn evict_etld(&self, first_party_etld: &str) -> usize {
+        let mut evicted = 0usize;
+        for shard_lock in self.shards.iter() {
+            let Ok(mut shard) = shard_lock.lock() else {
+                continue;
+            };
+            let mut freed_bytes = 0usize;
+            let mut removed_count = 0usize;
+            shard.map.retain(|(etld, _), slot| {
+                if etld.as_ref() == first_party_etld {
+                    freed_bytes = freed_bytes.saturating_add(slot.accounted_bytes);
+                    removed_count += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed_count > 0 {
+                shard.current_bytes = shard.current_bytes.saturating_sub(freed_bytes);
+                self.total_bytes.fetch_sub(freed_bytes, Ordering::Relaxed);
+                self.entry_count.fetch_sub(removed_count, Ordering::Relaxed);
+                shard.compact_queue_if_needed();
+                evicted += removed_count;
+            }
+        }
+        evicted
+    }
+
+    pub fn clear_all(&self) -> usize {
+        let mut cleared = 0usize;
+        for shard_lock in self.shards.iter() {
+            let Ok(mut shard) = shard_lock.lock() else {
+                continue;
+            };
+            let n = shard.map.len();
+            if n > 0 {
+                let freed = shard.current_bytes;
+                shard.map.clear();
+                shard.queue.clear();
+                shard.current_bytes = 0;
+                shard.hand = 0;
+                self.total_bytes.fetch_sub(freed, Ordering::Relaxed);
+                self.entry_count.fetch_sub(n, Ordering::Relaxed);
+                cleared += n;
+            }
+        }
+        cleared
+    }
+}
+
+#[inline]
+fn is_dynamic_cdn_path(path_lower: &str) -> bool {
+    path_lower.contains("/api/")
+        || path_lower.contains("/auth/")
+        || path_lower.contains("/oauth")
+        || path_lower.contains("/login")
+        || path_lower.contains("/graphql")
+        || path_lower.contains("/token")
+        || path_lower.contains("/session")
+        || path_lower.contains("..")
+        || path_lower.ends_with(".php")
+        || path_lower.ends_with(".asp")
+        || path_lower.ends_with(".aspx")
+        || path_lower.ends_with(".jsp")
+}
+
+#[inline]
+fn is_tiktok_cdn_host(host_lower: &str) -> bool {
+    if !host_lower.ends_with(".com") {
+        return false;
+    }
+    let mut labels = host_lower.split('.').rev();
+    let _tld = labels.next();
+    let Some(sld) = labels.next() else {
+        return false;
+    };
+    sld.starts_with("tiktokcdn") && labels.next().is_some()
+}
+
+fn filter_query_params(query: &str, strip_keys_lower: &[&str]) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if strip_keys_lower
+            .iter()
+            .any(|strip| key.eq_ignore_ascii_case(strip))
+        {
+            continue;
+        }
+        kept.push(pair);
+    }
+    kept.join("&")
+}
+
+/// Canonicalizes verified immutable static-media/font/CSS CDN URLs for cross-navigation caching.
+/// Returns `None` for non-matching hosts, non-HTTPS schemes, or dynamic API/script/auth paths.
+pub fn canonicalize_static_cdn_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest = if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else {
+        return None;
+    };
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority_path, query_opt) = match without_frag.split_once('?') {
+        Some((ap, q)) => (ap, Some(q)),
+        None => (without_frag, None),
+    };
+    let (authority, path) = authority_path.split_once('/')?;
+    if authority.is_empty() || authority.contains('@') || path.is_empty() {
+        return None;
+    }
+    let host_raw = authority.split(':').next().unwrap_or(authority);
+    let host_lower = host_raw.to_ascii_lowercase();
+    let full_path = format!("/{path}");
+    let path_lower = full_path.to_ascii_lowercase();
+    if is_dynamic_cdn_path(&path_lower) {
+        return None;
+    }
+
+    let kept_query = if host_lower == "i.ytimg.com" {
+        // Strictly match /vi/<id>/<variant>
+        let after_vi = full_path.strip_prefix("/vi/")?;
+        let mut segs = after_vi.split('/');
+        let vid = segs.next()?;
+        let variant = segs.next()?;
+        if vid.is_empty() || variant.is_empty() || segs.next().is_some() {
+            return None;
+        }
+        query_opt
+            .map(|q| filter_query_params(q, &["sqp", "rs"]))
+            .unwrap_or_default()
+    } else if host_lower == "yt3.ggpht.com" {
+        query_opt
+            .map(|q| {
+                filter_query_params(
+                    q,
+                    &[
+                        "sqp",
+                        "rs",
+                        "x-expires",
+                        "x-signature",
+                        "sig",
+                        "signature",
+                        "expires",
+                        "cache",
+                        "cb",
+                    ],
+                )
+            })
+            .unwrap_or_default()
+    } else if is_tiktok_cdn_host(&host_lower) {
+        query_opt
+            .map(|q| filter_query_params(q, &["x-expires", "x-signature"]))
+            .unwrap_or_default()
+    } else if host_lower == "fonts.gstatic.com"
+        || host_lower == "static-cdn.jtvnw.net"
+        || host_lower == "abs.twimg.com"
+        || host_lower == "redditstatic.com"
+        || host_lower.ends_with(".redditstatic.com")
+    {
+        query_opt.unwrap_or("").to_string()
+    } else {
+        return None;
+    };
+
+    if kept_query.is_empty() {
+        Some(format!("https://{host_lower}{full_path}"))
+    } else {
+        Some(format!("https://{host_lower}{full_path}?{kept_query}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1617,130 @@ mod tests {
         let remaining = cache.len();
         assert_eq!(cache.clear(), remaining);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn test_canonicalize_static_cdn_url() {
+        // i.ytimg.com/vi/<id>/<variant> strips sqp and rs
+        assert_eq!(
+            canonicalize_static_cdn_url(
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?sqp=-oaymwEc&rs=AOn4CL&keep=1#frag"
+            )
+            .as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?keep=1")
+        );
+        assert_eq!(
+            canonicalize_static_cdn_url(
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg?sqp=abc&rs=xyz"
+            )
+            .as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg")
+        );
+        // yt3.ggpht.com preserves size tokens, strips volatile signature/cache params
+        assert_eq!(
+            canonicalize_static_cdn_url(
+                "https://yt3.ggpht.com/abc=s88-c-k-c0x00ffffff-no-rj?sig=123&sqp=zzz"
+            )
+            .as_deref(),
+            Some("https://yt3.ggpht.com/abc=s88-c-k-c0x00ffffff-no-rj")
+        );
+        // *.tiktokcdn*.com strips x-expires / x-signature
+        assert_eq!(
+            canonicalize_static_cdn_url(
+                "https://p16-sign-sg.tiktokcdn.com/tos-alisg/img~tplv-crop.webp?x-expires=999&x-signature=abc&lk3s=1"
+            )
+            .as_deref(),
+            Some("https://p16-sign-sg.tiktokcdn.com/tos-alisg/img~tplv-crop.webp?lk3s=1")
+        );
+        assert_eq!(
+            canonicalize_static_cdn_url(
+                "https://p16-sign-va.tiktokcdn-us.com/img.avif?X-Expires=10&X-Signature=zz"
+            )
+            .as_deref(),
+            Some("https://p16-sign-va.tiktokcdn-us.com/img.avif")
+        );
+        // Other immutable CDNs
+        assert_eq!(
+            canonicalize_static_cdn_url("https://fonts.gstatic.com/s/inter/v18/font.woff2").as_deref(),
+            Some("https://fonts.gstatic.com/s/inter/v18/font.woff2")
+        );
+        assert_eq!(
+            canonicalize_static_cdn_url("https://static-cdn.jtvnw.net/emoticons/v2/123/default/dark/2.0").as_deref(),
+            Some("https://static-cdn.jtvnw.net/emoticons/v2/123/default/dark/2.0")
+        );
+        assert_eq!(
+            canonicalize_static_cdn_url("https://abs.twimg.com/sticky/default_profile_images/default.png").as_deref(),
+            Some("https://abs.twimg.com/sticky/default_profile_images/default.png")
+        );
+        assert_eq!(
+            canonicalize_static_cdn_url("https://www.redditstatic.com/desktop2x/img/logo.png").as_deref(),
+            Some("https://www.redditstatic.com/desktop2x/img/logo.png")
+        );
+        assert_eq!(
+            canonicalize_static_cdn_url("https://redditstatic.com/avatars/avatar.png").as_deref(),
+            Some("https://redditstatic.com/avatars/avatar.png")
+        );
+        // Dynamic / non-matching URLs return None
+        assert!(canonicalize_static_cdn_url("https://example.com/static/a.png").is_none());
+        assert!(canonicalize_static_cdn_url("https://fonts.gstatic.com/api/auth/token").is_none());
+        assert!(canonicalize_static_cdn_url("https://i.ytimg.com/other/path.jpg").is_none());
+        assert!(canonicalize_static_cdn_url("http://fonts.gstatic.com/s/a.woff2").is_none());
+    }
+
+    #[test]
+    fn test_sharded_static_asset_cache_partitioning_eviction_and_clear() {
+        let cache = ShardedStaticAssetCache::new(64 * 1024);
+        let mk_meta = |ct: &str, created: u64, ttl: u64| StaticAssetMetadata {
+            content_type: Arc::from(ct),
+            etag: Some(Arc::from("\"v1\"")),
+            cache_control: Some(Arc::from("public, max-age=3600, immutable")),
+            acao: Some(Arc::from("*")),
+            corp: Some(Arc::from("cross-origin")),
+            status_code: 200,
+            created_unix: created,
+            ttl_secs: ttl,
+        };
+
+        let body: Arc<[u8]> = Arc::from(vec![0xABu8; 512]);
+        let url = "https://fonts.gstatic.com/s/inter/v18/a.woff2";
+        assert!(cache.put("a.test", url, Arc::clone(&body), mk_meta("font/woff2", 100, 600)));
+        assert_eq!(cache.entry_count(), 1);
+        assert!(cache.total_bytes() >= 512);
+
+        // Partition isolation: b.test must NOT read a.test's entry
+        assert!(cache.get("b.test", url, 150).is_none());
+        let hit = cache.get("a.test", url, 150).expect("hit for a.test");
+        assert_eq!(hit.body.as_ref(), body.as_ref());
+        assert!(Arc::ptr_eq(&hit.body, &body)); // zero-copy for already-compressed woff2
+        assert_eq!(hit.meta.status_code, 200);
+        // Expired entry is evicted on get
+        assert!(cache.get("a.test", url, 800).is_none());
+        assert_eq!(cache.entry_count(), 0);
+
+        // evict_etld only drops matching partition
+        assert!(cache.put("a.test", "https://fonts.gstatic.com/1.woff2", Arc::clone(&body), mk_meta("font/woff2", 100, 600)));
+        assert!(cache.put("b.test", "https://fonts.gstatic.com/1.woff2", Arc::clone(&body), mk_meta("font/woff2", 100, 600)));
+        assert_eq!(cache.evict_etld("a.test"), 1);
+        assert_eq!(cache.entry_count(), 1);
+        assert!(cache.get("b.test", "https://fonts.gstatic.com/1.woff2", 150).is_some());
+
+        // SIEVE capacity eviction under tight shard budget (256B/shard fits 1 entry, forces eviction)
+        let small = ShardedStaticAssetCache::new(64 * 256);
+        let mut accepted = 0usize;
+        for i in 0..200usize {
+            let u = format!("https://fonts.gstatic.com/s/f{i}.woff2");
+            let b: Arc<[u8]> = Arc::from(vec![i as u8; 64]);
+            if small.put("s.test", &u, b, mk_meta("font/woff2", 100, 600)) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 200);
+        assert!(small.total_bytes() <= 64 * 256);
+        assert!(small.entry_count() < 200);
+
+        // clear_all wipes everything
+        assert!(small.clear_all() > 0);
+        assert_eq!(small.entry_count(), 0);
+        assert_eq!(small.total_bytes(), 0);
     }
 }

@@ -184,8 +184,8 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }))
         }
         "/api/userscripts/list" => {
-            let shell = ctx.lock_shell();
-            ok_json(&serde_json::json!({ "scripts": shell.userscripts.list() }))
+            let mut shell = ctx.lock_shell();
+            ok_json(&serde_json::json!({ "scripts": shell.userscripts().list() }))
         }
         "/api/userscripts/install" => {
             let body = try_resp!(ctx.post_json());
@@ -197,7 +197,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ));
             }
             let mut shell = ctx.lock_shell();
-            match shell.userscripts.install_source(source) {
+            match shell.userscripts().install_source(source) {
                 Ok(rec) => ok_json(&serde_json::json!({ "ok": true, "script": rec })),
                 Err(e) => err_json("400 Bad Request", e),
             }
@@ -206,20 +206,20 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
             let mut shell = ctx.lock_shell();
-            ok_or_bad_req(shell.userscripts.set_enabled(id, jbool(&body, "enabled", true)))
+            ok_or_bad_req(shell.userscripts().set_enabled(id, jbool(&body, "enabled", true)))
         }
         "/api/userscripts/delete" => {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
             let mut shell = ctx.lock_shell();
-            match shell.userscripts.remove(id) {
+            match shell.userscripts().remove(id) {
                 Ok(removed) => ok_flag(removed),
                 Err(e) => err_json("400 Bad Request", e),
             }
         }
         "/api/pwa/list" => {
-            let shell = ctx.lock_shell();
-            ok_json(&serde_json::json!({ "apps": shell.pwas.list() }))
+            let mut shell = ctx.lock_shell();
+            ok_json(&serde_json::json!({ "apps": shell.pwas().list() }))
         }
         "/api/pwa/install" => {
             let body = try_resp!(ctx.post_json());
@@ -251,7 +251,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 None => None,
             };
             let mut shell = ctx.lock_shell();
-            match shell.pwas.install_site_as_app(url, title, theme_color) {
+            match shell.pwas().install_site_as_app(url, title, theme_color) {
                 Ok(app) => ok_json(&serde_json::json!({ "ok": true, "app": app })),
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -260,7 +260,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
             let mut shell = ctx.lock_shell();
-            match shell.pwas.uninstall(id) {
+            match shell.pwas().uninstall(id) {
                 Ok(removed) => ok_flag(removed),
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
@@ -271,8 +271,8 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .or_else(|| jstr_opt(&body, "app_id"))
                 .unwrap_or("");
             let id = try_resp!(validate_nonempty_str(raw_id, "id", 128));
-            let shell = ctx.lock_shell();
-            match shell.pwas.get(id) {
+            let mut shell = ctx.lock_shell();
+            match shell.pwas().get(id) {
                 Some(app) => ok_json(&serde_json::json!({
                     "ok": true,
                     "app": app,
@@ -362,10 +362,11 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             } else {
                 return Some(err_json("400 Bad Request", "Missing host or url"));
             };
-            ctx.lock_shell()
-                .core
-                .threat_guard
-                .add_session_exception(&indicator);
+            {
+                let mut shell = ctx.lock_shell();
+                shell.core.threat_guard.add_session_exception(&indicator);
+                crate::adblock_cache::sync_threat_guard_from_engine(&shell.core.threat_guard);
+            }
             if ctx.path == "/api/security/cert_bypass" {
                 super::record_cert_bypass_exception(&indicator);
             } else {
@@ -418,6 +419,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     cache_bytes,
                 )
             };
+            #[cfg(target_os = "windows")]
+            let cef_cache_bytes = crate::cef_runtime::static_asset_cache_bytes();
+            #[cfg(not(target_os = "windows"))]
+            let cef_cache_bytes: usize = 0;
+            let ram_cache_bytes = cache_bytes
+                .saturating_add(crate::server::favicon::favicon_ram_cache_bytes())
+                .saturating_add(cef_cache_bytes);
             ok_json(&serde_json::json!({
                 "limiter": limiter,
                 "power": power,
@@ -428,6 +436,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "health": health,
                 "reclaimed_ram_bytes": reclaimed_ram_bytes,
                 "cache_bytes": cache_bytes,
+                "ram_cache_bytes": ram_cache_bytes,
             }))
         }
         "/api/performance/profile" => {

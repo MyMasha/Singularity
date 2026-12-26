@@ -622,7 +622,7 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
         if !atomic_write_create_new(&dpapi_path, &sealed)? {
             return read_dpapi_master_key(&dpapi_path);
         }
-        return Ok(*fresh_key);
+        Ok(*fresh_key)
     }
 
     #[cfg(not(target_os = "windows"))]

@@ -1009,23 +1009,27 @@ impl SettingsRegistry {
             .map(|report| report.applied)
     }
 
-    /// Imports valid setting overrides from a TOML snapshot with per-entry corruption isolation
-    /// and scalar coercion, returning a detailed [`TomlImportReport`].
-    pub fn import_toml_with_report(
+    /// Imports valid setting overrides from a pre-parsed [`TomlSettingsSnapshot`] with scalar
+    /// coercion and explicit control over whether security-critical keys may be mutated.
+    pub fn import_snapshot_with_policy(
         &mut self,
-        toml_str: &str,
+        snapshot: TomlSettingsSnapshot,
+        allow_security_critical: bool,
+    ) -> Result<usize, RegistryError> {
+        self.import_snapshot_with_report(snapshot, allow_security_critical)
+            .map(|report| report.applied)
+    }
+
+    /// Imports valid setting overrides from a pre-parsed [`TomlSettingsSnapshot`] with scalar
+    /// coercion, returning a detailed [`TomlImportReport`].
+    pub fn import_snapshot_with_report(
+        &mut self,
+        snapshot: TomlSettingsSnapshot,
         allow_security_critical: bool,
     ) -> Result<TomlImportReport, RegistryError> {
-        if toml_str.len() > MAX_IMPORT_SNAPSHOT_BYTES {
-            return Err(RegistryError::ConstraintViolation {
-                key: "<import_toml>".to_string(),
-                value: SettingValue::Int(toml_str.len() as i64),
-            });
-        }
-        let (snap, corrupted_keys) = TomlSettingsSnapshot::from_toml_str_resilient(toml_str)?;
         let mut applied = 0usize;
         let mut skipped_keys = Vec::new();
-        for (k, v) in snap.overrides {
+        for (k, v) in snapshot.overrides {
             if !allow_security_critical && is_security_critical_import_key(&k) {
                 skipped_keys.push(k);
                 continue;
@@ -1043,9 +1047,28 @@ impl SettingsRegistry {
         }
         Ok(TomlImportReport {
             applied,
-            corrupted_keys,
+            corrupted_keys: Vec::new(),
             skipped_keys,
         })
+    }
+
+    /// Imports valid setting overrides from a TOML snapshot with per-entry corruption isolation
+    /// and scalar coercion, returning a detailed [`TomlImportReport`].
+    pub fn import_toml_with_report(
+        &mut self,
+        toml_str: &str,
+        allow_security_critical: bool,
+    ) -> Result<TomlImportReport, RegistryError> {
+        if toml_str.len() > MAX_IMPORT_SNAPSHOT_BYTES {
+            return Err(RegistryError::ConstraintViolation {
+                key: "<import_toml>".to_string(),
+                value: SettingValue::Int(toml_str.len() as i64),
+            });
+        }
+        let (snap, corrupted_keys) = TomlSettingsSnapshot::from_toml_str_resilient(toml_str)?;
+        let mut report = self.import_snapshot_with_report(snap, allow_security_critical)?;
+        report.corrupted_keys = corrupted_keys;
+        Ok(report)
     }
 
     /// Exports modified or all settings to a pretty-printed JSON snapshot document.

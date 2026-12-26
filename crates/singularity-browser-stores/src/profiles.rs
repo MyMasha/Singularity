@@ -193,7 +193,7 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
-    common_atomic_write_with_backup(path, value, true).map_err(|e| match e {
+    common_atomic_write_with_backup(path, value, false).map_err(|e| match e {
         AtomicJsonWriteError::Io(err) => ProfileError::Io(err.to_string()),
         AtomicJsonWriteError::Json(err) => ProfileError::Serialization(err.to_string()),
     })
@@ -1065,14 +1065,14 @@ impl WorkspaceSessionStore {
         snap
     }
 
-    /// Exports a named session snapshot as raw pretty JSON.
+    /// Exports a named session snapshot as compact JSON.
     pub fn export_snapshot_json(&self, snapshot_id: &str) -> Result<String, ProfileError> {
         let snap = self
             .named_sessions
             .iter()
             .find(|s| s.id == snapshot_id)
             .ok_or_else(|| ProfileError::SnapshotNotFound(snapshot_id.to_string()))?;
-        serde_json::to_string_pretty(snap).map_err(|e| ProfileError::Serialization(e.to_string()))
+        serde_json::to_string(snap).map_err(|e| ProfileError::Serialization(e.to_string()))
     }
 
     /// Exports all URLs contained in a named session snapshot (one URL per line).

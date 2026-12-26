@@ -56,15 +56,8 @@ pub(super) fn spawn_content_tab(
                 .filter(|&s| s >= 1)
                 .map(|s| s.saturating_mul(1000))
         });
-    let effective_url: Cow<'_, str> = match exact_resume_ms
-        .map(|ms| ms / 1000)
-        .filter(|&t| t >= 3)
-    {
-        Some(t) => Cow::Owned(apply_media_timestamp_to_url(url, t)),
-        None => Cow::Borrowed(url),
-    };
-    let strip_injected_t = effective_url.as_ref() != url
-        && normalize_url_without_media_time(url) == url.split('#').next().unwrap_or(url);
+    let effective_url: Cow<'_, str> = Cow::Borrowed(url);
+    let strip_injected_t = false;
 
     let want_drm = should_tab_use_drm(st, tab_id, effective_url.as_ref(), enable_widevine_drm);
     let mut drm_fallback = false;
@@ -184,6 +177,39 @@ pub(super) fn spawn_content_tab(
     } else {
         None
     };
+
+    if !want_drm
+        && !is_private
+        && tab_id != 9999
+        && resume_script.is_none()
+        && !start_paused
+        && !crate::common::starts_with_ignore_ascii_case(effective_url.as_ref().trim(), "file:///")
+    {
+        if let Some(spare) = st.spare_browser.take() {
+            if !spare.is_private {
+                let bh = spare.browser;
+                bh.reassign_tab_id(tab_id);
+                let _ = bh.set_bounds(0, bar_h as i32, phys.width.max(1), phys.height.saturating_sub(bar_h).max(1));
+                if let Some(ps_js) = power_saver_init {
+                    bh.evaluate_script(ps_js);
+                }
+                bh.load_url(effective_url.as_ref());
+                st.tab_browsers.insert(tab_id, TabBrowser::Cef(bh));
+                emit_ui_sync(
+                    &st.ui_browser,
+                    &UiDrmEngineSync {
+                        tab_id,
+                        drm_engine: false,
+                        drm_service: Some(None),
+                        drm_fallback: None,
+                    },
+                );
+                return;
+            }
+            spare.close_force();
+            drop(spare);
+        }
+    }
 
     if let Ok(browser_handle) = cef_runtime::spawn_cef_child_browser_with_restore(
         st.window.hwnd(),
@@ -440,20 +466,27 @@ fn perform_tab_history_step(
 
     if st.web_visible {
         if st.frozen_tabs.remove(&tid) {
+            st.stage15_tabs.remove(&tid);
             if let Some(b) = st.tab_browsers.get(&tid) {
                 if !b.is_drm() {
+                    let _ = b.set_web_lifecycle_state_direct(true);
                     let wake_url = read_live_http_url(b)
                         .or_else(|| st.tab_last_urls.get(&tid).cloned())
                         .unwrap_or_default();
                     let wk = st.window_key;
                     let done_proxy = proxy.clone();
-                    cef_runtime::unfreeze_tab_via_cdp(wk, tid, wake_url, bind_port, move |ok| {
-                        let _ = done_proxy.send_event(WinEvent::TabUnfreezeResult {
-                            wid: win_id,
-                            tab_id: tid,
-                            ok,
+                    if !cef_runtime::try_direct_unfreeze_tab(&wk.to_string(), tid) {
+                        cef_runtime::unfreeze_tab_via_cdp(wk, tid, wake_url, bind_port, move |ok| {
+                            let _ = done_proxy.send_event(WinEvent::TabUnfreezeResult {
+                                wid: win_id,
+                                tab_id: tid,
+                                ok,
+                            });
                         });
-                    });
+                    }
+                } else {
+                    let _ = b.drm_resume();
+                    let _ = b.drm_set_memory_usage_target_low(false);
                 }
             }
             emit_ui_sync(
@@ -804,11 +837,16 @@ pub(super) fn apply_private_mode_all_windows(
             }
             drop(old);
         }
+        if let Some(spare) = st.spare_browser.take() {
+            spare.close_force();
+            drop(spare);
+        }
         st.loading_tabs.clear();
         st.tab_is_loading.clear();
         st.recent_hot_tabs.clear();
         st.frozen_tabs.clear();
         st.waking_frozen_tabs.clear();
+        st.stage15_tabs.clear();
         cef_runtime::clear_shared_tracked_downloads();
         st.layout_cache.invalidate_tab(None);
         if st.web_visible {

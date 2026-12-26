@@ -689,8 +689,6 @@
     flex-direction: column;
     background: linear-gradient(180deg, var(--bar-bg-top) 0%, var(--bar-bg-bot) 100%);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
     contain: layout style;
     z-index: 30;
   }
@@ -1135,6 +1133,49 @@
     opacity: 0.86;
   }
   .tab-pill.frozen:hover { opacity: 1; }
+  .tab-pill.throttled {
+    opacity: 0.92;
+  }
+  .tab-pill.throttled:hover { opacity: 1; }
+  #sg-tab-hover-preview {
+    position: fixed;
+    z-index: 9500;
+    width: 224px;
+    padding: 6px;
+    border-radius: 10px;
+    background: var(--glass-panel, rgba(12, 14, 22, 0.98));
+    border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+    pointer-events: none;
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+  }
+  #sg-tab-hover-preview.open { display: flex; }
+  #sg-tab-hover-preview .sg-thp-img {
+    width: 100%;
+    height: 120px;
+    object-fit: cover;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.04);
+    display: none;
+  }
+  #sg-tab-hover-preview .sg-thp-img.loaded { display: block; }
+  #sg-tab-hover-preview .sg-thp-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary, #f4f5f8);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #sg-tab-hover-preview .sg-thp-url {
+    font-size: 10.5px;
+    color: var(--text-muted, rgba(255, 255, 255, 0.62));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   /* Crisp 16x16 Site Favicon with Brand Fallback & Corner Sleep Indicator */
   .tab-icon-wrap {
@@ -1428,7 +1469,6 @@
     display: none;
     flex-direction: column;
     gap: 6px;
-    backdrop-filter: blur(8px);
   }
   #update-floating-bar.visible { display: flex; }
   #update-floating-bar > div:first-child {
@@ -1649,7 +1689,6 @@
     background: rgba(15, 17, 24, 0.98);
     border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.78);
-    backdrop-filter: blur(8px);
     display: none;
     flex-direction: column;
     gap: 1px;
@@ -1982,10 +2021,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    background: rgba(10, 12, 18, 0.78);
+    background: rgba(10, 12, 18, 0.92);
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
     flex-shrink: 0;
     z-index: 4;
   }
@@ -2165,8 +2202,6 @@
     border: 1px solid var(--border-strong);
     border-radius: 12px;
     box-shadow: 0 -14px 44px rgba(0, 0, 0, 0.82);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
     padding: 6px;
     z-index: 25;
     display: none;
@@ -2325,9 +2360,7 @@
     position: fixed;
     inset: var(--bar-height) 0 0 0;
     z-index: 9900;
-    background: rgba(0, 0, 0, 0.70);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(0, 0, 0, 0.86);
     display: none;
     align-items: center;
     justify-content: center;
@@ -3518,8 +3551,17 @@
     height: 100%;
     background: #ffffff;
     transform-origin: left center;
-    transform: scaleX(0);
-    will-change: transform;
+    transform: scaleX(1);
+  }
+  @keyframes sgToastProgress {
+    from { transform: scaleX(1); }
+    to { transform: scaleX(0); }
+  }
+  #toast.show .toast-progress-fill {
+    animation: sgToastProgress var(--toast-duration, 3000ms) linear forwards;
+  }
+  #toast:hover .toast-progress-fill {
+    animation-play-state: paused;
   }
   :root[data-surface="soleil_light"] #toast .toast-progress-fill { background: var(--gold-core); }
   #toast.show { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
@@ -3607,9 +3649,7 @@
     display: none;
     align-items: center;
     justify-content: center;
-    background: rgba(0, 0, 0, 0.84);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(0, 0, 0, 0.88);
     padding: 20px;
   }
   #crash-report-modal.open {
@@ -3716,9 +3756,7 @@
 #v3-overlay-scrim {
   position: fixed;
   inset: var(--bar-height) 0 0 0;
-  background: rgba(3, 4, 8, 0.68);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(3, 4, 8, 0.78);
   z-index: 9350;
   display: none;
 }
@@ -3746,7 +3784,6 @@
   flex-direction: column;
   gap: 2px;
   contain: layout style;
-  backdrop-filter: blur(8px);
 }
 #omnibox-dropdown.open { display: flex; animation: sgOmniDrop 0.19s var(--ease-spring) both; }
 .omni-item {
@@ -3875,8 +3912,7 @@
 #command-palette-modal, #tab-search-modal, #v3-internal-frame-modal, #clear-data-modal {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(8px);
+  background: rgba(0, 0, 0, 0.82);
   z-index: 9600;
   display: none;
   align-items: flex-start;
@@ -4415,10 +4451,10 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   box-shadow: 0 0 8px var(--gold-core);
   transition: transform 0.22s var(--ease-silk), opacity 0.28s ease;
 }
-#v3-load-progress.loading { opacity: 0.95; will-change: transform, opacity; }
+#v3-load-progress.loading { opacity: 0.95; }
 
 /* Satisfying zero-jitter tab entrance & luminous top crown accent on active tab */
-.tab-pill.tab-entering { animation: sgTabEnter 0.22s var(--ease-spring) both; will-change: transform, opacity; }
+.tab-pill.tab-entering { animation: sgTabEnter 0.22s var(--ease-spring) both; }
 .tab-pill::before {
   content: "";
   position: absolute;
@@ -4516,7 +4552,6 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   pointer-events: none;
   z-index: 3;
   animation: sgRipple 0.44s var(--ease-silk) forwards;
-  will-change: transform, opacity;
 }
 
 /* ============================================================================
@@ -4584,8 +4619,6 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   background: var(--glass-panel);
   border: 1px solid var(--border-warm);
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
 }
 .imgv-info {
   display: flex;
@@ -5956,7 +5989,6 @@ body.popover-mode .sg-pop-shell {
   background: #ffffff;
   transform-origin: left center;
   transform: scaleX(0);
-  will-change: transform;
 }
 
 /* Surface Mode & Theme Category Gallery */

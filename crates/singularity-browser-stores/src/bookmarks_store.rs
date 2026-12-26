@@ -37,6 +37,7 @@ pub const ROOT_OTHER_BOOKMARKS: &str = "other_bookmarks";
 pub const ROOT_MOBILE_BOOKMARKS: &str = "mobile_bookmarks";
 pub const ROOT_TRASH: &str = "trash";
 pub const MAX_UNDO_HISTORY: usize = 100;
+pub const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 const BOOKMARKS_SCHEMA_VERSION: u32 = 1;
 const MAX_BOOKMARK_TREE_DEPTH: usize = 64;
 
@@ -372,7 +373,42 @@ pub struct BookmarksStore {
     canon_url_index: HashMap<String, Vec<String>>,
     nickname_index: HashMap<String, Vec<String>>,
     undo_stack: VecDeque<UndoTransaction>,
+    undo_bytes: usize,
     redo_stack: Vec<UndoTransaction>,
+}
+
+fn estimate_opt_string_bytes(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, |v| v.len())
+}
+
+fn estimate_node_bytes(node: &BookmarkNode) -> usize {
+    std::mem::size_of::<BookmarkNode>()
+        .saturating_add(node.id.len())
+        .saturating_add(estimate_opt_string_bytes(&node.parent_id))
+        .saturating_add(node.title.len())
+        .saturating_add(estimate_opt_string_bytes(&node.url))
+        .saturating_add(estimate_opt_string_bytes(&node.nickname))
+        .saturating_add(estimate_opt_string_bytes(&node.description))
+        .saturating_add(
+            node.tags
+                .iter()
+                .map(|t| std::mem::size_of::<String>().saturating_add(t.len()))
+                .fold(0usize, usize::saturating_add),
+        )
+        .saturating_add(estimate_opt_string_bytes(&node.custom_icon))
+        .saturating_add(estimate_opt_string_bytes(&node.trashed_from))
+}
+
+fn estimate_tx_bytes(tx: &UndoTransaction) -> usize {
+    tx.entries
+        .iter()
+        .map(|(id, before, after)| {
+            std::mem::size_of::<(String, Option<BookmarkNode>, Option<BookmarkNode>)>()
+                .saturating_add(id.len())
+                .saturating_add(before.as_ref().map_or(0, estimate_node_bytes))
+                .saturating_add(after.as_ref().map_or(0, estimate_node_bytes))
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 impl Default for BookmarksStore {
@@ -391,6 +427,7 @@ impl BookmarksStore {
             canon_url_index: HashMap::new(),
             nickname_index: HashMap::new(),
             undo_stack: VecDeque::new(),
+            undo_bytes: 0,
             redo_stack: Vec::new(),
         };
         store.ensure_system_roots(now_unix_secs());
@@ -536,6 +573,7 @@ impl BookmarksStore {
             canon_url_index: HashMap::new(),
             nickname_index: HashMap::new(),
             undo_stack: VecDeque::new(),
+            undo_bytes: 0,
             redo_stack: Vec::new(),
         };
         store.ensure_system_roots(now_unix_secs());
@@ -645,6 +683,30 @@ impl BookmarksStore {
         }
     }
 
+    fn is_in_trash_fast(&self, node: &BookmarkNode) -> bool {
+        let mut cursor = node.parent_id.as_deref();
+        let mut depth = 0usize;
+        while let Some(pid) = cursor {
+            if pid == ROOT_TRASH {
+                return true;
+            }
+            if Self::is_system_root(pid) || depth >= MAX_BOOKMARK_TREE_DEPTH {
+                return false;
+            }
+            cursor = self.nodes.get(pid).and_then(|n| n.parent_id.as_deref());
+            depth += 1;
+        }
+        false
+    }
+
+    /// Iterates over all active (non-trashed) URL bookmark nodes without allocating or sorting.
+    pub fn iter_active_urls(&self) -> impl Iterator<Item = &BookmarkNode> {
+        let has_trash = self.trash_has_items();
+        self.nodes.values().filter(move |node| {
+            node.kind == BookmarkNodeKind::Url && (!has_trash || !self.is_in_trash_fast(node))
+        })
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -661,11 +723,22 @@ impl BookmarksStore {
         self.redo_stack.len()
     }
 
-    fn push_undo_transaction(&mut self, tx: UndoTransaction) {
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
+    fn push_undo_tx_capped(&mut self, tx: UndoTransaction) {
+        let tx_bytes = estimate_tx_bytes(&tx);
+        while !self.undo_stack.is_empty()
+            && (self.undo_stack.len() >= MAX_UNDO_HISTORY
+                || self.undo_bytes.saturating_add(tx_bytes) > MAX_UNDO_BYTES)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(estimate_tx_bytes(&evicted));
+            }
         }
+        self.undo_bytes = self.undo_bytes.saturating_add(tx_bytes);
         self.undo_stack.push_back(tx);
+    }
+
+    fn push_undo_transaction(&mut self, tx: UndoTransaction) {
+        self.push_undo_tx_capped(tx);
         self.redo_stack.clear();
     }
 
@@ -842,6 +915,8 @@ impl BookmarksStore {
         let Some(mut tx) = self.undo_stack.pop_back() else {
             return false;
         };
+        let tx_bytes = estimate_tx_bytes(&tx);
+        self.undo_bytes = self.undo_bytes.saturating_sub(tx_bytes);
         self.apply_transaction(&mut tx, true);
         self.redo_stack.push(tx);
         true
@@ -852,10 +927,7 @@ impl BookmarksStore {
             return false;
         };
         self.apply_transaction(&mut tx, false);
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(tx);
+        self.push_undo_tx_capped(tx);
         true
     }
 
@@ -2143,7 +2215,7 @@ impl BookmarksStore {
         }
     }
 
-    /// Exports the non-trashed bookmark hierarchy as a pretty-printed portable JSON tree.
+    /// Exports the non-trashed bookmark hierarchy as a compact portable JSON tree.
     pub fn export_json_tree(&self) -> Result<String, BookmarkError> {
         let mut roots = Vec::new();
         for &(rid, is_bar) in &[
@@ -2155,7 +2227,7 @@ impl BookmarksStore {
                 roots.push(self.build_tree_node(r, is_bar));
             }
         }
-        Ok(serde_json::to_string_pretty(&roots)?)
+        Ok(serde_json::to_string(&roots)?)
     }
 
     fn build_tree_node(&self, node: &BookmarkNode, is_bookmark_bar: bool) -> BookmarkTreeNode {
@@ -3247,7 +3319,7 @@ fn atomic_write_json_with_backup<T: Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), BookmarkError> {
-    common_atomic_write_with_backup(path, value, true).map_err(|e| match e {
+    common_atomic_write_with_backup(path, value, false).map_err(|e| match e {
         AtomicJsonWriteError::Io(err) => BookmarkError::Io(err),
         AtomicJsonWriteError::Json(err) => BookmarkError::Json(err),
     })
@@ -4807,5 +4879,91 @@ mod tests {
         );
         let _ = std::fs::remove_file(&corrupt_path);
         let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn test_iter_active_urls_and_undo_byte_budget_cap() {
+        let mut store = BookmarksStore::new();
+        let now = 1_760_000_100;
+        let folder = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: ROOT_BOOKMARK_BAR.into(),
+                    position: None,
+                    kind: BookmarkNodeKind::Folder,
+                    title: "Work".into(),
+                    url: None,
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now,
+            )
+            .unwrap();
+        let keep_url = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: folder.clone(),
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Active".into(),
+                    url: Some("https://active.example/".into()),
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 1,
+            )
+            .unwrap();
+        let trash_url = store
+            .add_node(
+                NewBookmarkNode {
+                    parent_id: folder,
+                    position: None,
+                    kind: BookmarkNodeKind::Url,
+                    title: "Trashed".into(),
+                    url: Some("https://trashed.example/".into()),
+                    nickname: None,
+                    description: None,
+                    tags: Vec::new(),
+                    icon_only: false,
+                    custom_icon: None,
+                },
+                now + 2,
+            )
+            .unwrap();
+        store.soft_delete(&trash_url, now + 3).unwrap();
+
+        let active_ids: Vec<&str> = store.iter_active_urls().map(|n| n.id.as_str()).collect();
+        assert_eq!(active_ids, vec![keep_url.as_str()]);
+
+        // Push large descriptions to exceed MAX_UNDO_BYTES (2 MiB) well before 100 entries.
+        let big_note = "x".repeat(512 * 1024);
+        for i in 0..8u64 {
+            store
+                .update_node(
+                    &keep_url,
+                    BookmarkNodeUpdate {
+                        description: Some(Some(format!("{i}:{big_note}"))),
+                        ..Default::default()
+                    },
+                    now + 10 + i,
+                )
+                .unwrap();
+        }
+        assert!(
+            store.undo_bytes <= MAX_UNDO_BYTES,
+            "undo_bytes {} exceeded MAX_UNDO_BYTES {}",
+            store.undo_bytes,
+            MAX_UNDO_BYTES
+        );
+        assert!(store.undo_len() < 8);
+        assert!(store.undo_len() >= 1);
+        assert!(store.undo());
+        assert!(store.undo_bytes <= MAX_UNDO_BYTES);
     }
 }

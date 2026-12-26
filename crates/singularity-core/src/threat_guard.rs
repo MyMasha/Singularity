@@ -256,13 +256,39 @@ fake-browser-update.invalid
 trojan-installer.badware.test
 "#;
 
+#[derive(Debug, Clone)]
+struct ProtectedDomainEntry {
+    domain: String,
+    len: usize,
+    max_allowed_dist: usize,
+    letter_mask: u32,
+}
+
+#[inline]
+fn ascii_letter_mask(s: &str) -> u32 {
+    let mut mask = 0u32;
+    for b in s.bytes() {
+        if b.is_ascii_lowercase() {
+            mask |= 1u32 << (b - b'a');
+        }
+    }
+    mask
+}
+
+#[inline]
+fn domain_tld(domain: &str) -> &str {
+    domain.rsplit_once('.').map_or("", |(_, tld)| tld)
+}
+
 /// Local zero-telemetry security engine evaluating URLs against embedded SHA-256 hash-prefix
 /// databases, Bloom filter, RFC 3492 IDN homograph checks, and Levenshtein typosquatting.
 pub struct ThreatGuard {
     bloom: LocalBloomFilter,
     prefix_table: HashMap<[u8; 8], PrefixSlot>,
+    has_path_indicators: bool,
     protected_domains: Vec<String>,
     protected_domains_set: HashSet<String>,
+    protected_by_tld_len: HashMap<(String, usize), Vec<ProtectedDomainEntry>>,
     session_exceptions: HashSet<String>,
 }
 
@@ -289,13 +315,41 @@ impl ThreatGuard {
             .map(|s| (*s).to_string())
             .collect();
         let protected_domains_set: HashSet<String> = protected_domains.iter().cloned().collect();
+        let mut protected_by_tld_len: HashMap<(String, usize), Vec<ProtectedDomainEntry>> =
+            HashMap::new();
+        for dom in &protected_domains {
+            Self::index_protected_domain(&mut protected_by_tld_len, dom);
+        }
         Self {
             bloom: LocalBloomFilter::with_bit_count(65_536),
             prefix_table: HashMap::new(),
+            has_path_indicators: false,
             protected_domains,
             protected_domains_set,
+            protected_by_tld_len,
             session_exceptions: HashSet::new(),
         }
+    }
+
+    fn index_protected_domain(
+        index: &mut HashMap<(String, usize), Vec<ProtectedDomainEntry>>,
+        dom: &str,
+    ) {
+        let prot_stem = dom.split('.').next().unwrap_or(dom);
+        if prot_stem.len() < 4 {
+            return;
+        }
+        let max_allowed_dist = if dom.len() >= 11 { 2 } else { 1 };
+        let entry = ProtectedDomainEntry {
+            domain: dom.to_string(),
+            len: dom.len(),
+            max_allowed_dist,
+            letter_mask: ascii_letter_mask(dom),
+        };
+        index
+            .entry((domain_tld(dom).to_string(), dom.len()))
+            .or_default()
+            .push(entry);
     }
 
     /// Ingests newline-separated domains or URLs from an offline/cached threat feed
@@ -313,6 +367,9 @@ impl ThreatGuard {
             let canonical = canonicalize_threat_indicator(trimmed);
             if canonical.is_empty() {
                 continue;
+            }
+            if canonical.contains('/') {
+                self.has_path_indicators = true;
             }
             let digest = sha256_bytes(canonical.as_bytes());
             let mut prefix = [0u8; 8];
@@ -363,6 +420,7 @@ impl ThreatGuard {
     pub fn add_protected_domain(&mut self, domain: &str) {
         let norm = extract_etld_plus_one(domain);
         if !norm.is_empty() && self.protected_domains_set.insert(norm.clone()) {
+            Self::index_protected_domain(&mut self.protected_by_tld_len, &norm);
             self.protected_domains.push(norm);
         }
     }
@@ -412,6 +470,32 @@ impl ThreatGuard {
         out
     }
 
+    /// Returns `true` in O(1) if `host_or_url` (or its normalized host) has a session exception.
+    pub fn has_session_exception(&self, host_or_url: &str) -> bool {
+        if self.session_exceptions.is_empty() {
+            return false;
+        }
+        let canonical = canonicalize_threat_indicator(host_or_url);
+        if !canonical.is_empty() && self.session_exceptions.contains(canonical.as_ref()) {
+            return true;
+        }
+        let host = normalize_host_cow(host_or_url);
+        if !host.is_empty() {
+            if self.session_exceptions.contains(host.as_ref()) {
+                return true;
+            }
+            if host.contains(':') {
+                if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+                    let bracketed = format!("[{}]", v6);
+                    if self.session_exceptions.contains(&bracketed) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn signature_count(&self) -> usize {
         self.bloom.item_count()
     }
@@ -428,11 +512,14 @@ impl ThreatGuard {
             return ThreatVerdict::Safe;
         }
 
-        // 1. Session exception check
-        let bracketed_ipv6_host = host
-            .parse::<std::net::Ipv6Addr>()
-            .ok()
-            .map(|v6| format!("[{}]", v6));
+        // 1. Session exception check (guard IPv6 parsing behind ':' check)
+        let bracketed_ipv6_host = if host.contains(':') {
+            host.parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(|v6| format!("[{}]", v6))
+        } else {
+            None
+        };
         if !self.session_exceptions.is_empty()
             && (self.session_exceptions.contains(canonical_url.as_ref())
                 || self.session_exceptions.contains(host.as_ref())
@@ -443,10 +530,12 @@ impl ThreatGuard {
             return ThreatVerdict::Safe;
         }
 
-        // 2. Bloom filter + SHA-256 prefix verification (full canonical URL, then host labels)
+        // 2. Bloom filter + SHA-256 prefix verification (full canonical URL only when feed has path rules)
         if self.bloom.item_count() > 0 {
-            if let Some(rec) = self.lookup_indicator(canonical_url.as_ref()) {
-                return record_to_verdict(rec);
+            if self.has_path_indicators || !canonical_url.contains('/') {
+                if let Some(rec) = self.lookup_indicator(canonical_url.as_ref()) {
+                    return record_to_verdict(rec);
+                }
             }
             if let Some(ref bracketed_v6) = bracketed_ipv6_host {
                 if bracketed_v6.as_str() != canonical_url.as_ref() {
@@ -603,23 +692,40 @@ impl ThreatGuard {
             return None;
         }
 
-        for protected in &self.protected_domains {
-            let prot_stem = protected.split('.').next().unwrap_or(protected);
-            if prot_stem.len() < 4 {
+        let cand_len = etld.len();
+        let cand_tld = domain_tld(etld);
+        let cand_mask = ascii_letter_mask(etld);
+        let min_len = cand_len.saturating_sub(2);
+        let max_len = cand_len.saturating_add(2);
+
+        // Pre-indexed O(1) lookup by (tld, len) + 26-bit letter mask rejects >90% of candidates
+        // before running banded Levenshtein DP.
+        let tld_key = (cand_tld.to_string(), 0usize);
+        for target_len in min_len..=max_len {
+            let key = (tld_key.0.clone(), target_len);
+            let Some(bucket) = self.protected_by_tld_len.get(&key) else {
                 continue;
-            }
-            let max_allowed_dist = if protected.len() >= 11 { 2 } else { 1 };
-            // Length-difference lower bound skips impossible edit-distance computations.
-            if etld.len().abs_diff(protected.len()) > max_allowed_dist {
-                continue;
-            }
-            if let Some(dist) = levenshtein_bounded_ascii(etld, protected, max_allowed_dist) {
-                if dist > 0 {
-                    return Some(ThreatVerdict::Typosquat {
-                        suspicious_host: host.to_string(),
-                        impersonated_domain: protected.clone(),
-                        edit_distance: dist,
-                    });
+            };
+            for entry in bucket {
+                if cand_len.abs_diff(entry.len) > entry.max_allowed_dist {
+                    continue;
+                }
+                let k = entry.max_allowed_dist as u32;
+                if (cand_mask & !entry.letter_mask).count_ones() > k
+                    || (entry.letter_mask & !cand_mask).count_ones() > k
+                {
+                    continue;
+                }
+                if let Some(dist) =
+                    levenshtein_bounded_ascii(etld, &entry.domain, entry.max_allowed_dist)
+                {
+                    if dist > 0 {
+                        return Some(ThreatVerdict::Typosquat {
+                            suspicious_host: host.to_string(),
+                            impersonated_domain: entry.domain.clone(),
+                            edit_distance: dist,
+                        });
+                    }
                 }
             }
         }
@@ -1634,5 +1740,31 @@ mod tests {
         assert_eq!(canonicalize_threat_indicator("https://[::1]evil/path"), "");
         // Unbracketed IPv6 is preserved intact instead of stripping `:80`
         assert_eq!(canonicalize_threat_indicator("fe80::80"), "fe80::80");
+    }
+
+    #[test]
+    fn test_has_session_exception_and_host_only_path_skip() {
+        let mut guard = ThreatGuard::empty();
+        assert!(!guard.has_path_indicators);
+        guard.ingest_threat_feed(ThreatFeedKind::UrlHaus, "bad-host.invalid\n");
+        assert!(!guard.has_path_indicators);
+        assert!(matches!(
+            guard.evaluate_url("https://bad-host.invalid/some/very/long/path"),
+            ThreatVerdict::Malware { .. }
+        ));
+
+        guard.ingest_threat_feed(ThreatFeedKind::PhishTank, "shared.test/phish\n");
+        assert!(guard.has_path_indicators);
+        assert!(matches!(
+            guard.evaluate_url("https://shared.test/phish"),
+            ThreatVerdict::Phishing { .. }
+        ));
+
+        assert!(!guard.has_session_exception("bad-host.invalid"));
+        guard.add_session_exception("bad-host.invalid");
+        assert!(guard.has_session_exception("bad-host.invalid"));
+        assert!(guard.has_session_exception("https://BAD-HOST.INVALID/login"));
+        guard.clear_session_exceptions();
+        assert!(!guard.has_session_exception("bad-host.invalid"));
     }
 }

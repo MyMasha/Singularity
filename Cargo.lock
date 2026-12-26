@@ -2413,7 +2413,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "singularity-browser-data"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "singularity-browser-extras",
  "singularity-browser-stores",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-browser-extras"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-browser-stores"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "hex",
  "rand_core",
@@ -2449,7 +2449,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-cast"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "serde",
  "serde_json",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-chromium-ffi"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "hex",
  "rand_core",
@@ -2469,8 +2469,9 @@ dependencies = [
 
 [[package]]
 name = "singularity-core"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
+ "aho-corasick",
  "serde",
  "serde_json",
  "sha2",
@@ -2481,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-installer"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2492,14 +2493,14 @@ dependencies = [
 
 [[package]]
 name = "singularity-media"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "singularity-net-mullvad"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2513,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-omnibox"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "rand_core",
  "serde",
@@ -2524,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-page-tools"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "serde",
  "serde_json",
@@ -2533,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-settings-registry"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "serde",
  "serde_json",
@@ -2543,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-sync"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2561,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-translate"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2573,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-ui"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "base64 0.22.1",
  "cef",
@@ -2604,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "singularity-vault"
-version = "3.0.56"
+version = "3.0.57"
 dependencies = [
  "argon2",
  "base64 0.22.1",

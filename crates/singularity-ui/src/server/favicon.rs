@@ -70,8 +70,17 @@ fn evict_oldest_entries<V, K: Ord + Copy>(
     }
 }
 
+fn hash_favicon_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+type FaviconCacheEntry = (Arc<[u8]>, &'static str, u64, [u8; 32]);
+
 pub(super) struct FaviconRamCache {
-    map: HashMap<String, (Arc<[u8]>, &'static str, u64)>,
+    map: HashMap<String, FaviconCacheEntry>,
+    blobs: HashMap<[u8; 32], (Arc<[u8]>, usize)>,
     total_bytes: usize,
     seq: u64,
 }
@@ -80,6 +89,7 @@ impl FaviconRamCache {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            blobs: HashMap::new(),
             total_bytes: 0,
             seq: 0,
         }
@@ -92,16 +102,36 @@ impl FaviconRamCache {
         Some((Arc::clone(&entry.0), entry.1))
     }
 
+    fn release_blob(&mut self, hash: [u8; 32]) {
+        let remove_len = if let Some((blob, refs)) = self.blobs.get_mut(&hash) {
+            if *refs > 1 {
+                *refs -= 1;
+                None
+            } else {
+                Some(blob.len())
+            }
+        } else {
+            None
+        };
+        if let Some(len) = remove_len {
+            self.blobs.remove(&hash);
+            self.total_bytes = self.total_bytes.saturating_sub(len);
+        }
+    }
+
     fn evict_oldest_bytes(&mut self, evict_count: usize) {
-        let total_bytes = &mut self.total_bytes;
+        let mut evicted_hashes = Vec::new();
         evict_oldest_entries(
             &mut self.map,
             evict_count,
-            |(_, _, s)| *s,
-            |(old_bytes, _, _)| {
-                *total_bytes = total_bytes.saturating_sub(old_bytes.len());
+            |(_, _, s, _)| *s,
+            |(_, _, _, hash)| {
+                evicted_hashes.push(*hash);
             },
         );
+        for hash in evicted_hashes {
+            self.release_blob(hash);
+        }
     }
 
     pub(super) fn insert(&mut self, key: String, bytes: Arc<[u8]>, mime: &'static str) {
@@ -109,10 +139,32 @@ impl FaviconRamCache {
         if new_len > MAX_RAM_FAVICON_TOTAL_BYTES {
             return;
         }
+        let hash = hash_favicon_bytes(&bytes);
         self.seq = self.seq.wrapping_add(1);
         let stamp = self.seq;
-        let existing_len = self.map.get(&key).map_or(0, |(b, _, _)| b.len());
-        if existing_len == 0 && self.map.len() >= MAX_RAM_FAVICONS {
+
+        if let Some(existing) = self.map.get_mut(&key) {
+            if existing.3 == hash {
+                existing.1 = mime;
+                existing.2 = stamp;
+                return;
+            }
+        }
+
+        let is_new_key = !self.map.contains_key(&key);
+        let existing_freed = self.map.get(&key).map_or(0, |(_, _, _, old_hash)| {
+            self.blobs
+                .get(old_hash)
+                .filter(|(_, refs)| *refs == 1)
+                .map_or(0, |(b, _)| b.len())
+        });
+        let added_bytes = if self.blobs.contains_key(&hash) {
+            0
+        } else {
+            new_len
+        };
+
+        if is_new_key && self.map.len() >= MAX_RAM_FAVICONS {
             let evict_count = self
                 .map
                 .len()
@@ -123,17 +175,27 @@ impl FaviconRamCache {
         while !self.map.is_empty()
             && self
                 .total_bytes
-                .saturating_sub(existing_len)
-                .saturating_add(new_len)
+                .saturating_sub(existing_freed)
+                .saturating_add(added_bytes)
                 > MAX_RAM_FAVICON_TOTAL_BYTES
         {
             let batch = RAM_FAVICON_EVICT_BATCH.min(self.map.len()).max(1);
             self.evict_oldest_bytes(batch);
         }
-        if let Some((prev_bytes, _, _)) = self.map.insert(key, (bytes, mime, stamp)) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes.len());
+
+        let shared = if let Some((existing_blob, refs)) = self.blobs.get_mut(&hash) {
+            *refs = refs.saturating_add(1);
+            Arc::clone(existing_blob)
+        } else {
+            let blob = Arc::clone(&bytes);
+            self.blobs.insert(hash, (Arc::clone(&blob), 1));
+            self.total_bytes = self.total_bytes.saturating_add(new_len);
+            blob
+        };
+
+        if let Some((_, _, _, old_hash)) = self.map.insert(key, (shared, mime, stamp, hash)) {
+            self.release_blob(old_hash);
         }
-        self.total_bytes = self.total_bytes.saturating_add(new_len);
     }
 
     #[cfg(test)]
@@ -155,6 +217,93 @@ impl FaviconRamCache {
 pub(super) fn favicon_ram_cache() -> &'static Mutex<FaviconRamCache> {
     static CACHE: OnceLock<Mutex<FaviconRamCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(FaviconRamCache::new()))
+}
+
+pub(crate) fn favicon_ram_cache_bytes() -> usize {
+    favicon_ram_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .total_bytes
+}
+
+enum FaviconDiskJob {
+    WriteHit {
+        dir: PathBuf,
+        key: String,
+        bytes: Arc<[u8]>,
+    },
+    WriteMiss {
+        dir: PathBuf,
+        key: String,
+    },
+}
+
+fn write_favicon_file_no_fsync(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing parent dir"))?;
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("favicon"),
+        hex::encode(rnd)
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = opts
+        .open(&tmp_path)
+        .and_then(|mut f| f.write_all(bytes));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn enqueue_favicon_disk_job(job: FaviconDiskJob) {
+    static DISK_TX: OnceLock<std::sync::mpsc::SyncSender<FaviconDiskJob>> = OnceLock::new();
+    let tx = DISK_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<FaviconDiskJob>(256);
+        let _ = std::thread::Builder::new()
+            .name("singularity-favicon-disk".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        FaviconDiskJob::WriteHit { dir, key, bytes } => {
+                            let _ = std::fs::create_dir_all(&dir);
+                            let bin_path = dir.join(format!("{}.bin", key));
+                            let miss_path = dir.join(format!("{}.miss", key));
+                            let _ = write_favicon_file_no_fsync(&bin_path, &bytes);
+                            let _ = std::fs::remove_file(&miss_path);
+                            maybe_prune_favicon_cache(&dir);
+                        }
+                        FaviconDiskJob::WriteMiss { dir, key } => {
+                            let _ = std::fs::create_dir_all(&dir);
+                            let miss_path = dir.join(format!("{}.miss", key));
+                            let _ = write_favicon_file_no_fsync(&miss_path, b"0");
+                            maybe_prune_favicon_cache(&dir);
+                        }
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(job);
 }
 
 fn favicon_miss_ram_cache() -> &'static Mutex<HashMap<String, Instant>> {
@@ -389,6 +538,7 @@ fn is_rfc2606_invalid_host(norm_host: &str) -> bool {
 fn fetch_favicon_bytes_safe_with_dns_cache(
     start_url: &str,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
     failed_dns_hosts: &mut Vec<String>,
 ) -> Option<(Vec<u8>, &'static str)> {
     const MAX_FAVICON_BYTES: usize = 131_072;
@@ -421,9 +571,12 @@ fn fetch_favicon_bytes_safe_with_dns_cache(
         {
             return None;
         }
-        let kill_switch = {
-            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            shell.core.mullvad_vpn.kill_switch().clone()
+        let kill_switch = match cfg {
+            Some(c) => c.cached_kill_switch(shell_mutex),
+            None => {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                shell.core.mullvad_vpn.kill_switch().clone()
+            }
         };
         let resolved_ips = match kill_switch.authorize_outbound_host_and_dns(&host, port) {
             Ok(ips) => ips,
@@ -644,6 +797,7 @@ fn cached_favicon_response(mime: &'static str, bytes: Arc<[u8]>) -> HttpResponse
 fn handle_private_favicon_request(
     candidates: &[String],
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
 ) -> HttpResponse {
     // Private browsing mode: NEVER touch disk (`favicons/`) or shared RAM cache.
     let Some(_slot_guard) = try_acquire_favicon_fetch_slot() else {
@@ -653,7 +807,7 @@ fn handle_private_favicon_request(
     let mut failed_dns_hosts = Vec::new();
     for cand in candidates {
         if let Some((bytes, mime)) =
-            fetch_favicon_bytes_safe_with_dns_cache(cand, shell_mutex, &mut failed_dns_hosts)
+            fetch_favicon_bytes_safe_with_dns_cache(cand, shell_mutex, cfg, &mut failed_dns_hosts)
         {
             return HttpResponse::new("200 OK", mime, bytes)
                 .with_header("Cache-Control", "no-store")
@@ -672,11 +826,7 @@ pub(super) fn handle_favicon_request(
     handle_favicon_request_with_cfg(req, shell_mutex, None)
 }
 
-pub(super) fn handle_favicon_request_with_cfg(
-    req: &ParsedHttpRequest,
-    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
-    cfg: Option<&ServerConfig>,
-) -> HttpResponse {
+fn build_favicon_candidates(req: &ParsedHttpRequest) -> Vec<String> {
     let q = parse_query_params(&req.query);
     let host_trimmed = q.get("host").map(|s| s.trim()).unwrap_or("");
     let icon_raw = q.get("icon").map(|s| s.trim()).unwrap_or("");
@@ -691,6 +841,44 @@ pub(super) fn handle_favicon_request_with_cfg(
             candidates.push(root_ico);
         }
     }
+    candidates
+}
+
+pub(super) fn try_serve_favicon_from_ram(req: &ParsedHttpRequest) -> Option<HttpResponse> {
+    let candidates = build_favicon_candidates(req);
+    if candidates.is_empty() {
+        return None;
+    }
+    let cand_keys: Vec<(&String, String)> = candidates
+        .iter()
+        .map(|c| (c, favicon_cache_key(c)))
+        .collect();
+    let ram_hit = {
+        let mut ram = favicon_ram_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cand_keys.iter().find_map(|(_, key)| ram.get(key))
+    };
+    if let Some((shared_bytes, ct)) = ram_hit {
+        return Some(cached_favicon_response(ct, shared_bytes));
+    }
+    let mut ram_misses_buf = check_fresh_favicon_misses_in_ram(&cand_keys);
+    let ram_misses = &mut ram_misses_buf[..cand_keys.len()];
+    if ram_misses.iter().all(|&m| m) {
+        return Some(
+            HttpResponse::text("404 Not Found", "Favicon unavailable")
+                .with_header("Cache-Control", "private, max-age=600"),
+        );
+    }
+    None
+}
+
+pub(super) fn handle_favicon_request_with_cfg(
+    req: &ParsedHttpRequest,
+    shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: Option<&ServerConfig>,
+) -> HttpResponse {
+    let candidates = build_favicon_candidates(req);
     if candidates.is_empty() {
         return HttpResponse::text("400 Bad Request", "Invalid favicon target");
     }
@@ -708,7 +896,7 @@ pub(super) fn handle_favicon_request_with_cfg(
 
     // Private browsing mode: NEVER touch disk (`favicons/`) or shared RAM cache.
     if is_private {
-        return handle_private_favicon_request(&candidates, shell_mutex);
+        return handle_private_favicon_request(&candidates, shell_mutex, cfg);
     }
 
     let cand_keys: Vec<(&String, String)> = candidates
@@ -750,7 +938,7 @@ pub(super) fn handle_favicon_request_with_cfg(
                 c.set_private_browsing_hint(pb);
                 let _ = c.favicons_dir_cache.set(dir.clone());
                 if pb {
-                    return handle_private_favicon_request(&candidates, shell_mutex);
+                    return handle_private_favicon_request(&candidates, shell_mutex, Some(c));
                 }
                 dir
             }
@@ -759,7 +947,7 @@ pub(super) fn handle_favicon_request_with_cfg(
             let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
             if shell.private_browsing_active {
                 drop(shell);
-                return handle_private_favicon_request(&candidates, shell_mutex);
+                return handle_private_favicon_request(&candidates, shell_mutex, None);
             }
             shell.roaming.favicons_dir()
         }
@@ -847,17 +1035,17 @@ pub(super) fn handle_favicon_request_with_cfg(
                 if let Some((bytes, mime)) = fetch_favicon_bytes_safe_with_dns_cache(
                     cand,
                     shell_mutex,
+                    cfg,
                     &mut failed_dns_hosts,
                 ) {
                     if !is_now_private() {
-                        let _ = std::fs::create_dir_all(&favicons_dir);
-                        maybe_prune_favicon_cache(&favicons_dir);
-                        let bin_path = favicons_dir.join(format!("{}.bin", key));
-                        let miss_path = favicons_dir.join(format!("{}.miss", key));
-                        let _ = atomic_write_file_safe(&bin_path, &bytes);
-                        let _ = std::fs::remove_file(&miss_path);
                         let shared: Arc<[u8]> = Arc::from(bytes);
                         cache_favicon_in_ram(key, Arc::clone(&shared), mime);
+                        enqueue_favicon_disk_job(FaviconDiskJob::WriteHit {
+                            dir: favicons_dir.clone(),
+                            key: key.clone(),
+                            bytes: Arc::clone(&shared),
+                        });
                         leader_guard.complete(Some((Arc::clone(&shared), mime)));
                         return cached_favicon_response(mime, shared);
                     }
@@ -868,10 +1056,10 @@ pub(super) fn handle_favicon_request_with_cfg(
                 } else {
                     if !is_now_private() {
                         record_favicon_miss_in_ram(key);
-                        let _ = std::fs::create_dir_all(&favicons_dir);
-                        maybe_prune_favicon_cache(&favicons_dir);
-                        let miss_path = favicons_dir.join(format!("{}.miss", key));
-                        let _ = atomic_write_file_safe(&miss_path, b"0");
+                        enqueue_favicon_disk_job(FaviconDiskJob::WriteMiss {
+                            dir: favicons_dir.clone(),
+                            key: key.clone(),
+                        });
                     }
                     leader_guard.complete(None);
                 }

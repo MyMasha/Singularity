@@ -1321,7 +1321,13 @@ pub fn perform_startup_maintenance() {
         if tmp_setup.exists() {
             let _ = std::fs::remove_file(tmp_setup);
         }
-        let _ = crate::default_browser::register_default_browser_capabilities();
+        if !crate::offline_debug::is_offline_debug_mode() {
+            let _ = std::thread::Builder::new()
+                .name("sg-reg-browser".to_string())
+                .spawn(|| {
+                    let _ = crate::default_browser::register_default_browser_capabilities();
+                });
+        }
     }
 }
 
@@ -1762,26 +1768,35 @@ pub fn has_local_cef_runtime() -> bool {
 }
 
 /// Locks bare-name Windows DLL resolution strictly to `System32` (`SetDefaultDllDirectories`)
-/// and pre-loads `libcef.dll` by absolute path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-/// LOAD_LIBRARY_SEARCH_SYSTEM32` so `/DELAYLOAD:libcef.dll` resolves cleanly without reopening
-/// DLL sideloading via `SetDllDirectoryW(exe_dir)`.
+/// so subsequent DLL lookups never search CWD, `exe_dir`, or `PATH`.
 #[cfg(target_os = "windows")]
-pub fn configure_local_cef_dll_directory() {
+pub fn lock_default_dll_directories_system32() {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    unsafe {
+        // Lock bare-name LoadLibrary calls strictly to System32 (never CWD, exe_dir, or PATH).
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+/// Pre-loads `libcef.dll` by absolute path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+/// LOAD_LIBRARY_SEARCH_SYSTEM32` so `/DELAYLOAD:libcef.dll` resolves to this handle
+/// while sibling dependencies search only `exe_dir` + `System32`.
+#[cfg(target_os = "windows")]
+pub fn preload_local_cef_dll() {
     use std::os::windows::ffi::OsStrExt;
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     #[link(name = "kernel32")]
     extern "system" {
-        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
         fn LoadLibraryExW(
             lp_lib_file_name: *const u16,
             h_file: *mut core::ffi::c_void,
             dw_flags: u32,
         ) -> *mut core::ffi::c_void;
-    }
-    unsafe {
-        // Lock bare-name LoadLibrary calls strictly to System32 (never CWD, exe_dir, or PATH).
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1803,6 +1818,16 @@ pub fn configure_local_cef_dll_directory() {
             }
         }
     }
+}
+
+/// Locks bare-name Windows DLL resolution strictly to `System32` (`SetDefaultDllDirectories`)
+/// and pre-loads `libcef.dll` by absolute path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+/// LOAD_LIBRARY_SEARCH_SYSTEM32` so `/DELAYLOAD:libcef.dll` resolves cleanly without reopening
+/// DLL sideloading via `SetDllDirectoryW(exe_dir)`.
+#[cfg(target_os = "windows")]
+pub fn configure_local_cef_dll_directory() {
+    lock_default_dll_directories_system32();
+    preload_local_cef_dll();
 }
 
 /// Displays a clear native Win32 dialog if Pure Chromium runtime files are missing and offline
@@ -2001,11 +2026,11 @@ fn download_and_run_verified_setup_installer(
                 || (total > 0 && downloaded >= total)
             {
                 last_report = now;
-                let pct = if total > 0 {
-                    ((downloaded.saturating_mul(99)) / total).min(99) as u8
-                } else {
-                    0
-                };
+                let pct = downloaded
+                    .saturating_mul(99)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(99) as u8;
                 update_progress_state(|st| {
                     st.phase = "downloading".into();
                     st.downloaded_bytes = downloaded;
@@ -2675,7 +2700,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]

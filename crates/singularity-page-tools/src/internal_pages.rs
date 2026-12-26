@@ -10,6 +10,7 @@ use crate::{html_escape_into, starts_with_ascii_ci, HtmlEscaped};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
+use std::sync::OnceLock;
 
 // ============================================================================
 // 1. Internal Page Registry & Canonical URL Normalization
@@ -960,36 +961,52 @@ pub fn render_internal_page_html(slug_or_url: &str, ctx: &InternalPageContext) -
     let lang_trim = ctx.language.trim();
     let is_fr = lang_trim.len() >= 2 && lang_trim.as_bytes()[..2].eq_ignore_ascii_case(b"fr");
 
-    let (body_html, export_json, page_script) = match canonical {
-        "urls" => render_urls_body(is_fr),
-        "version" => render_version_body(ctx, is_fr),
-        "flags" => render_flags_body(ctx, is_fr),
-        "gpu" => render_gpu_body(ctx, is_fr),
-        "process-manager" => render_process_manager_body(ctx, is_fr),
-        "net-internals" => render_net_internals_body(ctx, is_fr),
-        "crashes" => render_crashes_body(ctx, is_fr),
-        "components" => render_components_body(ctx, is_fr),
-        "sandbox" => render_sandbox_body(ctx, is_fr),
-        "media-internals" => render_media_internals_body(ctx, is_fr),
-        "policy" => render_policy_body(ctx, is_fr),
-        "tracing" => render_tracing_body(ctx, is_fr),
-        "histograms" => render_histograms_body(ctx, is_fr),
-        "discards" => render_discards_body(ctx, is_fr),
-        "system" => render_system_body(ctx, is_fr),
-        "credits" => render_credits_body(is_fr),
-        "omnibox" => render_omnibox_body(is_fr),
-        "inspect" => render_inspect_body(ctx, is_fr),
-        "performance" => render_performance_body(ctx, is_fr),
-        "logger" => render_logger_body(ctx, is_fr),
-        "diff" => render_diff_body(ctx, is_fr),
-        "apps" => render_apps_body(ctx, is_fr),
-        "userscripts" => render_userscripts_body(ctx, is_fr),
-        "history" => render_history_body(is_fr),
-        "downloads" => render_downloads_body(is_fr),
-        "cert-error" => render_cert_error_body(ctx, is_fr),
-        "https-warning" => render_https_warning_body(ctx, is_fr),
-        _ => return None,
-    };
+    let (body_html, export_json, page_script): (Cow<'_, str>, Cow<'_, str>, Cow<'_, str>) =
+        match canonical {
+            "urls" => {
+                let (b, e, s) = cached_static_page(StaticPage::Urls, is_fr);
+                (Cow::Borrowed(b), Cow::Borrowed(e), Cow::Borrowed(s))
+            }
+            "version" => own_triple(render_version_body(ctx, is_fr)),
+            "flags" => own_triple(render_flags_body(ctx, is_fr)),
+            "gpu" => own_triple(render_gpu_body(ctx, is_fr)),
+            "process-manager" => own_triple(render_process_manager_body(ctx, is_fr)),
+            "net-internals" => own_triple(render_net_internals_body(ctx, is_fr)),
+            "crashes" => own_triple(render_crashes_body(ctx, is_fr)),
+            "components" => own_triple(render_components_body(ctx, is_fr)),
+            "sandbox" => own_triple(render_sandbox_body(ctx, is_fr)),
+            "media-internals" => own_triple(render_media_internals_body(ctx, is_fr)),
+            "policy" => own_triple(render_policy_body(ctx, is_fr)),
+            "tracing" => own_triple(render_tracing_body(ctx, is_fr)),
+            "histograms" => own_triple(render_histograms_body(ctx, is_fr)),
+            "discards" => own_triple(render_discards_body(ctx, is_fr)),
+            "system" => own_triple(render_system_body(ctx, is_fr)),
+            "credits" => {
+                let (b, e, s) = cached_static_page(StaticPage::Credits, is_fr);
+                (Cow::Borrowed(b), Cow::Borrowed(e), Cow::Borrowed(s))
+            }
+            "omnibox" => {
+                let (b, e, s) = cached_static_page(StaticPage::Omnibox, is_fr);
+                (Cow::Borrowed(b), Cow::Borrowed(e), Cow::Borrowed(s))
+            }
+            "inspect" => own_triple(render_inspect_body(ctx, is_fr)),
+            "performance" => own_triple(render_performance_body(ctx, is_fr)),
+            "logger" => own_triple(render_logger_body(ctx, is_fr)),
+            "diff" => own_triple(render_diff_body(ctx, is_fr)),
+            "apps" => own_triple(render_apps_body(ctx, is_fr)),
+            "userscripts" => own_triple(render_userscripts_body(ctx, is_fr)),
+            "history" => {
+                let (b, e, s) = cached_static_page(StaticPage::History, is_fr);
+                (Cow::Borrowed(b), Cow::Borrowed(e), Cow::Borrowed(s))
+            }
+            "downloads" => {
+                let (b, e, s) = cached_static_page(StaticPage::Downloads, is_fr);
+                (Cow::Borrowed(b), Cow::Borrowed(e), Cow::Borrowed(s))
+            }
+            "cert-error" => own_triple(render_cert_error_body(ctx, is_fr)),
+            "https-warning" => own_triple(render_https_warning_body(ctx, is_fr)),
+            _ => return None,
+        };
 
     Some(wrap_oled_shell(
         spec,
@@ -999,6 +1016,47 @@ pub fn render_internal_page_html(slug_or_url: &str, ctx: &InternalPageContext) -
         ctx,
         is_fr,
     ))
+}
+
+#[derive(Clone, Copy)]
+enum StaticPage {
+    Urls,
+    Credits,
+    Omnibox,
+    History,
+    Downloads,
+}
+
+#[inline]
+fn own_triple(t: (String, String, String)) -> (Cow<'static, str>, Cow<'static, str>, Cow<'static, str>) {
+    (Cow::Owned(t.0), Cow::Owned(t.1), Cow::Owned(t.2))
+}
+
+fn cached_static_page(page: StaticPage, is_fr: bool) -> (&'static str, &'static str, &'static str) {
+    static URLS_EN: OnceLock<(String, String, String)> = OnceLock::new();
+    static URLS_FR: OnceLock<(String, String, String)> = OnceLock::new();
+    static CREDITS_EN: OnceLock<(String, String, String)> = OnceLock::new();
+    static CREDITS_FR: OnceLock<(String, String, String)> = OnceLock::new();
+    static OMNIBOX_EN: OnceLock<(String, String, String)> = OnceLock::new();
+    static OMNIBOX_FR: OnceLock<(String, String, String)> = OnceLock::new();
+    static HISTORY_EN: OnceLock<(String, String, String)> = OnceLock::new();
+    static HISTORY_FR: OnceLock<(String, String, String)> = OnceLock::new();
+    static DOWNLOADS_EN: OnceLock<(String, String, String)> = OnceLock::new();
+    static DOWNLOADS_FR: OnceLock<(String, String, String)> = OnceLock::new();
+
+    let res = match (page, is_fr) {
+        (StaticPage::Urls, false) => URLS_EN.get_or_init(|| render_urls_body(false)),
+        (StaticPage::Urls, true) => URLS_FR.get_or_init(|| render_urls_body(true)),
+        (StaticPage::Credits, false) => CREDITS_EN.get_or_init(|| render_credits_body(false)),
+        (StaticPage::Credits, true) => CREDITS_FR.get_or_init(|| render_credits_body(true)),
+        (StaticPage::Omnibox, false) => OMNIBOX_EN.get_or_init(|| render_omnibox_body(false)),
+        (StaticPage::Omnibox, true) => OMNIBOX_FR.get_or_init(|| render_omnibox_body(true)),
+        (StaticPage::History, false) => HISTORY_EN.get_or_init(|| render_history_body(false)),
+        (StaticPage::History, true) => HISTORY_FR.get_or_init(|| render_history_body(true)),
+        (StaticPage::Downloads, false) => DOWNLOADS_EN.get_or_init(|| render_downloads_body(false)),
+        (StaticPage::Downloads, true) => DOWNLOADS_FR.get_or_init(|| render_downloads_body(true)),
+    };
+    (res.0.as_str(), res.1.as_str(), res.2.as_str())
 }
 
 fn wrap_oled_shell(
@@ -1072,9 +1130,7 @@ fn wrap_oled_shell(
     let toast_error_prefix = serde_json::to_string(tr(is_fr, "Erreur API : ", "API error: "))
         .unwrap_or_else(|_| "\"API error: \"".into());
 
-    let safe_body_html = safe_body_html
-        .replace("<table class=\"sg-table\">", "<div class=\"sg-table-wrap\"><table class=\"sg-table\">")
-        .replace("</table>", "</table></div>");
+    // Table builders emit `<div class="sg-table-wrap"><table class="sg-table">...</table></div>` directly.
 
     format!(
         r#"<!DOCTYPE html>
@@ -1849,7 +1905,7 @@ fn render_gpu_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, 
 fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, String) {
     let mut html = String::with_capacity(ctx.processes.len() * 384 + 256);
     html.push_str(
-        "<table class=\"sg-table\"><thead><tr>\
+        "<div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>PID</th><th>Type</th><th>Title</th><th>CPU %</th><th>RAM (MB)</th><th>GPU (MB)</th><th>Actions</th>\
          </tr></thead><tbody>",
     );
@@ -1882,7 +1938,7 @@ fn render_process_manager_body(ctx: &InternalPageContext, is_fr: bool) -> (Strin
     if ctx.processes.is_empty() {
         html.push_str("<tr><td colspan=\"7\" class=\"sg-muted\">No live child processes reported yet.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.processes).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -1895,7 +1951,7 @@ fn render_net_internals_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn primary\" data-api-action=\"/api/dns/clear_cache\" data-api-payload=\"{{}}\">{}</button>\
          </div>\
-         <table class=\"sg-table\"><thead><tr>\
+         <div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Time</th><th>Protocol</th><th>Host</th><th>Status</th><th>Latency</th><th>Mullvad</th>\
          </tr></thead><tbody>",
         HtmlEscaped(flush_lbl)
@@ -1922,7 +1978,7 @@ fn render_net_internals_body(ctx: &InternalPageContext, is_fr: bool) -> (String,
     if ctx.net_events.is_empty() {
         html.push_str("<tr><td colspan=\"6\" class=\"sg-muted\">No recent network socket events recorded.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.net_events).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -1932,7 +1988,7 @@ fn render_crashes_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
     html.push_str(
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn danger\" data-api-action=\"/api/crashes/purge\" data-api-payload=\"{}\">Clear Local Crash Journal</button>\
-         </div><table class=\"sg-table\"><thead><tr>\
+         </div><div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>ID</th><th>Timestamp</th><th>Process</th><th>Reason</th><th>Recovered Tabs</th>\
          </tr></thead><tbody>",
     );
@@ -1951,7 +2007,7 @@ fn render_crashes_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
     if ctx.crashes.is_empty() {
         html.push_str("<tr><td colspan=\"5\" class=\"sg-muted\">Zero crashes recorded. Local-only Crash Guard active.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.crashes).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2018,7 +2074,7 @@ fn render_sandbox_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Stri
 fn render_media_internals_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
     let mut html = String::with_capacity(ctx.media_streams.len() * 224 + 256);
     html.push_str(
-        "<table class=\"sg-table\"><thead><tr>\
+        "<div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Tab</th><th>Codec</th><th>Resolution</th><th>HW Decode</th><th>DRM</th><th>State</th>\
          </tr></thead><tbody>",
     );
@@ -2040,7 +2096,7 @@ fn render_media_internals_body(ctx: &InternalPageContext, _is_fr: bool) -> (Stri
     if ctx.media_streams.is_empty() {
         html.push_str("<tr><td colspan=\"6\" class=\"sg-muted\">No active audio/video playback pipelines.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.media_streams).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2048,7 +2104,7 @@ fn render_media_internals_body(ctx: &InternalPageContext, _is_fr: bool) -> (Stri
 fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
     let mut html = String::with_capacity(ctx.policies.len() * 224 + 256);
     html.push_str(
-        "<table class=\"sg-table\"><thead><tr>\
+        "<div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Policy Key</th><th>Value</th><th>Source</th><th>Enforcement</th>\
          </tr></thead><tbody>",
     );
@@ -2071,7 +2127,7 @@ fn render_policy_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
     if ctx.policies.is_empty() {
         html.push_str("<tr><td colspan=\"4\" class=\"sg-muted\">No active enterprise or hardening policies reported.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.policies).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2085,7 +2141,7 @@ fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
         "<div style=\"margin-bottom:14px;display:flex;gap:10px\">\
          <button class=\"sg-btn primary\" data-api-action=\"/api/tracing/toggle\" data-api-payload='{{\"active\":true}}'>{start}</button>\
          <button class=\"sg-btn\" data-api-action=\"/api/tracing/toggle\" data-api-payload='{{\"active\":false}}'>{stop}</button>\
-         </div><table class=\"sg-table\"><thead><tr>\
+         </div><div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Event</th><th>Category</th><th>Duration (ms)</th><th>Timestamp (us)</th>\
          </tr></thead><tbody>",
         start = HtmlEscaped(start_lbl),
@@ -2104,7 +2160,7 @@ fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
     if ctx.trace_events.is_empty() {
         html.push_str("<tr><td colspan=\"4\" class=\"sg-muted\">Click Start Trace to record local frame & IPC spans.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.trace_events).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2112,7 +2168,7 @@ fn render_tracing_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Strin
 fn render_histograms_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, String, String) {
     let mut html = String::with_capacity(ctx.histograms.len() * 192 + 256);
     html.push_str(
-        "<table class=\"sg-table\"><thead><tr>\
+        "<div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Histogram</th><th>Samples</th><th>Mean (ms)</th><th>P95 (ms)</th><th>Max (ms)</th>\
          </tr></thead><tbody>",
     );
@@ -2130,7 +2186,7 @@ fn render_histograms_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, S
     if ctx.histograms.is_empty() {
         html.push_str("<tr><td colspan=\"5\" class=\"sg-muted\">No local histogram samples collected yet.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.histograms).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2139,7 +2195,7 @@ fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Stri
     let discard_lbl = tr(is_fr, "Mettre en veille", "Discard Now");
     let mut html = String::with_capacity(ctx.tab_discards.len() * 320 + 256);
     html.push_str(
-        "<table class=\"sg-table\"><thead><tr>\
+        "<div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Tab</th><th>RAM (MB)</th><th>Idle (s)</th><th>State</th><th>Action</th>\
          </tr></thead><tbody>",
     );
@@ -2168,7 +2224,7 @@ fn render_discards_body(ctx: &InternalPageContext, is_fr: bool) -> (String, Stri
     if ctx.tab_discards.is_empty() {
         html.push_str("<tr><td colspan=\"5\" class=\"sg-muted\">All open tabs are currently active.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.tab_discards).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2307,7 +2363,7 @@ fn render_logger_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
     html.push_str(
         "<div style=\"margin-bottom:14px\">\
          <button class=\"sg-btn\" data-api-action=\"/api/shields/logger_toggle\" data-api-payload='{\"enabled\":true,\"clear\":true}'>Clear Log</button>\
-         </div><table class=\"sg-table\"><thead><tr>\
+         </div><div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Time</th><th>Level</th><th>Source</th><th>Target</th><th>Rule</th><th>Action</th>\
          </tr></thead><tbody>",
     );
@@ -2328,7 +2384,7 @@ fn render_logger_body(ctx: &InternalPageContext, _is_fr: bool) -> (String, Strin
     if ctx.log_entries.is_empty() {
         html.push_str("<tr><td colspan=\"6\" class=\"sg-muted\">No shield or network log entries recorded yet.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.log_entries).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }
@@ -2337,7 +2393,7 @@ fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, 
     let reset_lbl = tr(is_fr, "Réinitialiser", "Reset");
     let mut html = String::with_capacity(ctx.diff_entries.len() * 256 + 256);
     html.push_str(
-        "<table class=\"sg-table\"><thead><tr>\
+        "<div class=\"sg-table-wrap\"><table class=\"sg-table\"><thead><tr>\
          <th>Setting Key</th><th>Default</th><th>Current Override</th><th>Action</th>\
          </tr></thead><tbody>",
     );
@@ -2359,7 +2415,7 @@ fn render_diff_body(ctx: &InternalPageContext, is_fr: bool) -> (String, String, 
     if ctx.diff_entries.is_empty() {
         html.push_str("<tr><td colspan=\"4\" class=\"sg-muted\">All 2,165+ settings match hardened defaults.</td></tr>");
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
     let export = serde_json::to_string(&ctx.diff_entries).unwrap_or_else(|_| "[]".into());
     (html, export, String::new())
 }

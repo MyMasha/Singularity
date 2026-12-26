@@ -4,11 +4,11 @@
   /* ============================================================================
    * AUTHENTICATED LOOPBACK IPC CLIENT (PER-SESSION 256-BIT TOKEN + POST JSON)
    * ============================================================================ */
-  const SINGULARITY_IPC_TOKEN = "__SINGULARITY_IPC_TOKEN__";
+  const SINGULARITY_IPC_TOKEN = (typeof window !== "undefined" && typeof window.__SINGULARITY_IPC_TOKEN__ === "string" && window.__SINGULARITY_IPC_TOKEN__.length > 0 && window.__SINGULARITY_IPC_TOKEN__ !== "__SINGULARITY_IPC_TOKEN__") ? window.__SINGULARITY_IPC_TOKEN__ : "__SINGULARITY_IPC_TOKEN__";
   const BOOT_PARAMS = (() => {
     try { return new URLSearchParams(window.location.search || ""); } catch (_) { return null; }
   })();
-  const IS_POPOVER_MODE = !!(BOOT_PARAMS && BOOT_PARAMS.get("popover") === "1");
+  const IS_POPOVER_MODE = !!(BOOT_PARAMS && BOOT_PARAMS.get("popover") === "1") || window.location.pathname === "/popover";
   const WINDOW_SESSION_ID = (BOOT_PARAMS && BOOT_PARAMS.get("win")) || "";
   if (IS_POPOVER_MODE && document.body) {
     document.body.classList.add("popover-mode");
@@ -294,35 +294,43 @@
       };
     }
 
+    if (fillEl && fillEl.style) {
+      if (typeof fillEl.style.setProperty === "function") {
+        fillEl.style.setProperty("--toast-duration", durationMs + "ms");
+      }
+      fillEl.style.animation = "none";
+      void fillEl.offsetWidth;
+      fillEl.style.animation = "";
+      fillEl.style.transform = "scaleX(1)";
+    }
     el.classList.add("show");
 
-    let elapsed = 0;
-    let lastTs = performance.now();
-    let paused = false;
-    el.onmouseenter = () => { paused = true; };
-    el.onmouseleave = () => { paused = false; lastTs = performance.now(); };
-
-    const step = (now) => {
-      if (mySeq !== toastRenderSeq || !el.classList.contains("show")) return;
-      if (!paused) {
-        elapsed += Math.max(0, now - lastTs);
-      }
-      lastTs = now;
-      const ratio = Math.min(1, elapsed / durationMs);
-      if (fillEl && fillEl.style) fillEl.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
-      if (elapsed >= durationMs) {
-        toastAnimRaf = 0;
+    let remainingMs = durationMs;
+    let timerStartTs = performance.now();
+    const scheduleDismiss = (delayMs) => {
+      clearTimeout(window.__toastTimer);
+      timerStartTs = performance.now();
+      window.__toastTimer = setTimeout(() => {
+        if (mySeq !== toastRenderSeq || !el.classList.contains("show")) return;
         el.classList.add("hiding");
         window.__toastTimer = setTimeout(() => {
           if (mySeq !== toastRenderSeq) return;
           dismissToast();
         }, 230);
-        return;
-      }
-      toastAnimRaf = requestAnimationFrame(step);
+      }, Math.max(40, delayMs));
     };
-    if (fillEl && fillEl.style) fillEl.style.transform = "scaleX(0)";
-    toastAnimRaf = requestAnimationFrame(step);
+    const onToastEnter = () => {
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = null;
+      remainingMs = Math.max(80, remainingMs - Math.max(0, performance.now() - timerStartTs));
+    };
+    const onToastLeave = () => {
+      if (mySeq !== toastRenderSeq || !el.classList.contains("show")) return;
+      scheduleDismiss(remainingMs);
+    };
+    el.onmouseenter = onToastEnter;
+    el.onmouseleave = onToastLeave;
+    scheduleDismiss(remainingMs);
   }
 
   /* ============================================================================
@@ -839,22 +847,26 @@
   const I18N_EN_CACHE = { btn_close: "Close" };
   let enDefaultsCaptured = false;
   let lastAppliedLang = "en";
-  function captureEnglishDefaults() {
-    if (enDefaultsCaptured) return;
-    enDefaultsCaptured = true;
-    document.querySelectorAll("[data-i18n]").forEach(el => {
+  function captureEnglishDefaults(root) {
+    const scope = root || document;
+    if (!root) {
+      if (enDefaultsCaptured) return;
+      enDefaultsCaptured = true;
+    }
+    if (!scope || !scope.querySelectorAll) return;
+    scope.querySelectorAll("[data-i18n]").forEach(el => {
       const k = el.getAttribute("data-i18n");
       if (k && !(k in I18N_EN_CACHE)) I18N_EN_CACHE[k] = el.textContent;
     });
-    document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+    scope.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
       const k = el.getAttribute("data-i18n-placeholder");
       if (k && !(k in I18N_EN_CACHE)) I18N_EN_CACHE[k] = el.getAttribute("placeholder") || "";
     });
-    document.querySelectorAll("[data-i18n-title]").forEach(el => {
+    scope.querySelectorAll("[data-i18n-title]").forEach(el => {
       const k = el.getAttribute("data-i18n-title");
       if (k && !(k in I18N_EN_CACHE)) I18N_EN_CACHE[k] = el.getAttribute("title") || "";
     });
-    document.querySelectorAll("[data-i18n-aria]").forEach(el => {
+    scope.querySelectorAll("[data-i18n-aria]").forEach(el => {
       const k = el.getAttribute("data-i18n-aria");
       if (k && !(k in I18N_EN_CACHE)) I18N_EN_CACHE[k] = el.getAttribute("aria-label") || "";
     });
@@ -1093,64 +1105,77 @@
   const FAVICON_MAX_CONCURRENT = 4;
   let faviconInFlightCount = 0;
   const faviconPendingQueue = [];
+  const faviconInFlightWaiters = new Map();
+  function applyFaviconResult(targetImg, targetFb, src, ok) {
+    if (ok) {
+      targetImg.classList.add("loaded");
+      if (targetFb) targetFb.style.opacity = "0";
+      if (targetImg.src !== src) targetImg.src = src;
+    } else {
+      try { targetImg.remove(); } catch (_) {}
+      if (targetFb) targetFb.style.opacity = "1";
+    }
+  }
   function drainFaviconQueue() {
     while (faviconInFlightCount < FAVICON_MAX_CONCURRENT && faviconPendingQueue.length > 0) {
       const job = faviconPendingQueue.shift();
       if (!job || !job.img) continue;
       const cached = faviconLoadCache.get(job.src);
       if (cached === "err") {
-        try { job.img.remove(); } catch (_) {}
-        if (job.fb) job.fb.style.opacity = "1";
+        applyFaviconResult(job.img, job.fb, job.src, false);
         continue;
       }
       if (cached === "ok") {
-        job.img.classList.add("loaded");
-        if (job.fb) job.fb.style.opacity = "0";
-        job.img.src = job.src;
+        applyFaviconResult(job.img, job.fb, job.src, true);
         continue;
       }
+      const existingWaiters = faviconInFlightWaiters.get(job.src);
+      if (existingWaiters) {
+        existingWaiters.push(job);
+        continue;
+      }
+      faviconInFlightWaiters.set(job.src, [job]);
       faviconInFlightCount++;
       let released = false;
-      const releaseSlot = () => {
+      const finishCoalesced = (ok, cacheResult) => {
         if (released) return;
         released = true;
+        if (cacheResult) setFaviconLoadCache(job.src, ok ? "ok" : "err");
+        const waiters = faviconInFlightWaiters.get(job.src) || [];
+        faviconInFlightWaiters.delete(job.src);
+        for (let i = 0; i < waiters.length; i++) {
+          const w = waiters[i];
+          if (w && w.img) applyFaviconResult(w.img, w.fb, job.src, ok);
+        }
         faviconInFlightCount = Math.max(0, faviconInFlightCount - 1);
         drainFaviconQueue();
       };
-      job.img.addEventListener("load", () => {
-        const ok = job.img.naturalWidth > 0;
-        setFaviconLoadCache(job.src, ok ? "ok" : "err");
-        if (ok) {
-          job.img.classList.add("loaded");
-          if (job.fb) job.fb.style.opacity = "0";
-        } else {
-          try { job.img.remove(); } catch (_) {}
-          if (job.fb) job.fb.style.opacity = "1";
-        }
-        releaseSlot();
+      const probe = typeof Image === "function" ? new Image() : job.img;
+      probe.addEventListener("load", () => {
+        const ok = probe.naturalWidth > 0;
+        finishCoalesced(ok, true);
       }, { once: true });
-      job.img.addEventListener("error", () => {
-        setFaviconLoadCache(job.src, "err");
-        try { job.img.remove(); } catch (_) {}
-        if (job.fb) job.fb.style.opacity = "1";
-        releaseSlot();
+      probe.addEventListener("error", () => {
+        finishCoalesced(false, true);
       }, { once: true });
-      setTimeout(releaseSlot, 8000);
-      job.img.src = job.src;
+      setTimeout(() => finishCoalesced(false, false), 8000);
+      probe.src = job.src;
     }
   }
   function scheduleFaviconLoad(img, fb, src) {
     if (!img || !src) return;
     const cached = faviconLoadCache.get(src);
     if (cached === "err") {
-      try { img.remove(); } catch (_) {}
-      if (fb) fb.style.opacity = "1";
+      applyFaviconResult(img, fb, src, false);
       return;
     }
     if (cached === "ok") {
-      img.classList.add("loaded");
-      if (fb) fb.style.opacity = "0";
-      img.src = src;
+      applyFaviconResult(img, fb, src, true);
+      return;
+    }
+    const existingWaiters = faviconInFlightWaiters.get(src);
+    if (existingWaiters) {
+      existingWaiters.push({ img, fb, src });
       return;
     }
     faviconPendingQueue.push({ img, fb, src });
@@ -1170,6 +1195,8 @@
   let bhReleaseTimer = null;
   let bhRendererActive = false;
   let bhPowerSaverChangeFn = null;
+  let bhThemeChangeFn = null;
+  let cachedNoiseRGBA128 = null;
   let activeSettingsCat = "";
   let currentBookmarks = [];
   let installedExtensions = [];
@@ -3169,6 +3196,100 @@
       }
     });
 
+    // Delegated hover preconnect (120ms dwell, 15s origin dedupe) + lightweight tab hover preview
+    const hoverPreconnectSeen = new Map();
+    let hoverPreviewTimer = 0;
+    let hoverPreviewTabId = 0;
+    let hoverPreviewEl = null;
+    function getHoverPreviewEl() {
+      if (hoverPreviewEl) return hoverPreviewEl;
+      hoverPreviewEl = document.getElementById("sg-tab-hover-preview");
+      if (!hoverPreviewEl && typeof document.createElement === "function" && document.body) {
+        hoverPreviewEl = document.createElement("div");
+        hoverPreviewEl.id = "sg-tab-hover-preview";
+        const img = document.createElement("img");
+        img.className = "sg-thp-img";
+        img.alt = "";
+        img.addEventListener("load", () => { if (img.naturalWidth > 0) img.classList.add("loaded"); });
+        img.addEventListener("error", () => { img.classList.remove("loaded"); });
+        const ttl = document.createElement("div");
+        ttl.className = "sg-thp-title";
+        const urlEl = document.createElement("div");
+        urlEl.className = "sg-thp-url";
+        hoverPreviewEl.appendChild(img);
+        hoverPreviewEl.appendChild(ttl);
+        hoverPreviewEl.appendChild(urlEl);
+        document.body.appendChild(hoverPreviewEl);
+      }
+      return hoverPreviewEl;
+    }
+    function hideTabHoverPreview() {
+      if (hoverPreviewTimer) {
+        clearTimeout(hoverPreviewTimer);
+        hoverPreviewTimer = 0;
+      }
+      hoverPreviewTabId = 0;
+      if (hoverPreviewEl && hoverPreviewEl.classList) {
+        hoverPreviewEl.classList.remove("open");
+      }
+    }
+    strip.addEventListener("pointerover", (ev) => {
+      const pill = ev.target && ev.target.closest ? ev.target.closest(".tab-pill") : null;
+      if (!pill) return;
+      const tid = Number(pill.dataset.tabId || 0);
+      if (!tid || tid === activeTabId || tid === hoverPreviewTabId) return;
+      const t = tabs.find(x => x.id === tid);
+      if (!t || !t.url || !/^https?:\/\//i.test(t.url)) { hideTabHoverPreview(); return; }
+      hideTabHoverPreview();
+      hoverPreviewTabId = tid;
+      hoverPreviewTimer = setTimeout(() => {
+        hoverPreviewTimer = 0;
+        if (hoverPreviewTabId !== tid || tid === activeTabId) return;
+        const cur = tabs.find(x => x.id === tid);
+        if (!cur || !cur.url || !/^https?:\/\//i.test(cur.url)) return;
+        try {
+          const origin = new URL(cur.url).origin;
+          const nowMs = Date.now();
+          const last = hoverPreconnectSeen.get(origin) || 0;
+          if (origin && (nowMs - last) >= 15000) {
+            hoverPreconnectSeen.set(origin, nowMs);
+            apiPost("/api/preconnect", { url: cur.url }).catch(() => {});
+          }
+        } catch (_) {}
+        const pv = getHoverPreviewEl();
+        if (!pv) return;
+        const img = pv.querySelector(".sg-thp-img");
+        const ttl = pv.querySelector(".sg-thp-title");
+        const urlEl = pv.querySelector(".sg-thp-url");
+        if (ttl) ttl.textContent = cur.title || deriveTitleFromUrl(cur.url);
+        if (urlEl) {
+          try { urlEl.textContent = new URL(cur.url).hostname; } catch (_) { urlEl.textContent = cur.url; }
+        }
+        if (img) {
+          img.classList.remove("loaded");
+          const snapUrl = "/api/tab_snapshot?url=" + encodeURIComponent(cur.url);
+          if (img.getAttribute("src") !== snapUrl) img.src = snapUrl;
+          else if (img.complete && img.naturalWidth > 0) img.classList.add("loaded");
+        }
+        const rect = pill.getBoundingClientRect ? pill.getBoundingClientRect() : null;
+        if (rect && pv.style) {
+          const maxLeft = Math.max(8, (window.innerWidth || 800) - 236);
+          pv.style.left = Math.max(8, Math.min(maxLeft, Math.round(rect.left))) + "px";
+          pv.style.top = Math.round(rect.bottom + 6) + "px";
+        }
+        pv.classList.add("open");
+      }, 120);
+    });
+    strip.addEventListener("pointerout", (ev) => {
+      const fromPill = ev.target && ev.target.closest ? ev.target.closest(".tab-pill") : null;
+      if (!fromPill) return;
+      const toPill = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest(".tab-pill") : null;
+      if (toPill === fromPill) return;
+      hideTabHoverPreview();
+    });
+    strip.addEventListener("pointerdown", hideTabHoverPreview, true);
+    strip.addEventListener("click", hideTabHoverPreview, true);
+
     // Chrome-grade Pointer-Capture Tab Drag Engine:
     // - Drag horizontally along the tab strip => smooth live reorder (zero forced reflow in pointermove!)
     // - Drag vertically out of the tab bar (or outside the window) => release on another Singularity
@@ -3573,6 +3694,7 @@
     pill.classList.toggle("pinned", !!t.pinned);
     pill.classList.toggle("sleeping", !!t.unloaded);
     pill.classList.toggle("frozen", !!t.frozen && !t.unloaded);
+    pill.classList.toggle("throttled", !!t.stage15 && !t.frozen && !t.unloaded);
     pill.classList.toggle("is-loading", !!t.isLoading);
     pill.classList.toggle("audible", !!t.audible);
     pill.classList.toggle("muted", !!t.audioMuted);
@@ -4084,6 +4206,8 @@
       window.__sgMotion.setLoadProgress(0);
     }
     tab.lastActiveAt = Date.now();
+    tab.stage15 = false;
+    tab.stage15Requested = false;
     currentZoomPct = (tab && typeof tab.zoomPct === "number") ? tab.zoomPct : 100;
     activeMuted = !!(tab && tab.audioMuted);
     syncActiveMuteVisualState(tab);
@@ -4244,6 +4368,7 @@
       showNonWebSurface(tab, { ntpDisplay: "none", suspendBh: true, hideImg: false, closeSettings: true, clearSyncDom: true, syncInsets: true, overlayFlag: overlayOpen });
       renderActiveImageViewer(tab);
     } else if (isInternalSettingsUrl(tab.url)) {
+      if (typeof ensureSettingsModalMounted === "function") ensureSettingsModalMounted();
       settingsPageEl.classList.add("open");
       showNonWebSurface(tab, { ntpDisplay: "none", suspendBh: !tutorialOpen, hideImg: true, closeSettings: false, clearSyncDom: false, syncInsets: true, overlayFlag: overlayOpen });
       switchSheetTab(sectionFromInternalUrl(tab.url), true);
@@ -5800,6 +5925,10 @@
           freezeTabStage2(t);
           frozenNow++;
           frozenBackground.push(t);
+        } else if (!t.audible && !t.stage15Requested && isMediaFreezeExemptUrl(t.url)) {
+          t.stage15Requested = true;
+          sendNativeIpc({ cmd: "soft_hibernate_tab", tab_id: t.id });
+          activeBackground.push(t);
         } else if (!isRecentlyActiveForUnload(t)) {
           stage3Due.push(t);
         } else {
@@ -5921,7 +6050,13 @@
       if (protectAudible && t.audible) continue;
       // Never CDP-freeze streaming/video/audio/meeting tabs or tabs with paused media progress
       // (freezing tears down Chromium's Windows WASAPI audio pipeline -> YouTube AUDIO_RENDERER_ERROR).
-      if (isMediaFreezeExemptUrl(t.url) || Number(t.mediaTimeSec || 0) > 0) continue;
+      if (isMediaFreezeExemptUrl(t.url) || Number(t.mediaTimeSec || 0) > 0) {
+        if (!t.audible && !t.stage15Requested && (now - (t.lastActiveAt || now) >= freezeAfterMs)) {
+          t.stage15Requested = true;
+          sendNativeIpc({ cmd: "soft_hibernate_tab", tab_id: t.id });
+        }
+        continue;
+      }
       // Never freeze a background tab whose URL duplicates any visible foreground/split pane tab.
       if (visibleUrls.has(String(t.url).trim())) continue;
       if (now - (t.lastActiveAt || now) >= freezeAfterMs) {
@@ -6178,6 +6313,7 @@
       }
     } catch (_) {}
     renderThemeGalleries();
+    if (typeof bhThemeChangeFn === "function") bhThemeChangeFn();
   }
 
   async function selectCosmicTheme(themeId, fromOnboarding) {
@@ -6398,7 +6534,77 @@
     }
   }
 
+  let onboardingMounted = false;
+  let settingsModalMounted = false;
+  const onboardingMountHooks = [];
+  const settingsMountHooks = [];
+  function registerOnboardingMountHook(fn) {
+    if (typeof fn !== "function") return;
+    if (onboardingMounted) { fn(document.getElementById("onboarding-overlay")); return; }
+    onboardingMountHooks.push(fn);
+  }
+  function registerSettingsMountHook(fn) {
+    if (typeof fn !== "function") return;
+    if (settingsModalMounted) { fn(document.getElementById("settings-modal")); return; }
+    settingsMountHooks.push(fn);
+  }
+  window.__sgOnOnboardingMount = registerOnboardingMountHook;
+  window.__sgOnSettingsMount = registerSettingsMountHook;
+
+  function ensureOnboardingMounted() {
+    if (onboardingMounted) return document.getElementById("onboarding-overlay");
+    const host = document.getElementById("onboarding-overlay");
+    const tpl = document.getElementById("tpl-onboarding-overlay");
+    if (!host) return null;
+    if (host.dataset && host.dataset.lazyMount === "1" && tpl && tpl.content) {
+      host.appendChild(tpl.content.cloneNode(true));
+      delete host.dataset.lazyMount;
+    }
+    onboardingMounted = true;
+    captureEnglishDefaults(host);
+    if (typeof wireOnboardingModalHandlers === "function") wireOnboardingModalHandlers(host);
+    while (onboardingMountHooks.length) {
+      try { onboardingMountHooks.shift()(host); } catch (_) {}
+    }
+    applyLanguage(currentLang, { force: true });
+    if (typeof upgradeAllNativeSelects === "function") upgradeAllNativeSelects(host);
+    return host;
+  }
+
+  function ensureSettingsModalMounted() {
+    if (settingsModalMounted) return document.getElementById("settings-modal");
+    const host = document.getElementById("settings-modal");
+    const tpl = document.getElementById("tpl-settings-modal");
+    if (!host) return null;
+    if (host.dataset && host.dataset.lazyMount === "1" && tpl && tpl.content) {
+      host.appendChild(tpl.content.cloneNode(true));
+      delete host.dataset.lazyMount;
+    }
+    settingsModalMounted = true;
+    captureEnglishDefaults(host);
+    if (typeof wireSettingsModalHandlers === "function") wireSettingsModalHandlers(host);
+    while (settingsMountHooks.length) {
+      try { settingsMountHooks.shift()(host); } catch (_) {}
+    }
+    applyLanguage(currentLang, { force: true });
+    if (typeof upgradeAllNativeSelects === "function") upgradeAllNativeSelects(host);
+    host.querySelectorAll("[data-setting-key]").forEach((el) => {
+      const k = el.dataset.settingKey;
+      if (k && Object.prototype.hasOwnProperty.call(visualRegistryState, k)) {
+        applyRegistryValueToControl(el, visualRegistryState[k]);
+      }
+    });
+    if (typeof syncStartupModeUI === "function") syncStartupModeUI();
+    if (typeof syncAppearanceLiveToggles === "function") syncAppearanceLiveToggles();
+    if (typeof syncRamModeUI === "function") syncRamModeUI();
+    if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
+    return host;
+  }
+  window.__sgEnsureOnboardingMounted = ensureOnboardingMounted;
+  window.__sgEnsureSettingsMounted = ensureSettingsModalMounted;
+
   function openTutorialWizard(startStep, isFirstLaunchMandatory) {
+    ensureOnboardingMounted();
     tutorialMandatoryLock = !!isFirstLaunchMandatory;
     if (tutorialMandatoryLock) {
       tutorialStep = 0;
@@ -7167,6 +7373,17 @@
         targetTab.frozenAt = targetTab.frozen ? (targetTab.frozenAt || Date.now()) : 0;
         updateSingleTabPill(targetTab);
         updateRamStatusUI();
+      }
+      if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.is_loading !== "boolean" && typeof msg.unloaded !== "boolean" && typeof msg.throttled !== "boolean") return;
+    }
+
+    if (typeof msg.throttled === "boolean") {
+      const targetTabId = (typeof msg.tab_id === "number" && msg.tab_id > 0) ? msg.tab_id : activeTabId;
+      const targetTab = tabs.find(t => t.id === targetTabId);
+      if (targetTab && !!targetTab.stage15 !== msg.throttled) {
+        targetTab.stage15 = !!msg.throttled;
+        if (!msg.throttled) targetTab.stage15Requested = false;
+        updateSingleTabPill(targetTab);
       }
       if (!msg.url && !msg.title && !msg.nav_to_home && !msg.nav_restore_web && typeof msg.is_loading !== "boolean" && typeof msg.unloaded !== "boolean") return;
     }
@@ -8371,6 +8588,7 @@
   }
 
   async function openSheet(tabName) {
+    ensureSettingsModalMounted();
     if (!bootInitialized) userMutatedTabsBeforeBoot = true;
     const sec = tabName || "general";
     const targetUrl = internalUrlForSection(sec);
@@ -8585,7 +8803,6 @@
       if (visualRegistryHydrated && !force) return;
     }
     const controls = Array.from(document.querySelectorAll("#settings-modal [data-setting-key]"));
-    if (!controls.length) return;
     const livePrefixes = ["omnibox.", "bookmarks.", "ui."];
     const lazyPrefixes = ["shields.", "performance.", "history."];
     let prefixes;
@@ -8598,7 +8815,9 @@
       visualRegistryHydrated = true;
       prefixes = needLive ? livePrefixes.concat(lazyPrefixes) : lazyPrefixes;
     }
-    const keysWanted = new Set(controls.map(el => el.dataset.settingKey).filter(Boolean));
+    const keysWanted = controls.length
+      ? new Set(controls.map(el => el.dataset.settingKey).filter(Boolean))
+      : null;
     try {
       const results = await Promise.all(
         prefixes.map(p => apiFetch(`/api/settings/query?cat=&q=${encodeURIComponent(p)}&scroll=0&height=6000&row_h=40`).then(r => r.json()).catch(() => null))
@@ -8606,7 +8825,7 @@
       for (const vp of results) {
         if (!vp || !Array.isArray(vp.rows)) continue;
         for (const row of vp.rows) {
-          if (!keysWanted.has(row.key)) continue;
+          if (keysWanted && !keysWanted.has(row.key)) continue;
           visualRegistryState[row.key] = row.val_raw;
           applyLiveVisualSettingEffect(row.key, row.val_raw);
         }
@@ -11340,6 +11559,22 @@
    * ============================================================================ */
   let bootInitialized = false;
   let lastStateRev = 0;
+  let lastDownloadsRev = 0;
+  let lastDownloadsCache = null;
+  async function fetchDownloadsListRev(useJsonHelper, fn) {
+    const qs = lastDownloadsRev > 0 ? ("?rev=" + lastDownloadsRev) : "";
+    const resp = useJsonHelper
+      ? await fn("/api/downloads/list" + qs)
+      : await apiFetch("/api/downloads/list" + qs).then(x => x.json()).catch(() => null);
+    if (resp && typeof resp.rev === "number") lastDownloadsRev = resp.rev;
+    if (resp && resp.unchanged === true && lastDownloadsCache) {
+      return { ...lastDownloadsCache, unchanged: true };
+    }
+    if (resp && Array.isArray(resp.records)) {
+      lastDownloadsCache = resp;
+    }
+    return resp;
+  }
   let stateFetchInFlight = false;
 
   async function refreshHeaderState(forceFull) {
@@ -11477,9 +11712,17 @@
         hydrateSearchEnginesFromApi();
         syncStartupModeUI();
         syncAppearanceLiveToggles();
-        setTimeout(() => {
-          hydrateVisualRegistrySettings(false, true);
-        }, 350);
+        if (st.boot_settings && typeof st.boot_settings === "object") {
+          for (const [k, v] of Object.entries(st.boot_settings)) {
+            visualRegistryState[k] = v;
+            applyLiveVisualSettingEffect(k, v);
+          }
+          liveVisualRegistryHydrated = true;
+        } else {
+          setTimeout(() => {
+            hydrateVisualRegistrySettings(false, true);
+          }, 350);
+        }
         renderBookmarksStrip();
         if (window.__v3 && window.__v3.refreshNtpRecentLinks) window.__v3.refreshNtpRecentLinks(true);
         if (!IS_POPOVER_MODE && typeof window.__sgScheduleStartupUpdateCheck === "function") {
@@ -11727,7 +11970,7 @@
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     const vsSource = `attribute vec2 a_pos; void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
-    const fsSource = `
+    const fsCommonHeader = `
       precision highp float;
       uniform vec2 u_res;
       uniform float u_time;
@@ -11775,6 +12018,14 @@
         return col;
       }
 
+      vec3 tonemap(vec3 accumColor) {
+        vec3 x = max(vec3(0.0), accumColor);
+        vec3 mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+        return pow(clamp(mapped, 0.0, 1.0), vec3(0.92));
+      }
+    `;
+
+    const fsBlackHole = fsCommonHeader + `
       vec3 geodesicAccel(vec3 p, float h2) {
         float r2 = max(dot(p, p), 0.04);
         float r = sqrt(r2);
@@ -11824,6 +12075,75 @@
         return vec4(beamedCol * density * beaming * 1.10, alpha);
       }
 
+      void main() {
+        vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / max(min(u_res.x, u_res.y), 1.0);
+        float p = clamp(u_plunge, 0.0, 1.0);
+        float pSmooth = p * p * (3.0 - 2.0 * p);
+        float pDive = pow(p, 1.85);
+        uv.x -= u_offsetX * (1.0 - pSmooth);
+
+        float camDist = mix(15.6, 0.82, pDive);
+        float elev = mix(0.176 + u_mouse.y * 0.04, 0.052, pSmooth);
+        float azim = u_time * 0.032 + u_mouse.x * 0.07 * (1.0 - pSmooth) + pDive * 0.65;
+        vec3 ro = vec3(camDist * cos(elev) * sin(azim), camDist * sin(elev), camDist * cos(elev) * cos(azim));
+
+        vec3 forward = normalize(-ro);
+        float roll = -0.155 * (1.0 - pSmooth) + pDive * 0.42;
+        vec3 right0 = normalize(cross(forward, vec3(0.0, 1.0, 0.0)));
+        vec3 up0 = cross(right0, forward);
+        vec3 right = right0 * cos(roll) + up0 * sin(roll);
+        vec3 up = -right0 * sin(roll) + up0 * cos(roll);
+        float focal = mix(1.56, 0.64, clamp(pow(p, 0.82), 0.0, 1.0));
+        vec3 rd = normalize(forward * focal + uv.x * right + uv.y * up);
+
+        vec3 accumColor = vec3(0.0);
+        vec3 pos = ro;
+        vec3 vel = rd;
+        float h2 = dot(cross(pos, vel), cross(pos, vel));
+        float transmittance = 1.0;
+        float captured = 0.0;
+        float closestR = 100.0;
+        float spinPhase = u_time * 0.56 + pDive * 2.2;
+
+        for (int i = 0; i < 32; i++) {
+          float r = length(pos);
+          closestR = min(closestR, r);
+          if (r <= 1.015) { captured = 1.0; break; }
+          if (r > 26.0 && i > 6) { break; }
+
+          float dt = clamp(0.22 * (r - 0.90), 0.075, 1.15);
+          vec3 a1 = geodesicAccel(pos, h2);
+          vec3 midPos = pos + vel * (0.5 * dt);
+          vec3 midVel = vel + a1 * (0.5 * dt);
+          vec3 a2 = geodesicAccel(midPos, h2);
+
+          vec3 prevPos = pos;
+          pos += midVel * dt;
+          vel = normalize(vel + a2 * dt);
+
+          if (prevPos.y * pos.y <= 0.0) {
+            float frac = abs(prevPos.y) / (abs(prevPos.y) + abs(pos.y) + 1e-6);
+            vec3 hit = mix(prevPos, pos, frac);
+            if (length(hit) > 1.03) {
+              vec4 disk = evaluateAccretionDisk(hit, vel, spinPhase);
+              accumColor += disk.rgb * transmittance;
+              transmittance *= (1.0 - disk.a);
+              if (transmittance < 0.025) break;
+            }
+          }
+        }
+
+        float photonGlow = exp(-max(closestR - 1.50, 0.0) * 8.4) * (1.0 - captured);
+        accumColor += u_colGlow * photonGlow * 0.44 * transmittance;
+        if (captured < 0.5 && transmittance > 0.01) {
+          float nebGlow = exp(-length(uv) * 1.6);
+          accumColor += (renderStarfield(vel, pSmooth) + u_bgTint * nebGlow) * transmittance;
+        }
+        gl_FragColor = vec4(tonemap(accumColor), 1.0);
+      }
+    `;
+
+    const fsSolar = fsCommonHeader + `
       vec3 renderSolarOrEclipse(vec3 ro, vec3 rd, vec2 uv, bool isEclipse) {
         float radius = isEclipse ? 2.48 : 2.72;
         float b = dot(ro, rd);
@@ -11843,7 +12163,6 @@
                     + u_colOuter * exp(-dOut * 0.24) * (0.18 + 0.36 * rays);
 
         if (isEclipse) {
-          // Diamond-ring solar prominence flare at upper-right limb
           vec2 flareDir = normalize(vec2(0.74, 0.58));
           vec2 uvDir = normalize(uv + vec2(1e-5));
           float align = pow(max(dot(uvDir, flareDir), 0.0), 18.0);
@@ -11858,7 +12177,6 @@
           vec3 hitP = ro + rd * tHit;
           vec3 n = normalize(hitP);
           float ndv = clamp(dot(n, -rd), 0.0, 1.0);
-
           if (isEclipse) {
             float rim = pow(1.0 - ndv, 5.5);
             vec3 moonNoise = texture2D(u_noise, vec2(atan(n.z, n.x) * 0.45, asin(clamp(n.y, -1.0, 1.0)) * 0.8)).rgb;
@@ -11867,16 +12185,13 @@
           } else {
             float lon = atan(n.z, n.x) + u_time * 0.065;
             float lat = asin(clamp(n.y, -1.0, 1.0));
-            vec2 suv1 = vec2(lon * 0.318309, lat * 0.63662 + u_time * 0.010);
-            vec2 suv2 = vec2(lon * 0.79577 - u_time * 0.024, lat * 1.48 - u_time * 0.015);
-            vec3 s1 = texture2D(u_noise, suv1).rgb;
-            vec3 s2 = texture2D(u_noise, suv2).rgb;
+            vec3 s1 = texture2D(u_noise, vec2(lon * 0.318309, lat * 0.63662 + u_time * 0.010)).rgb;
+            vec3 s2 = texture2D(u_noise, vec2(lon * 0.79577 - u_time * 0.024, lat * 1.48 - u_time * 0.015)).rgb;
             float gran = s1.r * 0.48 + s2.g * 0.34 + s2.b * 0.18;
             float spots = smoothstep(0.22, 0.35, s1.r * 0.62 + s1.b * 0.38);
             float activeFlares = smoothstep(0.66, 0.92, s1.b * 0.56 + s2.r * 0.44);
             float limbDark = pow(ndv, 0.44);
             float chromoRim = pow(1.0 - ndv, 3.0);
-
             vec3 surf = mix(u_colOuter, u_colMid, clamp(gran * 1.30 * spots, 0.0, 1.0));
             surf = mix(surf, u_colHot, clamp(limbDark * (0.42 + 0.58 * gran) + activeFlares * 0.88, 0.0, 1.0));
             surf += u_colGlow * chromoRim * 1.35;
@@ -11889,20 +12204,42 @@
         return result;
       }
 
+      void main() {
+        vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / max(min(u_res.x, u_res.y), 1.0);
+        float p = clamp(u_plunge, 0.0, 1.0);
+        float pSmooth = p * p * (3.0 - 2.0 * p);
+        float pDive = pow(p, 1.85);
+        uv.x -= u_offsetX * (1.0 - pSmooth);
+
+        float camDist = mix(15.6, 0.82, pDive);
+        float elev = mix(0.176 + u_mouse.y * 0.04, 0.052, pSmooth);
+        float azim = u_time * 0.032 + u_mouse.x * 0.07 * (1.0 - pSmooth) + pDive * 0.65;
+        vec3 ro = vec3(camDist * cos(elev) * sin(azim), camDist * sin(elev), camDist * cos(elev) * cos(azim));
+        vec3 forward = normalize(-ro);
+        float roll = -0.155 * (1.0 - pSmooth) + pDive * 0.42;
+        vec3 right0 = normalize(cross(forward, vec3(0.0, 1.0, 0.0)));
+        vec3 up0 = cross(right0, forward);
+        vec3 right = right0 * cos(roll) + up0 * sin(roll);
+        vec3 up = -right0 * sin(roll) + up0 * cos(roll);
+        float focal = mix(1.56, 0.64, clamp(pow(p, 0.82), 0.0, 1.0));
+        vec3 rd = normalize(forward * focal + uv.x * right + uv.y * up);
+        gl_FragColor = vec4(tonemap(renderSolarOrEclipse(ro, rd, uv, u_themeMode >= 1.5)), 1.0);
+      }
+    `;
+
+    const fsNature = fsCommonHeader + `
       vec3 renderNatureScene(vec2 uv, float mode) {
         vec3 result = vec3(0.0);
         float t = u_time;
         vec2 p = uv + vec2(u_mouse.x * 0.04, u_mouse.y * 0.025);
 
         if (mode < 3.5) {
-          // Mode 3: Emerald Forest (layered pines, mist, sunlit god rays, fireflies)
           float skyGrad = clamp(p.y * 0.9 + 0.55, 0.0, 1.0);
           vec3 col = mix(u_colOuter * 1.4, u_colMid * 0.55, skyGrad);
           float rayAngle = p.x * 1.6 - p.y * 0.65 + 0.25;
           float nRay = texture2D(u_noise, vec2(rayAngle * 0.35 + t * 0.008, 0.2)).r;
           float beams = pow(max(0.0, 1.0 - abs(rayAngle) * 0.72), 2.0) * (0.45 + 0.85 * nRay) * smoothstep(-0.25, 0.55, p.y);
           col += u_colHot * beams * 0.42;
-
           for (int l = 0; l < 4; l++) {
             float fl = float(l);
             float scale = 2.6 + fl * 1.9;
@@ -11916,14 +12253,11 @@
             vec3 layerCol = mix(u_colOuter * (1.2 - fl * 0.22), u_colMid * 0.42, (3.0 - fl) * 0.25);
             col = mix(col, layerCol, mask);
           }
-
           vec2 fUv = p * 9.0 + vec2(t * 0.06, -t * 0.08);
           vec3 fn = texture2D(u_noise, fUv * 0.09).rgb;
           float firefly = smoothstep(0.84, 0.98, fn.r * fn.g) * (0.5 + 0.5 * sin(t * 2.4 + fn.b * 12.0));
-          col += u_colHot * firefly * 0.95;
-          result = col;
+          result = col + u_colHot * firefly * 0.95;
         } else if (mode < 4.5) {
-          // Mode 4: Deep Ocean (horizon, animated swells, moonlight/sunlight shimmer path)
           float horizon = 0.06;
           if (p.y >= horizon) {
             float sy = clamp((p.y - horizon) * 1.6, 0.0, 1.0);
@@ -11931,8 +12265,7 @@
             float moonDist = length(p - vec2(0.18, 0.28));
             sky += u_colHot * exp(-moonDist * 8.5) * 1.15 + u_colGlow * exp(-moonDist * 2.4) * 0.35;
             vec3 cl = texture2D(u_noise, vec2(p.x * 0.25 + t * 0.008, p.y * 0.45)).rgb;
-            sky += u_colGlow * smoothstep(0.45, 0.85, cl.r) * (1.0 - sy) * 0.16;
-            result = sky;
+            result = sky + u_colGlow * smoothstep(0.45, 0.85, cl.r) * (1.0 - sy) * 0.16;
           } else {
             float depth = max(horizon - p.y, 0.004);
             vec2 wp = vec2(p.x / (depth * 1.85), 0.35 / depth);
@@ -11943,39 +12276,28 @@
             float reflSpread = 0.06 + depth * 0.55;
             float reflMask = exp(-pow((p.x - 0.18 + (wave - 0.5) * 0.14) / reflSpread, 2.0));
             float sparkle = pow(clamp(wave, 0.0, 1.0), 3.0) * reflMask;
-            water += u_colHot * sparkle * 1.45 + u_colGlow * exp(-depth * 7.5) * 0.36;
-            result = water;
+            result = water + u_colHot * sparkle * 1.45 + u_colGlow * exp(-depth * 7.5) * 0.36;
           }
         } else if (mode < 5.5) {
-          // Mode 5: Crystal River (winding stream valley with flowing turquoise caustics)
           float curve = sin(p.y * 3.4 + 0.5) * 0.18 + cos(p.y * 1.8) * 0.08;
           float riverHalfW = mix(0.08, 0.34, clamp(0.55 - p.y, 0.0, 1.0));
           float distR = abs(p.x - curve);
           float inRiver = smoothstep(riverHalfW + 0.05, riverHalfW - 0.03, distR);
-
-          vec2 flowUv1 = vec2((p.x - curve) * 1.4, p.y * 1.6 + t * 0.18);
-          vec2 flowUv2 = vec2((p.x - curve) * 2.6 + 0.3, p.y * 2.8 + t * 0.27);
-          vec3 c1 = texture2D(u_noise, flowUv1 * 0.28).rgb;
-          vec3 c2 = texture2D(u_noise, flowUv2 * 0.28).rgb;
+          vec3 c1 = texture2D(u_noise, vec2((p.x - curve) * 1.4, p.y * 1.6 + t * 0.18) * 0.28).rgb;
+          vec3 c2 = texture2D(u_noise, vec2((p.x - curve) * 2.6 + 0.3, p.y * 2.8 + t * 0.27) * 0.28).rgb;
           float caustics = pow(clamp(c1.r * 0.55 + c2.g * 0.55, 0.0, 1.0), 2.4);
-
-          vec3 riverCol = mix(u_colOuter * 1.4, u_colMid * 0.95, 0.45 + 0.55 * c1.b);
-          riverCol += u_colHot * caustics * 0.95 + u_colGlow * smoothstep(riverHalfW - 0.06, riverHalfW, distR) * 0.22;
-
+          vec3 riverCol = mix(u_colOuter * 1.4, u_colMid * 0.95, 0.45 + 0.55 * c1.b)
+                        + u_colHot * caustics * 0.95 + u_colGlow * smoothstep(riverHalfW - 0.06, riverHalfW, distR) * 0.22;
           vec3 bankN = texture2D(u_noise, vec2(p.x * 0.32, p.y * 0.32 + 0.15)).rgb;
           vec3 bankCol = mix(u_colOuter * 0.85, u_colMid * 0.35, bankN.r * 0.7);
           float mist = exp(-max(p.y + 0.15, 0.0) * 2.2) * 0.16;
           vec3 col = mix(bankCol, riverCol, inRiver) + u_colGlow * mist;
-          float skyMask = smoothstep(0.18, 0.46, p.y);
-          vec3 skyCol = mix(u_colMid * 0.55, u_colOuter * 1.1, clamp(p.y, 0.0, 1.0));
-          result = mix(col, skyCol, skyMask);
+          result = mix(col, mix(u_colMid * 0.55, u_colOuter * 1.1, clamp(p.y, 0.0, 1.0)), smoothstep(0.18, 0.46, p.y));
         } else {
-          // Mode 6: Alpine Mountains (layered ridges, snow peaks, drifting clouds & alpenglow)
           float sy = clamp(p.y * 0.85 + 0.48, 0.0, 1.0);
           vec3 col = mix(u_colHot * 0.48, u_colOuter * 1.15, pow(sy, 0.78));
           vec3 cl1 = texture2D(u_noise, vec2(p.x * 0.22 + t * 0.010, p.y * 0.35)).rgb;
           col += u_colGlow * smoothstep(0.46, 0.88, cl1.r) * smoothstep(0.02, 0.48, p.y) * 0.22;
-
           for (int m = 0; m < 4; m++) {
             float fm = float(m);
             vec3 mn1 = texture2D(u_noise, vec2(p.x * (0.14 + fm * 0.07) + fm * 0.31, 0.25 + fm * 0.17)).rgb;
@@ -11985,8 +12307,7 @@
             float snow = smoothstep(ridgeH - 0.055, ridgeH - 0.010, p.y) * smoothstep(0.02, 0.18, ridgeH);
             vec3 mCol = mix(u_colMid * (0.62 - fm * 0.12), u_colOuter * (1.2 - fm * 0.16), fm * 0.3);
             mCol = mix(mCol, u_colHot * 0.92, snow * (0.65 - fm * 0.12));
-            float fog = exp(-max(p.y - (ridgeH - 0.18), 0.0) * 6.5) * 0.16;
-            col += u_colGlow * fog;
+            col += u_colGlow * exp(-max(p.y - (ridgeH - 0.18), 0.0) * 6.5) * 0.16;
             col = mix(col, mCol, mask);
           }
           result = col;
@@ -11998,91 +12319,22 @@
         vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / max(min(u_res.x, u_res.y), 1.0);
         float p = clamp(u_plunge, 0.0, 1.0);
         float pSmooth = p * p * (3.0 - 2.0 * p);
-        float pDive = pow(p, 1.85);
-
         uv.x -= u_offsetX * (1.0 - pSmooth);
-
-        float camDist = mix(15.6, 0.82, pDive);
-        float elev = mix(0.176 + u_mouse.y * 0.04, 0.052, pSmooth);
-        float azim = u_time * 0.032 + u_mouse.x * 0.07 * (1.0 - pSmooth) + pDive * 0.65;
-
-        vec3 ro = vec3(
-          camDist * cos(elev) * sin(azim),
-          camDist * sin(elev),
-          camDist * cos(elev) * cos(azim)
-        );
-
-        vec3 forward = normalize(-ro);
-        vec3 worldUp = vec3(0.0, 1.0, 0.0);
-        float roll = -0.155 * (1.0 - pSmooth) + pDive * 0.42;
-        vec3 right0 = normalize(cross(forward, worldUp));
-        vec3 up0 = cross(right0, forward);
-        vec3 right = right0 * cos(roll) + up0 * sin(roll);
-        vec3 up = -right0 * sin(roll) + up0 * cos(roll);
-
-        float focal = mix(1.56, 0.64, clamp(pow(p, 0.82), 0.0, 1.0));
-        vec3 rd = normalize(forward * focal + uv.x * right + uv.y * up);
-
-        vec3 accumColor = vec3(0.0);
-
-        if (u_themeMode >= 2.5) {
-          accumColor = renderNatureScene(uv, u_themeMode);
-        } else if (u_themeMode >= 0.5) {
-          accumColor = renderSolarOrEclipse(ro, rd, uv, u_themeMode >= 1.5);
-        } else {
-          vec3 pos = ro;
-          vec3 vel = rd;
-          vec3 hVec = cross(pos, vel);
-          float h2 = dot(hVec, hVec);
-
-          float transmittance = 1.0;
-          float captured = 0.0;
-          float closestR = 100.0;
-          float spinPhase = u_time * 0.56 + pDive * 2.2;
-
-          for (int i = 0; i < 32; i++) {
-            float r = length(pos);
-            closestR = min(closestR, r);
-            if (r <= 1.015) { captured = 1.0; break; }
-            if (r > 26.0 && i > 6) { break; }
-
-            float dt = clamp(0.22 * (r - 0.90), 0.075, 1.15);
-            vec3 a1 = geodesicAccel(pos, h2);
-            vec3 midPos = pos + vel * (0.5 * dt);
-            vec3 midVel = vel + a1 * (0.5 * dt);
-            vec3 a2 = geodesicAccel(midPos, h2);
-
-            vec3 prevPos = pos;
-            pos += midVel * dt;
-            vel = normalize(vel + a2 * dt);
-
-            if (prevPos.y * pos.y <= 0.0) {
-              float frac = abs(prevPos.y) / (abs(prevPos.y) + abs(pos.y) + 1e-6);
-              vec3 hit = mix(prevPos, pos, frac);
-              if (length(hit) > 1.03) {
-                vec4 disk = evaluateAccretionDisk(hit, vel, spinPhase);
-                accumColor += disk.rgb * transmittance;
-                transmittance *= (1.0 - disk.a);
-                if (transmittance < 0.025) break;
-              }
-            }
-          }
-
-          float photonGlow = exp(-max(closestR - 1.50, 0.0) * 8.4) * (1.0 - captured);
-          accumColor += u_colGlow * photonGlow * 0.44 * transmittance;
-
-          if (captured < 0.5 && transmittance > 0.01) {
-            float nebGlow = exp(-length(uv) * 1.6);
-            accumColor += (renderStarfield(vel, pSmooth) + u_bgTint * nebGlow) * transmittance;
-          }
-        }
-
-        vec3 x = max(vec3(0.0), accumColor);
-        vec3 mapped = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
-        mapped = pow(clamp(mapped, 0.0, 1.0), vec3(0.92));
-        gl_FragColor = vec4(mapped, 1.0);
+        gl_FragColor = vec4(tonemap(renderNatureScene(uv, u_themeMode)), 1.0);
       }
     `;
+
+    const fsSources = {
+      black_hole: fsBlackHole,
+      solar: fsSolar,
+      nature: fsNature
+    };
+
+    function familyForShaderMode(mode) {
+      if (mode >= 2.5) return "nature";
+      if (mode >= 0.5) return "solar";
+      return "black_hole";
+    }
 
     function compileShader(type, src) {
       const s = gl.createShader(type);
@@ -12093,36 +12345,71 @@
     }
 
     const vs = compileShader(gl.VERTEX_SHADER, vsSource);
-    const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
-    if (!vs || !fs) { initCanvas2DFallback(canvas); return; }
+    if (!vs) { initCanvas2DFallback(canvas); return; }
 
-    const prog = gl.createProgram();
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { initCanvas2DFallback(canvas); return; }
+    const programsByFamily = {};
+    function getOrBuildProgram(family) {
+      if (programsByFamily[family]) return programsByFamily[family];
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSources[family] || fsBlackHole);
+      if (!fs) return null;
+      const p = gl.createProgram();
+      gl.attachShader(p, vs);
+      gl.attachShader(p, fs);
+      gl.linkProgram(p);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { gl.deleteProgram(p); return null; }
+      const entry = {
+        family,
+        prog: p,
+        aPos: gl.getAttribLocation(p, "a_pos"),
+        uRes: gl.getUniformLocation(p, "u_res"),
+        uTime: gl.getUniformLocation(p, "u_time"),
+        uPlunge: gl.getUniformLocation(p, "u_plunge"),
+        uMouse: gl.getUniformLocation(p, "u_mouse"),
+        uOffsetX: gl.getUniformLocation(p, "u_offsetX"),
+        uThemeMode: gl.getUniformLocation(p, "u_themeMode"),
+        uColHot: gl.getUniformLocation(p, "u_colHot"),
+        uColMid: gl.getUniformLocation(p, "u_colMid"),
+        uColOuter: gl.getUniformLocation(p, "u_colOuter"),
+        uColGlow: gl.getUniformLocation(p, "u_colGlow"),
+        uBgTint: gl.getUniformLocation(p, "u_bgTint"),
+        uNoise: gl.getUniformLocation(p, "u_noise")
+      };
+      programsByFamily[family] = entry;
+      return entry;
+    }
+
+    const initialFamily = familyForShaderMode((getActiveThemeConfig().shaderMode) || 0);
+    let activeProg = getOrBuildProgram(initialFamily);
+    if (!activeProg) { initCanvas2DFallback(canvas); return; }
 
     const NOISE_DIM = 128;
     const noiseTex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, noiseTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
-      new Uint8Array([128, 128, 128, 255])
-    );
+    if (cachedNoiseRGBA128) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, NOISE_DIM, NOISE_DIM, 0, gl.RGBA, gl.UNSIGNED_BYTE, cachedNoiseRGBA128);
+    } else {
+      gl.texImage2D(
+        gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+        new Uint8Array([128, 128, 128, 255])
+      );
+    }
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
 
-    // Build tileable 128x128 FBM/ridge noise off the initial paint critical path (4x faster boot)
-    const noiseUploadTimer = setTimeout(() => {
+    // Build tileable 128x128 FBM/ridge noise once per session off initial paint critical path
+    const noiseUploadTimer = cachedNoiseRGBA128 ? 0 : setTimeout(() => {
       if (bhDisposed) return;
       try {
-        const data = buildTileableNoiseRGBA(NOISE_DIM);
+        if (!cachedNoiseRGBA128) {
+          cachedNoiseRGBA128 = buildTileableNoiseRGBA(NOISE_DIM);
+        }
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, noiseTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, NOISE_DIM, NOISE_DIM, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, NOISE_DIM, NOISE_DIM, 0, gl.RGBA, gl.UNSIGNED_BYTE, cachedNoiseRGBA128);
       } catch (_) {}
     }, 80);
 
@@ -12130,36 +12417,32 @@
     gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
 
-    const aPos = gl.getAttribLocation(prog, "a_pos");
-    const uRes = gl.getUniformLocation(prog, "u_res");
-    const uTime = gl.getUniformLocation(prog, "u_time");
-    const uPlunge = gl.getUniformLocation(prog, "u_plunge");
-    const uMouse = gl.getUniformLocation(prog, "u_mouse");
-    const uOffsetX = gl.getUniformLocation(prog, "u_offsetX");
-    const uThemeMode = gl.getUniformLocation(prog, "u_themeMode");
-    const uColHot = gl.getUniformLocation(prog, "u_colHot");
-    const uColMid = gl.getUniformLocation(prog, "u_colMid");
-    const uColOuter = gl.getUniformLocation(prog, "u_colOuter");
-    const uColGlow = gl.getUniformLocation(prog, "u_colGlow");
-    const uBgTint = gl.getUniformLocation(prog, "u_bgTint");
-    const uNoise = gl.getUniformLocation(prog, "u_noise");
-
-    // Static WebGL pipeline state bound once instead of every frame
-    gl.useProgram(prog);
-    gl.uniform1i(uNoise, 0);
-    gl.uniform1f(uPlunge, 0.0);
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-
-    const MIN_FRAME_MS = 15.8; // Smooth 60fps cap so 144Hz/240Hz monitors never burn excess GPU
-    const bootMs = performance.now();
-    let lastFrameMs = bootMs;
-    let lastDrawMs = 0;
-    let rafPending = false;
-    let lensOffsetCurrentX = 0.14;
     let cachedUniformThemeId = "";
     let cachedUniformResW = -1;
     let cachedUniformResH = -1;
+    function activateProgram(entry) {
+      activeProg = entry;
+      gl.useProgram(entry.prog);
+      gl.uniform1i(entry.uNoise, 0);
+      gl.uniform1f(entry.uPlunge, 0.0);
+      gl.enableVertexAttribArray(entry.aPos);
+      gl.vertexAttribPointer(entry.aPos, 2, gl.FLOAT, false, 0, 0);
+      cachedUniformThemeId = "";
+      cachedUniformResW = -1;
+      cachedUniformResH = -1;
+    }
+    activateProgram(activeProg);
+
+    const MIN_FRAME_MS = 15.8; // Smooth 60fps cap so 144Hz/240Hz monitors never burn excess GPU
+    const BH_IDLE_PAUSE_MS = 15000;
+    const bootMs = performance.now();
+    let lastFrameMs = bootMs;
+    let lastDrawMs = 0;
+    let lastUserInputMs = bootMs;
+    let bhWindowBlurred = typeof document.hasFocus === "function" ? !document.hasFocus() : false;
+    let bhIdlePaused = false;
+    let rafPending = false;
+    let lensOffsetCurrentX = 0.14;
     bhCanvasSizeDirty = true;
 
     function syncCanvasSize() {
@@ -12199,23 +12482,28 @@
 
       const tSec = (nowMs - bootMs) * 0.001;
       const th = getActiveThemeConfig();
+      const desiredFamily = familyForShaderMode(th.shaderMode || 0);
+      if (activeProg.family !== desiredFamily) {
+        const nextEntry = getOrBuildProgram(desiredFamily);
+        if (nextEntry) activateProgram(nextEntry);
+      }
 
       if (canvas.width !== cachedUniformResW || canvas.height !== cachedUniformResH) {
         cachedUniformResW = canvas.width;
         cachedUniformResH = canvas.height;
-        gl.uniform2f(uRes, cachedUniformResW, cachedUniformResH);
+        gl.uniform2f(activeProg.uRes, cachedUniformResW, cachedUniformResH);
       }
-      gl.uniform1f(uTime, tSec);
-      gl.uniform2f(uMouse, mouseSmoothX, mouseSmoothY);
-      gl.uniform1f(uOffsetX, lensOffsetCurrentX);
+      gl.uniform1f(activeProg.uTime, tSec);
+      gl.uniform2f(activeProg.uMouse, mouseSmoothX, mouseSmoothY);
+      gl.uniform1f(activeProg.uOffsetX, lensOffsetCurrentX);
       if (th.id !== cachedUniformThemeId) {
         cachedUniformThemeId = th.id;
-        gl.uniform1f(uThemeMode, th.shaderMode || 0);
-        gl.uniform3fv(uColHot, th.colHot);
-        gl.uniform3fv(uColMid, th.colMid);
-        gl.uniform3fv(uColOuter, th.colOuter);
-        gl.uniform3fv(uColGlow, th.colGlow);
-        gl.uniform3fv(uBgTint, th.bgTint);
+        gl.uniform1f(activeProg.uThemeMode, th.shaderMode || 0);
+        gl.uniform3fv(activeProg.uColHot, th.colHot);
+        gl.uniform3fv(activeProg.uColMid, th.colMid);
+        gl.uniform3fv(activeProg.uColOuter, th.colOuter);
+        gl.uniform3fv(activeProg.uColGlow, th.colGlow);
+        gl.uniform3fv(activeProg.uBgTint, th.bgTint);
       }
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -12241,6 +12529,7 @@
 
     function scheduleNextFrame() {
       if (bhDisposed) return;
+      if (bhWindowBlurred || bhIdlePaused) return;
       if (isShaderStaticEcoPaused() && !bhCanvasSizeDirty) return;
       if (!rafPending && !bhSuspended && !document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
         rafPending = true;
@@ -12249,6 +12538,21 @@
     }
 
     const bhAbort = typeof AbortController === "function" ? new AbortController() : null;
+    const bhPassiveOpts = bhAbort ? { passive: true, signal: bhAbort.signal } : { passive: true };
+    const bhSignalOpts = bhAbort ? { signal: bhAbort.signal } : false;
+
+    const wakeFromIdle = () => {
+      if (bhDisposed) return;
+      lastUserInputMs = performance.now();
+      if (bhIdlePaused) {
+        bhIdlePaused = false;
+        lastFrameMs = lastUserInputMs;
+        if (!bhWindowBlurred && !bhSuspended && !document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
+          scheduleNextFrame();
+        }
+      }
+    };
+
     window.addEventListener("resize", () => {
       if (bhDisposed) return;
       bhCanvasSizeDirty = true;
@@ -12257,21 +12561,53 @@
       }
     }, bhAbort ? { passive: true, signal: bhAbort.signal } : { passive: true });
 
+    window.addEventListener("blur", () => {
+      if (bhDisposed) return;
+      bhWindowBlurred = true;
+    }, bhSignalOpts);
+
+    window.addEventListener("focus", () => {
+      if (bhDisposed) return;
+      bhWindowBlurred = false;
+      wakeFromIdle();
+      if (!bhSuspended && !document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
+        lastFrameMs = performance.now();
+        scheduleNextFrame();
+      }
+    }, bhSignalOpts);
+
+    window.addEventListener("pointermove", wakeFromIdle, bhPassiveOpts);
+    window.addEventListener("keydown", wakeFromIdle, bhPassiveOpts);
+
     document.addEventListener("visibilitychange", () => {
       if (bhDisposed) return;
       if (!document.hidden && !bhSuspended && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
         bhCanvasSizeDirty = true;
-        lastFrameMs = performance.now();
+        bhIdlePaused = false;
+        lastUserInputMs = performance.now();
+        lastFrameMs = lastUserInputMs;
         lastDrawMs = 0;
         revealCanvasAfterDraw();
         scheduleNextFrame();
       }
-    }, bhAbort ? { signal: bhAbort.signal } : false);
+    }, bhSignalOpts);
+
+    bhThemeChangeFn = function() {
+      if (bhDisposed) return;
+      bhIdlePaused = false;
+      lastUserInputMs = performance.now();
+      if (!bhSuspended && !document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
+        revealCanvasAfterDraw();
+        scheduleNextFrame();
+      }
+    };
 
     bhResumeFn = function() {
       if (bhDisposed) return;
       bhCanvasSizeDirty = true;
-      lastFrameMs = performance.now();
+      bhIdlePaused = false;
+      lastUserInputMs = performance.now();
+      lastFrameMs = lastUserInputMs;
       lastDrawMs = 0;
       if (!document.hidden && !document.body.classList.contains("bar-only") && window.innerHeight >= 160) {
         revealCanvasAfterDraw();
@@ -12283,14 +12619,17 @@
       if (bhDisposed) return;
       bhDisposed = true;
       bhRendererActive = false;
-      clearTimeout(noiseUploadTimer);
+      if (noiseUploadTimer) clearTimeout(noiseUploadTimer);
       if (bhAbort) {
         try { bhAbort.abort(); } catch (_) {}
       }
       try {
         gl.deleteTexture(noiseTex);
         gl.deleteBuffer(quadBuf);
-        gl.deleteProgram(prog);
+        Object.values(programsByFamily).forEach((entry) => {
+          try { if (entry && entry.prog) gl.deleteProgram(entry.prog); } catch (_) {}
+        });
+        try { gl.deleteShader(vs); } catch (_) {}
         const loseExt = gl.getExtension("WEBGL_lose_context");
         if (loseExt && typeof loseExt.loseContext === "function") {
           loseExt.loseContext();
@@ -12309,6 +12648,7 @@
       bhResumeFn = null;
       bhReleaseFn = null;
       bhPowerSaverChangeFn = null;
+      bhThemeChangeFn = null;
     };
 
     function frame(nowMs) {
@@ -12321,6 +12661,11 @@
           canvas.style.visibility = "visible";
           canvas.style.opacity = "1";
         }
+        return;
+      }
+      if (bhWindowBlurred || (nowMs - lastUserInputMs) >= BH_IDLE_PAUSE_MS) {
+        if (!bhWindowBlurred) bhIdlePaused = true;
+        if (bhCanvasSizeDirty) { syncCanvasSize(); drawScene(nowMs); }
         return;
       }
       const targetFrameMs = powerSaverMode ? 32.5 : MIN_FRAME_MS;
@@ -12354,96 +12699,17 @@
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
-  (function wireStaticUiHandlers() {
-    if (IS_POPOVER_MODE) return;
+  function wireOnboardingModalHandlers(root) {
+    if (IS_POPOVER_MODE || !root) return;
     const onId = (id, evt, fn) => {
       const el = document.getElementById(id);
       if (el) el.addEventListener(evt, fn);
     };
     const onClick = (id, fn) => onId(id, "click", fn);
-    const onEnter = (id, fn) => onId(id, "keydown", (e) => {
-      if (e.defaultPrevented) return;
-      if (e.key === "Enter") fn(e.currentTarget, e);
+
+    root.querySelectorAll(".surface-choice-card[data-surface]").forEach(el => {
+      el.addEventListener("click", () => selectSurfaceMode(el.dataset.surface, true));
     });
-
-    document.querySelectorAll(".rz[data-resize]").forEach(el => {
-      el.addEventListener("mousedown", (e) => startResize(el.dataset.resize, e));
-    });
-    document.querySelectorAll(".tl-dot[data-win-action]").forEach(el => {
-      el.addEventListener("click", () => winAction(el.dataset.winAction));
-    });
-
-    onClick("btn-brand-home", () => openHomeInActiveTab());
-    onClick("btn-nav-back", () => historyBack());
-    onClick("btn-nav-fwd", () => historyForward());
-    onClick("tabs-scroll-left", () => scrollTabsStrip(-200));
-    onClick("tabs-scroll-right", () => scrollTabsStrip(200));
-    onClick("btn-new-tab", () => createNewTab());
-
-    onEnter("omnibar-input", (el) => navigateInput(el.value));
-    onClick("btn-drm-mode", () => toggleActiveTabDrmMode());
-    onClick("btn-bookmark-star", () => toggleActiveBookmark());
-    onClick("btn-reload-page", () => {
-      const activeTab = getActiveTab();
-      if (activeTab && activeTab.isLoading) {
-        activeTab.isLoading = false;
-        updateSingleTabPill(activeTab);
-        syncReloadStopButton(activeTab);
-        sendNativeIpc({ cmd: "stop_load" });
-        return;
-      }
-      reloadActivePage();
-    });
-
-    document.querySelectorAll("[data-open-sheet]").forEach(el => {
-      el.addEventListener("click", () => openSheet(el.dataset.openSheet));
-    });
-
-    onEnter("ntp-search-input", (el) => executeNtpSearch(el.value));
-    onId("search-engine", "change", (e) => saveDefaultEngine(e.currentTarget.value));
-
-    // Redirect clicks / focus / typing on NTP search bar cleanly to top-center #omnibar-input
-    const redirectNtpToOmnibar = (seedChar) => {
-      const omni = document.getElementById("omnibar-input");
-      if (!omni) return;
-      if (typeof seedChar === "string" && seedChar) {
-        omni.value = (omni.value || "") + seedChar;
-        omni.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      omni.focus();
-      try { omni.setSelectionRange(omni.value.length, omni.value.length); } catch (_) {}
-    };
-    const ntpBar = document.getElementById("ntp-search-bar");
-    if (ntpBar) {
-      ntpBar.addEventListener("mousedown", (e) => {
-        if (e.target && e.target.closest && e.target.closest("select, .sg-select")) return;
-        e.preventDefault();
-        redirectNtpToOmnibar("");
-      });
-    }
-    const ntpInp = document.getElementById("ntp-search-input");
-    if (ntpInp) {
-      ntpInp.addEventListener("focus", () => {
-        if (!anyModalOpen()) redirectNtpToOmnibar("");
-      });
-      ntpInp.addEventListener("input", () => {
-        const val = ntpInp.value;
-        if (val) {
-          ntpInp.value = "";
-          redirectNtpToOmnibar(val);
-        }
-      });
-    }
-
-    // Surface mode buttons (Appearance Settings + Onboarding Step 1)
-    document.querySelectorAll(".surface-choice-card[data-surface]").forEach(el => {
-      el.addEventListener("click", () => {
-        const inOnboard = !!el.closest("#onboarding-overlay");
-        selectSurfaceMode(el.dataset.surface, inOnboard);
-      });
-    });
-
-    // Onboarding "+" more engines button + search filter
     onClick("btn-onboard-more-engines", () => {
       const drawer = document.getElementById("onboard-engines-more");
       if (!drawer) return;
@@ -12455,23 +12721,41 @@
       }
     });
     onId("onboard-engine-search", "input", (e) => renderOnboardMoreEngines(e.currentTarget.value));
-
     onClick("btn-tuto-skip", () => skipTutorial());
-    document.querySelectorAll("#onboard-lang-grid .lang-choice-card[data-lang]").forEach(el => {
+    root.querySelectorAll("#onboard-lang-grid .lang-choice-card[data-lang]").forEach(el => {
       el.addEventListener("click", () => pickOnboardLanguage(el.dataset.lang));
     });
     onClick("btn-tuto-refresh-browsers", () => scanInstalledBrowsersForTutorial());
     onClick("btn-tuto-import-now", () => executeTutorialBrowserImport());
-    document.querySelectorAll("#onboard-engines .eng-choice[data-eng]").forEach(el => {
+    root.querySelectorAll("#onboard-engines .eng-choice[data-eng]").forEach(el => {
       el.addEventListener("click", () => pickOnboardEngine(el.dataset.eng, el));
     });
-    document.querySelectorAll(".ram-mode-btn[data-ram-mode]").forEach(el => {
+    root.querySelectorAll(".ram-mode-btn[data-ram-mode]").forEach(el => {
       el.addEventListener("click", () => selectRamMode(el.dataset.ramMode));
     });
     onClick("btn-tuto-prev", () => tutorialPrevStep());
     onClick("btn-tuto-next", () => tutorialNextStep());
+  }
 
-    document.querySelectorAll(".sheet-tab-btn[data-sheet-tab]").forEach(el => {
+  function wireSettingsModalHandlers(root) {
+    if (IS_POPOVER_MODE || !root) return;
+    const onId = (id, evt, fn) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener(evt, fn);
+    };
+    const onClick = (id, fn) => onId(id, "click", fn);
+    const onEnter = (id, fn) => onId(id, "keydown", (e) => {
+      if (e.defaultPrevented) return;
+      if (e.key === "Enter") fn(e.currentTarget, e);
+    });
+
+    root.querySelectorAll(".surface-choice-card[data-surface]").forEach(el => {
+      el.addEventListener("click", () => selectSurfaceMode(el.dataset.surface, false));
+    });
+    root.querySelectorAll(".ram-mode-btn[data-ram-mode]").forEach(el => {
+      el.addEventListener("click", () => selectRamMode(el.dataset.ramMode));
+    });
+    root.querySelectorAll(".sheet-tab-btn[data-sheet-tab]").forEach(el => {
       el.addEventListener("click", () => switchSheetTab(el.dataset.sheetTab));
     });
     let settingsSearchTimer = 0;
@@ -12556,7 +12840,7 @@
       showToast(next ? L("Recently visited shortcuts shown", "Sites récemment visités affichés") : L("Recently visited shortcuts hidden", "Sites récemment visités masqués"));
     });
 
-    document.querySelectorAll("#settings-modal [data-setting-key]").forEach((el) => {
+    root.querySelectorAll("[data-setting-key]").forEach((el) => {
       const key = el.dataset.settingKey;
       const vtype = el.dataset.settingType || "Bool";
       if (!key) return;
@@ -12589,12 +12873,12 @@
     onClick("btn-se-add", () => addCustomSearchEngineFromForm());
     onEnter("sg-se-url", () => addCustomSearchEngineFromForm());
     onClick("btn-restore-session", () => toggleRestoreSession());
-    document.querySelectorAll("[data-reopen-tuto]").forEach(el => {
+    root.querySelectorAll("[data-reopen-tuto]").forEach(el => {
       el.addEventListener("click", () => reopenTutorialAtStep(Number(el.dataset.reopenTuto)));
     });
 
     onClick("btn-ram-apply", () => saveCustomRamDelay());
-    document.querySelectorAll("[data-ram-preset]").forEach(el => {
+    root.querySelectorAll("[data-ram-preset]").forEach(el => {
       el.addEventListener("click", () => applyRamPresetMinutes(Number(el.dataset.ramPreset)));
     });
     onClick("btn-ram-unload-now", () => unloadInactiveTabsNow());
@@ -12611,7 +12895,7 @@
     onClick("btn-ext-load-local", () => installExtensionFromLocalUI());
     onClick("btn-ext-restart-now", () => restartBrowserForExtensions());
 
-    document.querySelectorAll("[data-provider-url]").forEach(el => {
+    root.querySelectorAll("[data-provider-url]").forEach(el => {
       el.addEventListener("click", () => connectProviderLogin(el.dataset.providerUrl, el.dataset.providerTitle));
     });
     onClick("btn-sync-tokens", () => forceSyncTokens());
@@ -12706,6 +12990,90 @@
 
     onClick("btn-export-toml", () => exportSettingsToml());
     onClick("btn-reset-all-settings", () => resetAllSettingsUI());
+  }
+
+  (function wireStaticUiHandlers() {
+    if (IS_POPOVER_MODE) return;
+    const onId = (id, evt, fn) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener(evt, fn);
+    };
+    const onClick = (id, fn) => onId(id, "click", fn);
+    const onEnter = (id, fn) => onId(id, "keydown", (e) => {
+      if (e.defaultPrevented) return;
+      if (e.key === "Enter") fn(e.currentTarget, e);
+    });
+
+    document.querySelectorAll(".rz[data-resize]").forEach(el => {
+      el.addEventListener("mousedown", (e) => startResize(el.dataset.resize, e));
+    });
+    document.querySelectorAll(".tl-dot[data-win-action]").forEach(el => {
+      el.addEventListener("click", () => winAction(el.dataset.winAction));
+    });
+
+    onClick("btn-brand-home", () => openHomeInActiveTab());
+    onClick("btn-nav-back", () => historyBack());
+    onClick("btn-nav-fwd", () => historyForward());
+    onClick("tabs-scroll-left", () => scrollTabsStrip(-200));
+    onClick("tabs-scroll-right", () => scrollTabsStrip(200));
+    onClick("btn-new-tab", () => createNewTab());
+
+    onEnter("omnibar-input", (el) => navigateInput(el.value));
+    onClick("btn-drm-mode", () => toggleActiveTabDrmMode());
+    onClick("btn-bookmark-star", () => toggleActiveBookmark());
+    onClick("btn-reload-page", () => {
+      const activeTab = getActiveTab();
+      if (activeTab && activeTab.isLoading) {
+        activeTab.isLoading = false;
+        updateSingleTabPill(activeTab);
+        syncReloadStopButton(activeTab);
+        sendNativeIpc({ cmd: "stop_load" });
+        return;
+      }
+      reloadActivePage();
+    });
+
+    document.querySelectorAll("[data-open-sheet]").forEach(el => {
+      el.addEventListener("click", () => openSheet(el.dataset.openSheet));
+    });
+
+    onEnter("ntp-search-input", (el) => executeNtpSearch(el.value));
+    onId("search-engine", "change", (e) => saveDefaultEngine(e.currentTarget.value));
+
+    // Redirect clicks / focus / typing on NTP search bar cleanly to top-center #omnibar-input
+    const redirectNtpToOmnibar = (seedChar) => {
+      const omni = document.getElementById("omnibar-input");
+      if (!omni) return;
+      if (typeof seedChar === "string" && seedChar) {
+        omni.value = (omni.value || "") + seedChar;
+        omni.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      omni.focus();
+      try { omni.setSelectionRange(omni.value.length, omni.value.length); } catch (_) {}
+    };
+    const ntpBar = document.getElementById("ntp-search-bar");
+    if (ntpBar) {
+      ntpBar.addEventListener("mousedown", (e) => {
+        if (e.target && e.target.closest && e.target.closest("select, .sg-select")) return;
+        e.preventDefault();
+        redirectNtpToOmnibar("");
+      });
+    }
+    const ntpInp = document.getElementById("ntp-search-input");
+    if (ntpInp) {
+      ntpInp.addEventListener("focus", () => {
+        if (!anyModalOpen()) redirectNtpToOmnibar("");
+      });
+      ntpInp.addEventListener("input", () => {
+        const val = ntpInp.value;
+        if (val) {
+          ntpInp.value = "";
+          redirectNtpToOmnibar(val);
+        }
+      });
+    }
+
+    // Onboarding & Settings handlers are wired lazily on first mount by ensureOnboardingMounted() / ensureSettingsModalMounted().
 
     onClick("btn-grp-ed-ok", () => {
       closeGroupEditor();
@@ -15191,8 +15559,12 @@
             }, 150);
           });
         } else if (sbTab === "downloads") {
-          const r = await apiJson("/api/downloads/list");
+          const hadRows = !!body.querySelector("[data-sb-dl-id]");
+          const r = typeof fetchDownloadsListRev === "function"
+            ? await fetchDownloadsListRev(true, apiJson)
+            : await apiJson("/api/downloads/list");
           if (mySeq !== sbRenderSeq) return;
+          if (r && r.unchanged === true && hadRows) return;
           body.replaceChildren();
           body.appendChild(mk("div", "omni-item-sub", L(`Active: ${(r && r.active_count) || 0} · Queued: ${(r && r.queued_count) || 0}`, `Actifs : ${(r && r.active_count) || 0} · En attente : ${(r && r.queued_count) || 0}`)));
           const recs = (Array.isArray(r && r.records) ? r.records.slice() : []).sort((a, b) => {
@@ -15615,7 +15987,9 @@
         window.__sgLegacyPopSeq === myPopSeq && pop.classList.contains("open") && pop.dataset.kind === kind;
 
       if (kind === "downloads") {
-        const r = await apiJson("/api/downloads/list");
+        const r = typeof fetchDownloadsListRev === "function"
+          ? await fetchDownloadsListRev(true, apiJson)
+          : await apiJson("/api/downloads/list");
         if (isPopStillCurrent() && r) {
           pop.appendChild(mk("div", "omni-item-sub", "Active: " + (r.active_count || 0) + " | Queued: " + (r.queued_count || 0)));
           (r.records || []).slice(0, 12).forEach((d) => {
@@ -16170,9 +16544,9 @@
       }
     });
     setSidebarMode(sbMode, { persist: false, syncRegistry: false, applyVisibility: true });
-    if (!readPersistedSidebarMode()) {
+    if (!readPersistedSidebarMode() && (typeof liveVisualRegistryHydrated === "undefined" || !liveVisualRegistryHydrated)) {
       apiJson("/api/settings/query?cat=&q=ui.sidebar.&scroll=0&height=400&row_h=40").then((vp) => {
-        if (!vp || !Array.isArray(vp.rows)) return;
+        if ((typeof liveVisualRegistryHydrated !== "undefined" && liveVisualRegistryHydrated) || !vp || !Array.isArray(vp.rows)) return;
         let anyMod = false;
         const reg = {};
         for (const row of vp.rows) {
@@ -16416,69 +16790,6 @@
       }
     });
     document.querySelectorAll(".v3-sb-tab[data-sb]").forEach((b) => b.addEventListener("click", () => renderSidebarPanel(b.dataset.sb)));
-    document.querySelectorAll("[data-perf-preset]").forEach((b) => b.addEventListener("click", async () => {
-      const resp = await apiJson("/api/performance/profile", "POST", { preset: b.dataset.perfPreset });
-      if (resp && typeof resp.power_saver_mode === "boolean") {
-        powerSaverMode = resp.power_saver_mode;
-        sendNativeIpc({ cmd: "set_power_saver", enabled: powerSaverMode });
-        if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
-        if (powerSaverMode && typeof sweepInactiveTabsForRam === "function") sweepInactiveTabsForRam();
-      }
-      loadSettingsPane("performance");
-      showToast(L("Performance profile: ", "Profil de performance : ") + b.dataset.perfPreset);
-    }));
-    document.querySelectorAll("[data-kb-preset]").forEach((b) => b.addEventListener("click", async () => {
-      await apiJson("/api/keybinds/preset", "POST", { preset: b.dataset.kbPreset });
-      loadSettingsPane("internals");
-      showToast("Keymap preset: " + b.dataset.kbPreset);
-    }));
-    byId("btn-v3-create-profile")?.addEventListener("click", async () => {
-      const name = (byId("v3-new-profile-name")?.value || "").trim();
-      if (!name) return;
-      await apiJson("/api/profiles/create", "POST", { name });
-      loadSettingsPane("profiles");
-    });
-    byId("btn-v3-shred-site")?.addEventListener("click", async () => {
-      const domain = (byId("v3-shred-domain")?.value || "").trim();
-      if (!domain) return;
-      const r = await apiJson("/api/privacy/shred_site", "POST", { domain });
-      showToast("Shredded " + domain + " (" + (r.history_removed || 0) + " visits)");
-    });
-    byId("btn-v3-dns-clear")?.addEventListener("click", async () => {
-      await apiJson("/api/dns/clear_cache", "POST", {});
-      showToast("DNS cache cleared");
-    });
-    byId("btn-v3-tab-organize")?.addEventListener("click", async () => {
-      const r = await apiJson("/api/tabs/organize_suggest");
-      const out = byId("v3-tab-org-out");
-      if (out) { out.style.display = "block"; out.textContent = JSON.stringify(r, null, 2); }
-    });
-    byId("btn-v3-install-us")?.addEventListener("click", async () => {
-      const source = byId("v3-userscript-src")?.value || "";
-      const r = await apiJson("/api/userscripts/install", "POST", { source });
-      showToast(r.ok ? "Userscript installed" : (r.error || "Install failed"));
-      loadSettingsPane("ecosystem");
-    });
-    byId("btn-v3-install-pwa")?.addEventListener("click", async () => {
-      const url = byId("v3-pwa-url")?.value || "";
-      const title = byId("v3-pwa-title")?.value || "App";
-      const r = await apiJson("/api/pwa/install", "POST", { url, title });
-      showToast(r.ok ? "PWA installed" : (r.error || "Install failed"));
-      loadSettingsPane("ecosystem");
-    });
-    byId("btn-v3-tr-run")?.addEventListener("click", async () => {
-      const text = byId("v3-tr-input")?.value || "";
-      if (!text.trim()) return;
-      const det = await apiJson("/api/translate/detect", "POST", { text });
-      if (!det || !det.language) {
-        showToast((det && det.error) || L("Translation detection failed", "Échec de la détection de langue"));
-        return;
-      }
-      const target = det.language === "fr" ? "en" : "fr";
-      const tr = await apiJson("/api/translate/batch", "POST", { source_lang: det.language, target_lang: target, segments: [text] });
-      const out = byId("v3-tr-out");
-      if (out) out.textContent = "[" + det.language + " -> " + target + "] " + ((tr.segments && tr.segments[0]) || "");
-    });
     let syncWordsAutoClearTimer = null;
     function clearSyncRecoveryDom() {
       if (syncWordsAutoClearTimer) {
@@ -16493,41 +16804,112 @@
       const inp = byId("v3-sync-phrase");
       if (inp) inp.value = "";
     }
-    byId("btn-v3-sync-create")?.addEventListener("click", async () => {
-      const r = await apiJson("/api/sync/create_chain", "POST", { device_name: "Singularity Desktop" });
-      const out = byId("v3-sync-words-out");
-      if (out && r.ok) {
-        if (syncWordsAutoClearTimer) clearTimeout(syncWordsAutoClearTimer);
-        out.style.display = "block";
-        out.textContent = "24-Word Permanent Key:\n" + r.permanent_24_words + "\n\nToday's 25-Word Enrollment Phrase:\n" + r.daily_25_words;
-        syncWordsAutoClearTimer = setTimeout(() => {
-          clearSyncRecoveryDom();
-        }, 60000);
-      }
-      loadSettingsPane("sync");
-    });
-    byId("btn-v3-sync-join")?.addEventListener("click", async () => {
-      const inp = byId("v3-sync-phrase");
-      const phrase = inp ? inp.value : "";
-      try {
-        const r = await apiJson("/api/sync/join_chain", "POST", { phrase, device_name: "Singularity Desktop" });
-        showToast(r.ok ? "Joined sync chain!" : (r.error || "Invalid phrase"));
+    const wireV3SettingsHandlers = (smRoot) => {
+      if (!smRoot) return;
+      smRoot.querySelectorAll("[data-perf-preset]").forEach((b) => b.addEventListener("click", async () => {
+        const resp = await apiJson("/api/performance/profile", "POST", { preset: b.dataset.perfPreset });
+        if (resp && typeof resp.power_saver_mode === "boolean") {
+          powerSaverMode = resp.power_saver_mode;
+          sendNativeIpc({ cmd: "set_power_saver", enabled: powerSaverMode });
+          if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
+          if (powerSaverMode && typeof sweepInactiveTabsForRam === "function") sweepInactiveTabsForRam();
+        }
+        loadSettingsPane("performance");
+        showToast(L("Performance profile: ", "Profil de performance : ") + b.dataset.perfPreset);
+      }));
+      smRoot.querySelectorAll("[data-kb-preset]").forEach((b) => b.addEventListener("click", async () => {
+        await apiJson("/api/keybinds/preset", "POST", { preset: b.dataset.kbPreset });
+        loadSettingsPane("internals");
+        showToast("Keymap preset: " + b.dataset.kbPreset);
+      }));
+      byId("btn-v3-create-profile")?.addEventListener("click", async () => {
+        const name = (byId("v3-new-profile-name")?.value || "").trim();
+        if (!name) return;
+        await apiJson("/api/profiles/create", "POST", { name });
+        loadSettingsPane("profiles");
+      });
+      byId("btn-v3-shred-site")?.addEventListener("click", async () => {
+        const domain = (byId("v3-shred-domain")?.value || "").trim();
+        if (!domain) return;
+        const r = await apiJson("/api/privacy/shred_site", "POST", { domain });
+        showToast("Shredded " + domain + " (" + (r.history_removed || 0) + " visits)");
+      });
+      byId("btn-v3-dns-clear")?.addEventListener("click", async () => {
+        await apiJson("/api/dns/clear_cache", "POST", {});
+        showToast("DNS cache cleared");
+      });
+      byId("btn-v3-tab-organize")?.addEventListener("click", async () => {
+        const r = await apiJson("/api/tabs/organize_suggest");
+        const out = byId("v3-tab-org-out");
+        if (out) { out.style.display = "block"; out.textContent = JSON.stringify(r, null, 2); }
+      });
+      byId("btn-v3-install-us")?.addEventListener("click", async () => {
+        const source = byId("v3-userscript-src")?.value || "";
+        const r = await apiJson("/api/userscripts/install", "POST", { source });
+        showToast(r.ok ? "Userscript installed" : (r.error || "Install failed"));
+        loadSettingsPane("ecosystem");
+      });
+      byId("btn-v3-install-pwa")?.addEventListener("click", async () => {
+        const url = byId("v3-pwa-url")?.value || "";
+        const title = byId("v3-pwa-title")?.value || "App";
+        const r = await apiJson("/api/pwa/install", "POST", { url, title });
+        showToast(r.ok ? "PWA installed" : (r.error || "Install failed"));
+        loadSettingsPane("ecosystem");
+      });
+      byId("btn-v3-tr-run")?.addEventListener("click", async () => {
+        const text = byId("v3-tr-input")?.value || "";
+        if (!text.trim()) return;
+        const det = await apiJson("/api/translate/detect", "POST", { text });
+        if (!det || !det.language) {
+          showToast((det && det.error) || L("Translation detection failed", "Échec de la détection de langue"));
+          return;
+        }
+        const target = det.language === "fr" ? "en" : "fr";
+        const tr = await apiJson("/api/translate/batch", "POST", { source_lang: det.language, target_lang: target, segments: [text] });
+        const out = byId("v3-tr-out");
+        if (out) out.textContent = "[" + det.language + " -> " + target + "] " + ((tr.segments && tr.segments[0]) || "");
+      });
+      byId("btn-v3-sync-create")?.addEventListener("click", async () => {
+        const r = await apiJson("/api/sync/create_chain", "POST", { device_name: "Singularity Desktop" });
+        const out = byId("v3-sync-words-out");
+        if (out && r.ok) {
+          if (syncWordsAutoClearTimer) clearTimeout(syncWordsAutoClearTimer);
+          out.style.display = "block";
+          out.textContent = "24-Word Permanent Key:\n" + r.permanent_24_words + "\n\nToday's 25-Word Enrollment Phrase:\n" + r.daily_25_words;
+          syncWordsAutoClearTimer = setTimeout(() => {
+            clearSyncRecoveryDom();
+          }, 60000);
+        }
         loadSettingsPane("sync");
-      } finally {
-        if (inp) inp.value = "";
-      }
-    });
-    byId("btn-v3-sync-leave")?.addEventListener("click", async () => {
-      clearSyncRecoveryDom();
-      await apiJson("/api/sync/leave_chain", "POST", {});
-      clearSyncRecoveryDom();
-      loadSettingsPane("sync");
-    });
-    byId("btn-v3-flags-reset")?.addEventListener("click", async () => {
-      await apiJson("/api/flags/reset_all", "POST", {});
-      loadSettingsPane("internals");
-      showToast("All flags reset to default");
-    });
+      });
+      byId("btn-v3-sync-join")?.addEventListener("click", async () => {
+        const inp = byId("v3-sync-phrase");
+        const phrase = inp ? inp.value : "";
+        try {
+          const r = await apiJson("/api/sync/join_chain", "POST", { phrase, device_name: "Singularity Desktop" });
+          showToast(r.ok ? "Joined sync chain!" : (r.error || "Invalid phrase"));
+          loadSettingsPane("sync");
+        } finally {
+          if (inp) inp.value = "";
+        }
+      });
+      byId("btn-v3-sync-leave")?.addEventListener("click", async () => {
+        clearSyncRecoveryDom();
+        await apiJson("/api/sync/leave_chain", "POST", {});
+        clearSyncRecoveryDom();
+        loadSettingsPane("sync");
+      });
+      byId("btn-v3-flags-reset")?.addEventListener("click", async () => {
+        await apiJson("/api/flags/reset_all", "POST", {});
+        loadSettingsPane("internals");
+        showToast("All flags reset to default");
+      });
+    };
+    if (typeof window.__sgOnSettingsMount === "function") {
+      window.__sgOnSettingsMount(wireV3SettingsHandlers);
+    } else {
+      wireV3SettingsHandlers(byId("settings-modal"));
+    }
 
     document.addEventListener("keydown", (e) => {
       if (tutorialMandatoryLock && anyModalOpen()) {
@@ -19189,7 +19571,9 @@
         header.appendChild(headRight);
         mountLoadingShell(L("Downloads", "Téléchargements"), L("Loading downloads...", "Chargement des téléchargements..."));
 
-        const r = await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => ({ records: [] }));
+        const r = (typeof fetchDownloadsListRev === "function"
+          ? await fetchDownloadsListRev(false)
+          : await apiFetch("/api/downloads/list").then(x => x.json()).catch(() => null)) || { records: [] };
         if (mySeq !== popoverRenderSeq) return;
         const records = (Array.isArray(r.records) ? r.records.slice() : []).sort((a, b) => {
           const at = Math.max(Number(a.updated_at_unix || 0), Number(a.created_at_unix || 0));
@@ -21501,6 +21885,8 @@
 
     let privacyCookiesLoading = false;
     let privacyCookiesCache = [];
+    let cookieDomainsRenderLimit = 60;
+    let lastCookieSearchNeedle = "";
 
     function renderPrivacyCookiesPanel(domains) {
       const box = byId("priv-cookies-domains-list");
@@ -21510,6 +21896,10 @@
       if (!box) return;
       const source = Array.isArray(domains) ? domains : privacyCookiesCache;
       const needle = String((searchEl && searchEl.value) || "").trim().toLowerCase();
+      if (needle !== lastCookieSearchNeedle) {
+        lastCookieSearchNeedle = needle;
+        cookieDomainsRenderLimit = 60;
+      }
       const filtered = source.filter((entry) => {
         if (!entry || !entry.domain) return false;
         if (!needle) return true;
@@ -21538,7 +21928,12 @@
           : L("No site cookies stored.", "Aucun cookie de site enregistré.")));
         return;
       }
-      filtered.forEach((entry) => {
+      const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+      const mountTarget = frag || box;
+      const eagerRows = filtered.length <= 8;
+      const visibleDomains = filtered.slice(0, cookieDomainsRenderLimit);
+
+      visibleDomains.forEach((entry) => {
         const det = el("details", "sg-cookie-domain-details");
         det.dataset.cookieDomain = String(entry.domain);
         const sum = el("summary", "sg-cookie-domain-summary");
@@ -21570,58 +21965,85 @@
         det.appendChild(sum);
 
         const wrap = el("div", "sg-cookie-items-wrap");
-        const cookies = Array.isArray(entry.cookies) ? entry.cookies : [];
-        cookies.forEach((ck) => {
-          if (!ck || !ck.name) return;
-          const row = el("div", "sg-cookie-item-row");
-          const info = el("div", "sg-cookie-item-info");
-          const ckPath = String(ck.path || "/");
-          info.appendChild(el("div", "sg-cookie-item-name", `${ck.name} (${ckPath})`));
-          const flags = [];
-          if (ck.secure) flags.push("Secure");
-          if (ck.http_only) flags.push("HttpOnly");
-          if (ck.same_site) flags.push(`SameSite=${ck.same_site}`);
-          if (ck.expires_unix) {
-            flags.push(new Date(Number(ck.expires_unix) * 1000).toLocaleDateString());
-          } else {
-            flags.push(L("Session", "Session"));
-          }
-          info.appendChild(el("div", "sg-cookie-item-flags", flags.join(" · ")));
-          row.appendChild(info);
-
-          const delOneBtn = el("button", "btn-subtle btn-danger sg-btn-sm", "×");
-          delOneBtn.type = "button";
-          delOneBtn.title = L("Delete cookie", "Supprimer ce cookie");
-          delOneBtn.addEventListener("click", async (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            delOneBtn.disabled = true;
-            const ckDomain = String(ck.domain || entry.domain);
-            const r = await apiPost("/api/privacy/cookies/delete_one", {
-              domain: ckDomain,
-              name: String(ck.name),
-              path: ckPath
-            }).then(x => x.json()).catch(() => ({ ok: false }));
-            delOneBtn.disabled = false;
-            if (r && r.ok !== false) {
-              const liveList = Array.isArray(entry.cookies) ? entry.cookies : [];
-              entry.cookies = liveList.filter((item) => !(item.name === ck.name && String(item.path || "/") === ckPath && String(item.domain || entry.domain) === ckDomain));
-              entry.count = entry.cookies.length;
-              if (entry.count === 0) {
-                privacyCookiesCache = privacyCookiesCache.filter((d) => d && d.domain !== entry.domain);
-              }
-              renderPrivacyCookiesPanel(privacyCookiesCache);
-              showToast(L(`Deleted cookie ${ck.name}`, `Cookie ${ck.name} supprimé`));
+        let populated = false;
+        const populateCookies = () => {
+          if (populated) return;
+          populated = true;
+          const rowFrag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+          const rowTarget = rowFrag || wrap;
+          const cookies = Array.isArray(entry.cookies) ? entry.cookies : [];
+          cookies.forEach((ck) => {
+            if (!ck || !ck.name) return;
+            const row = el("div", "sg-cookie-item-row");
+            const info = el("div", "sg-cookie-item-info");
+            const ckPath = String(ck.path || "/");
+            info.appendChild(el("div", "sg-cookie-item-name", `${ck.name} (${ckPath})`));
+            const flags = [];
+            if (ck.secure) flags.push("Secure");
+            if (ck.http_only) flags.push("HttpOnly");
+            if (ck.same_site) flags.push(`SameSite=${ck.same_site}`);
+            if (ck.expires_unix) {
+              flags.push(new Date(Number(ck.expires_unix) * 1000).toLocaleDateString());
             } else {
-              showToast((r && r.error) || L("Failed to delete cookie", "Échec de suppression du cookie"));
+              flags.push(L("Session", "Session"));
             }
+            info.appendChild(el("div", "sg-cookie-item-flags", flags.join(" · ")));
+            row.appendChild(info);
+
+            const delOneBtn = el("button", "btn-subtle btn-danger sg-btn-sm", "×");
+            delOneBtn.type = "button";
+            delOneBtn.title = L("Delete cookie", "Supprimer ce cookie");
+            delOneBtn.addEventListener("click", async (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              delOneBtn.disabled = true;
+              const ckDomain = String(ck.domain || entry.domain);
+              const r = await apiPost("/api/privacy/cookies/delete_one", {
+                domain: ckDomain,
+                name: String(ck.name),
+                path: ckPath
+              }).then(x => x.json()).catch(() => ({ ok: false }));
+              delOneBtn.disabled = false;
+              if (r && r.ok !== false) {
+                const liveList = Array.isArray(entry.cookies) ? entry.cookies : [];
+                entry.cookies = liveList.filter((item) => !(item.name === ck.name && String(item.path || "/") === ckPath && String(item.domain || entry.domain) === ckDomain));
+                entry.count = entry.cookies.length;
+                if (entry.count === 0) {
+                  privacyCookiesCache = privacyCookiesCache.filter((d) => d && d.domain !== entry.domain);
+                }
+                renderPrivacyCookiesPanel(privacyCookiesCache);
+                showToast(L(`Deleted cookie ${ck.name}`, `Cookie ${ck.name} supprimé`));
+              } else {
+                showToast((r && r.error) || L("Failed to delete cookie", "Échec de suppression du cookie"));
+              }
+            });
+            row.appendChild(delOneBtn);
+            rowTarget.appendChild(row);
           });
-          row.appendChild(delOneBtn);
-          wrap.appendChild(row);
-        });
+          if (rowFrag) wrap.appendChild(rowFrag);
+        };
+        if (eagerRows) {
+          populateCookies();
+        } else {
+          det.addEventListener("toggle", () => {
+            if (det.open) populateCookies();
+          });
+        }
         det.appendChild(wrap);
-        box.appendChild(det);
+        mountTarget.appendChild(det);
       });
+
+      if (filtered.length > visibleDomains.length) {
+        const remaining = filtered.length - visibleDomains.length;
+        const moreBtn = el("button", "btn-subtle sg-btn-sm", L(`Show more (${remaining} remaining)`, `Afficher plus (${remaining} restants)`));
+        moreBtn.type = "button";
+        moreBtn.addEventListener("click", () => {
+          cookieDomainsRenderLimit += 60;
+          renderPrivacyCookiesPanel(privacyCookiesCache);
+        });
+        mountTarget.appendChild(moreBtn);
+      }
+      if (frag) box.appendChild(frag);
     }
 
     let privacyCookiesPendingReload = false;
@@ -22798,16 +23220,11 @@
       });
 
       byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {
-        openFloatingPopover(e.currentTarget, "extensions", 350, 440, {
-          installed: Array.isArray(installedExtensions) ? installedExtensions.slice() : []
-        });
+        openFloatingPopover(e.currentTarget, "extensions", 350, 440, {});
       });
 
       byId("btn-v3-power-saver")?.addEventListener("click", togglePowerSaverMode);
-      byId("btn-perf-power-saver")?.addEventListener("click", togglePowerSaverMode);
-      byId("sel-perf-power-policy")?.addEventListener("change", (e) => {
-        applyPowerSaverPolicy(e.target.value);
-      });
+      // Wired via wirePhase3SettingsHandlers on lazy mount
 
       byId("btn-v3-vpn-shield")?.addEventListener("click", (e) => {
         openFloatingPopover(e.currentTarget, "mullvad", 360, 470, { domain: activeTabHost() });
@@ -22863,95 +23280,6 @@
         });
       });
 
-      // Downloads Settings controls
-      byId("btn-dl-prism-toggle")?.addEventListener("click", async () => {
-        prismDownloadManagerEnabled = !prismDownloadManagerEnabled;
-        renderPrismDownloadStatus();
-        const r = await apiPostJson("/api/downloads/prism/toggle", { enabled: prismDownloadManagerEnabled }, null);
-        if (r && r.status) {
-          prismStatusCache = r.status;
-          renderPrismDownloadStatus();
-          if (r.status.installing) refreshPrismDownloadStatus();
-        }
-        showToast(prismDownloadManagerEnabled
-          ? L("Prism Download Manager enabled", "Prism Download Manager activé")
-          : L("Prism Download Manager disabled (browser downloads active)", "Prism Download Manager désactivé (téléchargements navigateur actifs)"));
-      });
-      byId("btn-dl-prism-install")?.addEventListener("click", async () => {
-        const force = !!(prismStatusCache && prismStatusCache.installed);
-        const r = await apiPostJson("/api/downloads/prism/install", { force }, null);
-        if (r && r.status) {
-          prismStatusCache = r.status;
-          renderPrismDownloadStatus();
-        }
-        showToast(L("Downloading & verifying Prism from GitHub...", "Téléchargement et vérification de Prism depuis GitHub..."));
-        refreshPrismDownloadStatus();
-      });
-      byId("btn-dl-prism-open")?.addEventListener("click", async () => {
-        const r = await apiPostJson("/api/downloads/prism/open", {}, { ok: false });
-        if (!r || r.ok === false) {
-          showToast((r && r.error) || L("Prism is not installed yet.", "Prism n'est pas encore installé."));
-        }
-      });
-      byId("btn-pick-download-dir")?.addEventListener("click", () => {
-        if (!sendNativeIpc({ cmd: "pick_download_dir" })) {
-          showToast(L("Folder picker requires desktop mode", "Le sélecteur de dossier nécessite le mode bureau"));
-        }
-      });
-      byId("btn-open-downloads-page")?.addEventListener("click", () => {
-        if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
-      });
-      byId("btn-dl-ask-save")?.addEventListener("click", async () => {
-        askWhereToSave = !askWhereToSave;
-        renderDownloadsSettings();
-        await apiPost("/api/profile/update_prefs", { ask_where_to_save: askWhereToSave }).catch(() => {});
-      });
-      byId("btn-dl-auto-open-save")?.addEventListener("click", async () => {
-        const raw = byId("gen-dl-auto-open-input")?.value || "";
-        const exts = raw.split(",").map(s => s.trim().replace(/^\./, "").toLowerCase()).filter(Boolean);
-        const r = await apiPostJson("/api/profile/update_prefs", { auto_open_safe_extensions: exts }, {});
-        autoOpenSafeExtensions = Array.isArray(r.auto_open_safe_extensions) ? r.auto_open_safe_extensions : exts;
-        renderDownloadsSettings();
-        showToast(L("Auto-open extensions updated", "Extensions à ouverture auto mises à jour"));
-      });
-
-      // Real Mullvad VPN Desktop CLI Connect / Disconnect & Location switch (#pane-mullvad)
-      const toggleMullvadCliVpn = async () => {
-        const btn = byId("btn-mv-cli-toggle");
-        const loc = byId("sel-mv-cli-location")?.value || "auto";
-        if (btn) { btn.disabled = true; btn.textContent = "…"; }
-        try {
-          const r = mullvadDaemonConnected
-            ? await apiPostJson("/api/mullvad/cli_disconnect", {}, { ok: false })
-            : await apiPostJson("/api/mullvad/cli_connect", { location: loc }, { ok: false });
-          if (r && r.ok !== false) {
-            mullvadDaemonConnected = !!r.daemon_connected;
-            await refreshMullvadCliSettingsStatus();
-            showToast(mullvadDaemonConnected
-              ? L(`Mullvad VPN connected (${r.daemon_location || r.daemon_relay || "active"})`, `Mullvad VPN connecté (${r.daemon_location || r.daemon_relay || "actif"})`)
-              : L("Mullvad VPN disconnected", "Mullvad VPN déconnecté"));
-          } else {
-            await refreshMullvadCliSettingsStatus();
-            showToast((r && r.error) || L("Unable to toggle Mullvad VPN", "Impossible de basculer Mullvad VPN"));
-          }
-        } finally {
-          if (btn) btn.disabled = !mullvadPcDetected;
-        }
-      };
-      byId("btn-mv-cli-toggle")?.addEventListener("click", toggleMullvadCliVpn);
-      byId("sel-mv-cli-location")?.addEventListener("change", async () => {
-        if (!mullvadDaemonConnected) return;
-        const loc = byId("sel-mv-cli-location")?.value || "auto";
-        const r = await apiPostJson("/api/mullvad/cli_connect", { location: loc }, { ok: false });
-        await refreshMullvadCliSettingsStatus();
-        if (r && r.ok !== false) {
-          showToast(L(`Switched Mullvad location (${r.daemon_location || loc.toUpperCase()})`, `Localisation Mullvad changée (${r.daemon_location || loc.toUpperCase()})`));
-        } else {
-          showToast((r && r.error) || L("Failed to switch Mullvad location", "Échec du changement de localisation Mullvad"));
-        }
-      });
-
-      // Mullvad PC Link + Split-Tunnel Settings controls
       const toggleMullvadLink = async () => {
         const next = !mullvadLinked;
         const r = await apiPostJson("/api/mullvad/link_local", { linked: next }, {});
@@ -22962,88 +23290,205 @@
           showToast(next ? L("Linked to local Mullvad VPN PC", "Lié à Mullvad VPN PC") : L("Unlinked from Mullvad VPN PC", "Délié de Mullvad VPN PC"));
         }
       };
-      byId("btn-mv-link-pc")?.addEventListener("click", toggleMullvadLink);
-      byId("btn-onboard-link-mullvad")?.addEventListener("click", toggleMullvadLink);
 
-      const addBypassFromSettings = async () => {
-        const inp = byId("mv-bypass-input");
-        const dom = (inp?.value || "").trim();
-        if (!dom) return;
-        const r = await apiPostJson("/api/mullvad/bypass", { action: "add", domain: dom }, {});
-        if (r && r.ok !== false) {
-          if (Array.isArray(r.domains)) mullvadBypassDomains = r.domains;
-          if (inp) inp.value = "";
-          renderMullvadExtendedSettings();
-          showToast(L(`Excluded ${dom} from VPN`, `${dom} exclu du VPN`));
-        } else {
-          showToast((r && r.error) || L("Invalid domain for VPN bypass", "Domaine invalide pour l'exception VPN"));
-        }
+      const wirePhase3OnboardingHandlers = () => {
+        byId("btn-onboard-link-mullvad")?.addEventListener("click", toggleMullvadLink);
       };
-      byId("btn-mv-bypass-add")?.addEventListener("click", addBypassFromSettings);
-      byId("mv-bypass-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter") addBypassFromSettings(); });
+      if (typeof window.__sgOnOnboardingMount === "function") {
+        window.__sgOnOnboardingMount(wirePhase3OnboardingHandlers);
+      } else {
+        wirePhase3OnboardingHandlers();
+      }
 
-      // Shields Filter Lists & Custom Rules controls
-      byId("btn-sh-update-lists")?.addEventListener("click", async () => {
-        const btn = byId("btn-sh-update-lists");
-        if (btn) { btn.disabled = true; btn.textContent = L("Updating…", "Mise à jour…"); }
-        try {
-          const r = await apiPost("/api/shields/filter_lists/update", {}).then(x => x.json()).catch(() => ({ ok: false }));
-          if (r && Array.isArray(r.lists)) renderShieldsFilterLists(r.lists);
-          const updCount = Array.isArray(r && r.updated) ? r.updated.length : 0;
-          const errCount = Array.isArray(r && r.errors) ? r.errors.length : 0;
-          showToast(updCount > 0
-            ? L(`Updated ${updCount} filter list(s)`, `${updCount} liste(s) de filtres mise(s) à jour`)
-            : (errCount > 0
-              ? L(`Filter list update failed (${errCount} error(s))`, `Échec de mise à jour (${errCount} erreur(s))`)
-              : L("No enabled filter lists to update", "Aucune liste active à mettre à jour")));
-        } finally {
-          if (btn) { btn.disabled = false; btn.textContent = L("Update lists", "Mettre à jour les listes"); }
-        }
-      });
-      byId("btn-sh-save-custom-rules")?.addEventListener("click", async () => {
-        const inp = byId("sh-custom-rules-input");
-        const stEl = byId("sh-custom-rules-status");
-        const rules = inp ? String(inp.value || "") : "";
-        const r = await apiPost("/api/shields/custom_rules", { rules }).then(x => x.json()).catch(() => ({ ok: false }));
-        if (r && r.ok !== false) {
-          const cnt = Number(r.count || 0);
-          if (stEl) stEl.textContent = L(`${cnt} active custom rule(s)`, `${cnt} règle(s) personnalisée(s) active(s)`);
-          showToast(L(`Saved ${cnt} custom filter rule(s)`, `${cnt} règle(s) personnalisée(s) enregistrée(s)`));
-        } else {
-          showToast((r && r.error) || L("Failed to save custom rules", "Échec d'enregistrement des règles"));
-        }
-      });
-
-      // Site Cookies Manager & Clear Browsing Data controls (#pane-mullvad)
-      byId("priv-cookies-search")?.addEventListener("input", () => renderPrivacyCookiesPanel(privacyCookiesCache));
-      byId("btn-priv-cookies-refresh")?.addEventListener("click", loadPrivacyCookiesPanel);
-      byId("btn-priv-open-clear-data")?.addEventListener("click", openClearDataModal);
-
-      // Site Permissions Settings controls (FEAT-13)
-      byId("sh-perms-filter-bar")?.querySelectorAll("button[data-perm-filter]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          activeSitePermFilter = String(btn.dataset.permFilter || "all");
-          renderSitePermissionsSettings();
+      const wirePhase3SettingsHandlers = () => {
+        byId("btn-perf-power-saver")?.addEventListener("click", togglePowerSaverMode);
+        byId("sel-perf-power-policy")?.addEventListener("change", (e) => {
+          applyPowerSaverPolicy(e.target.value);
         });
-      });
-      byId("btn-sh-perms-reset-all")?.addEventListener("click", async () => {
-        const res = await apiPostJson("/api/permissions/reset_all", {}, { ok: false });
-        if (res && res.ok !== false) {
-          sitePermissionsAllCache.sites = [];
-          renderSitePermissionsSettings();
-          showToast(L("All site permissions reset", "Toutes les permissions des sites ont été réinitialisées"));
-        }
-      });
 
-      // Keybind filter & Reset All
-      byId("v3-kb-filter")?.addEventListener("input", () => {
-        if (window.__sgKeybindData) renderKeybindsEditor(window.__sgKeybindData);
-      });
-      byId("btn-v3-kb-reset-all")?.addEventListener("click", async () => {
-        await apiPost("/api/keybinds/reset", { all: true }).catch(() => {});
-        if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
-        showToast(L("All shortcuts reset to defaults", "Tous les raccourcis ont été réinitialisés"));
-      });
+        // Downloads Settings controls
+        byId("btn-dl-prism-toggle")?.addEventListener("click", async () => {
+          prismDownloadManagerEnabled = !prismDownloadManagerEnabled;
+          renderPrismDownloadStatus();
+          const r = await apiPostJson("/api/downloads/prism/toggle", { enabled: prismDownloadManagerEnabled }, null);
+          if (r && r.status) {
+            prismStatusCache = r.status;
+            renderPrismDownloadStatus();
+            if (r.status.installing) refreshPrismDownloadStatus();
+          }
+          showToast(prismDownloadManagerEnabled
+            ? L("Prism Download Manager enabled", "Prism Download Manager activé")
+            : L("Prism Download Manager disabled (browser downloads active)", "Prism Download Manager désactivé (téléchargements navigateur actifs)"));
+        });
+        byId("btn-dl-prism-install")?.addEventListener("click", async () => {
+          const force = !!(prismStatusCache && prismStatusCache.installed);
+          const r = await apiPostJson("/api/downloads/prism/install", { force }, null);
+          if (r && r.status) {
+            prismStatusCache = r.status;
+            renderPrismDownloadStatus();
+          }
+          showToast(L("Downloading & verifying Prism from GitHub...", "Téléchargement et vérification de Prism depuis GitHub..."));
+          refreshPrismDownloadStatus();
+        });
+        byId("btn-dl-prism-open")?.addEventListener("click", async () => {
+          const r = await apiPostJson("/api/downloads/prism/open", {}, { ok: false });
+          if (!r || r.ok === false) {
+            showToast((r && r.error) || L("Prism is not installed yet.", "Prism n'est pas encore installé."));
+          }
+        });
+        byId("btn-pick-download-dir")?.addEventListener("click", () => {
+          if (!sendNativeIpc({ cmd: "pick_download_dir" })) {
+            showToast(L("Folder picker requires desktop mode", "Le sélecteur de dossier nécessite le mode bureau"));
+          }
+        });
+        byId("btn-open-downloads-page")?.addEventListener("click", () => {
+          if (window.__v3 && window.__v3.openInternalPage) window.__v3.openInternalPage("downloads");
+        });
+        byId("btn-dl-ask-save")?.addEventListener("click", async () => {
+          askWhereToSave = !askWhereToSave;
+          renderDownloadsSettings();
+          await apiPost("/api/profile/update_prefs", { ask_where_to_save: askWhereToSave }).catch(() => {});
+        });
+        byId("btn-dl-auto-open-save")?.addEventListener("click", async () => {
+          const raw = byId("gen-dl-auto-open-input")?.value || "";
+          const exts = raw.split(",").map(s => s.trim().replace(/^\./, "").toLowerCase()).filter(Boolean);
+          const r = await apiPostJson("/api/profile/update_prefs", { auto_open_safe_extensions: exts }, {});
+          autoOpenSafeExtensions = Array.isArray(r.auto_open_safe_extensions) ? r.auto_open_safe_extensions : exts;
+          renderDownloadsSettings();
+          showToast(L("Auto-open extensions updated", "Extensions à ouverture auto mises à jour"));
+        });
+
+        // Real Mullvad VPN Desktop CLI Connect / Disconnect & Location switch (#pane-mullvad)
+        const toggleMullvadCliVpn = async () => {
+          const btn = byId("btn-mv-cli-toggle");
+          const loc = byId("sel-mv-cli-location")?.value || "auto";
+          if (btn) { btn.disabled = true; btn.textContent = "…"; }
+          try {
+            const r = mullvadDaemonConnected
+              ? await apiPostJson("/api/mullvad/cli_disconnect", {}, { ok: false })
+              : await apiPostJson("/api/mullvad/cli_connect", { location: loc }, { ok: false });
+            if (r && r.ok !== false) {
+              mullvadDaemonConnected = !!r.daemon_connected;
+              await refreshMullvadCliSettingsStatus();
+              showToast(mullvadDaemonConnected
+                ? L(`Mullvad VPN connected (${r.daemon_location || r.daemon_relay || "active"})`, `Mullvad VPN connecté (${r.daemon_location || r.daemon_relay || "actif"})`)
+                : L("Mullvad VPN disconnected", "Mullvad VPN déconnecté"));
+            } else {
+              await refreshMullvadCliSettingsStatus();
+              showToast((r && r.error) || L("Unable to toggle Mullvad VPN", "Impossible de basculer Mullvad VPN"));
+            }
+          } finally {
+            if (btn) btn.disabled = !mullvadPcDetected;
+          }
+        };
+        byId("btn-mv-cli-toggle")?.addEventListener("click", toggleMullvadCliVpn);
+        byId("sel-mv-cli-location")?.addEventListener("change", async () => {
+          if (!mullvadDaemonConnected) return;
+          const loc = byId("sel-mv-cli-location")?.value || "auto";
+          const r = await apiPostJson("/api/mullvad/cli_connect", { location: loc }, { ok: false });
+          await refreshMullvadCliSettingsStatus();
+          if (r && r.ok !== false) {
+            showToast(L(`Switched Mullvad location (${r.daemon_location || loc.toUpperCase()})`, `Localisation Mullvad changée (${r.daemon_location || loc.toUpperCase()})`));
+          } else {
+            showToast((r && r.error) || L("Failed to switch Mullvad location", "Échec du changement de localisation Mullvad"));
+          }
+        });
+
+        // Mullvad PC Link + Split-Tunnel Settings controls
+        byId("btn-mv-link-pc")?.addEventListener("click", toggleMullvadLink);
+
+        const addBypassFromSettings = async () => {
+          const inp = byId("mv-bypass-input");
+          const dom = (inp?.value || "").trim();
+          if (!dom) return;
+          const r = await apiPostJson("/api/mullvad/bypass", { action: "add", domain: dom }, {});
+          if (r && r.ok !== false) {
+            if (Array.isArray(r.domains)) mullvadBypassDomains = r.domains;
+            if (inp) inp.value = "";
+            renderMullvadExtendedSettings();
+            showToast(L(`Excluded ${dom} from VPN`, `${dom} exclu du VPN`));
+          } else {
+            showToast((r && r.error) || L("Invalid domain for VPN bypass", "Domaine invalide pour l'exception VPN"));
+          }
+        };
+        byId("btn-mv-bypass-add")?.addEventListener("click", addBypassFromSettings);
+        byId("mv-bypass-input")?.addEventListener("keydown", (e) => { if (e.key === "Enter") addBypassFromSettings(); });
+
+        // Shields Filter Lists & Custom Rules controls
+        byId("btn-sh-update-lists")?.addEventListener("click", async () => {
+          const btn = byId("btn-sh-update-lists");
+          if (btn) { btn.disabled = true; btn.textContent = L("Updating…", "Mise à jour…"); }
+          try {
+            const r = await apiPost("/api/shields/filter_lists/update", {}).then(x => x.json()).catch(() => ({ ok: false }));
+            if (r && Array.isArray(r.lists)) renderShieldsFilterLists(r.lists);
+            const updCount = Array.isArray(r && r.updated) ? r.updated.length : 0;
+            const errCount = Array.isArray(r && r.errors) ? r.errors.length : 0;
+            showToast(updCount > 0
+              ? L(`Updated ${updCount} filter list(s)`, `${updCount} liste(s) de filtres mise(s) à jour`)
+              : (errCount > 0
+                ? L(`Filter list update failed (${errCount} error(s))`, `Échec de mise à jour (${errCount} erreur(s))`)
+                : L("No enabled filter lists to update", "Aucune liste active à mettre à jour")));
+          } finally {
+            if (btn) { btn.disabled = false; btn.textContent = L("Update lists", "Mettre à jour les listes"); }
+          }
+        });
+        byId("btn-sh-save-custom-rules")?.addEventListener("click", async () => {
+          const inp = byId("sh-custom-rules-input");
+          const stEl = byId("sh-custom-rules-status");
+          const rules = inp ? String(inp.value || "") : "";
+          const r = await apiPost("/api/shields/custom_rules", { rules }).then(x => x.json()).catch(() => ({ ok: false }));
+          if (r && r.ok !== false) {
+            const cnt = Number(r.count || 0);
+            if (stEl) stEl.textContent = L(`${cnt} active custom rule(s)`, `${cnt} règle(s) personnalisée(s) active(s)`);
+            showToast(L(`Saved ${cnt} custom filter rule(s)`, `${cnt} règle(s) personnalisée(s) enregistrée(s)`));
+          } else {
+            showToast((r && r.error) || L("Failed to save custom rules", "Échec d'enregistrement des règles"));
+          }
+        });
+
+        // Site Cookies Manager & Clear Browsing Data controls (#pane-mullvad)
+        let privCookiesSearchTimer = 0;
+        byId("priv-cookies-search")?.addEventListener("input", () => {
+          clearTimeout(privCookiesSearchTimer);
+          privCookiesSearchTimer = setTimeout(() => {
+            privCookiesSearchTimer = 0;
+            renderPrivacyCookiesPanel(privacyCookiesCache);
+          }, 120);
+        });
+        byId("btn-priv-cookies-refresh")?.addEventListener("click", loadPrivacyCookiesPanel);
+        byId("btn-priv-open-clear-data")?.addEventListener("click", openClearDataModal);
+
+        // Site Permissions Settings controls (FEAT-13)
+        byId("sh-perms-filter-bar")?.querySelectorAll("button[data-perm-filter]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            activeSitePermFilter = String(btn.dataset.permFilter || "all");
+            renderSitePermissionsSettings();
+          });
+        });
+        byId("btn-sh-perms-reset-all")?.addEventListener("click", async () => {
+          const res = await apiPostJson("/api/permissions/reset_all", {}, { ok: false });
+          if (res && res.ok !== false) {
+            sitePermissionsAllCache.sites = [];
+            renderSitePermissionsSettings();
+            showToast(L("All site permissions reset", "Toutes les permissions des sites ont été réinitialisées"));
+          }
+        });
+
+        // Keybind filter & Reset All
+        byId("v3-kb-filter")?.addEventListener("input", () => {
+          if (window.__sgKeybindData) renderKeybindsEditor(window.__sgKeybindData);
+        });
+        byId("btn-v3-kb-reset-all")?.addEventListener("click", async () => {
+          await apiPost("/api/keybinds/reset", { all: true }).catch(() => {});
+          if (window.__v3 && window.__v3.loadSettingsPane) window.__v3.loadSettingsPane("internals");
+          showToast(L("All shortcuts reset to defaults", "Tous les raccourcis ont été réinitialisés"));
+        });
+      };
+      if (typeof window.__sgOnSettingsMount === "function") {
+        window.__sgOnSettingsMount(wirePhase3SettingsHandlers);
+      } else {
+        wirePhase3SettingsHandlers();
+      }
 
       // Load user keybinds at boot for live custom shortcut dispatch
       apiJsonGet("/api/keybinds/list", null).then(kb => {

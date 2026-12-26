@@ -369,7 +369,36 @@ use super::persist_worker::sort_and_filter_persist_batch;
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), target_os = "windows"))]
+    #[test]
+    fn test_inter_process_file_lock_pid_nonce_and_drop_ownership_guard() {
+        let test_dir = unique_test_dir("singularity_lock_guard");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let lock_path = test_dir.join(".guard.lock");
+
+        // Windows now uses persistent handle-based LockFileEx exclusive locking:
+        // verify mutual exclusion across threads, persistent 0-byte file, and clean unlock on Drop.
+        {
+            let lock = InterProcessFileLock::acquire(&lock_path).expect("acquire fresh LockFileEx lock");
+            assert!(lock_path.exists(), "persistent lock file must exist while held");
+            let lock_path_clone = lock_path.clone();
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag_clone = std::sync::Arc::clone(&flag);
+            let waiter = std::thread::spawn(move || {
+                let _second = InterProcessFileLock::acquire(&lock_path_clone).expect("acquire after release");
+                flag_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(!flag.load(std::sync::atomic::Ordering::SeqCst), "second acquirer must block while held");
+            drop(lock);
+            waiter.join().expect("waiter join");
+            assert!(flag.load(std::sync::atomic::Ordering::SeqCst), "second acquirer must proceed after Drop");
+        }
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     #[test]
     fn test_inter_process_file_lock_pid_nonce_and_drop_ownership_guard() {
         let test_dir = unique_test_dir("singularity_lock_guard");
@@ -658,7 +687,21 @@ use super::persist_worker::sort_and_filter_persist_batch;
         }
 
         assert!(target.is_file(), "target file must exist after parallel writes");
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        {
+            // Windows uses persistent 0-byte handle-based `LockFileEx` locking (matching Unix `flock`):
+            // the lock file remains at 0 bytes and must be immediately re-acquirable after Drop.
+            assert_eq!(
+                std::fs::metadata(&lock_path)
+                    .expect("persistent lock file must exist")
+                    .len(),
+                0,
+                "persistent Windows LockFileEx lock file must stay 0 bytes"
+            );
+            let _relock = InterProcessFileLock::acquire(&lock_path)
+                .expect("InterProcessFileLock::drop must release LockFileEx handle cleanly");
+        }
+        #[cfg(all(not(unix), not(target_os = "windows")))]
         assert!(
             !lock_path.exists(),
             "InterProcessFileLock::drop must never leave an orphaned .lock file on disk"

@@ -561,8 +561,8 @@ const MAX_PHRASE_WINDOW: usize = 5;
 
 #[derive(Debug, Clone, Default)]
 struct LexiconWordEntry {
-    word_translation: Option<String>,
-    single_phrase_translation: Option<String>,
+    word_translation: Option<Cow<'static, str>>,
+    single_phrase_translation: Option<Cow<'static, str>>,
     /// Maximum word count (`2..=MAX_PHRASE_WINDOW`, or `0` if no multi-word phrase starts with
     /// this normalized word).
     max_phrase_words: u8,
@@ -573,57 +573,71 @@ struct LexiconWordEntry {
 
 #[derive(Debug, Clone, Default)]
 struct LexiconPair {
-    entries: HashMap<String, LexiconWordEntry>,
-    phrases: HashMap<String, String>,
+    entries: HashMap<Cow<'static, str>, LexiconWordEntry>,
+    phrases: HashMap<Cow<'static, str>, Cow<'static, str>>,
 }
 
 impl LexiconPair {
-    fn from_slices(phrases: &[(&str, &str)], words: &[(&str, &str)]) -> Self {
+    fn from_slices(
+        phrases: &[(&'static str, &'static str)],
+        words: &[(&'static str, &'static str)],
+    ) -> Self {
         let mut pair = Self {
             entries: HashMap::with_capacity(words.len() + phrases.len()),
             phrases: HashMap::with_capacity(phrases.len()),
         };
         for &(src, dst) in phrases {
-            pair.insert_phrase(src, dst);
+            pair.insert_phrase_cow(normalize_phrase_key_cow(src), Cow::Borrowed(dst));
         }
         for &(src, dst) in words {
-            pair.insert_word(src, dst);
+            pair.insert_word_cow(normalize_word_cow(src), Cow::Borrowed(dst));
         }
         pair
     }
 
-    fn insert_phrase(&mut self, src: &str, dst: &str) {
-        let key = normalize_phrase_key(src);
+    fn insert_phrase_cow(&mut self, key: Cow<'static, str>, dst: Cow<'static, str>) {
         let wc = key.split_whitespace().count();
         if wc == 0 {
             return;
         }
         if wc == 1 {
             let entry = self.entries.entry(key).or_default();
-            entry.single_phrase_translation = Some(dst.to_string());
+            entry.single_phrase_translation = Some(dst);
             return;
         }
         if wc <= MAX_PHRASE_WINDOW {
-            if let Some(first_word) = key.split(' ').next() {
-                let entry = self.entries.entry(first_word.to_string()).or_default();
+            let first_word_key: Option<Cow<'static, str>> = match &key {
+                Cow::Borrowed(s) => s.split(' ').next().map(Cow::Borrowed),
+                Cow::Owned(s) => s.split(' ').next().map(|w| Cow::Owned(w.to_string())),
+            };
+            if let Some(first_word) = first_word_key {
+                let entry = self.entries.entry(first_word).or_default();
                 let wc_u8 = wc as u8;
                 if wc_u8 > entry.max_phrase_words {
                     entry.max_phrase_words = wc_u8;
                 }
                 entry.phrase_len_mask |= 1u8 << wc_u8;
             }
-            self.phrases.insert(key, dst.to_string());
+            self.phrases.insert(key, dst);
         }
+    }
+
+    fn insert_word_cow(&mut self, key: Cow<'static, str>, dst: Cow<'static, str>) {
+        if key.is_empty() {
+            return;
+        }
+        let entry = self.entries.entry(key).or_default();
+        entry.word_translation = Some(dst);
+    }
+
+    fn insert_phrase(&mut self, src: &str, dst: &str) {
+        self.insert_phrase_cow(Cow::Owned(normalize_phrase_key(src)), Cow::Owned(dst.to_string()));
     }
 
     fn insert_word(&mut self, src: &str, dst: &str) {
         let mut key = String::with_capacity(src.len());
         push_normalized_word(&mut key, src);
-        if key.is_empty() {
-            return;
-        }
-        let entry = self.entries.entry(key).or_default();
-        entry.word_translation = Some(dst.to_string());
+        self.insert_word_cow(Cow::Owned(key), Cow::Owned(dst.to_string()));
     }
 
     fn merge_table(&mut self, table: &LocalTranslationTable) {
@@ -638,20 +652,32 @@ impl LexiconPair {
     }
 }
 
-static BUILTIN_LEXICONS: OnceLock<[(&'static str, &'static str, Arc<LexiconPair>); 6]> =
-    OnceLock::new();
+const BUILTIN_PAIR_NAMES: [(&str, &str); 6] = [
+    ("fr", "en"),
+    ("en", "fr"),
+    ("es", "en"),
+    ("en", "es"),
+    ("de", "en"),
+    ("en", "de"),
+];
 
-fn builtin_lexicons() -> &'static [(&'static str, &'static str, Arc<LexiconPair>); 6] {
-    BUILTIN_LEXICONS.get_or_init(|| {
-        [
-            ("fr", "en", Arc::new(builtin_fr_en())),
-            ("en", "fr", Arc::new(builtin_en_fr())),
-            ("es", "en", Arc::new(builtin_es_en())),
-            ("en", "es", Arc::new(builtin_en_es())),
-            ("de", "en", Arc::new(builtin_de_en())),
-            ("en", "de", Arc::new(builtin_en_de())),
-        ]
-    })
+fn builtin_lexicon(src: &str, dst: &str) -> Option<&'static Arc<LexiconPair>> {
+    static FR_EN: OnceLock<Arc<LexiconPair>> = OnceLock::new();
+    static EN_FR: OnceLock<Arc<LexiconPair>> = OnceLock::new();
+    static ES_EN: OnceLock<Arc<LexiconPair>> = OnceLock::new();
+    static EN_ES: OnceLock<Arc<LexiconPair>> = OnceLock::new();
+    static DE_EN: OnceLock<Arc<LexiconPair>> = OnceLock::new();
+    static EN_DE: OnceLock<Arc<LexiconPair>> = OnceLock::new();
+
+    match (src, dst) {
+        ("fr", "en") => Some(FR_EN.get_or_init(|| Arc::new(builtin_fr_en()))),
+        ("en", "fr") => Some(EN_FR.get_or_init(|| Arc::new(builtin_en_fr()))),
+        ("es", "en") => Some(ES_EN.get_or_init(|| Arc::new(builtin_es_en()))),
+        ("en", "es") => Some(EN_ES.get_or_init(|| Arc::new(builtin_en_es()))),
+        ("de", "en") => Some(DE_EN.get_or_init(|| Arc::new(builtin_de_en()))),
+        ("en", "de") => Some(EN_DE.get_or_init(|| Arc::new(builtin_en_de()))),
+        _ => None,
+    }
 }
 
 enum ResolvedLexicons<'a> {
@@ -681,19 +707,11 @@ impl Default for OfflineTranslationEngine {
 }
 
 impl OfflineTranslationEngine {
-    /// Creates an offline translation engine preloaded with built-in FR↔EN, ES↔EN, and DE↔EN packs.
+    /// Creates an offline translation engine with lazily initialized built-in FR↔EN, ES↔EN, and DE↔EN packs.
     pub fn new(prefs: TranslationPrefs) -> Self {
-        let mut lexicons: BTreeMap<String, BTreeMap<String, Arc<LexiconPair>>> = BTreeMap::new();
-        for (src, dst, pair) in builtin_lexicons() {
-            lexicons
-                .entry((*src).to_string())
-                .or_default()
-                .insert((*dst).to_string(), Arc::clone(pair));
-        }
-
         Self {
             prefs,
-            lexicons,
+            lexicons: BTreeMap::new(),
             installed_packs: BTreeMap::new(),
         }
     }
@@ -704,6 +722,7 @@ impl OfflineTranslationEngine {
             .get(src)
             .and_then(|targets| targets.get(dst))
             .map(Arc::as_ref)
+            .or_else(|| builtin_lexicon(src, dst).map(Arc::as_ref))
     }
 
     pub fn prefs(&self) -> &TranslationPrefs {
@@ -718,15 +737,18 @@ impl OfflineTranslationEngine {
         self.installed_packs.values().collect()
     }
 
-    /// Lists all directly available `(source_lang, target_lang)` pairs.
+    /// Lists all directly available `(source_lang, target_lang)` pairs without materializing built-in maps.
     pub fn available_pairs(&self) -> Vec<(String, String)> {
-        let mut pairs = Vec::new();
+        let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        for &(src, dst) in &BUILTIN_PAIR_NAMES {
+            pairs.insert((src.to_string(), dst.to_string()));
+        }
         for (src, targets) in &self.lexicons {
             for dst in targets.keys() {
-                pairs.push((src.clone(), dst.clone()));
+                pairs.insert((src.clone(), dst.clone()));
             }
         }
-        pairs
+        pairs.into_iter().collect()
     }
 
     /// Merges a local `LocalTranslationTable` into the engine without touching any network.
@@ -735,12 +757,12 @@ impl OfflineTranslationEngine {
         let dst = normalize_lang(&table.target_lang);
         validate_lang_code(&src)?;
         validate_lang_code(&dst)?;
-        let entry = self
-            .lexicons
-            .entry(src)
-            .or_default()
-            .entry(dst)
-            .or_default();
+        let targets = self.lexicons.entry(src.clone()).or_default();
+        let entry = targets.entry(dst.clone()).or_insert_with(|| {
+            builtin_lexicon(&src, &dst)
+                .map(Arc::clone)
+                .unwrap_or_default()
+        });
         Arc::make_mut(entry).merge_table(&table);
         Ok(())
     }
@@ -1551,7 +1573,7 @@ fn translate_text_segment_into(
                             if let Some(translated) =
                                 ctx.lexicon.phrases.get(&key_buf[..prefix_lens[wc - 1]])
                             {
-                                matched_phrase = Some((i + wc * 2 - 1, translated.as_str(), wc));
+                                matched_phrase = Some((i + wc * 2 - 1, translated.as_ref(), wc));
                                 break;
                             }
                         }
@@ -1856,6 +1878,31 @@ fn normalize_host(host: &str) -> String {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_string()
+}
+
+fn normalize_word_cow(word: &'static str) -> Cow<'static, str> {
+    if word
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(word)
+    } else {
+        let mut out = String::with_capacity(word.len());
+        push_normalized_word(&mut out, word);
+        Cow::Owned(out)
+    }
+}
+
+fn normalize_phrase_key_cow(phrase: &'static str) -> Cow<'static, str> {
+    let needs_norm = phrase.starts_with(char::is_whitespace)
+        || phrase.ends_with(char::is_whitespace)
+        || phrase.contains("  ")
+        || phrase.bytes().any(|b| !b.is_ascii() || b.is_ascii_uppercase() || (b.is_ascii_whitespace() && b != b' '));
+    if !needs_norm {
+        Cow::Borrowed(phrase)
+    } else {
+        Cow::Owned(normalize_phrase_key(phrase))
+    }
 }
 
 fn normalize_phrase_key(phrase: &str) -> String {

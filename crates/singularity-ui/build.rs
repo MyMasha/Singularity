@@ -16,6 +16,11 @@ fn main() {
     }
     println!("cargo:rustc-check-cfg=cfg(singularity_cef_sandbox)");
 
+    let is_debug = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+    if !is_debug {
+        generate_release_ui_templates();
+    }
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-env-changed=CEF_PATH");
         println!("cargo:rerun-if-env-changed=CEF_SANDBOX_LIB");
@@ -39,6 +44,56 @@ fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     }
     std::fs::write(path, content)?;
     Ok(true)
+}
+
+fn generate_release_ui_templates() {
+    println!("cargo:rerun-if-changed=assets/ui/head.html");
+    println!("cargo:rerun-if-changed=assets/ui/body.html");
+    println!("cargo:rerun-if-changed=assets/ui/tail.html");
+    let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") else {
+        panic!("CARGO_MANIFEST_DIR is unset; cannot generate release UI templates");
+    };
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        panic!("OUT_DIR is unset; cannot generate release UI templates");
+    };
+    let ui_dir = Path::new(&manifest_dir).join("assets").join("ui");
+    let head = std::fs::read_to_string(ui_dir.join("head.html"))
+        .unwrap_or_else(|e| panic!("Failed to read assets/ui/head.html: {e}"));
+    let body = std::fs::read_to_string(ui_dir.join("body.html"))
+        .unwrap_or_else(|e| panic!("Failed to read assets/ui/body.html: {e}"));
+
+    let head_base = head
+        .trim_end()
+        .strip_suffix("<style>")
+        .unwrap_or_else(|| panic!("assets/ui/head.html must end with <style>"))
+        .trim_end();
+    let head_prefix = format!("{head_base}\n<link rel=\"stylesheet\" href=\"/assets/styles.css\">");
+
+    let body_after_style = body
+        .trim_start()
+        .strip_prefix("</style>")
+        .unwrap_or_else(|| panic!("assets/ui/body.html must start with </style>"));
+    let body_inner = body_after_style
+        .trim_end()
+        .strip_suffix("<script>")
+        .unwrap_or_else(|| panic!("assets/ui/body.html must end with <script>"))
+        .trim_end();
+
+    let shell_html = format!(
+        "{head_prefix}\n{body_inner}\n<script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
+    );
+    let popover_html = format!(
+        "{head_prefix}\n</head>\n<body class=\"popover-mode\">\n  <div id=\"floating-popover-root\" role=\"dialog\" aria-label=\"Singularity Floating Popover\"></div>\n  <div id=\"toast\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"><span class=\"toast-msg\" id=\"toast-msg\"></span><button type=\"button\" id=\"toast-close\" class=\"toast-close-btn\" aria-label=\"Dismiss notification\" data-i18n-aria=\"btn_close\" title=\"Dismiss (Esc)\">&times;</button><span class=\"toast-progress-track\"><span class=\"toast-progress-fill\" id=\"toast-progress-fill\"></span></span></div>\n  <script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
+    );
+
+    let out_path = PathBuf::from(out_dir);
+    write_if_changed(&out_path.join("ui_shell_template.html"), shell_html.as_bytes())
+        .unwrap_or_else(|e| panic!("Failed to write OUT_DIR/ui_shell_template.html: {e}"));
+    write_if_changed(
+        &out_path.join("ui_popover_template.html"),
+        popover_html.as_bytes(),
+    )
+    .unwrap_or_else(|e| panic!("Failed to write OUT_DIR/ui_popover_template.html: {e}"));
 }
 
 /// Returns `true` when `output` exists, is non-empty, and is at least as new as every
