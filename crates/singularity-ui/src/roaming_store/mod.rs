@@ -2811,6 +2811,7 @@ impl RoamingSingularityStore {
             (Some("master.dpapi"), old_dpapi, Some(sealed_new), false)
         };
         #[cfg(not(target_os = "windows"))]
+        #[allow(clippy::type_complexity)]
         let (key_file_name, old_key_bytes, staged_key_bytes, also_keyring): (
             Option<&'static str>,
             Option<Vec<u8>>,
