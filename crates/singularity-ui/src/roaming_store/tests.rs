@@ -1611,3 +1611,54 @@ use super::persist_worker::sort_and_filter_persist_batch;
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }
+
+/// A crash or kill during startup used to leave the old checkpoint entry next to the restored
+/// window's new session id, so the next launch opened the same window twice.
+#[test]
+fn restart_interrupted_during_startup_never_duplicates_or_loses_windows() {
+    let dir = std::env::temp_dir().join(format!(
+        "singularity-restore-dup-{}-{}",
+        std::process::id(),
+        generate_window_id()
+    ));
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let session = |id: &str, host: &str, closed: bool, age: u64| {
+        serde_json::json!({
+            "window_id": id, "pid": 999_999_999u32, "updated_unix": unix_now() - age,
+            "active_tab_index": 0, "tab_groups": [], "geometry": {},
+            "tabs": [{ "title": host, "url": format!("https://{host}.example/") }],
+            "closed_while_other_live": closed
+        })
+    };
+    let a = session("win-1-aaaaaaaaaaaa", "a", false, 100);
+    let b = session("win-1-bbbbbbbbbbbb", "b", false, 99);
+    // Closed by the user long before the crash, but still listed by an older checkpoint.
+    let closed = session("win-1-cccccccccccc", "c", true, 5_000);
+    for s in [&a, &b, &closed] {
+        let path = sessions.join(format!("{}.json", s["window_id"].as_str().unwrap()));
+        std::fs::write(path, s.to_string()).unwrap();
+    }
+    let stale = session("win-1-cccccccccccc", "c", false, 5_000);
+    std::fs::write(
+        sessions.join("crash_checkpoint.json"),
+        serde_json::json!([a, b, stale]).to_string(),
+    )
+    .unwrap();
+
+    // Each launch dies before any window saves again.
+    for launch in 0..3 {
+        crate::crash_guard::mark_planned_restart(&dir);
+        let store = RoamingSingularityStore::open_at(dir.clone()).expect("open");
+        let mut urls: Vec<String> =
+            store.profile.saved_tabs.iter().map(|t| t.url.clone()).collect();
+        for id in &store.pending_restore_window_ids {
+            let rp = RoamingSingularityStore::consume_window_restore_handoff(&dir, id).unwrap();
+            assert!(is_valid_window_id(&rp.window_id) && rp.window_id != store.window_id());
+            urls.extend(rp.tabs.into_iter().map(|t| t.url));
+        }
+        urls.sort();
+        assert_eq!(urls, ["https://a.example/", "https://b.example/"], "launch {launch}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

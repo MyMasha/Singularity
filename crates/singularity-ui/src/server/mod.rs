@@ -256,6 +256,8 @@ pub(crate) struct ServerConfig {
     vault_autolock_deadline_unix: Arc<AtomicU64>,
     vault_rate_limiter: Arc<Mutex<VaultUnlockRateLimiter>>,
     session_persist_lock: Arc<Mutex<()>>,
+    /// Windows closed during this run: their late `save_tabs` calls are ignored.
+    closed_window_sessions: Arc<Mutex<HashSet<String>>>,
     local_media_store: Arc<Mutex<LocalMediaStore>>,
     state_json_cache: Arc<Mutex<Vec<CachedStateJson>>>,
     ext_query_hint: Arc<Mutex<Option<ExtensionsQueryHint>>>,
@@ -306,6 +308,7 @@ impl ServerConfig {
             vault_autolock_deadline_unix: Arc::new(AtomicU64::new(0)),
             vault_rate_limiter: Arc::new(Mutex::new(VaultUnlockRateLimiter::default())),
             session_persist_lock: Arc::new(Mutex::new(())),
+            closed_window_sessions: Arc::default(),
             local_media_store: Arc::new(Mutex::new(LocalMediaStore::default())),
             state_json_cache: Arc::new(Mutex::new(Vec::new())),
             ext_query_hint: Arc::new(Mutex::new(None)),
@@ -540,6 +543,14 @@ impl ServerConfig {
         F: Fn(TabHandoffPayload) + Send + Sync + 'static,
     {
         *lock_recover(&self.adopt_tab_tx) = Some(Box::new(handler));
+    }
+
+    fn mark_window_session_closed(&self, window_id: &str) {
+        lock_recover(&self.closed_window_sessions).insert(window_id.to_string());
+    }
+
+    fn is_window_session_closed(&self, window_id: &str) -> bool {
+        lock_recover(&self.closed_window_sessions).contains(window_id)
     }
 
     fn dispatch_adopt_tab(&self, payload: TabHandoffPayload) -> bool {

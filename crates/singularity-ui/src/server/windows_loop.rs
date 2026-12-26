@@ -1499,7 +1499,11 @@ pub(super) fn run_windows_frameless_browser(
                         );
                     }
                 }
-                let sid = crate::roaming_store::RoamingSingularityStore::new_window_session_id();
+                let sid = Some(rp.window_id)
+                    .filter(|id| is_valid_window_id(id))
+                    .unwrap_or_else(
+                        crate::roaming_store::RoamingSingularityStore::new_window_session_id,
+                    );
                 let sess = WindowTabSession {
                     saved_tabs: rp.tabs,
                     saved_tab_groups: rp.tab_groups,
@@ -1561,6 +1565,10 @@ pub(super) fn run_windows_frameless_browser(
                                    cfg: &ServerConfig,
                                    shared: &Arc<Mutex<SingularityBrowserShell>>| {
         st.capture_geometry(cfg, shared);
+        // Serialize with in-flight `save_tabs` writes, then refuse late ones: the page's unload
+        // flush would otherwise save this window as still open and reopen it at next launch.
+        let _persist_guard = cfg.session_persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.mark_window_session_closed(&st.session_id);
         let sess_opt = cfg
             .window_sessions
             .lock()
@@ -1849,8 +1857,14 @@ pub(super) fn run_windows_frameless_browser(
             let all_occluded = !all_min
                 && !windows.is_empty()
                 && windows.values().all(|st| st.is_occluded);
+            for st in windows.values_mut() {
+                if st.startup_reveal_deadline.is_some_and(|d| now_tick >= d) {
+                    st.reveal_startup_window();
+                }
+            }
             let has_pending_popover_reveal = windows.values().any(|st| {
-                st.floating_popover
+                st.startup_reveal_deadline.is_some()
+                    || st.floating_popover
                     .as_ref()
                     .is_some_and(|fp| fp.visible && fp.pending_uncloak_deadline.is_some())
                     || st
@@ -2547,6 +2561,7 @@ pub(super) fn run_windows_frameless_browser(
                     st.close_ext_popup();
                     let others_alive = !windows.is_empty();
                     persist_window_on_close(&st, others_alive, &cfg_clone, &shared_shell);
+                    schedule_live_crash_checkpoint(&windows, &cfg_clone, &shared_shell);
                     if !others_alive && track_global_process_lifecycle {
                         crate::crash_guard::mark_clean_shutdown(&root_dir);
                     }
@@ -7143,6 +7158,11 @@ pub(super) fn run_windows_frameless_browser(
                             return;
                         };
                         match cmd {
+                            UiIpcCmd::StartupPainted => {
+                                if let Some(st) = windows.get_mut(&wid) {
+                                    st.reveal_startup_window();
+                                }
+                            }
                             UiIpcCmd::UiReady => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.ui_ready_received = true;
@@ -7380,6 +7400,11 @@ pub(super) fn run_windows_frameless_browser(
                                     persist_window_on_close(
                                         &st,
                                         others_alive,
+                                        &cfg_clone,
+                                        &shared_shell,
+                                    );
+                                    schedule_live_crash_checkpoint(
+                                        &windows,
                                         &cfg_clone,
                                         &shared_shell,
                                     );
@@ -9095,7 +9120,7 @@ pub(super) fn run_windows_frameless_browser(
                                     }
                                 }
                             }
-                            UiIpcCmd::SetOverlay { open } => {
+                            UiIpcCmd::SetOverlay { open, keep_focus } => {
                                 if let Some(st) = windows.get_mut(&wid) {
                                     st.overlay_open = open;
                                     if st.overlay_open {
@@ -9115,7 +9140,9 @@ pub(super) fn run_windows_frameless_browser(
                                         }
                                     }
                                     st.sync_layout();
-                                    if st.web_visible && !st.overlay_open {
+                                    if keep_focus {
+                                        st.ui_browser.focus();
+                                    } else if st.web_visible && !st.overlay_open {
                                         if let Some(b) = st.tab_browsers.get(&st.active_tab_id) {
                                             b.focus();
                                         }

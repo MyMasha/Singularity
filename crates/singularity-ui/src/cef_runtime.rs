@@ -7593,7 +7593,7 @@ wrap_app! {
             // `ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes`, and `FreezeFramesOnVisibility`
             // are intentionally NOT forced here because they trigger shared-renderer audio failures
             // (`AUDIO_RENDERER_ERROR`), blank restored surfaces, and stalled hidden OAuth/Turnstile iframes.
-            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker,InMemoryCodeCache,UsePersistentCacheForCodeCache,LocalCompileHints,ConsumeCodeCacheOffThread,CompressionDictionaryTransport,HttpCacheNoVarySearch,MemoryCacheStrongReference,SimpleCachePrioritizedCaching,HttpDiskCachePrewarming,SpareRendererForSitePerProcess,UseDnsHttpsSvcb,UseDnsHttpsSvcbAlpn,AsyncDns,HappyEyeballsV3,Prerender2,Prerender2FallbackPrefetchSpecRules,LCPPAutoPreconnectLcpOrigin,CanvasOopRasterization,DirectCompositionLetterboxVideoOptimization".to_string();
+            let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker,InMemoryCodeCache,UsePersistentCacheForCodeCache,LocalCompileHints,ConsumeCodeCacheOffThread,CompressionDictionaryTransport,HttpCacheNoVarySearch,MemoryCacheStrongReference,SimpleCachePrioritizedCaching,HttpDiskCachePrewarming,SpareRendererForSitePerProcess,UseDnsHttpsSvcb,UseDnsHttpsSvcbAlpn,AsyncDns,HappyEyeballsV3,Prerender2,Prerender2FallbackPrefetchSpecRules,LCPPAutoPreconnectLcpOrigin".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
             let is_denied_chromium_feature = |feat: &str| -> bool {
                 let base = feat.split([':', '<']).next().unwrap_or(feat).trim();
@@ -11620,6 +11620,19 @@ wrap_resource_request_handler! {
                         .cf_challenge_active
                         .store(is_waf, Ordering::Release);
                     return 0;
+                }
+                // Refused streams only surface as a generic "cannot play this video" in the page.
+                // Keep the server name and status, never the signed URL, and nothing in private.
+                if status >= 400
+                    && !self.cfg.is_private
+                    && req.resource_type() == ResourceType::MEDIA
+                {
+                    if let Some((host, _)) = parse_http_host_port(&cef_str_userfree(req.url())) {
+                        crate::crash_guard::record_runtime_diagnostic(
+                            "media_http_error",
+                            &format!("status={status} host={host}"),
+                        );
+                    }
                 }
                 let is_leader = self.sf_guard.lock().ok().is_some_and(|g| g.is_some());
                 if is_leader && status == 200 {

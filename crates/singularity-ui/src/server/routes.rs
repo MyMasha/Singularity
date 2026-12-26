@@ -2871,6 +2871,10 @@ fn dispatch_extensions_and_browsing_routes(
                         } else if let Some(wid) = req_win_id {
                             {
                                 let mut map = lock_recover(&cfg.window_sessions);
+                                // Checked under the lock `persist_window_on_close` takes next.
+                                if cfg.is_window_session_closed(&wid) {
+                                    return Some(HttpResponse::json_ok_true());
+                                }
                                 if !map.contains_key(&wid) && map.len() >= MAX_WINDOW_SESSIONS {
                                     return Some(HttpResponse::json_error(
                                         "400 Bad Request",
@@ -5240,6 +5244,26 @@ mod opt09_routes_tests {
             serde_json::from_slice(&std::fs::read(&sess_path).unwrap()).expect("valid session json");
         assert_eq!(parsed_sess.tabs.len(), 2);
         assert_eq!(parsed_sess.active_tab_index, 1);
+
+        // Once a window is closed, its page's late unload save must not reopen it.
+        let late_wid = "win-opt09-closed";
+        cfg.mark_window_session_closed(late_wid);
+        let late_body = serde_json::to_vec(&serde_json::json!({
+            "tabs": [{ "title": "Late", "url": "https://late.example.com/" }],
+            "tab_groups": [],
+            "active_index": 0
+        }))
+        .unwrap();
+        let late_req = ParsedHttpRequest {
+            method: "POST".to_string(),
+            path: "/api/profile/save_tabs".to_string(),
+            query: String::new(),
+            headers: authed_headers(port, &cfg, Some(late_wid)),
+            body: Zeroizing::new(late_body),
+        };
+        assert_eq!(dispatch_http_request(&late_req, &cfg, &shell).status, "200 OK");
+        assert!(!sessions_dir.join(format!("{late_wid}.json")).exists());
+        assert!(!cfg.window_sessions.lock().unwrap().contains_key(late_wid));
 
         // Concurrent `save_tabs` burst across two windows must not corrupt session files
         let mut burst = Vec::new();

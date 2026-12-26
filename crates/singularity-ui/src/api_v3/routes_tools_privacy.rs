@@ -2448,12 +2448,12 @@ mod feat06_shields_routes_tests {
 }
 
 #[cfg(test)]
-mod feat07_privacy_routes_tests {
+pub(crate) mod feat07_privacy_routes_tests {
     use super::*;
     use crate::roaming_store::{EncryptedAuthTokenRecord, HistoryItem};
     use std::sync::Mutex as StdMutex;
 
-    pub(super) static COOKIE_HOOK_TEST_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    pub(crate) static COOKIE_HOOK_TEST_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
 
     struct HookGuard<'a> {
         _lock: std::sync::MutexGuard<'a, ()>,

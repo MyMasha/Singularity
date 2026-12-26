@@ -11,6 +11,8 @@ use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 /// via Win32 Z-order (`HWND_BOTTOM` + `WS_CLIPSIBLINGS`) instead of `SW_HIDE`, eliminating
 /// Chromium `DelegatedFrameHost::WasHidden()` frame eviction and 1-3s black screens on tab switch.
 pub(super) const HOT_TAB_ZORDER_POOL_LIMIT: usize = 2;
+/// Longest time a new window may stay hidden while waiting for its first painted frame.
+const STARTUP_REVEAL_TIMEOUT: Duration = Duration::from_millis(3000);
 pub(super) const HOT_TAB_POOL_COOLOFF_SECS: u64 = 3;
 
 #[inline]
@@ -117,6 +119,8 @@ pub(super) struct CtxGroupItem {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub(super) enum UiIpcCmd {
     UiReady,
+    /// The shell painted its first themed frame with restored tabs: reveal the window.
+    StartupPainted,
     CopyText {
         text: String,
     },
@@ -241,6 +245,8 @@ pub(super) enum UiIpcCmd {
     },
     SetOverlay {
         open: bool,
+        #[serde(default)]
+        keep_focus: bool,
     },
     SetPrivateMode {
         enabled: bool,
@@ -1571,6 +1577,8 @@ pub(super) struct BrowserWindowState {
     pub(super) pre_fs_normal_rect: Option<(i32, i32, i32, i32)>,
     pub(super) last_maximized: Option<bool>,
     pub(super) ui_ready_received: bool,
+    /// Set while the main window is still cloaked at startup.
+    pub(super) startup_reveal_deadline: Option<std::time::Instant>,
     pub(super) ui_recovery_attempts: u8,
     pub(super) was_minimized: bool,
     pub(super) last_ext_popup_closed: Option<(String, std::time::Instant)>,
@@ -2345,6 +2353,15 @@ impl BrowserWindowState {
                 apply_tab(&mut self.layout_cache, tid, b, false, None);
             }
             self.ui_browser.focus();
+        }
+    }
+
+    /// Shows the main window once its first real frame is ready (see `create_browser_window`).
+    pub(super) fn reveal_startup_window(&mut self) {
+        if self.startup_reveal_deadline.take().is_some() {
+            set_win32_window_cloaked(self.window.hwnd() as *mut core::ffi::c_void, false);
+            // Windows does not activate a cloaked window, so ask again now that it is visible.
+            bring_win32_window_to_front(self.window.hwnd());
         }
     }
 
@@ -3433,6 +3450,9 @@ pub(super) fn create_browser_window(
         Arc::clone(download_resolver),
     )?;
 
+    // Stay DWM-cloaked until the UI has painted (`StartupPainted`) or the deadline passes: showing
+    // the empty window flashed black, then gray, then the UI on every launch.
+    set_win32_window_cloaked(window.hwnd() as *mut core::ffi::c_void, true);
     window.set_visible(true);
     if override_pos.is_none() && saved_geom.maximized {
         window.set_maximized(true);
@@ -3491,6 +3511,7 @@ pub(super) fn create_browser_window(
         pre_fs_normal_rect: None,
         last_maximized: None,
         ui_ready_received: false,
+        startup_reveal_deadline: Some(std::time::Instant::now() + STARTUP_REVEAL_TIMEOUT),
         ui_recovery_attempts: 0,
         was_minimized: false,
         ext_popup: None,

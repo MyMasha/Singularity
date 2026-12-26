@@ -3835,11 +3835,11 @@ fn test_v3056_win32_rapid_tab_switch_white_screen_and_perf_invariants() {
     let view_mode_arm = slice_between(
         &loop_src,
         "UiIpcCmd::SetViewMode {",
-        "UiIpcCmd::SetOverlay { open } => {",
+        "UiIpcCmd::SetOverlay { open, keep_focus } => {",
     );
     let overlay_arm = slice_between(
         &loop_src,
-        "UiIpcCmd::SetOverlay { open } => {",
+        "UiIpcCmd::SetOverlay { open, keep_focus } => {",
         "UiIpcCmd::SetPrivateMode { enabled } => {",
     );
     let web_reload_arm = slice_between(

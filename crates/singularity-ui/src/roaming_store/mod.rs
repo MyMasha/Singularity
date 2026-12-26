@@ -407,6 +407,10 @@ pub struct WindowSessionFile {
 /// tabs, tab groups, active tab, and saved screen position/size instead of merging them into one!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowRestorePayload {
+    /// The restored window keeps its session id, so its session file and checkpoint entry always
+    /// describe one window.
+    #[serde(default)]
+    pub window_id: String,
     #[serde(default)]
     pub active_tab_index: usize,
     #[serde(default)]
@@ -1350,7 +1354,7 @@ impl RoamingSingularityStore {
             migrated_profile = true;
         }
         let tokens = load_encrypted_tokens(&root_dir, &master_key)?;
-        let window_id = generate_window_id();
+        let mut window_id = generate_window_id();
         let current_pid = std::process::id();
 
         let startup_handoff = detach_handoff_id
@@ -1405,6 +1409,9 @@ impl RoamingSingularityStore {
             // Sibling window spawned on multi-window restart: restore ONLY this window's own
             // tabs, tab groups, active tab, and saved screen geometry!
             is_secondary_live_window = true;
+            if is_valid_window_id(&rp.window_id) {
+                window_id = rp.window_id;
+            }
             profile.saved_tabs = rp.tabs;
             profile.saved_tab_groups = rp.tab_groups;
             profile.active_tab_index = rp
@@ -1468,6 +1475,7 @@ impl RoamingSingularityStore {
                         all_non_empty.push(sess);
                     }
                 }
+                let mut checkpoint_only: HashSet<String> = HashSet::new();
                 if restore_all_checkpoint || all_non_empty.is_empty() {
                     for cp_sess in Self::load_crash_checkpoint_at(&root_dir) {
                         if cp_sess.tabs.is_empty() {
@@ -1476,10 +1484,14 @@ impl RoamingSingularityStore {
                         if let Some(existing) =
                             all_non_empty.iter_mut().find(|s| s.window_id == cp_sess.window_id)
                         {
-                            if cp_sess.updated_unix >= existing.updated_unix {
+                            // A window the user closed stays closed even if the checkpoint predates it.
+                            if cp_sess.updated_unix >= existing.updated_unix
+                                && !existing.closed_while_other_live
+                            {
                                 *existing = cp_sess;
                             }
                         } else {
+                            checkpoint_only.insert(cp_sess.window_id.clone());
                             all_non_empty.push(cp_sess);
                         }
                     }
@@ -1492,15 +1504,40 @@ impl RoamingSingularityStore {
                         .max()
                         .or_else(|| all_non_empty.iter().map(|s| s.updated_unix).max())
                         .unwrap_or(0);
-                    // On crash recovery or planned OS/updater restart, restore EVERY non-empty
-                    // window from the last checkpoint. On normal restart, restore every window
-                    // still open at exit (`!closed_while_other_live`) OR closed within 20s of the
-                    // last window (multi-window exit).
-                    let mut dead_iter = all_non_empty.into_iter().filter(|s| {
-                        restore_all_checkpoint
-                            || !s.closed_while_other_live
+                    // Restore every window still open at exit (`!closed_while_other_live`) OR closed
+                    // within 20s of the last window (multi-window exit). After a crash or planned
+                    // restart, a window known only from the checkpoint is always restored; one
+                    // whose own session file says the user closed it stays closed.
+                    all_non_empty.retain(|s| {
+                        !s.closed_while_other_live
+                            || (restore_all_checkpoint && checkpoint_only.contains(&s.window_id))
                             || latest_active_unix.saturating_sub(s.updated_unix) <= 20
                     });
+                    all_non_empty.truncate(if profile.restore_session { 8 } else { 1 });
+
+                    // Restored windows get new ids. Being killed at any step below must neither
+                    // reopen a window twice (old and new id both on disk) nor lose one: the
+                    // checkpoint first holds everything, then the old files go, then ids change.
+                    let checkpoint_path = sessions_dir.join("crash_checkpoint.json");
+                    let write_checkpoint = |windows: &[WindowSessionFile]| {
+                        serde_json::to_vec(windows)
+                            .map_err(|e| e.to_string())
+                            .and_then(|b| atomic_write(&checkpoint_path, &b).map_err(|e| e.to_string()))
+                            .is_ok()
+                    };
+                    if write_checkpoint(&all_non_empty) {
+                        for old_p in &claimed_dead_paths {
+                            let _ = std::fs::remove_file(old_p);
+                            let _ = std::fs::remove_file(old_p.with_extension("json.bak"));
+                        }
+                    }
+                    for (i, sess) in all_non_empty.iter_mut().enumerate() {
+                        sess.window_id = if i == 0 { window_id.clone() } else { generate_window_id() };
+                        sess.pid = current_pid;
+                        sess.closed_while_other_live = false;
+                    }
+                    let _ = write_checkpoint(&all_non_empty);
+                    let mut dead_iter = all_non_empty.into_iter();
 
                     if let Some(first) = dead_iter.next() {
                         profile.saved_tabs = first.tabs;
@@ -1514,8 +1551,17 @@ impl RoamingSingularityStore {
                         if profile.restore_session {
                             // Spawn each additional dead window as its own independent Singularity window
                             // (capped at 7 extra windows = 8 total for safety).
-                            for sibling in dead_iter.take(7) {
+                            for sibling in dead_iter {
+                                // On disk before the window is live, so a crash during startup
+                                // cannot lose it once the checkpoint lists only live windows.
+                                if let Ok(bytes) = serde_json::to_vec(&sibling) {
+                                    let _ = atomic_write(
+                                        &sessions_dir.join(format!("{}.json", sibling.window_id)),
+                                        &bytes,
+                                    );
+                                }
                                 let rp = WindowRestorePayload {
+                                    window_id: sibling.window_id,
                                     active_tab_index: sibling.active_tab_index,
                                     tabs: sibling.tabs,
                                     tab_groups: sibling.tab_groups,

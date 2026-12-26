@@ -747,6 +747,11 @@ mod fix04_security_tests {
 
     #[test]
     fn test_fix04_history_delete_and_shred_site_purge_roaming_profile_no_resurrection() {
+        // `shred_site` reaches the process-wide cookie hook that the cookie tests mock.
+        let _hook_guard = super::routes_tools_privacy::feat07_privacy_routes_tests::COOKIE_HOOK_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // 1. /api/history/delete (domain, visit_ids, time range) purges roaming.profile.history
         let dir_a = temp_test_dir("fix04-hist-del");
         {
@@ -3287,6 +3292,11 @@ mod bug21_sync_persistence_tests {
 
     #[test]
     fn test_zone10_utf8_search_engine_suggest_and_json_integer_bounds() {
+        // `shred_site` reaches the process-wide cookie hook that the cookie tests mock.
+        let _hook_guard = super::routes_tools_privacy::feat07_privacy_routes_tests::COOKIE_HOOK_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "singularity-zone10-validation-{}",
             std::process::id()

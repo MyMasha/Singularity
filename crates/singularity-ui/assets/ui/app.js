@@ -12125,7 +12125,24 @@
     } catch (_) {
     } finally {
       stateFetchInFlight = false;
+      notifyStartupPainted();
     }
+  }
+
+  // The native window stays hidden until the themed UI and restored tabs are painted, so launch
+  // never shows blank frames. Rust reveals it anyway after a deadline.
+  let startupPaintNotified = false;
+  function notifyStartupPainted() {
+    if (startupPaintNotified || IS_POPOVER_MODE) return;
+    startupPaintNotified = true;
+    let sent = false;
+    const send = () => {
+      if (sent) return;
+      sent = true;
+      sendNativeIpc({ cmd: "startup_painted" });
+    };
+    requestAnimationFrame(() => requestAnimationFrame(send));
+    setTimeout(send, 150);
   }
 
   /* ============================================================================
@@ -13590,7 +13607,11 @@
       const scrim = byId("v3-overlay-scrim");
       if (scrim) scrim.classList.toggle("open", ddOpen || popOpen);
       if (!silent) {
-        sendNativeIpc({ cmd: "set_overlay", open: anyOverlayActive() });
+        // While the user types in the bar, the web page must not take keyboard focus back.
+        const editing = document.activeElement;
+        const keepFocus = isOmnibarActivelyEditing(byId("omnibar-input"))
+          || !!(editing && editing.closest && editing.closest("#find-in-page-bar"));
+        sendNativeIpc({ cmd: "set_overlay", open: anyOverlayActive(), keep_focus: keepFocus });
       }
     }
 

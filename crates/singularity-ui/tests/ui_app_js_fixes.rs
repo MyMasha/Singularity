@@ -1879,6 +1879,8 @@ const anyOverlayActive = () => els["v3-popover-panel"].classList.contains("open"
 const ipcLog = [];
 const sendNativeIpc = (msg) => ipcLog.push(msg);
 const hasNativeIpc = () => false;
+const document = {{ activeElement: null }};
+const isOmnibarActivelyEditing = () => false;
 let paletteDebounceTimer = 0;
 let paletteAbort = null;
 let omniIdx = -1;
@@ -12306,4 +12308,22 @@ fn test_popover_document_has_every_shell_element_app_js_binds_at_load() {
         }
     }
     assert!(checked > 0, "no load-time binding found: update this test");
+}
+
+/// Closing the suggestion list sent `set_overlay(false)`, and Rust answered by focusing the web page:
+/// after one typed letter, the rest went to the page instead of the address bar.
+#[test]
+fn test_typing_in_address_bar_keeps_keyboard_focus() {
+    let js = app_js();
+    let sync = slice_between(&js, "function syncOverlayState(silent) {", "let activeInternalIframeSlug");
+    assert!(
+        sync.contains("isOmnibarActivelyEditing(byId(\"omnibar-input\"))")
+            && sync.contains("open: anyOverlayActive(), keep_focus: keepFocus"),
+        "syncOverlayState must tell Rust when the user is typing in the bar"
+    );
+    let rust = read_ui_asset("src/server/windows_loop.rs").replace("\r\n", "\n");
+    let handler = slice_between(&rust, "UiIpcCmd::SetOverlay {", "UiIpcCmd::SetPrivateMode");
+    let keep = handler.find("if keep_focus {").expect("keep_focus branch");
+    let web = handler.rfind("b.focus();").expect("web focus branch");
+    assert!(keep < web, "keep_focus must take priority over focusing the web page");
 }
