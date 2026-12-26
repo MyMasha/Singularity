@@ -12261,3 +12261,49 @@ fn test_v3_0_57_wave3_ui_perf_invariants() {
 }
 
 
+
+/// v3.0.57 served popups a reduced page without the shell elements `app.js` binds at load time: the
+/// script threw on `#apple-titlebar`, `__sgOpenPopover` was never defined and every popup stayed black.
+#[test]
+fn test_popover_document_has_every_shell_element_app_js_binds_at_load() {
+    let shell = singularity_ui::ui_app::load_ui_shell_html();
+    let popover = singularity_ui::ui_app::load_ui_popover_html();
+    let js = app_js();
+
+    assert!(popover.contains("<body class=\"popover-mode\">"));
+    assert_eq!(
+        popover.replacen("<body class=\"popover-mode\">", "<body>", 1),
+        shell,
+        "the popover page must be the shell page: both run the same app.js"
+    );
+    // Generated for release builds by build.rs, separately from the debug loader above.
+    let build = read_ui_asset("build.rs");
+    assert!(
+        build.contains(
+            "let popover_html = shell_html.replacen(\"<body>\", \"<body class=\\\"popover-mode\\\">\", 1);"
+        ),
+        "build.rs must derive the release popover page from the shell page"
+    );
+
+    // Top-level `const x = document.getElementById("id")` followed by an unguarded `x.addEventListener`.
+    let mut checked = 0;
+    for line in js.lines() {
+        let Some(rest) = line.strip_prefix("  const ") else {
+            continue;
+        };
+        let Some((name, rest)) = rest.split_once(" = document.getElementById(\"") else {
+            continue;
+        };
+        let Some((id, _)) = rest.split_once("\");") else {
+            continue;
+        };
+        if js.contains(&format!("\n  {name}.addEventListener(")) {
+            assert!(
+                popover.contains(&format!("id=\"{id}\"")),
+                "popover page lacks #{id}, app.js would throw while loading"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no load-time binding found: update this test");
+}

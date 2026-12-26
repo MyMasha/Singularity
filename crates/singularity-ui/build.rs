@@ -96,9 +96,10 @@ fn generate_release_ui_templates() {
     let shell_html = format!(
         "{head_prefix}\n{body_inner}\n<script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
     );
-    let popover_html = format!(
-        "{head_prefix}\n</head>\n<body class=\"popover-mode\">\n  <div id=\"floating-popover-root\" role=\"dialog\" aria-label=\"Singularity Floating Popover\"></div>\n  <div id=\"toast\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"><span class=\"toast-msg\" id=\"toast-msg\"></span><button type=\"button\" id=\"toast-close\" class=\"toast-close-btn\" aria-label=\"Dismiss notification\" data-i18n-aria=\"btn_close\" title=\"Dismiss (Esc)\">&times;</button><span class=\"toast-progress-track\"><span class=\"toast-progress-fill\" id=\"toast-progress-fill\"></span></span></div>\n  <script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
-    );
+    // Same document as the shell: `app.js` is shared and expects every shell element to exist. A
+    // reduced page made it throw while loading, so every menu and popup stayed black.
+    assert!(shell_html.contains("<body>"), "assets/ui/body.html must contain <body>");
+    let popover_html = shell_html.replacen("<body>", "<body class=\"popover-mode\">", 1);
 
     let out_path = PathBuf::from(out_dir);
     write_if_changed(&out_path.join("ui_shell_template.html"), shell_html.as_bytes())

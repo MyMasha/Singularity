@@ -275,21 +275,9 @@ mod dev_hot_reload {
         }
     }
 
+    /// Same document as the shell (see `generate_release_ui_templates` in `build.rs`).
     pub fn load_ui_popover_html() -> Cow<'static, str> {
-        let built = (|| -> Result<String, String> {
-            let head = read_asset_string("head.html")?;
-            let head_prefix = build_head_prefix(&head)?;
-            Ok(format!(
-                "{head_prefix}\n</head>\n<body class=\"popover-mode\">\n  <div id=\"floating-popover-root\" role=\"dialog\" aria-label=\"Singularity Floating Popover\"></div>\n  <div id=\"toast\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"><span class=\"toast-msg\" id=\"toast-msg\"></span><button type=\"button\" id=\"toast-close\" class=\"toast-close-btn\" aria-label=\"Dismiss notification\" data-i18n-aria=\"btn_close\" title=\"Dismiss (Esc)\">&times;</button><span class=\"toast-progress-track\"><span class=\"toast-progress-fill\" id=\"toast-progress-fill\"></span></span></div>\n  <script nonce=\"__CSP_NONCE__\">window.__SINGULARITY_IPC_TOKEN__=\"__SINGULARITY_IPC_TOKEN__\";</script><script nonce=\"__CSP_NONCE__\" src=\"/assets/app.js\"></script>\n</body>\n</html>\n"
-            ))
-        })();
-        match built {
-            Ok(html) => Cow::Owned(html),
-            Err(err) => {
-                eprintln!("[singularity-ui] dev popover template fallback: {}", err);
-                Cow::Borrowed(DEV_FALLBACK_HTML)
-            }
-        }
+        Cow::Owned(load_ui_shell_html().replacen("<body>", "<body class=\"popover-mode\">", 1))
     }
 
     /// Fallible dev hot-reload loader returning an actionable error summary when no asset directory
