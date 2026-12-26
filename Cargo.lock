@@ -2607,6 +2607,7 @@ dependencies = [
  "subtle",
  "tao",
  "webview2-com",
+ "windows",
  "wry",
  "zeroize",
  "zip",

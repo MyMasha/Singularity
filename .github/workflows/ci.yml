@@ -25,6 +25,8 @@ jobs:
       - name: Install Rust stable toolchain with Clippy
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
@@ -35,8 +37,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-ci-v1-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-ci-v1-
+          key: ${{ runner.os }}-ci-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-ci-v2-
 
       - name: Check UI JavaScript syntax
         run: node --check crates/singularity-ui/assets/ui/app.js
@@ -59,6 +61,8 @@ jobs:
       - name: Install Rust stable toolchain with Clippy
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
           components: clippy
 
       - name: Cache Cargo registry and build artifacts
@@ -69,8 +73,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-ci-win64-cef150-v1-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-ci-win64-cef150-v1-
+          key: ${{ runner.os }}-win64-tests-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-win64-tests-v2-
 
       - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -105,12 +109,8 @@ jobs:
           }
 
       - name: Run Clippy across all Windows workspace targets (deny warnings)
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link"
         run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
       - name: Run Windows workspace test suite
         if: ${{ !cancelled() }}
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link"
         run: cargo test --workspace --locked --no-fail-fast

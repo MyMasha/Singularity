@@ -64,10 +64,7 @@ fn is_allowed_preconnect_host(host: &str) -> bool {
     if let Some(v4) = parse_non_canonical_ipv4(&norm) {
         return !is_non_global_ip(IpAddr::V4(v4));
     }
-    if host_ends_in_ipv4_number(&norm) {
-        return false;
-    }
-    true
+    !host_ends_in_ipv4_number(&norm)
 }
 
 /// Normalizes a full URL or bare hostname into a valid lowercase origin host.

@@ -41,6 +41,14 @@ default = []
 cef-dox = ["cef/dox"]
 
 [target.'cfg(windows)'.dependencies]
+# Not used directly: enables the same `windows` features as `singularity-installer`, so building one
+# package, several, or `--workspace` shares one set of artifacts instead of rebuilding everything.
+windows = { version = "0.62", features = [
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_Shell_Common",
+] }
 tao = { version = "0.37", default-features = false, features = ["rwh_06"] }
 cef = { version = "=150.2.1", default-features = false }
 wry = { version = "0.57", default-features = false }

@@ -57,6 +57,8 @@ cargo build --release --locked -p singularity-app -p singularity-installer
 python scripts/package-windows-cef.py
 ```
 
+> **Au quotidien** : `cargo b-fast` (ou `scripts/debug-offline.ps1`) — build optimisé et incrémental, ~25 s après une modification contre ~2 min en `--release` (ThinLTO, réservé à la publication).
+
 ### 5. Compiler sous Linux (binaire statique musl)
 ```bash
 rustup target add x86_64-unknown-linux-musl

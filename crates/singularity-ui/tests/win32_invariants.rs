@@ -1747,6 +1747,13 @@ fn test_minimize_hot_tabs_close_cleanly_drain_multimonitor_detach_and_download_r
     ));
     let _ = std::fs::remove_dir_all(&tmp_base);
     std::fs::create_dir_all(&tmp_base).expect("create tmp base dir");
+    // Routing returns resolved paths, and %TEMP% may be a short 8.3 path (`RUNNER~1` on CI).
+    let tmp_base = std::path::PathBuf::from(
+        std::fs::canonicalize(&tmp_base)
+            .expect("resolve tmp base dir")
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\"),
+    );
 
     let rules = vec![
         DownloadRoutingRule {

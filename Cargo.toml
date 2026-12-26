@@ -144,7 +144,8 @@ overflow-checks = true
 inherits = "release"
 opt-level = 2
 lto = "off"
-codegen-units = 64
+codegen-units = 256
+incremental = true
 strip = "none"
 
 # Fast dev profile: zero PDB churn on Windows (avoids 146 MB PDB per link), maximal incrementalism
@@ -195,10 +196,11 @@ opt-level = 2
 inherits = "dev"
 debug = 2
 
-# Keep line tables in tests for accurate panic/assertion backtraces without full DWARF/PDB overhead
+# Same settings as `dev` so `cargo build` and `cargo test` share their artifacts. Panics still report
+# file and line; for full backtraces run with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`.
 [profile.test]
 opt-level = 0
-debug = "line-tables-only"
+debug = 0
 incremental = true
 codegen-units = 256
 

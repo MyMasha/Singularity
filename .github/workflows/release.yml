@@ -115,6 +115,8 @@ jobs:
       - name: Install Rust stable toolchain (with static musl target)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
           targets: x86_64-unknown-linux-musl
 
       - name: Cache Cargo registry and build artifacts
@@ -175,6 +177,94 @@ jobs:
           name: linux-x86_64
           path: release-artifacts/*
 
+  # Runs beside `build-windows` to shorten releases; `publish-release` waits for both. The cache is
+  # filled by the CI workflow on `main`.
+  test-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify Cargo.toml version matches release tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            Write-Error "Failed to extract workspace version from Cargo.toml."
+            exit 1
+          }
+          $ver = $Matches[1]
+          $expectedTag = ""
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $expectedTag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $expectedTag = $env:INPUT_TAG.Trim()
+          }
+          if (-not [string]::IsNullOrWhiteSpace($expectedTag) -and ("v$ver" -ne $expectedTag)) {
+            Write-Error "Cargo.toml version 'v$ver' does not match release tag '$expectedTag'."
+            exit 1
+          }
+          Write-Host "[OK] Cargo.toml version v$ver validated."
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-win64-tests-v2-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-win64-tests-v2-
+
+      - name: Cache Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC) SDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/cef
+          key: cef-win64-obs-7871-54cd191a
+
+      - name: Configure CEF_PATH, stage proprietary-codec CEF 150 SDK, and setup Ninja
+        shell: pwsh
+        run: |
+          $cefPath = Join-Path $env:USERPROFILE ".local\share\cef"
+          "CEF_PATH=$cefPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $cefPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # Prevent silent fallback to Spotify's non-H.264 CDN if CEF_PATH validation ever fails.
+          "CEF_DOWNLOAD_URL=http://127.0.0.1:1/forbidden-spotify-fallback" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "CEF_PATH=$cefPath"
+          python scripts/prepare-cef-win64.py "$cefPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            $vsRoots = @(
+              "C:\Program Files\Microsoft Visual Studio",
+              "C:\Program Files (x86)\Microsoft Visual Studio"
+            ) | Where-Object { Test-Path $_ }
+            $vsNinja = $vsRoots | ForEach-Object {
+              Get-ChildItem -Path $_ -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue
+            } | Select-Object -First 1
+            if ($vsNinja) {
+              $vsNinja.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Added Visual Studio Ninja to PATH: $($vsNinja.DirectoryName)"
+            } else {
+              Write-Error "ninja.exe not found on PATH or in Visual Studio installation; refusing unpinned Chocolatey download."
+              exit 1
+            }
+          }
+          cmake --version
+
+      - name: Run workspace tests on Windows
+        run: cargo test --workspace --locked --no-fail-fast
+
   build-windows:
     needs: [prepare-signing-key]
     runs-on: windows-latest
@@ -209,6 +299,9 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Same compiler as `rust-version`: reproducible builds, stable lints, reusable caches.
+          toolchain: "1.98.1"
 
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -255,9 +348,6 @@ jobs:
             }
           }
           cmake --version
-
-      - name: Run workspace tests on Windows
-        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build Pure Chromium (CEF) Windows browser and installer stub
         shell: pwsh
@@ -512,7 +602,7 @@ jobs:
           path: release-artifacts/*
 
   publish-release:
-    needs: [build-linux, sign-windows-sfx]
+    needs: [build-linux, test-windows, sign-windows-sfx]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     # Configure required reviewers & deployment branch/tag policy on the "release" GitHub environment
     # (and optionally scope SINGULARITY_RELEASE_SIGNING_KEY to this environment).

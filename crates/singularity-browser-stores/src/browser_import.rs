@@ -220,6 +220,8 @@ fn clean_title(raw: &str, url: &str) -> String {
     clean_host.to_string()
 }
 
+// The Windows-only check in the middle makes the guards look redundant on other platforms.
+#[allow(clippy::needless_bool)]
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -417,6 +419,7 @@ fn build_browser_catalog() -> Vec<BrowserSpec> {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .unwrap_or_else(|| home.join(".config"));
+            #[allow(clippy::type_complexity)]
             let unix_specs: &[(&str, &str, BrowserEngineKind, &str, &[&str], &[&str])] = &[
                 (
                     "chrome",
