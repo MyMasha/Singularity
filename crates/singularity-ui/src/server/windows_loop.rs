@@ -959,10 +959,16 @@ fn reload_active_tab_checked(
         }
     }
     let woke = unfreeze_tab_if_frozen(wid, st, active_tid, None, bind_port, proxy);
-    if woke {
+    if bypass_cache {
+        // A forced reload also re-applies the page's position and visibility.
+        st.layout_cache.invalidate_tab(Some(active_tid));
+    }
+    if woke || bypass_cache {
         st.sync_layout();
     }
     let Some(b) = st.tab_browsers.get(&active_tid) else {
+        // Nothing to reload: the tab was unloaded or lost its page. Have the UI open it again.
+        emit_ui_sync(&st.ui_browser, &UiWakeActiveTabSync { wake_active_tab: true });
         return;
     };
     let cur_url =
@@ -1861,6 +1867,7 @@ pub(super) fn run_windows_frameless_browser(
                 if st.startup_reveal_deadline.is_some_and(|d| now_tick >= d) {
                     st.reveal_startup_window();
                 }
+                st.request_missing_page(now_tick);
             }
             let has_pending_popover_reveal = windows.values().any(|st| {
                 st.startup_reveal_deadline.is_some()
@@ -1900,10 +1907,12 @@ pub(super) fn run_windows_frameless_browser(
                     || now_tick.saturating_duration_since(last_activity_at)
                         < ACTIVITY_BURST_WINDOW);
             set_win32_high_res_timer_enabled(in_burst);
+            // Form suggestions unlock on a Chromium timer, so do not let the pump slow down.
+            let suggestions_open = cef_runtime::is_native_popup_open();
             let ceiling = compute_cef_pump_ceiling_ms(
-                all_min || all_occluded,
+                all_min || (all_occluded && !suggestions_open),
                 has_loading_tab,
-                has_popup,
+                has_popup || suggestions_open,
                 has_toast,
                 has_active_tab_capture,
                 power_saver_mode,

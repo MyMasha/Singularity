@@ -60,6 +60,8 @@ mod routes;
 #[cfg(target_os = "windows")]
 mod win32_native;
 #[cfg(target_os = "windows")]
+pub(crate) use win32_native::boost_extension_processes;
+#[cfg(target_os = "windows")]
 mod windows_loop;
 #[cfg(target_os = "windows")]
 mod windows_state;

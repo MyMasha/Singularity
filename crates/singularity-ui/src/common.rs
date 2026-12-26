@@ -647,6 +647,14 @@ pub(crate) fn should_skip_child_process_eco_qos(cmdline: &str) -> bool {
         || lower.contains("--utility-sub-type=audio.")
 }
 
+/// Returns `true` for the renderer that hosts extension service workers and pages.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_extension_process_cmdline(cmdline: &str) -> bool {
+    cmdline
+        .split_ascii_whitespace()
+        .any(|arg| arg.trim_matches('"') == "--extension-process")
+}
+
 // ============================================================================
 // 3. ATOMIC FILE WRITES, UNIQUE TEMP PATHS & WINDOWS RENAME RETRY
 // ============================================================================
@@ -1215,6 +1223,17 @@ mod tests {
         ));
         assert!(should_skip_child_process_eco_qos(
             r#""singularity.exe" --type=utility --utility-sub-type=audio.AudioDecoder"#
+        ));
+
+        // Only the extension host is given a visible page's priority, never an ordinary tab.
+        assert!(is_extension_process_cmdline(
+            r#""singularity.exe" --type=renderer --extension-process --lang=fr"#
+        ));
+        assert!(!is_extension_process_cmdline(
+            r#""singularity.exe" --type=renderer --lang=fr"#
+        ));
+        assert!(!is_extension_process_cmdline(
+            r#""singularity.exe" --type=renderer --title=--extension-process-like"#
         ));
 
         // Standard background renderers and network utility remain eligible for minimized EcoQoS

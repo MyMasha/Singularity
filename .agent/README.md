@@ -1,6 +1,6 @@
 # Singularity Browser — Contexte Agent & Reprise Locale (`.agent/`)
 
-> **Version actuelle :** `v3.0.61` (branche `main`)
+> **Version actuelle :** `v3.0.62` (branche `main`)
 > **Stack :** 100 % Rust (workspace 17 crates, Edition 2021) · Pure Chromium CEF 150 (OBS 7871, codecs H.264/AAC) · Hybrid DRM Windows WebView2 · UI embarquée OLED cosmique / 10 thèmes + modes de surface dont mode clair (`crates/singularity-ui/assets/ui/`)
 > **Tests :** suite workspace `cargo test --workspace --locked --offline` sur Linux & Windows MSVC + 6 suites d'intégration (`source_invariants`, `win32_invariants`, `ui_app_js_fixes`, 3 suites `redteam_round1_*`) + smoke tests CEF 150 Windows end-to-end.
 
@@ -11,7 +11,7 @@
 | Fichier | Contenu |
 | :--- | :--- |
 | [`LOCAL_OFFLINE_DEBUG.md`](./LOCAL_OFFLINE_DEBUG.md) | **Guide prioritaire** : préparation locale unique, mode `--debug-offline`, scripts `debug-offline.ps1`/`.sh`, test lab loopback et logs. |
-| [`ARCHITECTURE_TREE.md`](./ARCHITECTURE_TREE.md) | Arborescence complète du projet (`v3.0.61`, 17 crates, ~294k lignes), rôle de chaque crate/fichier et flux IPC/rendu. |
+| [`ARCHITECTURE_TREE.md`](./ARCHITECTURE_TREE.md) | Arborescence complète du projet (`v3.0.62`, 17 crates, ~294k lignes), rôle de chaque crate/fichier et flux IPC/rendu. |
 | [`ART_DIRECTION.md`](./ART_DIRECTION.md) | Direction artistique OLED cosmique, **10 thèmes 3D** (6 cosmiques + 4 nature) + 3 modes de surface (dont mode clair `soleil_light`), architecture deux barres (`80px`), motion design 120–200Hz et règles visuelles. |
 | [`CODE_DIRECTION.md`](./CODE_DIRECTION.md) | Conventions Rust/JS/CSS, invariants de sécurité, règles CEF/Win32 et procédure stricte de release. |
 | [`ROADMAP_TODO.md`](./ROADMAP_TODO.md) | Feuille de route priorisée de `P0` à `P3`. |

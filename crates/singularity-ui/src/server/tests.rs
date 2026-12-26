@@ -2120,3 +2120,12 @@ fn test_v3045_api_tab_snapshot_auth_serving_and_private_mode() {
     let priv_resp = dispatch_http_request(&authed, &cfg, &shell);
     assert_eq!(priv_resp.status, "404 Not Found");
 }
+
+#[test]
+fn ui_reopens_the_active_page_when_the_window_reports_it_missing() {
+    let js = std::str::from_utf8(crate::ui_app::UI_APP_JS_BYTES).unwrap();
+    let handler = js.find("if (msg.wake_active_tab === true)").expect("wake handler");
+    assert!(js[handler..handler + 120].contains("wakeActiveTab();"));
+    let body = js.find("function wakeActiveTab()").expect("wakeActiveTab");
+    assert!(js[body..body + 600].contains("syncViewportToActiveTab(\"activate\""));
+}

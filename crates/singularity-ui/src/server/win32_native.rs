@@ -445,6 +445,160 @@ pub(super) fn set_win32_process_eco_qos(enabled: bool) -> bool {
     self_ok
 }
 
+/// Gives extension processes the CPU priority of a visible page.
+///
+/// Chromium launches them as background processes: idle priority plus EcoQoS. While a heavy page
+/// loads they get almost no CPU, so a service worker could take 5 to 16 seconds to start. Until it
+/// answers, content scripts wait for it (Dark Reader keeps its opaque placeholder over the page).
+/// Only processes started with `--extension-process` are touched.
+pub(crate) fn boost_extension_processes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // The process may start after its worker is announced, and Chromium lowers the priority during
+    // launch, so look again a few times.
+    const DELAYS_MS: [u64; 9] = [0, 30, 60, 120, 250, 500, 1000, 2000, 3000];
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+    if REQUESTS.fetch_add(1, Ordering::AcqRel) != 0 {
+        return; // The running thread sees the new request and starts its rounds again.
+    }
+    let spawned = std::thread::Builder::new()
+        .name("sg-ext-priority".into())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut is_extension: std::collections::HashMap<u32, bool> =
+                std::collections::HashMap::new();
+            loop {
+                let seen = REQUESTS.load(Ordering::Acquire);
+                for delay in DELAYS_MS {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    boost_extension_processes_once(&mut is_extension);
+                    if REQUESTS.load(Ordering::Acquire) != seen {
+                        break;
+                    }
+                }
+                if REQUESTS
+                    .compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        });
+    if spawned.is_err() {
+        REQUESTS.store(0, Ordering::Release);
+    }
+}
+
+fn boost_extension_processes_once(is_extension: &mut std::collections::HashMap<u32, bool>) {
+    use core::ffi::c_void;
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+        fn SetProcessInformation(
+            process: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const PROCESS_SET_AND_QUERY_LIMITED: u32 = 0x0200 | 0x1000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+    const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
+    const EXECUTION_SPEED: u32 = 0x1;
+
+    let children = direct_child_pids();
+    is_extension.retain(|pid, _| children.contains(pid));
+    for pid in children {
+        if is_extension.get(&pid) == Some(&false) {
+            continue;
+        }
+        let process = unsafe { OpenProcess(PROCESS_SET_AND_QUERY_LIMITED, 0, pid) };
+        if process.is_null() {
+            continue;
+        }
+        // An unreadable command line may just be a process still starting: ask again next round.
+        let known = is_extension.get(&pid).copied().or_else(|| {
+            query_win32_process_cmdline(process)
+                .map(|cmd| crate::common::is_extension_process_cmdline(&cmd))
+        });
+        if let Some(known) = known {
+            is_extension.insert(pid, known);
+        }
+        if known == Some(true) {
+            let mut full_speed = PowerThrottling {
+                version: 1,
+                control_mask: EXECUTION_SPEED,
+                state_mask: 0,
+            };
+            unsafe {
+                SetPriorityClass(process, NORMAL_PRIORITY_CLASS);
+                SetProcessInformation(
+                    process,
+                    PROCESS_POWER_THROTTLING_CLASS,
+                    (&mut full_speed as *mut PowerThrottling).cast(),
+                    core::mem::size_of::<PowerThrottling>() as u32,
+                );
+            }
+        }
+        unsafe {
+            CloseHandle(process);
+        }
+    }
+}
+
+fn direct_child_pids() -> Vec<u32> {
+    use core::ffi::c_void;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_pid: u32,
+        base_priority: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const TH32CS_SNAPPROCESS: u32 = 0x2;
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        return Vec::new();
+    }
+    let own_pid = std::process::id();
+    let mut pids = Vec::new();
+    let mut entry: ProcessEntry32W = unsafe { core::mem::zeroed() };
+    entry.size = core::mem::size_of::<ProcessEntry32W>() as u32;
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.parent_pid == own_pid {
+            pids.push(entry.pid);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    pids
+}
+
 static HIGH_RES_TIMER_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

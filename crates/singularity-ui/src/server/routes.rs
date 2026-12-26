@@ -317,6 +317,42 @@ fn effective_download_dir_cow(shell: &SingularityBrowserShell) -> std::borrow::C
     std::borrow::Cow::Owned(resolve_downloads_dir().to_string_lossy().into_owned())
 }
 
+/// The bare value the UI compares against (`"true"`, `"always"`, `"8"`). Serializing the enum
+/// itself yields a tagged object, which the UI reads as `false` for every switch.
+fn setting_value_raw(value: &SettingValue) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    match value {
+        SettingValue::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+        SettingValue::Int(i) => Cow::Owned(i.to_string()),
+        SettingValue::Float(f) => Cow::Owned(format!("{f:.2}")),
+        SettingValue::Text(s) | SettingValue::ColorHex(s) => Cow::Borrowed(s.as_str()),
+    }
+}
+
+/// Preferences the UI needs before its first paint, as bare values.
+fn boot_settings_map(
+    entries: &[singularity_settings_registry::SettingEntry],
+) -> std::collections::BTreeMap<String, String> {
+    entries
+        .iter()
+        // The sidebar remembers its own state per window. An untouched default must not force it
+        // open at every launch.
+        .filter(|e| {
+            e.is_modified()
+                || !matches!(
+                    e.key.as_str(),
+                    "ui.sidebar.enabled" | "ui.sidebar.auto_hide_enabled"
+                )
+        })
+        .filter(|e| {
+            ["ui.", "omnibox.", "bookmarks.", "performance."]
+                .iter()
+                .any(|prefix| e.key.starts_with(prefix))
+        })
+        .map(|e| (e.key.clone(), setting_value_raw(&e.current_value).into_owned()))
+        .collect()
+}
+
 fn effective_download_dir_str(shell: &SingularityBrowserShell) -> String {
     effective_download_dir_cow(shell).into_owned()
 }
@@ -1868,7 +1904,7 @@ fn dispatch_state_and_profile_routes(
                 tab_unload_custom_minutes: u64,
                 tab_unload_effective_seconds: u64,
                 extensions: Arc<[extensions::ExtensionStateSummary]>,
-                boot_settings: std::collections::BTreeMap<String, serde_json::Value>,
+                boot_settings: std::collections::BTreeMap<String, String>,
                 saved_tabs: Vec<SavedTabEntry>,
                 saved_tab_groups: Vec<SavedTabGroup>,
                 merged_windows_count: usize,
@@ -2018,22 +2054,7 @@ fn dispatch_state_and_profile_routes(
                                     ))),
                                 )
                             };
-                            let mut boot_settings: std::collections::BTreeMap<
-                                String,
-                                serde_json::Value,
-                            > = std::collections::BTreeMap::new();
-                            for entry in shell.core.settings.all_entries() {
-                                let k = entry.key.as_str();
-                                if k.starts_with("ui.")
-                                    || k.starts_with("omnibox.")
-                                    || k.starts_with("bookmarks.")
-                                    || k.starts_with("performance.")
-                                {
-                                    if let Ok(v) = serde_json::to_value(&entry.current_value) {
-                                        boot_settings.insert(entry.key.clone(), v);
-                                    }
-                                }
-                            }
+                            let boot_settings = boot_settings_map(shell.core.settings.all_entries());
                             let eff_download_dir = effective_download_dir_cow(&shell).into_owned();
                             let vault_locked = shell.vault.is_locked();
 
@@ -3351,20 +3372,14 @@ fn dispatch_tokens_and_settings_routes(
 
                 let mut rows = Vec::with_capacity(vp.visible_slice.len());
                 for e in vp.visible_slice {
-                    let (vt, vr): (&'static str, std::borrow::Cow<'_, str>) =
-                        match &e.current_value {
-                            SettingValue::Bool(b) => {
-                                ("Bool", std::borrow::Cow::Borrowed(if *b { "true" } else { "false" }))
-                            }
-                            SettingValue::Int(i) => ("Int", std::borrow::Cow::Owned(i.to_string())),
-                            SettingValue::Float(f) => {
-                                ("Float", std::borrow::Cow::Owned(format!("{:.2}", f)))
-                            }
-                            SettingValue::Text(s) => ("Text", std::borrow::Cow::Borrowed(s.as_str())),
-                            SettingValue::ColorHex(c) => {
-                                ("ColorHex", std::borrow::Cow::Borrowed(c.as_str()))
-                            }
-                        };
+                    let vt = match &e.current_value {
+                        SettingValue::Bool(_) => "Bool",
+                        SettingValue::Int(_) => "Int",
+                        SettingValue::Float(_) => "Float",
+                        SettingValue::Text(_) => "Text",
+                        SettingValue::ColorHex(_) => "ColorHex",
+                    };
+                    let vr = setting_value_raw(&e.current_value);
                     rows.push(RowDto {
                         id: e.id,
                         key: e.key.as_str(),
@@ -5148,6 +5163,30 @@ mod u1_server_security_tests {
 #[cfg(test)]
 mod opt09_routes_tests {
     use super::*;
+
+    #[test]
+    fn boot_settings_are_bare_values_and_leave_an_untouched_sidebar_alone() {
+        let mut registry = singularity_settings_registry::SettingsRegistry::new();
+        let boot = boot_settings_map(registry.all_entries());
+        let entry = |key: &str| {
+            registry.all_entries().iter().find(|e| e.key == key).expect("known setting")
+        };
+        assert_eq!(
+            boot.get("omnibox.autocomplete.inline_enabled").map(String::as_str),
+            Some(setting_value_raw(&entry("omnibox.autocomplete.inline_enabled").current_value).as_ref())
+        );
+        // The UI compares against "true"/"false": no tagged JSON object may come through.
+        assert!(boot.values().any(|v| v == "true"));
+        assert!(boot.values().all(|v| !v.contains("\"type\"")));
+        assert!(!boot.contains_key("ui.sidebar.enabled"));
+
+        let SettingValue::Bool(default) = entry("ui.sidebar.enabled").current_value else {
+            panic!("ui.sidebar.enabled is a switch");
+        };
+        registry.set("ui.sidebar.enabled", SettingValue::Bool(!default)).unwrap();
+        let boot = boot_settings_map(registry.all_entries());
+        assert_eq!(boot["ui.sidebar.enabled"], (!default).to_string());
+    }
 
     fn authed_headers(port: u16, cfg: &ServerConfig, window_id: Option<&str>) -> HashMap<String, String> {
         let mut h = HashMap::from([

@@ -4631,6 +4631,20 @@
     syncViewportToActiveTab("activate", opts);
   }
 
+  // The native window has no page for the tab on screen: activate it again so it gets one.
+  function wakeActiveTab() {
+    const tab = getActiveTab();
+    if (!tab) return;
+    if (!tab.url || isInternalUiUrl(tab.url)) {
+      syncViewportToActiveTab("view");
+      return;
+    }
+    syncViewportToActiveTab("activate", {
+      prechecked: true,
+      deferFocus: isOmnibarActivelyEditing(document.getElementById("omnibar-input"))
+    });
+  }
+
   function pushClosedTab(tab, closedIndex) {
     if (privateMode || !tab || tab.isPrivate || !tab.url || !/^https?:\/\//i.test(tab.url)) return;
     closedTabsStack.push({
@@ -7047,6 +7061,10 @@
     }
     if (msg.crash_report && msg.crash_report.kind !== "unclean_shutdown") {
       openCrashReportModal(msg.crash_report);
+    }
+    if (msg.wake_active_tab === true) {
+      wakeActiveTab();
+      return;
     }
     if (typeof msg.maximized === "boolean") {
       applyMaximizedState(msg.maximized);

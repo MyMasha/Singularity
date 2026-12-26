@@ -8291,6 +8291,8 @@ thread_local! {
     static IN_CEF_PUMP: Cell<bool> = const { Cell::new(false) };
     static PUMP_AGAIN: Cell<bool> = const { Cell::new(false) };
     static PUMP_NEEDS_RESCHEDULE: Cell<bool> = const { Cell::new(false) };
+    #[cfg(target_os = "windows")]
+    static IDLE_SIGNAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct PumpReentrantReset;
@@ -8326,6 +8328,8 @@ pub fn pump_cef_message_loop() {
         PUMP_AGAIN.with(|f| f.set(true));
         return;
     }
+    #[cfg(target_os = "windows")]
+    signal_idle_for_native_popup();
     PUMP_NEEDS_RESCHEDULE.with(|f| f.set(false));
     let started = std::time::Instant::now();
     for i in 0..4 {
@@ -8344,6 +8348,107 @@ pub fn pump_cef_message_loop() {
     if PUMP_AGAIN.with(|f| f.replace(false)) {
         PUMP_NEEDS_RESCHEDULE.with(|f| f.set(true));
     }
+}
+
+#[cfg(target_os = "windows")]
+wrap_task! {
+    struct SignalIdleTask;
+    impl Task {
+        fn execute(&self) {
+            // Chromium suspends other tasks while one is running, so this nested call finds nothing
+            // to run and takes CEF's "no work left" path, which is what notifies idle observers.
+            do_message_loop_work();
+            // Suggestions unlock 500 ms after they are drawn, so repeat until they are gone. Asking
+            // for the next round here keeps the rhythm even when the event loop is slowed down.
+            let again = has_visible_chromium_popup();
+            IDLE_SIGNAL_ACTIVE.with(|f| f.set(again));
+            if again {
+                let mut next = SignalIdleTask::new();
+                post_delayed_task(ThreadId::UI, Some(&mut next), 120);
+            }
+        }
+    }
+}
+
+/// Tells Chromium its UI thread went idle while one of its own popups (form suggestions) is open.
+///
+/// Those popups ignore clicks and Enter until the first idle notification that follows their
+/// display. With an external message pump, CEF only sends it when no delayed task is pending, which
+/// never happens in a running browser, so suggestions could be highlighted but never accepted.
+#[cfg(target_os = "windows")]
+fn signal_idle_for_native_popup() {
+    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+    thread_local! {
+        static LAST_CHECK: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    }
+    if IDLE_SIGNAL_ACTIVE.with(|f| f.get()) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if LAST_CHECK.with(|c| c.get().is_some_and(|t| now.duration_since(t) < CHECK_INTERVAL)) {
+        return;
+    }
+    LAST_CHECK.with(|c| c.set(Some(now)));
+    if has_visible_chromium_popup() {
+        IDLE_SIGNAL_ACTIVE.with(|f| f.set(true));
+        let mut task = SignalIdleTask::new();
+        post_task(ThreadId::UI, Some(&mut task));
+    }
+}
+
+/// `true` while a form-suggestion list is on screen (see `signal_idle_for_native_popup`).
+#[cfg(target_os = "windows")]
+pub fn is_native_popup_open() -> bool {
+    IDLE_SIGNAL_ACTIVE.with(|f| f.get())
+}
+
+/// `true` when the UI thread shows a Chromium popup that floats above one of our windows without
+/// taking activation (the form-suggestion list).
+#[cfg(target_os = "windows")]
+fn has_visible_chromium_popup() -> bool {
+    type Hwnd = *mut core::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumThreadWindows(
+            thread_id: u32,
+            callback: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        #[allow(clashing_extern_declarations)]
+        fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, len: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    unsafe extern "system" fn visit(hwnd: Hwnd, lparam: isize) -> i32 {
+        const GWL_EXSTYLE: i32 = -20;
+        const GW_OWNER: u32 = 4;
+        const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+        let is_popup = IsWindowVisible(hwnd) != 0
+            && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0
+            && !GetWindow(hwnd, GW_OWNER).is_null()
+            && {
+                let mut buf = [0u16; 32];
+                let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+                "Chrome_WidgetWin_1".encode_utf16().eq(buf[..len].iter().copied())
+            };
+        if is_popup {
+            *(lparam as *mut bool) = true;
+        }
+        i32::from(!is_popup)
+    }
+    let mut found = false;
+    unsafe {
+        EnumThreadWindows(GetCurrentThreadId(), visit, &mut found as *mut bool as isize);
+    }
+    found
 }
 
 /// Allows/disables nested Chromium task processing during native Win32 modal loops (drag/menus).
@@ -20525,6 +20630,9 @@ struct ExtWorkerSyncShared {
 static EXT_WORKER_SYNC: OnceLock<Arc<ExtWorkerSyncShared>> = OnceLock::new();
 
 fn enqueue_cdp_attached_target(ev: CdpAttachedEvent) {
+    if starts_with_ignore_ascii_case(&ev.url, "chrome-extension://") {
+        crate::server::boost_extension_processes();
+    }
     let shared = ensure_ext_worker_sync_thread();
     if let Ok(mut guard) = shared.state.lock() {
         guard.attached_events.push_back(ev);
@@ -21191,12 +21299,25 @@ fn build_extension_worker_shim_js(
     let nativeTabRefreshForced = false;
     const sgTabUrlAtCache = new Map();
 
+    // `documentId` names one exact document. Tab URLs are ambiguous (several tabs on one site) and
+    // lag behind redirects, so a reply addressed to a document must not go through URL matching.
+    const nativeTabIdByDocument = new Map();
+    const rememberDocumentTab = (documentId, nativeTabId) => {{
+      if (typeof documentId !== 'string' || !documentId) return;
+      nativeTabIdByDocument.delete(documentId);
+      nativeTabIdByDocument.set(documentId, nativeTabId);
+      if (nativeTabIdByDocument.size > 512) {{
+        nativeTabIdByDocument.delete(nativeTabIdByDocument.keys().next().value);
+      }}
+    }};
+
     const recordRealSenderTabId = (sender, tabs) => {{
       if (!sender || typeof sender !== 'object') return;
       if (typeof sender.url === 'string' && /^chrome-extension:\/\//i.test(sender.url)) return;
       const tabUrl = getSenderTabUrl(sender);
       if (!tabUrl || !/^(https?|file):\/\//i.test(tabUrl)) return;
       if (sender.tab && typeof sender.tab.id === 'number' && sender.tab.id > 0) {{
+        rememberDocumentTab(sender.documentId, sender.tab.id);
         realTabIdByUrl.set(tabUrl, sender.tab.id);
         const sgMatch = findMatchingSgTab(tabUrl, tabs, tabs.length <= 1);
         if (sgMatch && typeof sgMatch.id === 'number') {{
@@ -21658,6 +21779,10 @@ fn build_extension_worker_shim_js(
               }}
               return hasOpts ? origSendMessage(realId, message, optionsOrCb) : origSendMessage(realId, message);
             }};
+            const documentId = hasOpts && typeof optionsOrCb.documentId === 'string' ? optionsOrCb.documentId : '';
+            if (documentId && nativeTabIdByDocument.has(documentId)) {{
+              return invoke(nativeTabIdByDocument.get(documentId));
+            }}
             if (cb) {{
               resolveNativeTabIdAsync(tabId, nativeTabsQuery, ns).then((realId) => {{
                 try {{ invoke(realId); }} catch (_) {{ try {{ cb(undefined); }} catch (__) {{}} }}

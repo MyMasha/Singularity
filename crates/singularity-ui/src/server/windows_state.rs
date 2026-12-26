@@ -1595,6 +1595,7 @@ pub(super) struct BrowserWindowState {
     pub(super) window_focused: bool,
     pub(super) frozen_tabs: HashSet<u64>,
     pub(super) waking_frozen_tabs: HashMap<u64, std::time::Instant>,
+    pub(super) missing_page: MissingPageWatch,
     pub(super) power_saver_mode: bool,
     pub(super) is_private: bool,
     pub(super) pending_page_html_saves: HashMap<u64, (String, PathBuf)>,
@@ -1923,6 +1924,18 @@ impl BrowserWindowState {
             }
         }
         drop(self);
+    }
+
+    /// Asks the UI for the active page when the window should show one but it does not exist.
+    pub(super) fn request_missing_page(&mut self, now: std::time::Instant) {
+        let missing = self.web_visible
+            && !self.overlay_open
+            && !self.was_minimized
+            && self.split_layout.is_none()
+            && !self.tab_browsers.contains_key(&self.active_tab_id);
+        if self.missing_page.should_request(missing, now) {
+            emit_ui_sync(&self.ui_browser, &UiWakeActiveTabSync { wake_active_tab: true });
+        }
     }
 
     pub(super) fn sync_layout(&mut self) {
@@ -2627,6 +2640,41 @@ pub(super) struct UiShortcutSync<'a> {
 #[derive(Serialize)]
 pub(super) struct UiRamCountSync {
     pub(super) ram_active_count: usize,
+}
+
+/// Asks the UI to activate its current tab again, which creates the page if there is none.
+#[derive(Serialize)]
+pub(super) struct UiWakeActiveTabSync {
+    pub(super) wake_active_tab: bool,
+}
+
+/// Notices a window that should show a web page but has none for its active tab.
+///
+/// The UI wakes unloaded tabs with a small delay when tabs change quickly. If that request is lost
+/// (closing many tabs in a row), nothing else ever creates the page and the window stays black.
+#[derive(Default)]
+pub(super) struct MissingPageWatch {
+    since: Option<std::time::Instant>,
+    requests: u32,
+}
+
+impl MissingPageWatch {
+    /// Returns `true` when the page should be requested now. Requests are spaced further apart each
+    /// time, so a page that cannot be created is not retried in a tight loop.
+    pub(super) fn should_request(&mut self, missing: bool, now: std::time::Instant) -> bool {
+        if !missing {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let wait_ms = 300u64 << self.requests.min(5);
+        if now.saturating_duration_since(since) < std::time::Duration::from_millis(wait_ms) {
+            return false;
+        }
+        self.since = Some(now);
+        self.requests += 1;
+        true
+    }
 }
 
 #[derive(Serialize)]
@@ -3531,6 +3579,7 @@ pub(super) fn create_browser_window(
         window_focused: true,
         frozen_tabs: HashSet::new(),
         waking_frozen_tabs: HashMap::new(),
+        missing_page: MissingPageWatch::default(),
         power_saver_mode: shared_shell
             .lock()
             .map(|s| s.roaming.profile.power_saver_mode)
@@ -3559,3 +3608,24 @@ pub(super) fn create_browser_window(
     Ok((win_id, st))
 }
 
+#[cfg(test)]
+mod missing_page_tests {
+    use super::MissingPageWatch;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn missing_page_is_requested_after_a_grace_period_then_less_and_less_often() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut watch = MissingPageWatch::default();
+        assert!(!watch.should_request(true, at(0)));
+        assert!(!watch.should_request(true, at(299)));
+        assert!(watch.should_request(true, at(300)));
+        assert!(!watch.should_request(true, at(800)), "retries must back off");
+        assert!(watch.should_request(true, at(900)));
+        // The page showed up: the next loss starts from scratch.
+        assert!(!watch.should_request(false, at(1000)));
+        assert!(!watch.should_request(true, at(1100)));
+        assert!(watch.should_request(true, at(1400)));
+    }
+}
