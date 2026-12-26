@@ -4,12 +4,14 @@
 //! HTML/XML entity escaping/unescaping, hex nibbles, and tracking-parameter detection.
 
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Returns the current Unix timestamp in seconds (clamped to 0 if clock precedes epoch).
@@ -386,8 +388,52 @@ fn lock_path_for(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Lockfiles held (or being acquired) by threads of this process.
+static IN_PROCESS_LOCKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+static IN_PROCESS_RELEASED: Condvar = Condvar::new();
+
+/// Queues threads of this process on one store. Polling the lockfile alone is unfair: on a slow
+/// disk a thread could lose every race until the timeout, and its save was then dropped.
+struct InProcessGuard {
+    lock_path: PathBuf,
+}
+
+impl InProcessGuard {
+    fn acquire(lock_path: &Path) -> io::Result<Self> {
+        const IN_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+        let held = IN_PROCESS_LOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (mut held, wait) = IN_PROCESS_RELEASED
+            .wait_timeout_while(held, IN_PROCESS_TIMEOUT, |held| held.contains(lock_path))
+            .unwrap_or_else(PoisonError::into_inner);
+        if wait.timed_out() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "timed out waiting for another save of the same store",
+            ));
+        }
+        held.insert(lock_path.to_path_buf());
+        Ok(Self {
+            lock_path: lock_path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for InProcessGuard {
+    fn drop(&mut self) {
+        IN_PROCESS_LOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.lock_path);
+        IN_PROCESS_RELEASED.notify_all();
+    }
+}
+
 struct LockFileGuard {
     path: PathBuf,
+    // Released after `drop` below has removed the lockfile.
+    _in_process: InProcessGuard,
 }
 
 impl Drop for LockFileGuard {
@@ -400,6 +446,8 @@ fn acquire_store_lock(path: &Path) -> io::Result<LockFileGuard> {
     const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
     const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
     let lock_path = lock_path_for(path);
+    let in_process = InProcessGuard::acquire(&lock_path)?;
+    // Only covers other processes, so it starts once this thread's turn has come.
     let deadline = Instant::now() + LOCK_TIMEOUT;
     let mut backoff_ms = 1u64;
 
@@ -412,7 +460,10 @@ fn acquire_store_lock(path: &Path) -> io::Result<LockFileGuard> {
         {
             Ok(mut file) => {
                 let _ = writeln!(file, "{}", std::process::id());
-                return Ok(LockFileGuard { path: lock_path });
+                return Ok(LockFileGuard {
+                    path: lock_path,
+                    _in_process: in_process,
+                });
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 if let Ok(meta) = fs::metadata(&lock_path) {
@@ -586,4 +637,33 @@ pub fn atomic_write_json_purge_backup<T: Serialize>(
     pretty: bool,
 ) -> Result<(), AtomicJsonWriteError> {
     atomic_write_json_impl(path, value, pretty, false, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_save_waits_for_slow_save_in_same_process_instead_of_failing() {
+        let dir = std::env::temp_dir().join(format!(
+            "singularity_store_lock_queue_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+
+        let slow_save = acquire_store_lock(&path).unwrap();
+        let waiting_path = path.clone();
+        let waiting = std::thread::spawn(move || atomic_write_json(&waiting_path, &1u8, false));
+        // Longer than the 5 s allowed for a lockfile held by another process.
+        std::thread::sleep(Duration::from_millis(5_500));
+        assert!(!waiting.is_finished(), "a held store must block other saves");
+        drop(slow_save);
+
+        waiting.join().unwrap().expect("queued save must succeed");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1");
+        assert!(!lock_path_for(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
