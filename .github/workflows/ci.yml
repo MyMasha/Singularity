@@ -42,10 +42,11 @@ jobs:
         run: node --check crates/singularity-ui/assets/ui/app.js
 
       - name: Run full workspace test suite
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run Clippy across all workspace targets (deny warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
   ci-windows:
     runs-on: windows-latest
@@ -106,9 +107,10 @@ jobs:
       - name: Run Clippy across all Windows workspace targets (deny warnings)
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link"
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
 
       - name: Run Windows workspace test suite
+        if: ${{ !cancelled() }}
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast

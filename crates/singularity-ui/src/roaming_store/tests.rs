@@ -288,7 +288,7 @@ use super::persist_worker::sort_and_filter_persist_batch;
         assert!(!dbg.contains(&parsed.ciphertext_b64));
 
         let recovered = read_unix_master_key(&key_path, &test_dir).expect("Unseal v3 master.key");
-        assert_eq!(recovered, key);
+        assert_eq!(*recovered, key);
 
         // Removing kek.seed must fail closed and NOT silently create a replacement seed.
         std::fs::remove_file(&seed_path).unwrap();

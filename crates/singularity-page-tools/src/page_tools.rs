@@ -1424,10 +1424,7 @@ fn is_loopback_or_local_url_host(url: &str) -> bool {
     if let Some((v4, is_canonical)) = parse_flexible_ipv4_pt(bare) {
         return !is_canonical || is_non_public_ipv4_pt(v4);
     }
-    if host_ends_in_number_pt(bare) || !is_valid_public_dns_host_pt(bare) {
-        return true;
-    }
-    false
+    host_ends_in_number_pt(bare) || !is_valid_public_dns_host_pt(bare)
 }
 
 fn is_safe_public_http_url(url: &str) -> bool {

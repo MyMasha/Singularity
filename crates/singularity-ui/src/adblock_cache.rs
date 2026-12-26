@@ -22,8 +22,7 @@ use singularity_core::{
 };
 use singularity_core::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 #[cfg(any(target_os = "windows", test))]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(any(target_os = "windows", test))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -239,6 +239,7 @@ mod tests {
             PathBuf::from(valid)
         );
 
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut bad_cases = vec![
             "",
             "   ",
@@ -285,6 +286,7 @@ mod tests {
             PathBuf::from(valid)
         );
 
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut bad_cases = vec![
             "",
             "relative/cef.log",
