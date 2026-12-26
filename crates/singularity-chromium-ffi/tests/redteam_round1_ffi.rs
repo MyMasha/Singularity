@@ -3,6 +3,8 @@ use singularity_chromium_ffi::{
     ChromiumEngineBridge, HardeningFlags, HardeningPipeline,
 };
 #[cfg(unix)]
+use singularity_chromium_ffi::apply_chromium_telemetry_strip;
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::path::PathBuf;
