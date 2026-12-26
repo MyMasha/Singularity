@@ -1001,6 +1001,21 @@ fn matches_uri_rule_with_parsed_target(
         if pat.is_empty() || target_trimmed.is_empty() {
             return false;
         }
+        let Some(target) = target_parsed else {
+            return false;
+        };
+        let target_scheme = match target.scheme.as_deref() {
+            Some("https") => "https",
+            Some("http") => "http",
+            _ => return false,
+        };
+        let pat_body = pat.strip_prefix('^').unwrap_or(pat);
+        let pat_allows_http = crate::util::starts_with_ascii_ci(pat_body, "http://")
+            || crate::util::starts_with_ascii_ci(pat_body, "https?://")
+            || crate::util::starts_with_ascii_ci(pat_body, "http(s)?://");
+        if target_scheme == "http" && !pat_allows_http && !target.is_secure {
+            return false;
+        }
         return if is_regex_like(pat) {
             simple_regex_match(pat, target_trimmed)
         } else {
@@ -1066,9 +1081,6 @@ pub fn matches_uri_rule(stored_uri: &str, rule: UriMatchRule, target_uri: &str) 
         return false;
     }
     let target_trimmed = target_uri.trim();
-    if rule == UriMatchRule::GlobRegex {
-        return matches_uri_rule_with_parsed_target(stored_uri, rule, target_trimmed, None, None);
-    }
     let target_parsed = parse_uri_ref(target_trimmed);
     matches_uri_rule_with_parsed_target(
         stored_uri,

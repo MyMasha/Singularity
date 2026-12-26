@@ -570,6 +570,8 @@ fn rt_b_r1_sqlite_non_finite_float_modified_flag_and_no_json_null() {
         constraint: ValueConstraint::Unconstrained,
         chromium_switch: None,
         hot_reloadable: true,
+        sensitive: false,
+        experimental: false,
     };
 
     // 1. When `current_value` is NaN/Inf and falls back to finite `default_value` (100.0),

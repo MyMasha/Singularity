@@ -1,6 +1,7 @@
 //! Core & UI Roadmap static settings catalogs (Extensions, PWA, DevTools, Shields, Sync, Reader, Productivity & Shell).
 
 use crate::schema::{
+    EndpointKind,
     SettingCategory,
     StaticCatalogSection,
     StaticSettingBatch,
@@ -464,7 +465,7 @@ static BATCH_16_ROADMAP_DOWNLOADS_AND_SYNC: StaticSettingBatch = StaticSettingBa
             V::Int(90), C::IntRange { min: 7, max: 365 }, None, true),
         S("sync.transport.relay_endpoint", "Encrypted Sync Relay Endpoint URI",
             "HTTPS endpoint of the blind zero-knowledge sync blob relay.",
-            V::Text("https://sync.singularity.local/v1"), C::Unconstrained, None, true),
+            V::Text("https://sync.singularity.local/v1"), C::EndpointUri { kind: EndpointKind::Https }, None, true),
         S("sync.transport.interval_seconds", "Background Sync Polling Interval (Seconds)",
             "Frequency of delta synchronization checks when idle.",
             V::Int(120), C::IntRange { min: 15, max: 86400 }, None, true),
@@ -655,7 +656,7 @@ static BATCH_18_ROADMAP_VAULT_ENHANCEMENTS: StaticSettingBatch = StaticSettingBa
             V::Text("none"), C::AllowedValues(&["none", "simplelogin", "addy_io", "fastmail_masked", "duck_address", "custom_relay"]), None, true),
         S("vault.alias.api_endpoint", "Custom Email Alias Relay API Endpoint",
             "Optional self-hosted HTTPS API endpoint for custom SimpleLogin/addy.io instances.",
-            V::Text(""), C::Unconstrained, None, true),
+            V::Text(""), C::EndpointUri { kind: EndpointKind::Https }, None, true),
         S("vault.alias.auto_generate_on_signup_forms", "Offer Alias Icon on Email Registration Inputs",
             "Shows a one-click masked-email button next to detected account signup fields.",
             V::Bool(false), C::Unconstrained, None, true),

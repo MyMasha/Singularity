@@ -7,13 +7,16 @@
 //!    dedicated split-tunneled helper process (`mullvad-direct-proxy.exe`) + live Chromium CEF
 //!    PAC routing, without breaking native WireGuard speed for all other tabs.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+use subtle::ConstantTimeEq;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -565,7 +568,7 @@ fn percent_encode_pac_js(js: &str) -> String {
 /// - When `bypass_domains` is non-empty AND `direct_proxy_port` is active: generates a `pac_script`
 ///   data URL that routes excluded domains (and their subdomains) through `PROXY 127.0.0.1:<port>`
 ///   (the split-tunneled helper exiting via the real ISP NIC), loopback directly, and all other
-///   traffic through Mullvad (`SOCKS5 10.64.0.1:1080; DIRECT` if `mullvad_linked`, else `DIRECT`
+///   traffic through Mullvad (`SOCKS5 10.64.0.1:1080` fail-closed if `mullvad_linked`, else `DIRECT`
 ///   through Mullvad's native OS WireGuard tunnel).
 /// - When `mullvad_linked` is true without a direct proxy port: uses `fixed_servers`
 ///   `socks5://10.64.0.1:1080` with `bypass_list` containing loopback + excluded domains.
@@ -585,7 +588,7 @@ pub fn build_mullvad_cef_proxy_spec(
             let domains_json =
                 serde_json::to_string(&clean_domains).unwrap_or_else(|_| "[]".to_string());
             let default_route = if mullvad_linked {
-                "SOCKS5 10.64.0.1:1080; DIRECT"
+                "SOCKS5 10.64.0.1:1080"
             } else {
                 "DIRECT"
             };
@@ -625,11 +628,28 @@ pub fn build_mullvad_cef_proxy_spec(
 struct DirectProxyHandle {
     child: Child,
     port: u16,
+    auth_token: String,
     split_tunnel_registered: bool,
     helper_exe: PathBuf,
 }
 
 static DIRECT_PROXY_MANAGER: OnceLock<Mutex<Option<DirectProxyHandle>>> = OnceLock::new();
+
+fn unique_sibling_tmp_path(target: &Path) -> PathBuf {
+    let mut rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut rnd);
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mullvad");
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(
+        ".{}.{}.{}.tmp",
+        base,
+        std::process::id(),
+        hex::encode(rnd)
+    ))
+}
 
 fn allowlist_file_path(root_dir: &Path) -> PathBuf {
     root_dir.join("mullvad_bypass_allowlist.json")
@@ -641,14 +661,29 @@ fn write_allowlist_file(root_dir: &Path, domains: &[String]) -> Result<PathBuf, 
         .filter_map(|d| normalize_bypass_domain_rule(d))
         .collect();
     let path = allowlist_file_path(root_dir);
-    let tmp = root_dir.join("mullvad_bypass_allowlist.json.tmp");
     let json = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
-    let _ = std::fs::create_dir_all(root_dir);
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = std::fs::rename(&tmp, &path).or_else(|_| {
-        let _ = std::fs::remove_file(&path);
-        std::fs::rename(&tmp, &path)
-    });
+    std::fs::create_dir_all(root_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let tmp = unique_sibling_tmp_path(&path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("Failed creating allowlist temp file: {e}"))?;
+    if let Err(e) = f.write_all(json.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed writing allowlist temp file: {e}"));
+    }
+    drop(f);
+    if let Err(e) = crate::common::rename_with_windows_retry(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed committing allowlist file: {e}"));
+    }
     Ok(path)
 }
 
@@ -659,7 +694,8 @@ fn ensure_distinct_helper_exe(root_dir: &Path) -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .map(|p| p.join("Singularity"))
         .unwrap_or_else(|| root_dir.to_path_buf());
-    let _ = std::fs::create_dir_all(&dst_dir);
+    std::fs::create_dir_all(&dst_dir)
+        .map_err(|e| format!("Failed creating helper directory: {e}"))?;
     let dst = dst_dir.join("mullvad-direct-proxy.exe");
     let need_copy = match (std::fs::metadata(&cur), std::fs::metadata(&dst)) {
         (Ok(src_m), Ok(dst_m)) => {
@@ -669,13 +705,23 @@ fn ensure_distinct_helper_exe(root_dir: &Path) -> Result<PathBuf, String> {
         _ => true,
     };
     if need_copy {
-        let tmp = dst_dir.join("mullvad-direct-proxy.exe.tmp");
-        std::fs::copy(&cur, &tmp)
-            .map_err(|e| format!("Failed to stage mullvad-direct-proxy.exe: {e}"))?;
-        if std::fs::rename(&tmp, &dst).is_err() {
-            let _ = std::fs::remove_file(&dst);
-            std::fs::rename(&tmp, &dst)
-                .map_err(|e| format!("Failed to replace mullvad-direct-proxy.exe: {e}"))?;
+        let tmp = unique_sibling_tmp_path(&dst);
+        let mut src_file = std::fs::File::open(&cur)
+            .map_err(|e| format!("Failed opening current executable: {e}"))?;
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("Failed creating temp helper exe: {e}"))?;
+        if let Err(e) = std::io::copy(&mut src_file, &mut tmp_file).and_then(|_| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed to stage mullvad-direct-proxy.exe: {e}"));
+        }
+        drop(tmp_file);
+        if let Err(e) = crate::common::rename_with_windows_retry(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed to replace mullvad-direct-proxy.exe: {e}"));
         }
     }
     Ok(dst)
@@ -686,7 +732,11 @@ fn ensure_distinct_helper_exe(_root_dir: &Path) -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))
 }
 
-fn spawn_direct_proxy_child(helper_exe: &Path, allowlist_path: &Path) -> Result<(Child, u16), String> {
+fn spawn_direct_proxy_child(helper_exe: &Path, allowlist_path: &Path) -> Result<(Child, u16, String), String> {
+    let mut secret_bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut secret_bytes);
+    let auth_token = hex::encode(secret_bytes);
+
     let parent_pid = std::process::id().to_string();
     let mut cmd = Command::new(helper_exe);
     cmd.arg("--mullvad-direct-proxy")
@@ -694,7 +744,7 @@ fn spawn_direct_proxy_child(helper_exe: &Path, allowlist_path: &Path) -> Result<
         .arg(allowlist_path)
         .arg("--parent-pid")
         .arg(&parent_pid)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
@@ -704,6 +754,21 @@ fn spawn_direct_proxy_child(helper_exe: &Path, allowlist_path: &Path) -> Result<
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn direct-bypass helper: {e}"))?;
+    // Deliver per-launch CSPRNG secret over the private stdin pipe (never via CLI args).
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin
+            .write_all(format!("{auth_token}\n").as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Failed delivering auth secret to helper: {e}"));
+        }
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Direct-bypass helper stdin unavailable".to_string());
+    }
     let stdout = child
         .stdout
         .take()
@@ -736,7 +801,7 @@ fn spawn_direct_proxy_child(helper_exe: &Path, allowlist_path: &Path) -> Result<
         .map_err(|e| e.to_string())?;
 
     match rx.recv_timeout(Duration::from_secs(4)) {
-        Ok(Ok(port)) => Ok((child, port)),
+        Ok(Ok(port)) => Ok((child, port, auth_token)),
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -841,7 +906,7 @@ pub fn sync_mullvad_bypass_runtime(
                     }
                 }
                 match spawn_direct_proxy_child(&helper_exe, &allowlist_path) {
-                    Ok((child, port)) => {
+                    Ok((child, port, auth_token)) => {
                         #[cfg(target_os = "linux")]
                         {
                             match ensure_mullvad_split_tunnel_app(&helper_exe, Some(child.id())) {
@@ -852,6 +917,7 @@ pub fn sync_mullvad_bypass_runtime(
                         *guard = Some(DirectProxyHandle {
                             child,
                             port,
+                            auth_token,
                             split_tunnel_registered: reg_ok,
                             helper_exe,
                         });
@@ -909,6 +975,19 @@ pub fn shutdown_direct_proxy_helper() {
             }
         }
     }
+}
+
+/// Returns current active loopback direct-bypass proxy `(port, auth_token)` for internal
+/// proxy authentication handlers (`Proxy-Authorization: Basic base64("sg:<token>")`).
+pub fn current_direct_proxy_credentials() -> Option<(u16, String)> {
+    let mgr = DIRECT_PROXY_MANAGER.get()?;
+    let mut guard = mgr.lock().ok()?;
+    if let Some(ref mut h) = *guard {
+        if h.child.try_wait().ok().is_some_and(|st| st.is_none()) {
+            return Some((h.port, h.auth_token.clone()));
+        }
+    }
+    None
 }
 
 /// Returns current cached runtime info without mutating state (for `/api/mullvad/detect_local`).
@@ -1053,7 +1132,275 @@ fn connect_public_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     Err(last_err)
 }
 
-fn handle_proxy_client(mut client: TcpStream, allowlist: Arc<Mutex<CachedAllowlist>>) {
+fn format_basic_proxy_auth_header(token: &str) -> Vec<u8> {
+    format!("Basic {}", BASE64.encode(format!("sg:{token}").as_bytes())).into_bytes()
+}
+
+fn verify_proxy_auth_header(lines: &[&str], expected_auth_header: &[u8]) -> bool {
+    let mut matched = false;
+    let mut count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return false;
+        };
+        if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            count += 1;
+            if count > 1 {
+                return false;
+            }
+            matched = bool::from(val.trim().as_bytes().ct_eq(expected_auth_header));
+        }
+    }
+    matched
+}
+
+fn is_hop_by_hop_header(name_lower: &str, connection_tokens: &[String]) -> bool {
+    matches!(
+        name_lower,
+        "proxy-authorization"
+            | "proxy-authenticate"
+            | "proxy-connection"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "content-length"
+            | "transfer-encoding"
+    ) || connection_tokens.iter().any(|tok| tok == name_lower)
+}
+
+fn sanitize_http_proxy_headers(
+    header_lines: &[&str],
+) -> Result<(Vec<(String, String)>, Option<u64>, bool), &'static str> {
+    let mut connection_tokens: Vec<String> = Vec::new();
+    let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    let mut raw_headers: Vec<(String, String, String)> = Vec::with_capacity(header_lines.len());
+
+    for &hline in header_lines {
+        if hline.is_empty() {
+            continue;
+        }
+        if hline.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err("invalid header bytes");
+        }
+        let Some((k, v)) = hline.split_once(':') else {
+            return Err("malformed header");
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err("invalid header name");
+        }
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "connection" {
+            for tok in val.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    connection_tokens.push(t);
+                }
+            }
+        } else if key_lower == "content-length" {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid content-length");
+            }
+            let parsed = val.parse::<u64>().map_err(|_| "invalid content-length")?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err("conflicting content-length");
+                }
+            } else {
+                content_length = Some(parsed);
+            }
+        } else if key_lower == "transfer-encoding" {
+            if is_chunked || !val.eq_ignore_ascii_case("chunked") {
+                return Err("unsupported transfer-encoding");
+            }
+            is_chunked = true;
+        }
+        raw_headers.push((key_lower, key.to_string(), val.to_string()));
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err("conflicting transfer-encoding and content-length");
+    }
+
+    let mut out = Vec::with_capacity(raw_headers.len() + 2);
+    for (key_lower, key, val) in raw_headers {
+        if !is_hop_by_hop_header(&key_lower, &connection_tokens) {
+            out.push((key, val));
+        }
+    }
+    Ok((out, content_length, is_chunked))
+}
+
+/// Zero-extra-thread non-blocking bidirectional TCP relay with half-close handling and
+/// optional client->upstream byte cap (`max_c2u`) for fixed-length HTTP POST/PUT bodies.
+fn relay_bidirectional(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    mut max_c2u: Option<u64>,
+    idle_timeout: Duration,
+) {
+    let _ = client.set_nonblocking(true);
+    let _ = upstream.set_nonblocking(true);
+
+    let mut c2u_buf = [0u8; 8192];
+    let mut c2u_pos = 0usize;
+    let mut c2u_len = 0usize;
+    let mut u2c_buf = [0u8; 8192];
+    let mut u2c_pos = 0usize;
+    let mut u2c_len = 0usize;
+
+    let mut c_eof = max_c2u == Some(0);
+    let mut u_eof = false;
+    let mut c2u_shutdown = false;
+    let mut u2c_shutdown = false;
+    let mut last_activity = Instant::now();
+    let mut idle_sleep_ms = 1u64;
+
+    loop {
+        let mut progressed = false;
+
+        if !c_eof && c2u_pos == c2u_len {
+            let max_want = max_c2u
+                .map(|rem| rem.min(c2u_buf.len() as u64) as usize)
+                .unwrap_or(c2u_buf.len());
+            if max_want == 0 {
+                c_eof = true;
+            } else {
+                match client.read(&mut c2u_buf[..max_want]) {
+                    Ok(0) => {
+                        c_eof = true;
+                        progressed = true;
+                    }
+                    Ok(n) => {
+                        c2u_pos = 0;
+                        c2u_len = n;
+                        if let Some(ref mut rem) = max_c2u {
+                            *rem = rem.saturating_sub(n as u64);
+                            if *rem == 0 {
+                                c_eof = true;
+                            }
+                        }
+                        progressed = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        progressed = true;
+                    }
+                    Err(_) => {
+                        c_eof = true;
+                        u_eof = true;
+                    }
+                }
+            }
+        }
+
+        if c2u_pos < c2u_len {
+            match upstream.write(&c2u_buf[c2u_pos..c2u_len]) {
+                Ok(0) => {
+                    c2u_pos = c2u_len;
+                    c_eof = true;
+                }
+                Ok(n) => {
+                    c2u_pos += n;
+                    progressed = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    progressed = true;
+                }
+                Err(_) => {
+                    c2u_pos = c2u_len;
+                    c_eof = true;
+                    u_eof = true;
+                }
+            }
+        }
+
+        if c_eof && c2u_pos == c2u_len && !c2u_shutdown {
+            let _ = upstream.shutdown(Shutdown::Write);
+            c2u_shutdown = true;
+            progressed = true;
+        }
+
+        if !u_eof && u2c_pos == u2c_len {
+            match upstream.read(&mut u2c_buf) {
+                Ok(0) => {
+                    u_eof = true;
+                    progressed = true;
+                }
+                Ok(n) => {
+                    u2c_pos = 0;
+                    u2c_len = n;
+                    progressed = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    progressed = true;
+                }
+                Err(_) => {
+                    u_eof = true;
+                    c_eof = true;
+                }
+            }
+        }
+
+        if u2c_pos < u2c_len {
+            match client.write(&u2c_buf[u2c_pos..u2c_len]) {
+                Ok(0) => {
+                    u2c_pos = u2c_len;
+                    u_eof = true;
+                }
+                Ok(n) => {
+                    u2c_pos += n;
+                    progressed = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    progressed = true;
+                }
+                Err(_) => {
+                    u2c_pos = u2c_len;
+                    u_eof = true;
+                    c_eof = true;
+                }
+            }
+        }
+
+        if u_eof && u2c_pos == u2c_len && !u2c_shutdown {
+            let _ = client.shutdown(Shutdown::Write);
+            u2c_shutdown = true;
+            progressed = true;
+        }
+
+        if c2u_shutdown && u2c_shutdown {
+            break;
+        }
+
+        if progressed {
+            last_activity = Instant::now();
+            idle_sleep_ms = 1;
+        } else {
+            if last_activity.elapsed() >= idle_timeout {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(idle_sleep_ms));
+            idle_sleep_ms = (idle_sleep_ms * 2).min(8);
+        }
+    }
+}
+
+fn handle_proxy_client(
+    mut client: TcpStream,
+    allowlist: Arc<Mutex<CachedAllowlist>>,
+    expected_auth_header: Arc<Vec<u8>>,
+) {
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
@@ -1082,11 +1429,23 @@ fn handle_proxy_client(mut client: TcpStream, allowlist: Arc<Mutex<CachedAllowli
     let Some(req_line) = lines.next() else {
         return;
     };
+    let header_lines: Vec<&str> = lines.collect();
+    if !verify_proxy_auth_header(&header_lines, expected_auth_header.as_slice()) {
+        let _ = client.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Singularity Direct Proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+
     let mut parts = req_line.split_whitespace();
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
         return;
     };
+    if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_connect_authority(target) else {
@@ -1111,25 +1470,22 @@ fn handle_proxy_client(mut client: TcpStream, allowlist: Arc<Mutex<CachedAllowli
         {
             return;
         }
-        let _ = client.set_read_timeout(Some(Duration::from_secs(120)));
-        let _ = client.set_write_timeout(Some(Duration::from_secs(120)));
-        let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
-        let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
-
         if header_end < header_buf.len() && upstream.write_all(&header_buf[header_end..]).is_err() {
             return;
         }
-
-        if let (Ok(mut c_rd), Ok(mut u_wr)) = (client.try_clone(), upstream.try_clone()) {
-            let t = std::thread::spawn(move || {
-                let _ = std::io::copy(&mut c_rd, &mut u_wr);
-                let _ = u_wr.shutdown(std::net::Shutdown::Write);
-            });
-            let _ = std::io::copy(&mut upstream, &mut client);
-            let _ = client.shutdown(std::net::Shutdown::Write);
-            let _ = t.join();
-        }
+        relay_bidirectional(client, upstream, None, Duration::from_secs(120));
     } else if let Some((host, port, path)) = parse_http_proxy_url(target) {
+        if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        let (clean_headers, content_length, is_chunked) = match sanitize_http_proxy_headers(&header_lines) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        };
         let allowed = allowlist
             .lock()
             .map(|mut al| al.is_allowed(&host))
@@ -1143,24 +1499,37 @@ fn handle_proxy_client(mut client: TcpStream, allowlist: Arc<Mutex<CachedAllowli
             return;
         };
         let mut rebuilt = format!("{method} {path} {version}\r\n");
-        for hline in lines {
-            if hline.is_empty() {
-                continue;
-            }
-            if hline.to_ascii_lowercase().starts_with("proxy-connection:") {
-                continue;
-            }
-            rebuilt.push_str(hline);
+        for (k, v) in clean_headers {
+            rebuilt.push_str(&k);
+            rebuilt.push_str(": ");
+            rebuilt.push_str(&v);
             rebuilt.push_str("\r\n");
+        }
+        if let Some(cl) = content_length {
+            rebuilt.push_str(&format!("Content-Length: {cl}\r\n"));
+        } else if is_chunked {
+            rebuilt.push_str("Transfer-Encoding: chunked\r\n");
         }
         rebuilt.push_str("Connection: close\r\n\r\n");
         if upstream.write_all(rebuilt.as_bytes()).is_err() {
             return;
         }
-        if header_end < header_buf.len() && upstream.write_all(&header_buf[header_end..]).is_err() {
-            return;
-        }
-        let _ = std::io::copy(&mut upstream, &mut client);
+        let already = &header_buf[header_end..];
+        let max_c2u = if let Some(cl) = content_length {
+            let write_now = (already.len() as u64).min(cl) as usize;
+            if write_now > 0 && upstream.write_all(&already[..write_now]).is_err() {
+                return;
+            }
+            Some(cl.saturating_sub(write_now as u64))
+        } else if is_chunked {
+            if !already.is_empty() && upstream.write_all(already).is_err() {
+                return;
+            }
+            None
+        } else {
+            Some(0)
+        };
+        relay_bidirectional(client, upstream, max_c2u, Duration::from_secs(60));
     } else {
         let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
     }
@@ -1213,7 +1582,29 @@ fn spawn_parent_watchdog(parent_pid: u32) {
 
 /// Entry point invoked by `singularity.exe --mullvad-direct-proxy --allowlist <path> --parent-pid <pid>`.
 /// Runs BEFORE delay-loaded `libcef.dll` is ever touched (~1.5 MB RAM, 0% idle CPU).
+/// Reads the per-launch CSPRNG bearer token from stdin (never CLI arguments) and fails closed if absent.
 pub fn run_mullvad_direct_proxy_helper(allowlist_path: PathBuf, parent_pid: u32) -> ! {
+    let mut token_buf = Vec::with_capacity(128);
+    if std::io::stdin()
+        .take(256)
+        .read_to_end(&mut token_buf)
+        .is_err()
+    {
+        eprintln!("mullvad-direct-proxy failed reading auth token from stdin");
+        std::process::exit(1);
+    }
+    let token = String::from_utf8_lossy(&token_buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if token.len() < 32 {
+        eprintln!("mullvad-direct-proxy missing or weak auth token on stdin");
+        std::process::exit(1);
+    }
+    let expected_auth_header = Arc::new(format_basic_proxy_auth_header(&token));
+
     spawn_parent_watchdog(parent_pid);
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
@@ -1250,13 +1641,14 @@ pub fn run_mullvad_direct_proxy_helper(allowlist_path: PathBuf, parent_pid: u32)
             continue;
         }
         let al = Arc::clone(&allowlist);
+        let auth = Arc::clone(&expected_auth_header);
         let guard = ProxyConnGuard(Arc::clone(&active_conns));
         let _ = std::thread::Builder::new()
             .name("sg-mv-conn".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 let _conn_guard = guard;
-                handle_proxy_client(stream, al);
+                handle_proxy_client(stream, al, auth);
             });
     }
     std::process::exit(0);
@@ -1352,5 +1744,53 @@ mod tests {
             }
             other => panic!("expected PacScript, got {other:?}"),
         }
+
+        // Fail-closed: linked Mullvad PAC must NOT include `; DIRECT` fallback after SOCKS5.
+        let linked_pac = build_mullvad_cef_proxy_spec(true, &["netflix.com".into()], Some(51234));
+        match linked_pac {
+            CefProxySpec::PacScript { pac_url } => {
+                assert!(pac_url.contains("SOCKS5%2010.64.0.1%3A1080"));
+                assert!(!pac_url.contains("SOCKS5%2010.64.0.1%3A1080%3B%20DIRECT"));
+            }
+            other => panic!("expected PacScript, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_proxy_auth_and_header_sanitization() {
+        let auth = format_basic_proxy_auth_header("0123456789abcdef0123456789abcdef");
+        let auth_s = String::from_utf8(auth.clone()).unwrap();
+        assert!(verify_proxy_auth_header(
+            &[&format!("Proxy-Authorization: {auth_s}")],
+            &auth
+        ));
+        assert!(!verify_proxy_auth_header(&[], &auth));
+        assert!(!verify_proxy_auth_header(
+            &["Proxy-Authorization: Basic wrong"],
+            &auth
+        ));
+
+        let (headers, cl, chunked) = sanitize_http_proxy_headers(&[
+            "Host: example.com",
+            "Proxy-Authorization: Basic secret",
+            "Connection: keep-alive, X-Hop-Custom",
+            "X-Hop-Custom: drop-me",
+            "Content-Length: 42",
+        ])
+        .unwrap();
+        assert_eq!(cl, Some(42));
+        assert!(!chunked);
+        assert_eq!(headers, vec![("Host".to_string(), "example.com".to_string())]);
+
+        assert!(sanitize_http_proxy_headers(&[
+            "Content-Length: 10",
+            "Transfer-Encoding: chunked",
+        ])
+        .is_err());
+        assert!(sanitize_http_proxy_headers(&[
+            "Content-Length: 10",
+            "Content-Length: 20",
+        ])
+        .is_err());
     }
 }

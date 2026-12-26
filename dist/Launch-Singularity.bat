@@ -7,19 +7,16 @@ title Singularity Browser
 
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set "IS_UPDATE=0"
-setlocal EnableDelayedExpansion
-set "SINGULARITY_RAW_CMD=!CMDCMDLINE!"
-if exist "!PS_EXE!" (
-    "!PS_EXE!" -NoProfile -NonInteractive -Command "if ($env:SINGULARITY_RAW_CMD -match '(?i)(?:^|\s)\x22?--update\x22?(?:\s|$)') { exit 0 } else { exit 1 }" >nul 2>&1
-    if "!ERRORLEVEL!"=="0" (
-        endlocal & set "IS_UPDATE=1"
-    ) else (
-        endlocal & set "IS_UPDATE=0"
-    )
-) else (
-    endlocal
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="--update" (
+    set "IS_UPDATE=1"
+    goto :args_done
 )
+shift
+goto :parse_args
 
+:args_done
 if "%IS_UPDATE%"=="1" goto :do_update
 goto :do_launch
 

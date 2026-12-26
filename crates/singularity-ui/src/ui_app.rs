@@ -8,9 +8,12 @@
 //! (`node --check crates/singularity-ui/assets/ui/app.js`).
 //! - In **release builds** (`#[cfg(not(debug_assertions))]`), assets are embedded byte-for-byte via
 //!   `concat!(include_str!(...))` so the binary is 100% standalone.
-//! - In **debug builds** (`#[cfg(debug_assertions)]`), assets are loaded dynamically from disk
-//!   (`SINGULARITY_UI_DEV_DIR` or `CARGO_MANIFEST_DIR/assets/ui`, with clean fallbacks) so editing
-//!   HTML/CSS/JS never invalidates Rust compilation of `singularity-ui`.
+//! - In **debug builds** (`#[cfg(debug_assertions)]`), the `load_ui_*()` functions reload assets
+//!   dynamically from disk (`SINGULARITY_UI_DEV_DIR` or `CARGO_MANIFEST_DIR/assets/ui`, with clean
+//!   fallbacks) so editing HTML/CSS/JS never invalidates Rust compilation of `singularity-ui`.
+//!   The static compatibility handles (`SINGULARITY_UI_HTML`, `UI_STYLES_BYTES`, `UI_APP_JS_BYTES`,
+//!   `UI_SHELL_HTML_TEMPLATE`, `UI_POPOVER_HTML_TEMPLATE`) cache their first read via `OnceLock`
+//!   so callers requiring `&'static` references continue to compile unchanged.
 
 #[cfg(not(debug_assertions))]
 use std::borrow::Cow;
@@ -197,6 +200,10 @@ mod dev_hot_reload {
     fn read_asset_bytes(name: &str) -> Result<Vec<u8>, String> {
         let (candidates, mut errors) = collect_candidate_dirs();
         for dir in &candidates {
+            if !has_all_ui_assets(dir) {
+                errors.push(format!("{} missing one or more required UI assets", dir.display()));
+                continue;
+            }
             let path = dir.join(name);
             match std::fs::read(&path) {
                 Ok(bytes) => return Ok(bytes),
@@ -319,7 +326,8 @@ mod dev_hot_reload {
 
     /// Zero-sized debug handle that dereferences to `&'static str`, keeping `SINGULARITY_UI_HTML`
     /// source-compatible with all `&str` callers and tests without embedding `assets/ui/*` via
-    /// `include_str!` in debug builds.
+    /// `include_str!` in debug builds. NOTE: cached on first access via `OnceLock`; use
+    /// `load_ui_html()` when live per-call disk reload is needed.
     #[derive(Clone, Copy, Debug)]
     pub struct DevUiHtml;
 

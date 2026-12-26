@@ -71,13 +71,15 @@ Workspace 100 % Rust (Edition 2021, 16 crates sous `crates/`), Pure Chromium CEF
 
 | Zone | Fichiers clés |
 | :--- | :--- |
-| **UI Frontend (HTML/CSS/JS)** | `crates/singularity-ui/assets/ui/{head.html,body.html,tail.html,styles.css,app.js}` |
-| **CEF 150 Runtime & Handlers** | `crates/singularity-ui/src/cef_runtime.rs` |
-| **Boucle fenêtres Win32 / `tao`** | `crates/singularity-ui/src/server/{windows_loop.rs,windows_state.rs,win32_native.rs,windows_tabs.rs}` |
-| **API Loopback & Pages internes** | `crates/singularity-ui/src/api_v3/*`, `crates/singularity-ui/src/server/{routes.rs,http.rs,proxy.rs}` |
-| **Crash Guard & Updater Ed25519** | `crates/singularity-ui/src/{crash_guard.rs,updater.rs}` |
+| **UI Frontend (HTML/CSS/JS)** | `crates/singularity-ui/assets/ui/{head.html,body.html,tail.html,styles.css,app.js}` (chargés/embarqués par `crates/singularity-ui/src/ui_app.rs`) |
+| **CEF 150 Runtime & Hybrid DRM** | `crates/singularity-ui/src/{cef_runtime.rs,drm_webview.rs,extensions.rs,adblock_cache.rs,wasapi_loopback.rs}` |
+| **Serveur Loopback & Boucle Win32 / `tao`** | `crates/singularity-ui/src/server/{mod.rs,http.rs,routes.rs,proxy.rs,favicon.rs,local_media.rs,win32_native.rs,windows_state.rs,windows_tabs.rs,windows_loop.rs,tests.rs}` |
+| **API REST v3 (285 routes `/api/*`)** | `crates/singularity-ui/src/api_v3/{mod.rs,routes_browsing.rs,routes_downloads_media.rs,routes_extensions_perf.rs,routes_internal.rs,routes_tools_privacy.rs,routes_vault.rs,routes_workspace_sync.rs,tests.rs}` |
+| **Stockage chiffré & Persistance** | `crates/singularity-ui/src/roaming_store/{mod.rs,cookies.rs,crypto.rs,persist_worker.rs,tests.rs}` |
+| **Crash Guard, Updater Ed25519 & Utilitaires** | `crates/singularity-ui/src/{crash_guard.rs,updater.rs,winhttp_client.rs,default_browser.rs,offline_debug.rs,mullvad_cli.rs,prism.rs,tab_snapshot.rs,common.rs,shell.rs}` |
+| **Crates Domaine (14)** | `singularity-{core,vault,net-mullvad,media,settings-registry,chromium-ffi,sync,translate,cast,browser-stores,omnibox,page-tools,browser-extras,browser-data}` |
 | **Installeur SFX Windows** | `crates/singularity-installer/src/main.rs` |
-| **Tests d'invariants & JS** | `crates/singularity-ui/tests/{source_invariants.rs,ui_app_js_fixes.rs,win32_invariants.rs}` |
+| **Tests d'intégration, Red Team & Invariants (6 suites)** | `crates/singularity-ui/tests/{source_invariants.rs,ui_app_js_fixes.rs,win32_invariants.rs,redteam_round1_api_server.rs,redteam_round1_frontend_ux.rs,redteam_round1_scripts_installer.rs}` |
 
 ---
 

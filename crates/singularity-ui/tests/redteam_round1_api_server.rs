@@ -9,23 +9,19 @@
 
 mod common;
 
-use common::{read_crate_file, slice_between, unique_temp_dir};
+use common::{read_crate_file, slice_between, temp_dir_guard, TempDirGuard};
 use singularity_core::{DownloadCategory, DownloadRoutingRule};
 use singularity_settings_registry::schema::SettingValue;
 use singularity_ui::api_v3::apply_permission_prompt_decision;
 use singularity_ui::default_browser::is_safe_cli_launch_url;
 use singularity_ui::extensions::{
-    extension_allows_url, parse_omaha_update_xml, ExtensionMeta, NativeMessagingHost,
-    SiteAccessMode,
+    extension_allows_url, parse_omaha_update_xml, stage_extension_for_review, ExtensionMeta,
+    NativeMessagingHost, SiteAccessMode,
 };
-#[cfg(unix)]
-use singularity_ui::extensions::stage_extension_for_review;
 use singularity_ui::roaming_store::{
     apply_media_timestamp_to_url, classify_tracker_or_malicious_cookie, unix_now, CookieThreatKind,
-    RoamingSingularityStore,
+    EncryptedAuthTokenRecord, RoamingSingularityStore,
 };
-#[cfg(unix)]
-use singularity_ui::roaming_store::EncryptedAuthTokenRecord;
 use singularity_ui::server::{
     classify_external_protocol_url, parse_http_url_authority, sanitize_suggested_filename,
     spawn_headless_ipc_server, ExternalProtocolVerdict,
@@ -49,6 +45,17 @@ fn init_test_env() {
 struct LiveTestServer {
     port: u16,
     token: String,
+    owned_dir: Option<TempDirGuard>,
+}
+
+impl Drop for LiveTestServer {
+    fn drop(&mut self) {
+        // NOTE: `spawn_headless_ipc_server` currently takes ownership of `shell` and does not
+        // return a listener shutdown handle, so the loopback accept thread lives until test-binary
+        // exit; dropping `owned_dir` guarantees the temp profile/vault/sync directory is always
+        // deleted even on assertion panics.
+        self.owned_dir.take();
+    }
 }
 
 impl LiveTestServer {
@@ -61,8 +68,11 @@ impl LiveTestServer {
         F: FnOnce(&mut SingularityBrowserShell),
     {
         init_test_env();
-        let dir = unique_temp_dir(prefix);
-        Self::launch_at_dir_with_setup(dir, setup)
+        let guard = temp_dir_guard(prefix);
+        let dir = guard.path().to_path_buf();
+        let mut srv = Self::launch_at_dir_with_setup(dir, setup);
+        srv.owned_dir = Some(guard);
+        srv
     }
 
     fn launch_at_dir_with_setup<F>(dir: PathBuf, setup: F) -> Self
@@ -116,7 +126,11 @@ impl LiveTestServer {
         let token = html[start..start + end].to_string();
         assert_eq!(token.len(), 64, "expected 256-bit hex IPC token");
 
-        Self { port, token }
+        Self {
+            port,
+            token,
+            owned_dir: None,
+        }
     }
 
     fn get(&self, path_and_query: &str) -> (String, Vec<u8>) {
@@ -130,9 +144,20 @@ impl LiveTestServer {
         )
     }
 
+    fn parse_json_response(status: &str, body: &[u8], method: &str, path: &str) -> serde_json::Value {
+        match serde_json::from_slice(body) {
+            Ok(val) => val,
+            Err(err) if status.starts_with('2') => panic!(
+                "{method} {path} returned {status} with invalid JSON ({err}): {:?}",
+                String::from_utf8_lossy(body)
+            ),
+            Err(_) => serde_json::Value::String(String::from_utf8_lossy(body).into_owned()),
+        }
+    }
+
     fn get_json(&self, path_and_query: &str) -> (String, serde_json::Value) {
         let (status, body) = self.get(path_and_query);
-        let val = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        let val = Self::parse_json_response(&status, &body, "GET", path_and_query);
         (status, val)
     }
 
@@ -146,7 +171,7 @@ impl LiveTestServer {
             Some("application/json"),
             &raw,
         );
-        let val = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        let val = Self::parse_json_response(&status, &body, "POST", path);
         (status, val)
     }
 
@@ -348,8 +373,10 @@ fn rt_b_r1_vault_save_prompt_blocks_cross_domain_existing_id_and_private_write()
     );
     // Whether rejected with 400 or saved as a brand-new separate credential ID,
     // bank.example's credential and TOTP secret MUST NEVER be overwritten or stolen by evil.example.
-    let (items_st, items_json) = srv.get_json("/api/vault/items");
-    assert_eq!(items_st, "200 OK", "GET /api/vault/items failed: {items_json}");
+    let (get_st, _) = srv.get_json("/api/vault/items");
+    assert_eq!(get_st, "405 Method Not Allowed", "GET /api/vault/items must be rejected");
+    let (items_st, items_json) = srv.post_json("/api/vault/items", &serde_json::json!({}));
+    assert_eq!(items_st, "200 OK", "POST /api/vault/items failed: {items_json}");
     let items = items_json["items"]
         .as_array()
         .expect("items array in /api/vault/items");
@@ -388,7 +415,8 @@ fn rt_b_r1_vault_save_prompt_blocks_cross_domain_existing_id_and_private_write()
     );
 
     // Part B: Private browsing mode `"save"` must NEVER mutate `roaming.profile.password_never_save_domains`
-    let priv_dir = unique_temp_dir("rt_b_r1_save_prompt_priv");
+    let priv_dir_guard = temp_dir_guard("rt_b_r1_save_prompt_priv");
+    let priv_dir = priv_dir_guard.path().to_path_buf();
     {
         init_test_env();
         let mut store = RoamingSingularityStore::open_at(priv_dir.clone()).expect("open store");
@@ -517,9 +545,10 @@ fn rt_b_r1_shields_custom_rules_delete_and_filter_toggle_take_effect_live() {
 #[test]
 fn rt_b_r1_permissions_prompt_decision_fails_closed_on_invalid_origin_and_kinds() {
     init_test_env();
-    let dir = unique_temp_dir("rt_b_r1_perm_fail_closed");
+    let dir_guard = temp_dir_guard("rt_b_r1_perm_fail_closed");
+    let dir = dir_guard.path().to_path_buf();
     let mut shell =
-        SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch isolated shell");
+        SingularityBrowserShell::launch_at_dir(dir).expect("launch isolated shell");
 
     let invalid_origin_res = apply_permission_prompt_decision(
         &mut shell,
@@ -561,7 +590,6 @@ fn rt_b_r1_permissions_prompt_decision_fails_closed_on_invalid_origin_and_kinds(
     );
 
     drop(shell);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ============================================================================
@@ -648,7 +676,8 @@ fn rt_b_r1_containers_upsert_updates_existing_and_workspaces_blocks_js_url() {
 #[test]
 fn rt_b_r1_private_mode_zoom_and_sync_leave_no_disk_mutation() {
     init_test_env();
-    let dir = unique_temp_dir("rt_b_r1_priv_zoom_sync");
+    let dir_guard = temp_dir_guard("rt_b_r1_priv_zoom_sync");
+    let dir = dir_guard.path().to_path_buf();
 
     // Seed a real encrypted `sync_chain.enc` on disk in normal mode first.
     {
@@ -837,7 +866,8 @@ fn rt_b_r1_extensions_stage_symlink_omaha_self_closing_and_mv3_root_path() {
     // Part A (DEFECT-03): stage_extension_for_review must reject symlinked manifest.json
     #[cfg(unix)]
     {
-        let root = unique_temp_dir("rt_b_r1_ext_symlink");
+        let root_guard = temp_dir_guard("rt_b_r1_ext_symlink");
+        let root = root_guard.path().to_path_buf();
         let ext_dir = root.join("unpacked_ext");
         std::fs::create_dir_all(&ext_dir).expect("create unpacked_ext");
         let outside_secret = root.join("outside_manifest.json");
@@ -850,11 +880,48 @@ fn rt_b_r1_extensions_stage_symlink_omaha_self_closing_and_mv3_root_path() {
             .expect("create manifest.json symlink");
 
         let stage_res = stage_extension_for_review(&ext_dir);
-        let _ = std::fs::remove_dir_all(&root);
         assert!(
             stage_res.is_err(),
             "DEFECT-03: stage_extension_for_review followed symlinked manifest.json outside extension dir: {stage_res:?}"
         );
+    }
+
+    // Windows counterpart (DEFECT-03): NTFS directory junction works without admin/Developer Mode.
+    #[cfg(windows)]
+    {
+        let root_guard = temp_dir_guard("rt_b_r1_ext_junction");
+        let root = root_guard.path().to_path_buf();
+        let outside_dir = root.join("outside_ext");
+        std::fs::create_dir_all(&outside_dir).expect("create outside_ext");
+        std::fs::write(
+            outside_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Leaked","version":"1.0"}"#,
+        )
+        .expect("write outside manifest");
+        let junction_path = root.join("junction_ext");
+        let mklink = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("invoke cmd mklink /J");
+        if mklink.status.success() {
+            let stage_res = stage_extension_for_review(&junction_path);
+            let _ = std::fs::remove_dir(&junction_path);
+            assert!(
+                stage_res.is_err(),
+                "DEFECT-03 (Windows): stage_extension_for_review followed NTFS junction outside extension dir: {stage_res:?}"
+            );
+        } else {
+            eprintln!(
+                "DEFECT-03 (Windows): skipped junction subtest (mklink /J failed: {})",
+                String::from_utf8_lossy(&mklink.stderr).trim()
+            );
+        }
     }
 
     // Part B (DEFECT-04): parse_omaha_update_xml must handle self-closing `<app .../>`
@@ -901,14 +968,15 @@ fn rt_b_r1_extensions_stage_symlink_omaha_self_closing_and_mv3_root_path() {
 #[test]
 fn rt_b_r1_shell_download_dir_clear_and_routing_rules_preserved() {
     init_test_env();
-    let dir = unique_temp_dir("rt_b_r1_shell_dl");
+    let dir_guard = temp_dir_guard("rt_b_r1_shell_dl");
+    let dir = dir_guard.path().to_path_buf();
     let dir_a = dir.join("dl_a");
     let dir_b = dir.join("dl_b");
     std::fs::create_dir_all(&dir_a).expect("create dl_a");
     std::fs::create_dir_all(&dir_b).expect("create dl_b");
 
     let mut shell =
-        SingularityBrowserShell::launch_at_dir(dir.clone()).expect("launch isolated shell");
+        SingularityBrowserShell::launch_at_dir(dir).expect("launch isolated shell");
 
     // DEFECT-06: Set download_dir -> apply -> clear to None -> apply -> sync_runtime_from_settings
     let custom_setting_dir = "~/Downloads/SingularityRedTeam".to_string();
@@ -966,7 +1034,6 @@ fn rt_b_r1_shell_download_dir_clear_and_routing_rules_preserved() {
     );
 
     drop(shell);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ============================================================================
@@ -1047,7 +1114,8 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
 
     // Subtest 1 (REDTEAM-06-01): Sibling async profile save must NOT clobber newer sync save_profile()
     {
-        let dir = unique_temp_dir("rt_b_r1_roam_sibling");
+        let dir_guard = temp_dir_guard("rt_b_r1_roam_sibling");
+        let dir = dir_guard.path().to_path_buf();
         let mut store_a = RoamingSingularityStore::open_at(dir.clone()).expect("open store_a");
         let mut store_b = RoamingSingularityStore::open_at(dir.clone()).expect("open store_b");
 
@@ -1061,10 +1129,9 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
         drop(store_a);
         drop(store_b);
 
-        let reopened = RoamingSingularityStore::open_at(dir.clone()).expect("reopen after flush");
+        let reopened = RoamingSingularityStore::open_at(dir).expect("reopen after flush");
         let theme = reopened.profile.theme_id.clone();
         drop(reopened);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             theme, "fresh_window_b",
             "REDTEAM-06-01: stale sibling async schedule_save_profile() clobbered newer sync save_profile()!"
@@ -1075,7 +1142,8 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let dir = unique_temp_dir("rt_b_r1_roam_kek_rb");
+        let dir_guard = temp_dir_guard("rt_b_r1_roam_kek_rb");
+        let dir = dir_guard.path().to_path_buf();
         let mut store = RoamingSingularityStore::open_at(dir.clone()).expect("open store");
         store
             .upsert_token(EncryptedAuthTokenRecord {
@@ -1119,8 +1187,7 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
         }
         drop(store);
 
-        let reopen = RoamingSingularityStore::open_at(dir.clone());
-        let _ = std::fs::remove_dir_all(&dir);
+        let reopen = RoamingSingularityStore::open_at(dir);
         assert!(
             reopen.is_ok(),
             "REDTEAM-06-03: rotate_master_key() rollback left store permanently unopenable: {:?}",
@@ -1128,10 +1195,56 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
         );
     }
 
-    // Subtest 3 (REDTEAM-06-04): Unix root_dir opened with trailing `/` must reopen cleanly without `/`
+    // Windows counterpart (REDTEAM-06-03): DPAPI master.dpapi rollback when tokens.enc.bak is a directory
+    #[cfg(windows)]
+    {
+        let dir_guard = temp_dir_guard("rt_b_r1_roam_kek_rb_win");
+        let dir = dir_guard.path().to_path_buf();
+        let mut store = RoamingSingularityStore::open_at(dir.clone()).expect("open store");
+        store
+            .upsert_token(EncryptedAuthTokenRecord {
+                id: "tok-rb-win-1".to_string(),
+                provider: "GitHub".to_string(),
+                domain: ".github.com".to_string(),
+                path: "/".to_string(),
+                token_name: "user_session".to_string(),
+                secret_value: "s3cr3t-rb-win-token".to_string(),
+                http_only: true,
+                secure: true,
+                same_site: Some("Lax".to_string()),
+                host_only: false,
+                expires_unix: None,
+                updated_unix: unix_now(),
+                kind: "cookie".to_string(),
+            })
+            .expect("save seed token");
+
+        let bak_path = dir.join("tokens.enc.bak");
+        let _ = std::fs::remove_file(&bak_path);
+        std::fs::create_dir_all(&bak_path).expect("replace tokens.enc.bak with dir");
+        std::fs::write(bak_path.join("blocker"), b"x").expect("populate dir");
+
+        let rot_res = store.rotate_master_key();
+        let _ = std::fs::remove_dir_all(&bak_path);
+        assert!(
+            rot_res.is_err(),
+            "rotate_master_key (Windows) must fail when tokens.enc.bak is a directory"
+        );
+        drop(store);
+
+        let reopen = RoamingSingularityStore::open_at(dir);
+        assert!(
+            reopen.is_ok(),
+            "REDTEAM-06-03 (Windows): rotate_master_key() rollback left store permanently unopenable: {:?}",
+            reopen.err()
+        );
+    }
+
+    // Subtest 3 (REDTEAM-06-04): root_dir opened with trailing path separator must reopen cleanly without it
     #[cfg(unix)]
     {
-        let dir = unique_temp_dir("rt_b_r1_roam_slash");
+        let dir_guard = temp_dir_guard("rt_b_r1_roam_slash");
+        let dir = dir_guard.path().to_path_buf();
         let with_slash = PathBuf::from(format!("{}/", dir.display()));
         {
             let mut store =
@@ -1154,11 +1267,45 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
                 })
                 .expect("save token under trailing-slash root_dir");
         }
-        let reopened = RoamingSingularityStore::open_at(dir.clone());
-        let _ = std::fs::remove_dir_all(&dir);
+        let reopened = RoamingSingularityStore::open_at(dir);
         assert!(
             reopened.is_ok(),
             "REDTEAM-06-04: store created with trailing `/` root_dir failed to reopen without trailing `/`: {:?}",
+            reopened.err()
+        );
+    }
+
+    // Windows counterpart (REDTEAM-06-04): trailing backslash `\` root_dir reopen
+    #[cfg(windows)]
+    {
+        let dir_guard = temp_dir_guard("rt_b_r1_roam_bslash");
+        let dir = dir_guard.path().to_path_buf();
+        let with_bslash = PathBuf::from(format!("{}\\", dir.display()));
+        {
+            let mut store = RoamingSingularityStore::open_at(with_bslash)
+                .expect("open store with trailing \\");
+            store
+                .upsert_token(EncryptedAuthTokenRecord {
+                    id: "tok-bslash-1".to_string(),
+                    provider: "GitHub".to_string(),
+                    domain: ".github.com".to_string(),
+                    path: "/".to_string(),
+                    token_name: "user_session".to_string(),
+                    secret_value: "bslash-secret".to_string(),
+                    http_only: true,
+                    secure: true,
+                    same_site: Some("Lax".to_string()),
+                    host_only: false,
+                    expires_unix: None,
+                    updated_unix: unix_now(),
+                    kind: "cookie".to_string(),
+                })
+                .expect("save token under trailing-backslash root_dir");
+        }
+        let reopened = RoamingSingularityStore::open_at(dir);
+        assert!(
+            reopened.is_ok(),
+            "REDTEAM-06-04 (Windows): store created with trailing `\\` root_dir failed to reopen without trailing `\\`: {:?}",
             reopened.err()
         );
     }
@@ -1200,7 +1347,8 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
 
     // Subtest 6 (REDTEAM-06-10): Foreign JSON `{"not_a_profile":1}` must trigger `.bak` recovery
     {
-        let dir = unique_temp_dir("rt_b_r1_roam_foreign");
+        let dir_guard = temp_dir_guard("rt_b_r1_roam_foreign");
+        let dir = dir_guard.path().to_path_buf();
         {
             let mut store = RoamingSingularityStore::open_at(dir.clone()).expect("open store");
             store.profile.theme_id = "obsidian_bak_recovery".to_string();
@@ -1213,10 +1361,9 @@ fn rt_b_r1_roaming_store_cookies_trailing_slash_kek_media_ts_and_foreign_profile
         std::fs::write(dir.join("profile.json"), br#"{"not_a_profile":1}"#)
             .expect("overwrite profile.json with foreign JSON");
 
-        let recovered = RoamingSingularityStore::open_at(dir.clone()).expect("reopen store");
+        let recovered = RoamingSingularityStore::open_at(dir).expect("reopen store");
         let theme = recovered.profile.theme_id.clone();
         drop(recovered);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             theme, "obsidian_bak_recovery",
             "REDTEAM-06-10: foreign JSON `{{\"not_a_profile\":1}}` in profile.json silently reset profile to defaults instead of recovering from profile.json.bak!"

@@ -139,6 +139,8 @@ pub(super) fn derive_unix_sealed_kek(
     salt: &[u8; 32],
     root_dir: &Path,
     create_seed: bool,
+    memory_kib: u32,
+    iterations: u32,
 ) -> Result<singularity_vault::DerivedVaultKey, String> {
     let seed = load_or_create_unix_kek_seed(root_dir, create_seed)?;
     let mut info = Vec::with_capacity(64 + root_dir.as_os_str().len());
@@ -146,13 +148,22 @@ pub(super) fn derive_unix_sealed_kek(
     info.extend_from_slice(root_dir.to_string_lossy().as_bytes());
     let hkdf_ikm = hkdf_sha256(salt, seed.as_ref(), &info);
     let kdf_cfg = singularity_vault::Argon2idConfig {
-        memory_kib: 4_096,
-        iterations: 2,
+        memory_kib,
+        iterations,
         parallelism: 1,
     };
     singularity_vault::DerivedVaultKey::derive_argon2id(hkdf_ikm.as_ref(), salt, kdf_cfg)
         .map_err(|e| format!("Failed deriving Unix master KEK via Argon2id: {}", e))
 }
+
+#[cfg(not(target_os = "windows"))]
+const LEGACY_UNIX_KEK_MEMORY_KIB: u32 = 4_096;
+#[cfg(not(target_os = "windows"))]
+const LEGACY_UNIX_KEK_ITERATIONS: u32 = 2;
+#[cfg(not(target_os = "windows"))]
+const NEW_UNIX_KEK_MEMORY_KIB: u32 = 19_456;
+#[cfg(not(target_os = "windows"))]
+const NEW_UNIX_KEK_ITERATIONS: u32 = 2;
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn unix_keyring_account_id(root_dir: &Path) -> String {
@@ -175,7 +186,7 @@ pub(super) fn resolve_unix_secret_tool_bin() -> Option<&'static Path> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn try_load_unix_keyring_key(root_dir: &Path) -> Option<[u8; 32]> {
+pub(super) fn try_load_unix_keyring_key(root_dir: &Path) -> Option<Zeroizing<[u8; 32]>> {
     let account = unix_keyring_account_id(root_dir);
     #[cfg(target_os = "macos")]
     let out = {
@@ -223,7 +234,12 @@ pub(super) fn try_load_unix_keyring_key(root_dir: &Path) -> Option<[u8; 32]> {
         }
     };
     let decoded = Zeroizing::new(BASE64.decode(raw.trim()).ok()?);
-    decoded.as_slice().try_into().ok()
+    if decoded.len() != 32 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&decoded);
+    Some(key)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -299,7 +315,7 @@ pub(super) fn try_store_unix_keyring_key(root_dir: &Path, master_key: &[u8; 32])
 pub(super) static MASTER_KEY_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(target_os = "windows")]
-pub(super) fn read_dpapi_master_key(dpapi_path: &Path) -> Result<[u8; 32], String> {
+pub(super) fn read_dpapi_master_key(dpapi_path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
     const MAX_DPAPI_KEY_BYTES: u64 = 64 * 1024;
     // Fail closed if existing master.dpapi cannot be read or unprotected — NEVER silently overwrite!
     let meta = std::fs::symlink_metadata(dpapi_path)
@@ -329,15 +345,19 @@ pub(super) fn read_dpapi_master_key(dpapi_path: &Path) -> Result<[u8; 32], Strin
         return Err("Corrupted master.dpapi size".to_string());
     }
     let unsealed = Zeroizing::new(dpapi_unprotect(&sealed)?);
-    let arr: [u8; 32] = unsealed
-        .as_slice()
-        .try_into()
-        .map_err(|_| "Corrupted master.dpapi key length".to_string())?;
+    if unsealed.len() != 32 {
+        return Err("Corrupted master.dpapi key length".to_string());
+    }
+    let mut arr = Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&unsealed);
     Ok(arr)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[u8; 32], String> {
+pub(super) fn read_unix_master_key(
+    key_path: &Path,
+    root_dir: &Path,
+) -> Result<Zeroizing<[u8; 32]>, String> {
     const MAX_MASTER_KEY_BYTES: u64 = 64 * 1024;
     // Fail closed on existing key file — NEVER silently regenerate and destroy tokens.enc
     let meta = inspect_and_tighten_secret_file(key_path, "master.key")?;
@@ -372,6 +392,11 @@ pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[
         if sealed.magic != UNIX_SEALED_KEY_MAGIC {
             return Err("Unsupported Unix master.key magic header".into());
         }
+        let memory_kib = sealed.kdf_memory_kib.unwrap_or(LEGACY_UNIX_KEK_MEMORY_KIB);
+        let iterations = sealed.kdf_iterations.unwrap_or(LEGACY_UNIX_KEK_ITERATIONS);
+        if !(4_096..=262_144).contains(&memory_kib) || !(1..=16).contains(&iterations) {
+            return Err("Invalid master.key Argon2id parameters".into());
+        }
         let salt_vec = BASE64
             .decode(&sealed.salt_b64)
             .map_err(|_| "Invalid master.key salt".to_string())?;
@@ -387,15 +412,16 @@ pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[
         let xnonce: [u8; 24] = nonce_vec
             .try_into()
             .map_err(|_| "Invalid master.key nonce length".to_string())?;
-        let kek = derive_unix_sealed_kek(&salt, root_dir, false)?;
+        let kek = derive_unix_sealed_kek(&salt, root_dir, false, memory_kib, iterations)?;
         let pt = Zeroizing::new(
             kek.decrypt_xchacha20_poly1305(&ct, &xnonce, UNIX_SEALED_KEY_MAGIC.as_bytes())
                 .map_err(|_| "Failed to unseal Unix master.key".to_string())?,
         );
-        let arr: [u8; 32] = pt
-            .as_slice()
-            .try_into()
-            .map_err(|_| "Invalid unsealed master.key length".to_string())?;
+        if pt.len() != 32 {
+            return Err("Invalid unsealed master.key length".to_string());
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(&pt);
         return Ok(arr);
     }
 
@@ -405,13 +431,14 @@ pub(super) fn read_unix_master_key(key_path: &Path, root_dir: &Path) -> Result<[
             .decode(raw.trim())
             .map_err(|_| "Corrupted master.key file".to_string())?,
     );
-    let arr = Zeroizing::new(
-        <[u8; 32]>::try_from(decoded.as_slice())
-            .map_err(|_| "Invalid legacy master.key length".to_string())?,
-    );
+    if decoded.len() != 32 {
+        return Err("Invalid legacy master.key length".to_string());
+    }
+    let mut arr = Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&decoded);
     save_unix_sealed_master_key(key_path, root_dir, &arr)
         .map_err(|e| format!("Failed migrating legacy plaintext master.key to sealed v3 envelope: {}", e))?;
-    Ok(*arr)
+    Ok(arr)
 }
 
 #[cfg(target_os = "windows")]
@@ -581,7 +608,7 @@ pub fn derive_hybrid_dynamic_master_key() -> Zeroizing<[u8; 32]> {
     derived
 }
 
-pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], String> {
+pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
     // Lock-free fast path on Windows: once `master.dpapi` is atomically committed on disk, it is
     // immutable; unseal via DPAPI outside `MASTER_KEY_INIT_LOCK` and `.keyring.lock`.
     // Any read/unseal failure falls through to the serialized fail-closed path below.
@@ -622,7 +649,7 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
         if !atomic_write_create_new(&dpapi_path, &sealed)? {
             return read_dpapi_master_key(&dpapi_path);
         }
-        Ok(*fresh_key)
+        Ok(fresh_key)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -650,7 +677,7 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
         // macOS Keychain via /usr/bin/security -i stdin); fail closed without keyring unless
         // explicitly opted in for headless environments.
         if try_store_unix_keyring_key(root_dir, &fresh_key) {
-            return Ok(*fresh_key);
+            return Ok(fresh_key);
         }
         if std::env::var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK").as_deref() != Ok("1")
             && !cfg!(test)
@@ -664,7 +691,7 @@ pub(super) fn load_or_create_master_key(root_dir: &Path) -> Result<[u8; 32], Str
         if !atomic_write_create_new(&key_path, &encoded)? {
             return read_unix_master_key(&key_path, root_dir);
         }
-        Ok(*fresh_key)
+        Ok(fresh_key)
     }
 }
 
@@ -677,7 +704,13 @@ pub(super) fn encode_unix_sealed_master_key(
     let mut xnonce = [0u8; 24];
     OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut xnonce);
-    let kek = derive_unix_sealed_kek(&salt, root_dir, true)?;
+    let kek = derive_unix_sealed_kek(
+        &salt,
+        root_dir,
+        true,
+        NEW_UNIX_KEK_MEMORY_KIB,
+        NEW_UNIX_KEK_ITERATIONS,
+    )?;
     let ct = kek
         .encrypt_xchacha20_poly1305(
             master_key.as_ref(),
@@ -690,6 +723,8 @@ pub(super) fn encode_unix_sealed_master_key(
         salt_b64: BASE64.encode(salt),
         xnonce_b64: BASE64.encode(xnonce),
         ciphertext_b64: BASE64.encode(ct),
+        kdf_memory_kib: Some(NEW_UNIX_KEK_MEMORY_KIB),
+        kdf_iterations: Some(NEW_UNIX_KEK_ITERATIONS),
     };
     serde_json::to_vec_pretty(&env).map_err(|e| format!("Failed serializing master.key: {}", e))
 }

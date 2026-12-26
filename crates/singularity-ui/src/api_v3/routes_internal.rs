@@ -150,11 +150,17 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 } else {
                     match shell.flags.set_flag(id, idx) {
                         Ok(()) => {
-                            let _ = shell.save_flags();
-                            Ok((
-                                shell.flags.has_pending_restart(),
-                                shell.flags.modified_count(),
-                            ))
+                            if let Err(e) = shell.save_flags() {
+                                Err((
+                                    "500 Internal Server Error",
+                                    format!("Failed to persist flags: {}", e),
+                                ))
+                            } else {
+                                Ok((
+                                    shell.flags.has_pending_restart(),
+                                    shell.flags.modified_count(),
+                                ))
+                            }
                         }
                         Err(e) => Err(("400 Bad Request", e)),
                     }
@@ -176,7 +182,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 let shell = &mut *shell_guard;
                 let count = shell.flags.reset_all();
                 shell.policy.enforce_on_flags_store(&mut shell.flags);
-                let _ = shell.save_flags();
+                if let Err(e) = shell.save_flags() {
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        format!("Failed to persist flags: {}", e),
+                    ));
+                }
                 count
             };
             ok_json(&serde_json::json!({ "ok": true, "reset_count": count }))

@@ -71,6 +71,15 @@ struct FlagsTomlSnapshotRef<'a> {
     overrides: BTreeMap<&'a str, usize>,
 }
 
+/// Diagnostic report returned by [`FlagsStore::import_toml_with_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlagsImportReport {
+    pub applied: usize,
+    pub version: Option<String>,
+    pub skipped_keys: Vec<String>,
+    pub corrupted_keys: Vec<String>,
+}
+
 fn is_safe_flag_token(token: &str) -> bool {
     !token.is_empty()
         && !token.starts_with('-')
@@ -78,6 +87,31 @@ fn is_safe_flag_token(token: &str) -> bool {
         && token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '/' | '.'))
+}
+
+fn verified_chromium_feature_override(
+    flag_id: &str,
+    feat: &str,
+    opt_raw: &str,
+) -> (Option<String>, Option<&'static str>) {
+    match (flag_id, feat, opt_raw) {
+        ("enable-force-dark", "WebContentsForceDark", "Enabled (Simple HSL)") => (
+            Some("WebContentsForceDark:inversion_method/hsl_based".to_string()),
+            None,
+        ),
+        ("enable-force-dark", "WebContentsForceDark", "Enabled (CIELAB Selective)") => (
+            Some(
+                "WebContentsForceDark:inversion_method/cielab_based/image_behavior/selective"
+                    .to_string(),
+            ),
+            None,
+        ),
+        ("back-forward-cache", "BackForwardCache", "Enabled (Ignore Cache-Control)") => (
+            Some("BackForwardCache".to_string()),
+            Some("CacheControlNoStoreEnterBackForwardCache"),
+        ),
+        _ => (Some(feat.to_string()), None),
+    }
 }
 
 fn sanitize_mode_slug(raw: &str) -> Option<String> {
@@ -326,11 +360,23 @@ impl FlagsStore {
             .map_err(|e| format!("Failed to serialize flags TOML: {}", e))
     }
 
-    /// Imports flag overrides from a TOML snapshot, skipping unknown IDs, out-of-range indices,
-    /// or individually corrupted override entries without discarding valid overrides, and returning
-    /// the number of valid flags applied.
+    /// Imports flag overrides from a TOML snapshot, replacing prior modified flags with the
+    /// snapshot's state, validating `version`, skipping unknown IDs / out-of-range indices /
+    /// corrupted entries, and returning the number of valid flags applied.
     pub fn import_toml(&mut self, toml_str: &str) -> Result<usize, String> {
+        self.import_toml_with_report(toml_str, true)
+            .map(|report| report.applied)
+    }
+
+    /// Imports flag overrides from a TOML snapshot with explicit merge-vs-replace semantics,
+    /// `version` validation, and a detailed [`FlagsImportReport`].
+    pub fn import_toml_with_report(
+        &mut self,
+        toml_str: &str,
+        replace_existing: bool,
+    ) -> Result<FlagsImportReport, String> {
         const MAX_FLAGS_TOML_BYTES: usize = 2 * 1024 * 1024;
+        const EXPECTED_FLAGS_VERSION: &str = "1.0.0";
         if toml_str.len() > MAX_FLAGS_TOML_BYTES {
             return Err(format!(
                 "Flags TOML exceeds maximum allowed size ({} bytes)",
@@ -345,26 +391,74 @@ impl FlagsStore {
         if !table.contains_key("version") && !table.contains_key("overrides") {
             return Err("Flags TOML snapshot missing 'version' and 'overrides' fields".to_string());
         }
-        let Some(overrides_val) = table.get("overrides") else {
-            return Ok(0);
-        };
-        let Some(overrides_table) = overrides_val.as_table() else {
-            return Err("Flags TOML 'overrides' field must be a table".to_string());
+
+        let version = match table.get("version") {
+            Some(v) => {
+                let Some(ver_str) = v.as_str() else {
+                    return Err("Flags TOML 'version' field must be a string".to_string());
+                };
+                if ver_str != EXPECTED_FLAGS_VERSION {
+                    return Err(format!(
+                        "Unsupported flags TOML snapshot version '{}' (expected '{}')",
+                        ver_str, EXPECTED_FLAGS_VERSION
+                    ));
+                }
+                Some(ver_str.to_string())
+            }
+            None => None,
         };
 
+        let overrides_table = match table.get("overrides") {
+            Some(overrides_val) => match overrides_val.as_table() {
+                Some(t) => Some(t),
+                None => {
+                    return Err("Flags TOML 'overrides' field must be a table".to_string());
+                }
+            },
+            None => None,
+        };
+
+        let mut staged: Vec<(usize, usize)> = Vec::new();
+        let mut skipped_keys = Vec::new();
+        let mut corrupted_keys = Vec::new();
+
+        if let Some(overrides_table) = overrides_table {
+            for (id, raw_val) in overrides_table {
+                let Some(raw_int) = raw_val.as_integer() else {
+                    corrupted_keys.push(id.clone());
+                    continue;
+                };
+                let Ok(option_index) = usize::try_from(raw_int) else {
+                    corrupted_keys.push(id.clone());
+                    continue;
+                };
+                let Some(&idx) = self.id_to_index.get(id) else {
+                    skipped_keys.push(id.clone());
+                    continue;
+                };
+                if option_index >= self.flags[idx].options.len() {
+                    skipped_keys.push(id.clone());
+                    continue;
+                }
+                staged.push((idx, option_index));
+            }
+        }
+
+        if replace_existing {
+            self.reset_all();
+        }
         let mut applied = 0usize;
-        for (id, raw_val) in overrides_table {
-            let Some(raw_int) = raw_val.as_integer() else {
-                continue;
-            };
-            let Ok(option_index) = usize::try_from(raw_int) else {
-                continue;
-            };
-            if self.set_flag(id, option_index).is_ok() {
+        for (idx, option_index) in staged {
+            if self.set_flag_by_index(idx, option_index) {
                 applied += 1;
             }
         }
-        Ok(applied)
+        Ok(FlagsImportReport {
+            applied,
+            version,
+            skipped_keys,
+            corrupted_keys,
+        })
     }
 
     /// Compiles modified flags into `(enable_features, disable_features, extra_switches)`
@@ -397,9 +491,15 @@ impl FlagsStore {
                 };
                 if let Some(ref feat) = flag.chromium_enable_feature {
                     if is_safe_flag_token(feat) {
-                        if let Some(ref slug) = mode_slug {
-                            let param_feat = format!("{}:mode/{}", feat, slug);
-                            push_unique_str(primary_target, &param_feat);
+                        if is_enabled {
+                            let (primary_feat, extra_feat) =
+                                verified_chromium_feature_override(&flag.id, feat, opt_raw);
+                            if let Some(ref pf) = primary_feat {
+                                push_unique_str(primary_target, pf);
+                            }
+                            if let Some(ef) = extra_feat {
+                                push_unique_str(primary_target, ef);
+                            }
                         } else {
                             push_unique_str(primary_target, feat);
                         }

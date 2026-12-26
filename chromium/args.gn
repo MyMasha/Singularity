@@ -100,21 +100,32 @@ enable_platform_ac3_eac3_audio = true
 enable_platform_dolby_vision = false
 enable_platform_mpeg_h_audio = true
 enable_mse_mpeg2ts_stream_parser = true
-use_vaapi = true
-use_v4l2_codec = false
 enable_vulkan = true
 enable_dawn_backend = true
-use_ozone = true
-ozone_auto_platforms = false
-ozone_platform = "wayland"
-ozone_platform_wayland = true
-ozone_platform_x11 = true
 
-# 7. STRIP UNUSED BLOAT (WIDEVINE CDM ENABLED FOR DRM STREAMING, NO PDF/PRINTING/VR/XR)
-enable_widevine = true
+# Linux-only hardware video acceleration and Ozone windowing backend flags.
+# Uses target_os/host_os because `is_linux` is not yet defined during raw args.gn parsing.
+if (target_os == "linux" || (target_os == "" && host_os == "linux")) {
+  use_vaapi = true
+  use_v4l2_codec = false
+  use_ozone = true
+  ozone_auto_platforms = false
+  ozone_platform = "wayland"
+  ozone_platform_wayland = true
+  ozone_platform_x11 = true
+}
+
+# 7. STRIP UNUSED BLOAT (EXTENSIONS ENABLED; NO PDF/PRINTING/VR/XR)
+# Widevine CDM is disabled by default because `enable_updater = false` prevents runtime
+# CDM downloads and this repository does not redistribute licensed Widevine binaries.
+# To build with local DRM support, supply a licensed CDM and set both
+# `enable_widevine = true` and `bundle_widevine_cdm = true`.
+enable_widevine = false
 bundle_widevine_cdm = false
-enable_cdm_host_verification = true
-enable_cdm_storage_id = true
+if (enable_widevine) {
+  enable_cdm_host_verification = true
+  enable_cdm_storage_id = true
+}
 enable_pdf = false
 enable_print_preview = false
 enable_printing = false
@@ -123,5 +134,5 @@ enable_openxr = false
 enable_arcore = false
 enable_cardboard = false
 enable_speech_service = false
-enable_extensions = false
+enable_extensions = true
 enable_plugins = false

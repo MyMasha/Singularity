@@ -5,7 +5,7 @@ use crate::memory_pressure::{
     AdaptiveMemoryMode, MemoryPressureLevel, MemoryPressureReaction, MemoryPressureReactor,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default hard cap on tracked per-tab EMA entries to prevent unbounded memory growth.
 pub const MAX_TRACKED_TABS: usize = 4_096;
@@ -136,6 +136,10 @@ pub struct PerformanceHealthDetector {
     #[serde(default = "default_max_tracked_tabs")]
     max_tracked_tabs: usize,
     tabs: BTreeMap<u64, TabEmaMetrics>,
+    #[serde(skip)]
+    inactive_order: BTreeSet<(u64, u64)>,
+    #[serde(skip)]
+    active_order: BTreeSet<(u64, u64)>,
 }
 
 impl Default for PerformanceHealthDetector {
@@ -161,6 +165,8 @@ impl PerformanceHealthDetector {
             total_ram_critical_mb: 6144.0,
             max_tracked_tabs,
             tabs: BTreeMap::new(),
+            inactive_order: BTreeSet::new(),
+            active_order: BTreeSet::new(),
         }
     }
 
@@ -190,25 +196,36 @@ impl PerformanceHealthDetector {
         }
     }
 
+    fn ensure_order_indices(&mut self) {
+        if self.inactive_order.len().saturating_add(self.active_order.len()) != self.tabs.len() {
+            self.inactive_order.clear();
+            self.active_order.clear();
+            for m in self.tabs.values() {
+                let key = (m.last_updated_unix, m.tab_id);
+                if m.is_active {
+                    self.active_order.insert(key);
+                } else {
+                    self.inactive_order.insert(key);
+                }
+            }
+        }
+    }
+
     fn evict_oldest_tab_if_full(&mut self) {
         if self.max_tracked_tabs == 0 {
             self.tabs.clear();
+            self.inactive_order.clear();
+            self.active_order.clear();
             return;
         }
+        self.ensure_order_indices();
         while self.tabs.len() >= self.max_tracked_tabs {
             // Prefer evicting the stalest background tab; fall back to stalest overall tab.
-            let victim = self
-                .tabs
-                .values()
-                .filter(|m| !m.is_active)
-                .min_by_key(|m| (m.last_updated_unix, m.tab_id))
-                .or_else(|| {
-                    self.tabs
-                        .values()
-                        .min_by_key(|m| (m.last_updated_unix, m.tab_id))
-                })
-                .map(|m| m.tab_id);
-            let Some(victim_id) = victim else {
+            let Some((_, victim_id)) = self
+                .inactive_order
+                .pop_first()
+                .or_else(|| self.active_order.pop_first())
+            else {
                 break;
             };
             self.tabs.remove(&victim_id);
@@ -219,6 +236,7 @@ impl PerformanceHealthDetector {
         if self.max_tracked_tabs == 0 {
             return;
         }
+        self.ensure_order_indices();
         let cpu = if sample.cpu_percent.is_finite() {
             sample.cpu_percent.clamp(0.0, 100_000.0)
         } else {
@@ -230,7 +248,11 @@ impl PerformanceHealthDetector {
             0.0
         };
 
-        if !self.tabs.contains_key(&sample.tab_id) {
+        let old_meta = self
+            .tabs
+            .get(&sample.tab_id)
+            .map(|m| (m.last_updated_unix, m.is_active));
+        if old_meta.is_none() {
             self.evict_oldest_tab_if_full();
         }
 
@@ -281,17 +303,63 @@ impl PerformanceHealthDetector {
         } else {
             entry.consecutive_anomaly_ticks = 0;
         }
+        let new_key = (entry.last_updated_unix, entry.tab_id);
+        match old_meta {
+            Some((old_ts, old_active)) => {
+                let old_key = (old_ts, sample.tab_id);
+                if old_key != new_key || old_active != sample.is_active {
+                    if old_active {
+                        self.active_order.remove(&old_key);
+                    } else {
+                        self.inactive_order.remove(&old_key);
+                    }
+                    if sample.is_active {
+                        self.active_order.insert(new_key);
+                    } else {
+                        self.inactive_order.insert(new_key);
+                    }
+                }
+            }
+            None => {
+                if sample.is_active {
+                    self.active_order.insert(new_key);
+                } else {
+                    self.inactive_order.insert(new_key);
+                }
+            }
+        }
     }
 
     /// Removes tab EMA entries whose `last_updated_unix` is strictly older than `cutoff_unix`.
     pub fn prune_stale_tabs(&mut self, cutoff_unix: u64) -> usize {
         let before = self.tabs.len();
-        self.tabs.retain(|_, m| m.last_updated_unix >= cutoff_unix);
+        let inactive_order = &mut self.inactive_order;
+        let active_order = &mut self.active_order;
+        self.tabs.retain(|_, m| {
+            if m.last_updated_unix >= cutoff_unix {
+                true
+            } else {
+                let key = (m.last_updated_unix, m.tab_id);
+                if m.is_active {
+                    active_order.remove(&key);
+                } else {
+                    inactive_order.remove(&key);
+                }
+                false
+            }
+        });
         before - self.tabs.len()
     }
 
     pub fn remove_tab(&mut self, tab_id: u64) -> Option<TabEmaMetrics> {
-        self.tabs.remove(&tab_id)
+        let removed = self.tabs.remove(&tab_id)?;
+        let key = (removed.last_updated_unix, removed.tab_id);
+        if removed.is_active {
+            self.active_order.remove(&key);
+        } else {
+            self.inactive_order.remove(&key);
+        }
+        Some(removed)
     }
 
     pub fn tab_metrics(&self, tab_id: u64) -> Option<&TabEmaMetrics> {
@@ -442,7 +510,13 @@ impl MemoryPressureReactor for PerformanceHealthDetector {
         let to_evict = self.tabs.len().saturating_sub(keep_limit);
         let mut evicted = 0usize;
         for (_, tab_id) in candidates.into_iter().take(to_evict) {
-            if self.tabs.remove(&tab_id).is_some() {
+            if let Some(removed) = self.tabs.remove(&tab_id) {
+                let key = (removed.last_updated_unix, removed.tab_id);
+                if removed.is_active {
+                    self.active_order.remove(&key);
+                } else {
+                    self.inactive_order.remove(&key);
+                }
                 evicted += 1;
             }
         }

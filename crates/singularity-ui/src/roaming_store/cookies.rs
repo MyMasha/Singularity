@@ -337,11 +337,16 @@ pub enum CookieThreatKind {
     Malicious,
 }
 
-/// Returns `true` for Singularity's own loopback UI session cookie (`singularity_sid` on
-/// `127.0.0.1`, `localhost`, or `::1`), which authenticates internal shell endpoints such as
-/// `/api/extensions/icon` and `/api/favicon` and must never be scrubbed or classified as a tracker.
+/// Returns `true` for Singularity's own host-only loopback UI session cookie (`singularity_sid`
+/// on exact `127.0.0.1`, `localhost`, or `::1` — never leading-dot domain cookies like
+/// `.localhost`), which authenticates internal shell endpoints such as `/api/extensions/icon`
+/// and `/api/favicon` and must never be scrubbed or classified as a tracker.
 pub fn is_singularity_loopback_session_cookie(domain: &str, cookie_name: &str) -> bool {
-    let d = normalize_domain_cow(domain);
+    let trimmed = domain.trim();
+    if trimmed.starts_with('.') {
+        return false;
+    }
+    let d = to_ascii_lowercase_cow(trimmed.trim_end_matches('.'));
     matches!(d.as_ref(), "127.0.0.1" | "localhost" | "::1")
         && cookie_name.trim() == "singularity_sid"
 }
@@ -476,11 +481,8 @@ pub fn classify_tracker_or_malicious_cookie(
     cookie_name: &str,
     cookie_value: &str,
 ) -> Option<CookieThreatKind> {
-    if is_singularity_loopback_session_cookie(domain, cookie_name) {
-        return None;
-    }
     // 1. Malicious / XSS-injected / CRLF-smuggled / cookie-bombing payloads (checked even before
-    //    name allowlist — an oversized >8 KiB, CR/LF/NUL, or `<script>` payload is never valid).
+    //    loopback/name allowlists — an oversized >8 KiB, CR/LF/NUL, or `<script>` payload is never valid).
     const INJECTION_NEEDLES: &[&[u8]] = &[
         b"<script",
         b"</script",
@@ -550,6 +552,10 @@ pub fn classify_tracker_or_malicious_cookie(
         || has_injection_needle(val_bytes)
     {
         return Some(CookieThreatKind::Malicious);
+    }
+
+    if is_singularity_loopback_session_cookie(domain, cookie_name) {
+        return None;
     }
 
     let d = normalize_domain_cow(domain);
@@ -883,7 +889,7 @@ mod cookie_edge_tests {
 
     #[test]
     fn test_singularity_loopback_session_cookie_protected() {
-        for dom in ["127.0.0.1", "localhost", "LOCALHOST", ".localhost.", "::1"] {
+        for dom in ["127.0.0.1", "localhost", "LOCALHOST", "localhost.", "::1"] {
             assert!(
                 is_singularity_loopback_session_cookie(dom, "singularity_sid"),
                 "expected loopback session cookie match for {dom}"
@@ -898,6 +904,25 @@ mod cookie_edge_tests {
                 "singularity_sid on {dom} must never be classified as a tracker or malicious"
             );
         }
+
+        // Leading-dot domain cookies must NOT match host-only loopback exemption
+        for dot_dom in [".localhost", ".localhost.", ".127.0.0.1"] {
+            assert!(!is_singularity_loopback_session_cookie(dot_dom, "singularity_sid"));
+        }
+
+        // Malicious / oversized / CRLF payloads on loopback singularity_sid must still be flagged
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("127.0.0.1", "singularity_sid", "ok\r\nSet-Cookie:x=1"),
+            Some(CookieThreatKind::Malicious)
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("127.0.0.1", "singularity_sid", &vec![b'a'; 8193].into_iter().map(char::from).collect::<String>()),
+            Some(CookieThreatKind::Malicious)
+        );
+        assert_eq!(
+            classify_tracker_or_malicious_cookie("127.0.0.1", "singularity_sid", "<script>alert(1)</script>"),
+            Some(CookieThreatKind::Malicious)
+        );
 
         // Must NOT match external domains or unrelated cookies on loopback
         assert!(!is_singularity_loopback_session_cookie("example.com", "singularity_sid"));

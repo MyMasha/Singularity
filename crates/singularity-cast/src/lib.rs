@@ -37,6 +37,12 @@ const MAX_DNS_COMPRESSION_HOPS: usize = 16;
 const MAX_DNS_NAME_OCTETS: usize = 255;
 const MAX_MDNS_RESOURCE_RECORDS: usize = 256;
 const MAX_DISCOVERED_DEVICES: usize = 256;
+const MAX_SSDP_PACKET_BYTES: usize = 16_384;
+const MAX_LAN_METADATA_BYTES: usize = 256;
+/// Default ephemeral discovery window TTL (15 seconds).
+pub const DEFAULT_DISCOVERY_TTL_MS: u64 = 15_000;
+/// Maximum finite playback seek / start position (99:59:59, valid DLNA `REL_TIME`).
+pub const MAX_MEDIA_SEEK_SEC: f64 = 359_999.0;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum CastError {
@@ -171,9 +177,12 @@ pub struct MdnsQuestion {
 }
 
 struct ActiveDiscoveryHandle {
-    /// Ephemeral non-blocking UDP probe socket; dropped immediately on `end_discovery_session()`.
+    /// Ephemeral non-blocking IPv4 UDP probe socket; dropped immediately on `end_discovery_session()`.
     ephemeral_socket: Option<UdpSocket>,
+    /// Optional ephemeral non-blocking IPv6 UDP probe socket for dual-stack probing.
+    ephemeral_socket_v6: Option<UdpSocket>,
     started_at_ms: u64,
+    ttl_ms: u64,
     queries_emitted: u32,
 }
 
@@ -222,8 +231,10 @@ impl OptInCastController {
     pub fn active_socket_count(&self) -> usize {
         self.discovery
             .as_ref()
-            .and_then(|d| d.ephemeral_socket.as_ref())
-            .map(|_| 1)
+            .map(|d| {
+                usize::from(d.ephemeral_socket.is_some())
+                    + usize::from(d.ephemeral_socket_v6.is_some())
+            })
             .unwrap_or(0)
     }
 
@@ -241,9 +252,23 @@ impl OptInCastController {
             .and_then(|id| self.discovered_devices.get(id))
     }
 
+    /// Closes the discovery session if its TTL has elapsed as of `now_ms`.
+    pub fn expire_discovery_if_stale(&mut self, now_ms: u64) -> bool {
+        let expired = self
+            .discovery
+            .as_ref()
+            .is_some_and(|d| now_ms.saturating_sub(d.started_at_ms) >= d.ttl_ms);
+        if expired {
+            self.end_discovery_session();
+        }
+        expired
+    }
+
     /// Explicitly opens a short-lived user-initiated discovery session (SSDP + mDNS).
-    /// Binds a single ephemeral non-blocking UDP socket (`0.0.0.0:0`) with no persistent listener.
+    /// Binds ephemeral non-blocking UDP sockets (`0.0.0.0:0`, and `[::]:0` when IPv6 is
+    /// available) with a bounded TTL (`DEFAULT_DISCOVERY_TTL_MS`) and no persistent listener.
     pub fn begin_user_discovery_session(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, CastError> {
+        self.expire_discovery_if_stale(now_ms);
         let probes = vec![
             build_ssdp_msearch_request(SSDP_ST_MEDIA_RENDERER, 2),
             build_ssdp_msearch_request(SSDP_ST_DIAL, 2),
@@ -254,10 +279,22 @@ impl OptInCastController {
         if self.discovery.is_none() {
             let socket = UdpSocket::bind("0.0.0.0:0")
                 .map_err(|e| CastError::SocketIo(e.to_string()))?;
-            let _ = socket.set_nonblocking(true);
+            socket
+                .set_nonblocking(true)
+                .map_err(|e| CastError::SocketIo(e.to_string()))?;
+            let socket_v6 = match UdpSocket::bind("[::]:0") {
+                Ok(s6) => {
+                    s6.set_nonblocking(true)
+                        .map_err(|e| CastError::SocketIo(e.to_string()))?;
+                    Some(s6)
+                }
+                Err(_) => None,
+            };
             self.discovery = Some(ActiveDiscoveryHandle {
                 ephemeral_socket: Some(socket),
+                ephemeral_socket_v6: socket_v6,
                 started_at_ms: now_ms,
+                ttl_ms: DEFAULT_DISCOVERY_TTL_MS,
                 queries_emitted: 0,
             });
         }
@@ -273,20 +310,38 @@ impl OptInCastController {
         self.discovery.as_ref().map(|d| d.started_at_ms)
     }
 
-    /// Immediately closes any active discovery socket and returns the controller to silent resting state.
+    /// Immediately closes any active discovery sockets and returns the controller to silent resting state.
     pub fn end_discovery_session(&mut self) {
         if let Some(mut handle) = self.discovery.take() {
             handle.ephemeral_socket.take();
+            handle.ephemeral_socket_v6.take();
         }
     }
 
-    fn insert_discovered_device(&mut self, device: CastDevice) {
+    /// Removes an inactive discovered receiver pin (e.g. after explicit user reset/DHCP change).
+    pub fn forget_discovered_device(&mut self, device_id: &str) -> bool {
+        if self.active_device_id.as_deref() == Some(device_id) {
+            return false;
+        }
+        self.discovered_devices.remove(device_id).is_some()
+    }
+
+    fn insert_discovered_device(&mut self, mut device: CastDevice) -> bool {
+        device.ip_addr = normalize_ip_addr(device.ip_addr);
         if let Some(existing) = self.discovered_devices.get(&device.id) {
-            let is_active = self.active_device_id.as_deref() == Some(device.id.as_str());
-            if is_active
-                && normalize_ip_addr(existing.ip_addr) != normalize_ip_addr(device.ip_addr)
+            // Active devices are strictly immutable mid-session: unsolicited UDP SSDP/mDNS
+            // packets can never alter IP, port, protocol, location_url, or metadata.
+            if self.active_device_id.as_deref() == Some(device.id.as_str()) {
+                return false;
+            }
+            // Inactive records pin (ip, port, protocol, location_url) to defeat pre-connect
+            // SSDP/mDNS hijacking; only identical endpoint/protocol refreshes are accepted.
+            if normalize_ip_addr(existing.ip_addr) != device.ip_addr
+                || existing.port != device.port
+                || existing.protocol != device.protocol
+                || existing.location_url != device.location_url
             {
-                return;
+                return false;
             }
         } else if self.discovered_devices.len() >= MAX_DISCOVERED_DEVICES {
             let evict_key = self
@@ -298,10 +353,11 @@ impl OptInCastController {
             if let Some(key) = evict_key {
                 self.discovered_devices.remove(&key);
             } else {
-                return;
+                return false;
             }
         }
         self.discovered_devices.insert(device.id.clone(), device);
+        true
     }
 
     /// Parses and registers an SSDP `M-SEARCH` response ONLY while discovery is explicitly active.
@@ -311,14 +367,20 @@ impl OptInCastController {
         source_ip: IpAddr,
         now_ms: u64,
     ) -> Result<CastDevice, CastError> {
+        self.expire_discovery_if_stale(now_ms);
         if !self.is_discovery_active() {
             return Err(CastError::DiscoveryInactive);
         }
-        let device = parse_ssdp_response(raw, source_ip, now_ms)?;
+        let mut device = parse_ssdp_response(raw, source_ip, now_ms)?;
+        device.ip_addr = normalize_ip_addr(device.ip_addr);
         if !is_local_lan_ip(device.ip_addr) {
             return Err(CastError::NonLocalReceiverIp(device.ip_addr));
         }
-        self.insert_discovered_device(device.clone());
+        if !self.insert_discovered_device(device.clone()) {
+            return Err(CastError::InvalidParameter(
+                "Rejected SSDP update attempting to mutate active or pinned receiver record".into(),
+            ));
+        }
         Ok(device)
     }
 
@@ -329,14 +391,15 @@ impl OptInCastController {
         source_ip: IpAddr,
         now_ms: u64,
     ) -> Result<Vec<CastDevice>, CastError> {
+        self.expire_discovery_if_stale(now_ms);
         if !self.is_discovery_active() {
             return Err(CastError::DiscoveryInactive);
         }
         let devices = parse_mdns_response(raw, source_ip, now_ms)?;
         let mut accepted = Vec::new();
-        for device in devices {
-            if is_local_lan_ip(device.ip_addr) {
-                self.insert_discovered_device(device.clone());
+        for mut device in devices {
+            device.ip_addr = normalize_ip_addr(device.ip_addr);
+            if is_local_lan_ip(device.ip_addr) && self.insert_discovered_device(device.clone()) {
                 accepted.push(device);
             }
         }
@@ -378,6 +441,10 @@ impl OptInCastController {
     }
 
     /// Applies a `CastPlaybackCommand` to the active session and renders the protocol wire payload.
+    ///
+    /// Note: this crate formats wire payloads only (no TLS or CastV2 transport authentication).
+    /// Transports MUST call [`validate_media_url_with_resolver`] or [`resolve_and_validate_media_url`]
+    /// and pin the validated IP address before transmitting `LOAD` commands.
     pub fn send_command(
         &mut self,
         command: CastPlaybackCommand,
@@ -534,19 +601,26 @@ pub fn is_local_lan_ip(ip: IpAddr) -> bool {
 }
 
 /// Builds a strict single-host (`/32` or `/128`) Mullvad Kill-Switch LAN exception for `device`,
-/// returning `None` if `device.ip_addr` is not a genuine local LAN unicast IP.
+/// returning `None` if `device.ip_addr` is not a genuine local LAN unicast IP or is an unscoped
+/// IPv6 link-local (`fe80::/10`) address (which lacks an interface zone ID in `IpAddr`).
 pub fn mullvad_lan_exception_for_device(device: &CastDevice) -> Option<MullvadLanException> {
-    if !is_local_lan_ip(device.ip_addr) {
+    let normalized_ip = normalize_ip_addr(device.ip_addr);
+    if !is_local_lan_ip(normalized_ip) {
         return None;
     }
-    let single_host_cidr = match device.ip_addr {
+    let single_host_cidr = match normalized_ip {
         IpAddr::V4(v4) => format!("{v4}/32"),
-        IpAddr::V6(v6) => format!("{v6}/128"),
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xFFC0) == 0xFE80 {
+                return None;
+            }
+            format!("{v6}/128")
+        }
     };
     Some(MullvadLanException {
         device_id: device.id.clone(),
         protocol: device.protocol,
-        target_ip: device.ip_addr,
+        target_ip: normalized_ip,
         target_port: device.port,
         single_host_cidr,
         allow_multicast: false,
@@ -618,7 +692,20 @@ fn any_hint_contains_ascii_ci(hints: [Option<&str>; 3], needles: &[&str]) -> boo
     false
 }
 
-const MAX_LAN_METADATA_BYTES: usize = 256;
+fn is_valid_ssdp_start_line(status_line: &str) -> bool {
+    if status_line.eq_ignore_ascii_case("NOTIFY * HTTP/1.1") {
+        return true;
+    }
+    for prefix in ["HTTP/1.1 200", "HTTP/1.0 200"] {
+        if starts_with_ignore_ascii_case(status_line, prefix) {
+            return status_line
+                .as_bytes()
+                .get(prefix.len())
+                .is_none_or(|b| matches!(b, b' ' | b'\t'));
+        }
+    }
+    false
+}
 
 fn sanitize_lan_text(raw: &str, max_bytes: usize) -> String {
     let trimmed = raw.trim();
@@ -644,6 +731,11 @@ pub fn parse_ssdp_response(
     source_ip: IpAddr,
     now_ms: u64,
 ) -> Result<CastDevice, CastError> {
+    if raw.len() > MAX_SSDP_PACKET_BYTES {
+        return Err(CastError::MalformedSsdp(
+            "SSDP response exceeds maximum allowed size".into(),
+        ));
+    }
     let text = std::str::from_utf8(raw)
         .map_err(|_| CastError::MalformedSsdp("Response is not valid UTF-8".into()))?;
     let mut lines = text.lines();
@@ -652,10 +744,7 @@ pub fn parse_ssdp_response(
         .ok_or_else(|| CastError::MalformedSsdp("Empty SSDP response".into()))?
         .trim();
 
-    if !(starts_with_ignore_ascii_case(status_line, "HTTP/1.1 200")
-        || starts_with_ignore_ascii_case(status_line, "HTTP/1.0 200")
-        || starts_with_ignore_ascii_case(status_line, "NOTIFY * HTTP/1.1"))
-    {
+    if !is_valid_ssdp_start_line(status_line) {
         return Err(CastError::MalformedSsdp(format!(
             "Unsupported SSDP start line: '{status_line}'"
         )));
@@ -679,15 +768,27 @@ pub fn parse_ssdp_response(
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("location") {
-                location = Some(val);
+                if location.replace(val).is_some() {
+                    return Err(CastError::MalformedSsdp(
+                        "Duplicate SSDP LOCATION header".into(),
+                    ));
+                }
             } else if key.eq_ignore_ascii_case("st") {
-                st_hdr = Some(val);
+                if st_hdr.replace(val).is_some() {
+                    return Err(CastError::MalformedSsdp("Duplicate SSDP ST header".into()));
+                }
             } else if key.eq_ignore_ascii_case("nt") {
-                nt_hdr = Some(val);
+                if nt_hdr.replace(val).is_some() {
+                    return Err(CastError::MalformedSsdp("Duplicate SSDP NT header".into()));
+                }
             } else if key.eq_ignore_ascii_case("nts") {
-                nts_hdr = Some(val);
+                if nts_hdr.replace(val).is_some() {
+                    return Err(CastError::MalformedSsdp("Duplicate SSDP NTS header".into()));
+                }
             } else if key.eq_ignore_ascii_case("usn") {
-                usn = Some(val);
+                if usn.replace(val).is_some() {
+                    return Err(CastError::MalformedSsdp("Duplicate SSDP USN header".into()));
+                }
             } else if key.eq_ignore_ascii_case("server") {
                 server = Some(val);
             } else if key.eq_ignore_ascii_case("friendlyname.dlna.org") {
@@ -726,6 +827,11 @@ pub fn parse_ssdp_response(
 
     let (ip_addr, port, validated_location) = match location {
         Some(loc) => {
+            if loc.len() > MAX_LAN_METADATA_BYTES {
+                return Err(CastError::MalformedSsdp(
+                    "SSDP LOCATION exceeds maximum allowed length".into(),
+                ));
+            }
             if loc.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 return Err(CastError::MalformedSsdp(
                     "SSDP LOCATION contains control or whitespace characters".into(),
@@ -1428,7 +1534,33 @@ fn is_forbidden_media_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] == 0x2001 && segs[1] == 0x0000)                               // Teredo
 }
 
-fn validate_media_url(url: &str) -> Result<(), CastError> {
+fn is_forbidden_media_ip(ip: IpAddr) -> bool {
+    match normalize_ip_addr(ip) {
+        IpAddr::V4(v4) => is_forbidden_media_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_media_ipv6(v6),
+    }
+}
+
+fn is_valid_public_dns_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_media_url_host_and_port(url: &str) -> Result<(String, u16), CastError> {
     let err = || CastError::InvalidMediaUrl(url.to_string());
     if url.len() <= 10
         || url
@@ -1437,22 +1569,32 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
     {
         return Err(err());
     }
-    let rest = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        &url[7..]
-    } else if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        &url[8..]
-    } else {
-        return Err(err());
-    };
+    let (rest, default_port) =
+        if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+            (&url[7..], 80u16)
+        } else if url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            (&url[8..], 443u16)
+        } else {
+            return Err(err());
+        };
     let authority = rest.split(&['/', '\\', '?', '#'][..]).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(err());
     }
     if let Some(bracketed) = authority.strip_prefix('[') {
         let (ip_str, after) = bracketed.split_once(']').ok_or_else(err)?;
-        if !after.is_empty() && !after.strip_prefix(':').is_some_and(is_valid_media_port) {
-            return Err(err());
-        }
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let p_str = after.strip_prefix(':').ok_or_else(err)?;
+            if !is_valid_media_port(p_str) {
+                return Err(err());
+            }
+            p_str.parse::<u16>().map_err(|_| err())?
+        };
         // Reject Zone-IDs (e.g. `%eth0` / `%25eth0`) and any non-canonical IPv6 bracket literal
         if ip_str.contains('%') {
             return Err(err());
@@ -1461,20 +1603,20 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
         return if is_forbidden_media_ipv6(v6) {
             Err(err())
         } else {
-            Ok(())
+            Ok((v6.to_string(), port))
         };
     }
 
     if authority.contains('[') || authority.contains(']') {
         return Err(err());
     }
-    let host = if let Some((h, port_str)) = authority.rsplit_once(':') {
+    let (host, port) = if let Some((h, port_str)) = authority.rsplit_once(':') {
         if h.contains(':') || !is_valid_media_port(port_str) {
             return Err(err());
         }
-        h
+        (h, port_str.parse::<u16>().map_err(|_| err())?)
     } else {
-        authority
+        (authority, default_port)
     };
     if !host.is_ascii() || host.contains('%') || host.starts_with('.') || host.contains("..") {
         return Err(err());
@@ -1488,7 +1630,10 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
         || host_clean.eq_ignore_ascii_case("metadata.goog")
         || ends_with_ignore_ascii_case(host_clean, ".metadata.goog")
         || host_clean.eq_ignore_ascii_case("metadata.google.internal")
+        || ends_with_ignore_ascii_case(host_clean, ".metadata.google.internal")
         || ends_with_ignore_ascii_case(host_clean, ".internal")
+        || ends_with_ignore_ascii_case(host_clean, ".home.arpa")
+        || ends_with_ignore_ascii_case(host_clean, ".lan")
     {
         return Err(err());
     }
@@ -1496,13 +1641,62 @@ fn validate_media_url(url: &str) -> Result<(), CastError> {
         return if !is_canonical || is_forbidden_media_ipv4(v4) {
             Err(err())
         } else {
-            Ok(())
+            Ok((v4.to_string(), port))
         };
     }
-    if host_ends_in_number(host_clean) {
+    if host_ends_in_number(host_clean) || !is_valid_public_dns_host(host_clean) {
         return Err(err());
     }
+    Ok((host_clean.to_string(), port))
+}
+
+fn validate_media_url(url: &str) -> Result<(), CastError> {
+    parse_media_url_host_and_port(url).map(|_| ())
+}
+
+/// Validates a media URL syntactically AND verifies every resolved IP address returned by the
+/// caller's DNS lookup is a globally routable public IP (mitigates DNS rebinding before `LOAD`).
+pub fn validate_resolved_media_ips(url: &str, resolved_ips: &[IpAddr]) -> Result<(), CastError> {
+    validate_media_url(url)?;
+    if resolved_ips.is_empty() {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
+    }
+    if resolved_ips.iter().any(|&ip| is_forbidden_media_ip(ip)) {
+        return Err(CastError::InvalidMediaUrl(url.to_string()));
+    }
     Ok(())
+}
+
+/// Transport-layer hook that validates `url`, invokes `resolver(host, port)`, rejects empty or
+/// non-public answers (RFC1918, loopback, link-local, metadata, ULA, NAT64, 6to4, Teredo), and
+/// returns the normalized public IPs to pin for the outbound `LOAD` connection.
+pub fn validate_media_url_with_resolver<F>(
+    url: &str,
+    resolver: F,
+) -> Result<Vec<IpAddr>, CastError>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<IpAddr>>,
+{
+    let (host, port) = parse_media_url_host_and_port(url)?;
+    if let Ok(literal_ip) = host.parse::<IpAddr>() {
+        let norm = normalize_ip_addr(literal_ip);
+        if is_forbidden_media_ip(norm) {
+            return Err(CastError::InvalidMediaUrl(url.to_string()));
+        }
+        return Ok(vec![norm]);
+    }
+    let resolved = resolver(&host, port).map_err(|e| CastError::SocketIo(e.to_string()))?;
+    validate_resolved_media_ips(url, &resolved)?;
+    Ok(resolved.into_iter().map(normalize_ip_addr).collect())
+}
+
+/// Convenience transport-layer DNS resolver + anti-SSRF/anti-rebinding gate using
+/// `std::net::ToSocketAddrs`. Callers should connect only to the returned pinned IPs.
+pub fn resolve_and_validate_media_url(url: &str) -> Result<Vec<IpAddr>, CastError> {
+    use std::net::ToSocketAddrs;
+    validate_media_url_with_resolver(url, |host, port| {
+        Ok((host, port).to_socket_addrs()?.map(|sa| sa.ip()).collect())
+    })
 }
 
 #[derive(Serialize)]
@@ -1551,6 +1745,15 @@ struct ChromecastSetVolumePayload {
     volume: ChromecastVolumeLevel,
 }
 
+#[inline]
+fn clamp_media_position_sec(pos: f64) -> f64 {
+    if pos.is_finite() {
+        pos.clamp(0.0, MAX_MEDIA_SEEK_SEC)
+    } else {
+        0.0
+    }
+}
+
 fn build_protocol_wire_command(
     device: &CastDevice,
     command: &CastPlaybackCommand,
@@ -1567,7 +1770,7 @@ fn build_protocol_wire_command(
                 serde_json::to_string(&ChromecastLoadPayload {
                     msg_type: "LOAD",
                     autoplay: true,
-                    current_time: *start_position_sec,
+                    current_time: clamp_media_position_sec(*start_position_sec),
                     media: ChromecastMediaDescriptor {
                         content_id: url,
                         content_type,
@@ -1589,7 +1792,7 @@ fn build_protocol_wire_command(
                 "urn:x-cast:com.google.cast.media",
                 serde_json::to_string(&ChromecastSeekPayload {
                     msg_type: "SEEK",
-                    current_time: *pos,
+                    current_time: clamp_media_position_sec(*pos),
                 })
                 .unwrap_or_default(),
             ),
@@ -1631,8 +1834,7 @@ fn build_protocol_wire_command(
                     .to_string(),
             ),
             CastPlaybackCommand::Seek(pos) => {
-                let safe_pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
-                let secs = safe_pos.floor() as u64;
+                let secs = clamp_media_position_sec(*pos).floor() as u64;
                 let h = secs / 3600;
                 let m = (secs % 3600) / 60;
                 let s = secs % 60;
@@ -1674,20 +1876,16 @@ fn build_protocol_wire_command(
                 start_position_sec,
                 ..
             } => {
-                let safe_start = if start_position_sec.is_finite() {
-                    start_position_sec.max(0.0)
-                } else {
-                    0.0
-                };
+                let safe_start = clamp_media_position_sec(*start_position_sec);
                 (
                     "POST /play",
-                    format!("Content-Location: {url}\nStart-Position: {safe_start}\n"),
+                    format!("Content-Location: {url}\r\nStart-Position: {safe_start}\r\n"),
                 )
             }
             CastPlaybackCommand::Play => ("POST /rate?value=1.0", String::new()),
             CastPlaybackCommand::Pause => ("POST /rate?value=0.0", String::new()),
             CastPlaybackCommand::Seek(pos) => {
-                let safe_pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+                let safe_pos = clamp_media_position_sec(*pos);
                 ("POST /scrub", format!("position={safe_pos:.3}"))
             }
             CastPlaybackCommand::SetVolume(vol) => {
@@ -1810,10 +2008,24 @@ mod tests {
         // Explicit user opt-in activates discovery and produces SSDP + mDNS probes
         let probes = ctrl.begin_user_discovery_session(1000).expect("Start discovery");
         assert!(ctrl.is_discovery_active());
-        assert_eq!(ctrl.active_socket_count(), 1);
+        assert!((1..=2).contains(&ctrl.active_socket_count()));
         assert_eq!(probes.len(), 4);
 
-        // Ending discovery closes sockets immediately
+        // Discovery auto-expires after DEFAULT_DISCOVERY_TTL_MS
+        assert_eq!(
+            ctrl.ingest_ssdp_packet(
+                ssdp_raw,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+                1000 + DEFAULT_DISCOVERY_TTL_MS
+            ),
+            Err(CastError::DiscoveryInactive)
+        );
+        assert!(!ctrl.is_discovery_active());
+        assert_eq!(ctrl.active_socket_count(), 0);
+
+        // Re-open and confirm manual close drops sockets immediately
+        let _ = ctrl.begin_user_discovery_session(20_000).expect("Restart discovery");
+        assert!(ctrl.is_discovery_active());
         ctrl.end_discovery_session();
         assert!(!ctrl.is_discovery_active());
         assert_eq!(ctrl.active_socket_count(), 0);
@@ -2372,5 +2584,107 @@ mod tests {
             validate_media_url("http://metadata.google.internal/computeMetadata/v1/"),
             Err(CastError::InvalidMediaUrl(_))
         ));
+    }
+
+    #[test]
+    fn test_wave1_cast_security_hardening() {
+        // 1. Single-label hostnames and DNS rebinding IPs rejected
+        for single in [
+            "http://metadata/computeMetadata/v1/",
+            "http://router/admin",
+            "http://nas/video.mp4",
+            "https://intranet/media.m3u8",
+        ] {
+            assert!(matches!(
+                validate_media_url(single),
+                Err(CastError::InvalidMediaUrl(_))
+            ));
+        }
+        let rebind_res = validate_media_url_with_resolver("https://rebind.example/v.mp4", |_, _| {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))])
+        });
+        assert!(matches!(rebind_res, Err(CastError::InvalidMediaUrl(_))));
+        let pub_res = validate_media_url_with_resolver("https://cdn.example/v.mp4", |_, _| {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        });
+        assert_eq!(pub_res.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+
+        // 2. Pinned inactive and active device anti-hijack
+        let mut ctrl = OptInCastController::new();
+        ctrl.begin_user_discovery_session(1000).unwrap();
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let legit_ssdp = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.50:1400/desc.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSN: uuid:pin-1::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+        ctrl.ingest_ssdp_packet(legit_ssdp, legit_ip, 1001).unwrap();
+        let spoof_inactive = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.99:1400/desc.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSN: uuid:pin-1::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
+        assert!(ctrl
+            .ingest_ssdp_packet(spoof_inactive, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)), 1002)
+            .is_err());
+        ctrl.connect_device("uuid:pin-1").unwrap();
+        ctrl.begin_user_discovery_session(1100).unwrap();
+        let mutate_active = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.50:8009/evil.xml\r\nST: urn:dial-multiscreen-org:service:dial:1\r\nUSN: uuid:pin-1::urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
+        assert!(ctrl.ingest_ssdp_packet(mutate_active, legit_ip, 1101).is_err());
+        assert_eq!(ctrl.active_device().unwrap().port, 1400);
+        assert_eq!(ctrl.active_device().unwrap().protocol, CastProtocol::DlnaUpnp);
+
+        // 3. IPv4-mapped Mullvad CIDR normalized to /32 and unscoped fe80:: rejected
+        let mapped_dev = CastDevice {
+            id: "mapped".into(),
+            friendly_name: "Mapped".into(),
+            protocol: CastProtocol::DlnaUpnp,
+            ip_addr: "::ffff:192.168.1.50".parse().unwrap(),
+            port: 1400,
+            model_name: None,
+            location_url: None,
+            service_type: None,
+            discovered_at_ms: 0,
+        };
+        let exc = mullvad_lan_exception_for_device(&mapped_dev).unwrap();
+        assert_eq!(exc.single_host_cidr, "192.168.1.50/32");
+        assert_eq!(exc.target_ip, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        let ll_dev = CastDevice {
+            ip_addr: "fe80::1".parse().unwrap(),
+            ..mapped_dev
+        };
+        assert!(mullvad_lan_exception_for_device(&ll_dev).is_none());
+
+        // 4. SSDP status delimiter & duplicate header rejections
+        assert!(matches!(
+            parse_ssdp_response(b"HTTP/1.1 2000 ERROR\r\nLOCATION: http://192.168.1.50:1400/a\r\n\r\n", legit_ip, 1),
+            Err(CastError::MalformedSsdp(_))
+        ));
+        let dup_nts = b"NOTIFY * HTTP/1.1\r\nNT: urn:schemas-upnp-org:device:MediaRenderer:1\r\nNTS: ssdp:byebye\r\nNTS: ssdp:alive\r\nUSN: uuid:x\r\n\r\n";
+        assert!(matches!(
+            parse_ssdp_response(dup_nts, legit_ip, 1),
+            Err(CastError::MalformedSsdp(_))
+        ));
+
+        // 5. DLNA Seek clamping and AirPlay CRLF
+        let dlna_dev = CastDevice {
+            id: "d1".into(),
+            friendly_name: "DLNA".into(),
+            protocol: CastProtocol::DlnaUpnp,
+            ip_addr: legit_ip,
+            port: 1400,
+            model_name: None,
+            location_url: None,
+            service_type: None,
+            discovered_at_ms: 0,
+        };
+        let seek_wire = build_protocol_wire_command(&dlna_dev, &CastPlaybackCommand::Seek(f64::MAX));
+        assert!(seek_wire.payload.contains("<Target>99:59:59</Target>"));
+        let airplay_dev = CastDevice {
+            protocol: CastProtocol::AirPlay,
+            ..dlna_dev
+        };
+        let ap_wire = build_protocol_wire_command(
+            &airplay_dev,
+            &CastPlaybackCommand::LoadMedia {
+                url: "https://cdn.example/v.m3u8".into(),
+                title: "T".into(),
+                content_type: "application/x-mpegURL".into(),
+                start_position_sec: 1.0,
+            },
+        );
+        assert!(ap_wire.payload.contains("\r\nStart-Position: 1\r\n"));
     }
 }

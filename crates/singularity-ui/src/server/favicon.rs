@@ -275,35 +275,56 @@ fn write_favicon_file_no_fsync(target: &Path, bytes: &[u8]) -> std::io::Result<(
 }
 
 fn enqueue_favicon_disk_job(job: FaviconDiskJob) {
-    static DISK_TX: OnceLock<std::sync::mpsc::SyncSender<FaviconDiskJob>> = OnceLock::new();
-    let tx = DISK_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<FaviconDiskJob>(256);
-        let _ = std::thread::Builder::new()
-            .name("singularity-favicon-disk".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        FaviconDiskJob::WriteHit { dir, key, bytes } => {
-                            let _ = std::fs::create_dir_all(&dir);
-                            let bin_path = dir.join(format!("{}.bin", key));
-                            let miss_path = dir.join(format!("{}.miss", key));
-                            let _ = write_favicon_file_no_fsync(&bin_path, &bytes);
-                            let _ = std::fs::remove_file(&miss_path);
-                            maybe_prune_favicon_cache(&dir);
-                        }
-                        FaviconDiskJob::WriteMiss { dir, key } => {
-                            let _ = std::fs::create_dir_all(&dir);
-                            let miss_path = dir.join(format!("{}.miss", key));
-                            let _ = write_favicon_file_no_fsync(&miss_path, b"0");
-                            maybe_prune_favicon_cache(&dir);
+    static DISK_TX: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<FaviconDiskJob>>>> =
+        OnceLock::new();
+    let slot_mutex = DISK_TX.get_or_init(|| Mutex::new(None));
+    let tx = {
+        let mut slot = lock_recover(slot_mutex);
+        if let Some(ref existing) = *slot {
+            existing.clone()
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<FaviconDiskJob>(256);
+            match std::thread::Builder::new()
+                .name("singularity-favicon-disk".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            FaviconDiskJob::WriteHit { dir, key, bytes } => {
+                                let _ = std::fs::create_dir_all(&dir);
+                                let bin_path = dir.join(format!("{}.bin", key));
+                                let miss_path = dir.join(format!("{}.miss", key));
+                                let _ = write_favicon_file_no_fsync(&bin_path, &bytes);
+                                let _ = std::fs::remove_file(&miss_path);
+                                maybe_prune_favicon_cache(&dir);
+                            }
+                            FaviconDiskJob::WriteMiss { dir, key } => {
+                                let _ = std::fs::create_dir_all(&dir);
+                                let miss_path = dir.join(format!("{}.miss", key));
+                                let _ = write_favicon_file_no_fsync(&miss_path, b"0");
+                                maybe_prune_favicon_cache(&dir);
+                            }
                         }
                     }
+                }) {
+                Ok(_) => {
+                    *slot = Some(tx.clone());
+                    tx
                 }
-            });
-        tx
-    });
-    let _ = tx.try_send(job);
+                Err(err) => {
+                    eprintln!(
+                        "[singularity] Failed spawning singularity-favicon-disk worker: {}",
+                        err
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(job) {
+        eprintln!("[singularity] singularity-favicon-disk channel disconnected; resetting sender");
+        *lock_recover(slot_mutex) = None;
+    }
 }
 
 fn favicon_miss_ram_cache() -> &'static Mutex<HashMap<String, Instant>> {
@@ -595,42 +616,56 @@ fn fetch_favicon_bytes_safe_with_dns_cache(
             return None;
         }
 
+        // Build up to 4 validated global candidate IPs, prioritizing the first record and the
+        // first record of the opposite IP family so dual-stack blackholes fail over cleanly.
+        let mut candidate_ips: Vec<IpAddr> = Vec::with_capacity(resolved_ips.len().min(4));
+        let first_ip = resolved_ips[0];
+        candidate_ips.push(first_ip);
+        if let Some(&alt_family) = resolved_ips
+            .iter()
+            .find(|ip| ip.is_ipv4() != first_ip.is_ipv4())
+        {
+            candidate_ips.push(alt_family);
+        }
+        for &ip in &resolved_ips {
+            if candidate_ips.len() >= 4 {
+                break;
+            }
+            if !candidate_ips.contains(&ip) {
+                candidate_ips.push(ip);
+            }
+        }
+
         #[cfg(target_os = "windows")]
         let (status_code, location, body_vec) = {
-            let resp = crate::winhttp_client::winhttp_get_no_redirect_pinned(
-                &current_url,
-                MAX_FAVICON_BYTES,
-                uniform_ua,
-                2_500,
-                resolved_ips.first().copied(),
-                Some(is_allowed_public_ip),
-            )
-            .ok()?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut win_resp = None;
+            for ip in candidate_ips {
+                let rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(500, 2_500) as u32;
+                if let Ok(resp) = crate::winhttp_client::winhttp_get_no_redirect_pinned(
+                    &current_url,
+                    MAX_FAVICON_BYTES,
+                    uniform_ua,
+                    rem_ms,
+                    Some(ip),
+                    Some(is_allowed_public_ip),
+                ) {
+                    win_resp = Some(resp);
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            let resp = win_resp?;
             (resp.status_code, resp.location, resp.body)
         };
 
         #[cfg(not(target_os = "windows"))]
         let (status_code, location, body_vec) = {
-            let mut cmd = system_curl_command();
-            cmd.args([
-                "-sS",
-                "-i",
-                "-g",
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "--max-filesize",
-                &MAX_FAVICON_BYTES.to_string(),
-                "--connect-timeout",
-                "2",
-                "--max-time",
-                "4",
-                "-A",
-                uniform_ua,
-                "-H",
-                "Accept: image/avif,image/webp,image/png,image/svg+xml,image/x-icon,image/*;q=0.8,*/*;q=0.5",
-            ]);
             let bare_host = host
                 .trim_start_matches('[')
                 .trim_end_matches(']')
@@ -638,30 +673,67 @@ fn fetch_favicon_bytes_safe_with_dns_cache(
             if bare_host.is_empty() {
                 return None;
             }
-            if bare_host.parse::<IpAddr>().is_err() {
-                let ip = resolved_ips.first()?;
-                let ip_str = match ip {
-                    IpAddr::V4(v4) => v4.to_string(),
-                    IpAddr::V6(v6) => format!("[{}]", v6),
-                };
-                cmd.arg("--resolve")
-                    .arg(format!("{}:{}:{}", bare_host, port, ip_str));
-            }
-            cmd.arg("--").arg(&current_url);
-
-            let mut raw_stdout = run_curl_bounded(cmd, MAX_FAVICON_BYTES + 16 * 1024)?;
-            let (code, loc, body_offset) = {
-                let (c, l, _ct, body_slice) = parse_curl_http_response(&raw_stdout)?;
-                (
-                    c,
-                    l,
-                    (body_slice.as_ptr() as usize)
-                        .saturating_sub(raw_stdout.as_ptr() as usize)
-                        .min(raw_stdout.len()),
-                )
+            let is_ip_lit = bare_host.parse::<IpAddr>().is_ok();
+            let attempts: &[IpAddr] = if is_ip_lit {
+                &candidate_ips[..1]
+            } else {
+                &candidate_ips[..]
             };
-            raw_stdout.drain(..body_offset);
-            (code, loc, raw_stdout)
+            let max_bytes_str = MAX_FAVICON_BYTES.to_string();
+            let mut curl_resp = None;
+            for &ip in attempts {
+                let mut cmd = system_curl_command();
+                cmd.args([
+                    "-sS",
+                    "-i",
+                    "-g",
+                    "--proto",
+                    "=http,https",
+                    "--proto-redir",
+                    "=http,https",
+                    "--max-filesize",
+                    &max_bytes_str,
+                    "--connect-timeout",
+                    "2",
+                    "--max-time",
+                    "4",
+                    "-A",
+                    uniform_ua,
+                    "-H",
+                    "Accept: image/avif,image/webp,image/png,image/svg+xml,image/x-icon,image/*;q=0.8,*/*;q=0.5",
+                ]);
+                if !is_ip_lit {
+                    let ip_str = match ip {
+                        IpAddr::V4(v4) => v4.to_string(),
+                        IpAddr::V6(v6) => format!("[{}]", v6),
+                    };
+                    cmd.arg("--resolve")
+                        .arg(format!("{}:{}:{}", bare_host, port, ip_str));
+                }
+                cmd.arg("--").arg(&current_url);
+
+                let Some(mut raw_stdout) = run_curl_bounded(cmd, MAX_FAVICON_BYTES + 16 * 1024)
+                else {
+                    continue;
+                };
+                let Some((code, loc, body_offset)) =
+                    parse_curl_http_response(&raw_stdout).map(|(c, l, _ct, body_slice)| {
+                        (
+                            c,
+                            l,
+                            (body_slice.as_ptr() as usize)
+                                .saturating_sub(raw_stdout.as_ptr() as usize)
+                                .min(raw_stdout.len()),
+                        )
+                    })
+                else {
+                    continue;
+                };
+                raw_stdout.drain(..body_offset);
+                curl_resp = Some((code, loc, raw_stdout));
+                break;
+            }
+            curl_resp?
         };
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
@@ -844,7 +916,13 @@ fn build_favicon_candidates(req: &ParsedHttpRequest) -> Vec<String> {
     candidates
 }
 
-pub(super) fn try_serve_favicon_from_ram(req: &ParsedHttpRequest) -> Option<HttpResponse> {
+pub(super) fn try_serve_favicon_from_ram(
+    req: &ParsedHttpRequest,
+    cfg: &ServerConfig,
+) -> Option<HttpResponse> {
+    if cfg.is_private_browsing_hint() {
+        return None;
+    }
     let candidates = build_favicon_candidates(req);
     if candidates.is_empty() {
         return None;
@@ -953,6 +1031,25 @@ pub(super) fn handle_favicon_request_with_cfg(
         }
     };
 
+    let is_now_private = || {
+        if cfg.is_some_and(ServerConfig::is_private_browsing_hint) {
+            return true;
+        }
+        let shell_priv = lock_recover(shell_mutex).private_browsing_active;
+        if shell_priv {
+            if let Some(c) = cfg {
+                c.set_private_browsing_hint(true);
+            }
+        }
+        shell_priv
+    };
+
+    // Re-verify ground-truth `shell.private_browsing_active` under lock before any disk probe or
+    // shared RAM/disk cache write (the RAM-hit fast paths above remain lock-free).
+    if is_now_private() {
+        return handle_private_favicon_request(&candidates, shell_mutex, cfg);
+    }
+
     // Fast path 2: disk cache lookup keyed strictly by each candidate's own URL hash.
     // Always derive Content-Type from magic-byte / SVG verification (never trust `.mime` on disk).
     for ((_, key), &is_ram_miss) in cand_keys.iter().zip(ram_misses.iter()) {
@@ -962,6 +1059,11 @@ pub(super) fn handle_favicon_request_with_cfg(
         let bin_path = favicons_dir.join(format!("{}.bin", key));
         if let Some(bytes) = read_cached_favicon_bytes_safe(&bin_path) {
             if let Some(verified_mime) = detect_favicon_mime(&bytes) {
+                if is_now_private() {
+                    return HttpResponse::new("200 OK", verified_mime, bytes)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Content-Security-Policy", FAVICON_CSP);
+                }
                 let shared: Arc<[u8]> = Arc::from(bytes);
                 cache_favicon_in_ram(key, Arc::clone(&shared), verified_mime);
                 return cached_favicon_response(verified_mime, shared);
@@ -975,7 +1077,9 @@ pub(super) fn handle_favicon_request_with_cfg(
             continue;
         }
         if is_fresh_favicon_miss(&favicons_dir.join(format!("{}.miss", key))) {
-            record_favicon_miss_in_ram(key);
+            if !is_now_private() {
+                record_favicon_miss_in_ram(key);
+            }
             *is_miss = true;
         } else {
             all_known_miss = false;
@@ -986,19 +1090,14 @@ pub(super) fn handle_favicon_request_with_cfg(
             .with_header("Cache-Control", "private, max-age=600");
     }
 
-    let is_now_private = || match cfg {
-        Some(c) => c.is_private_browsing_hint(),
-        None => shell_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .private_browsing_active,
-    };
-
     let mut fetcher_busy = false;
     let mut failed_dns_hosts = Vec::new();
     for ((cand, key), &is_miss) in cand_keys.iter().zip(ram_misses.iter()) {
         if is_miss {
             continue;
+        }
+        if is_now_private() {
+            return handle_private_favicon_request(&candidates, shell_mutex, cfg);
         }
         match enter_favicon_singleflight(key) {
             SingleflightRole::Follower(entry) => {
@@ -1020,6 +1119,12 @@ pub(super) fn handle_favicon_request_with_cfg(
                     ram.get(key)
                 };
                 if let Some((shared, mime)) = double_check_hit {
+                    if is_now_private() {
+                        leader_guard.complete(None);
+                        return HttpResponse::shared("200 OK", mime, shared)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Content-Security-Policy", FAVICON_CSP);
+                    }
                     leader_guard.complete(Some((Arc::clone(&shared), mime)));
                     return cached_favicon_response(mime, shared);
                 }

@@ -1431,10 +1431,7 @@ mod linux_impl {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
-        let is_ours = current
-            .as_bytes()
-            .windows(b"singularity".len())
-            .any(|w| w.eq_ignore_ascii_case(b"singularity"));
+        let is_ours = current == "singularity.desktop";
         DefaultBrowserStatus {
             is_default: is_ours,
             http_default: is_ours,

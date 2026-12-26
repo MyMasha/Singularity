@@ -49,6 +49,7 @@ pub(super) struct PersistQueueState {
     in_flight: usize,
     flush_requested: bool,
     worker_alive: bool,
+    last_batch_had_error: bool,
     generation: u64,
     flushed_generation: u64,
 }
@@ -84,10 +85,10 @@ impl PersistQueueState {
     fn notify_if_idle(&mut self, done_cond: &Condvar) {
         if self.is_queues_empty() && self.in_flight == 0 {
             self.clear_invalidations_if_idle();
-            if self.generation > self.flushed_generation {
+            if !self.last_batch_had_error && self.generation > self.flushed_generation {
                 self.flushed_generation = self.generation;
-                done_cond.notify_all();
             }
+            done_cond.notify_all();
         }
     }
 }
@@ -192,6 +193,7 @@ impl ProfilePersistWorker {
                     in_flight: 0,
                     flush_requested: false,
                     worker_alive: true,
+                    last_batch_had_error: false,
                     generation: 0,
                     flushed_generation: 0,
                 }),
@@ -288,12 +290,17 @@ impl ProfilePersistWorker {
         let batch_len = drained.total_len();
         let batch_max_gen = drained.batch_max_gen;
         let force_bak = drained.force_bak;
+        let mut min_failed_gen: Option<u64> = None;
+        let mut record_failure = |gen_id: u64, kind: &str, msg: &str| {
+            min_failed_gen = Some(min_failed_gen.map_or(gen_id, |m| m.min(gen_id)));
+            crate::crash_guard::record_runtime_diagnostic(kind, msg);
+        };
 
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let ordered_batch =
-                sort_and_filter_persist_batch(drained.profiles, last_written_gen_by_key);
-            let mut wrote_backup = false;
-            for (root_dir, window_id, profile, geometry, gen_id) in ordered_batch {
+        let ordered_batch =
+            sort_and_filter_persist_batch(drained.profiles, last_written_gen_by_key);
+        let mut wrote_backup = false;
+        for (root_dir, window_id, profile, geometry, gen_id) in ordered_batch {
+            let item_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let write_backup =
                     force_bak || last_backup_at.elapsed() >= Duration::from_secs(30);
                 let key = (root_dir.clone(), window_id.clone());
@@ -319,11 +326,10 @@ impl ProfilePersistWorker {
                 };
                 if key_superseded {
                     last_written_gen_by_key.insert(key, gen_id);
-                    continue;
+                    return Ok::<bool, String>(false);
                 }
-                let pre_json = serialize_user_profile_prealloc(&profile).ok();
-                let digest_opt: Option<[u8; 32]> =
-                    pre_json.as_deref().map(|b| Sha256::digest(b).into());
+                let pre_json = serialize_user_profile_prealloc(&profile)?;
+                let digest: [u8; 32] = Sha256::digest(&pre_json).into();
                 let session_digest_opt: Option<[u8; 32]> =
                     compute_window_session_digest(&profile, geometry);
                 let session_exists = RoamingSingularityStore::window_session_path_checked(
@@ -333,18 +339,15 @@ impl ProfilePersistWorker {
                 .is_ok_and(|p| p.is_file());
                 let skip_session_write = match (session_digest_opt, cached_session_state) {
                     (Some(sdig), Some((prev_sdig, prev_shas_bak))) => {
-                        let sess_bak_satisfied = !write_backup
-                            || prev_shas_bak
-                            || profile.saved_tabs.is_empty();
+                        let sess_bak_satisfied =
+                            !write_backup || prev_shas_bak || profile.saved_tabs.is_empty();
                         prev_sdig == sdig && sess_bak_satisfied && session_exists
                     }
                     _ => false,
                 };
                 let write_session = !skip_session_write;
 
-                if let (Some(digest), Some((prev_digest, prev_geom, prev_has_bak))) =
-                    (digest_opt, cached_state)
-                {
+                if let Some((prev_digest, prev_geom, prev_has_bak)) = cached_state {
                     let bak_satisfied =
                         !write_backup || prev_has_bak || profile.saved_tabs.is_empty();
                     if prev_digest == digest
@@ -355,80 +358,81 @@ impl ProfilePersistWorker {
                         && session_exists
                     {
                         last_written_gen_by_key.insert(key, gen_id);
-                        continue;
+                        return Ok(false);
                     }
                 }
-                if RoamingSingularityStore::write_profile_snapshot_with_json(
+                RoamingSingularityStore::write_profile_snapshot_with_json(
                     &root_dir,
                     &window_id,
                     &profile,
                     geometry,
                     write_backup,
                     write_session,
-                    pre_json,
-                )
-                .is_ok()
-                {
-                    if digest_opt.is_some() || (write_session && session_digest_opt.is_some()) {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let invalidated_since = st
-                            .profile_invalidation_gen_by_key
-                            .get(&key)
-                            .is_some_and(|&inv_gen| inv_gen >= gen_id)
-                            || st
-                                .profile_invalidation_gen_by_root
-                                .get(&root_dir)
-                                .is_some_and(|&inv_gen| inv_gen >= gen_id);
-                        if !invalidated_since {
-                            if st.last_written_state_by_key.len()
-                                >= MAX_PERSIST_DIGEST_CACHE_ENTRIES
-                            {
-                                st.last_written_state_by_key.clear();
-                            }
-                            if st.last_written_session_state_by_key.len()
-                                >= MAX_PERSIST_DIGEST_CACHE_ENTRIES
-                            {
-                                st.last_written_session_state_by_key.clear();
-                            }
-                            if let Some(digest) = digest_opt {
-                                st.last_written_state_by_key
-                                    .retain(|(r, w_id), _| r != &root_dir || w_id == &window_id);
-                                let prev_has_bak = st
-                                    .last_written_state_by_key
-                                    .get(&key)
-                                    .is_some_and(|&(d, g, hb)| {
-                                        d == digest && g == geometry && hb
-                                    });
-                                st.last_written_state_by_key.insert(
-                                    key.clone(),
-                                    (digest, geometry, write_backup || prev_has_bak),
-                                );
-                            }
-                            if write_session {
-                                if let Some(sdig) = session_digest_opt {
-                                    let prev_shas_bak = st
-                                        .last_written_session_state_by_key
-                                        .get(&key)
-                                        .is_some_and(|&(d, hb)| d == sdig && hb);
-                                    st.last_written_session_state_by_key.insert(
-                                        key.clone(),
-                                        (sdig, write_backup || prev_shas_bak),
-                                    );
-                                }
-                            }
+                    Some(pre_json),
+                )?;
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let invalidated_since = st
+                    .profile_invalidation_gen_by_key
+                    .get(&key)
+                    .is_some_and(|&inv_gen| inv_gen >= gen_id)
+                    || st
+                        .profile_invalidation_gen_by_root
+                        .get(&root_dir)
+                        .is_some_and(|&inv_gen| inv_gen >= gen_id);
+                if !invalidated_since {
+                    if st.last_written_state_by_key.len() >= MAX_PERSIST_DIGEST_CACHE_ENTRIES {
+                        st.last_written_state_by_key.clear();
+                    }
+                    if st.last_written_session_state_by_key.len()
+                        >= MAX_PERSIST_DIGEST_CACHE_ENTRIES
+                    {
+                        st.last_written_session_state_by_key.clear();
+                    }
+                    st.last_written_state_by_key
+                        .retain(|(r, w_id), _| r != &root_dir || w_id == &window_id);
+                    let prev_has_bak = st
+                        .last_written_state_by_key
+                        .get(&key)
+                        .is_some_and(|&(d, g, hb)| d == digest && g == geometry && hb);
+                    st.last_written_state_by_key.insert(
+                        key.clone(),
+                        (digest, geometry, write_backup || prev_has_bak),
+                    );
+                    if write_session {
+                        if let Some(sdig) = session_digest_opt {
+                            let prev_shas_bak = st
+                                .last_written_session_state_by_key
+                                .get(&key)
+                                .is_some_and(|&(d, hb)| d == sdig && hb);
+                            st.last_written_session_state_by_key
+                                .insert(key.clone(), (sdig, write_backup || prev_shas_bak));
                         }
                     }
-                    last_written_gen_by_key.insert(key, gen_id);
-                    if write_backup {
+                }
+                drop(st);
+                last_written_gen_by_key.insert(key, gen_id);
+                Ok(write_backup)
+            }));
+            match item_res {
+                Ok(Ok(did_bak)) => {
+                    if did_bak {
                         wrote_backup = true;
                     }
                 }
+                Ok(Err(err)) => record_failure(gen_id, "persist_profile_error", &err),
+                Err(_) => record_failure(
+                    gen_id,
+                    "persist_profile_panic",
+                    "panic while persisting profile snapshot",
+                ),
             }
-            if wrote_backup {
-                *last_backup_at = Instant::now();
-            }
+        }
+        if wrote_backup {
+            *last_backup_at = Instant::now();
+        }
 
-            for (root_dir, toml_content, gen_id) in drained.settings {
+        for (root_dir, toml_content, gen_id) in drained.settings {
+            let item_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let superseded = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.settings_invalidation_gen
@@ -436,15 +440,30 @@ impl ProfilePersistWorker {
                         .is_some_and(|&inv_gen| inv_gen >= gen_id)
                 };
                 if superseded {
-                    continue;
+                    return Ok::<(), String>(());
                 }
                 let path = root_dir.join("settings.toml");
                 if !file_bytes_equal(&path, toml_content.as_bytes()) {
-                    let _ = atomic_write(&path, toml_content.as_bytes());
+                    atomic_write(&path, toml_content.as_bytes())?;
                 }
+                Ok(())
+            }));
+            match item_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => record_failure(gen_id, "persist_settings_error", &err),
+                Err(_) => record_failure(
+                    gen_id,
+                    "persist_settings_panic",
+                    "panic while persisting settings.toml",
+                ),
             }
+        }
 
-            for (root_dir, tokens, master_key, gen_id) in drained.tokens {
+        for (root_dir, tokens, master_key, gen_id) in drained.tokens {
+            let item_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _lock = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))?;
+                // Re-check invalidation generation strictly inside `.tokens.lock` so a stale
+                // worker write can never clobber a synchronous clear/remove after barrier timeout.
                 let superseded = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.tokens_invalidation_gen
@@ -452,18 +471,52 @@ impl ProfilePersistWorker {
                         .is_some_and(|&inv_gen| inv_gen >= gen_id)
                 };
                 if superseded {
-                    continue;
+                    return Ok::<(), String>(());
                 }
-                if let Ok(encoded) = encode_tokens_envelope(&tokens, &master_key) {
-                    if let Ok(_lock) =
-                        InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))
+                // Merge concurrent sibling-process disk updates by newest timestamp before commit.
+                let (mut disk_tokens, _) =
+                    super::load_encrypted_tokens_unlocked_with_source(&root_dir, &master_key)?;
+                let mut merged = tokens;
+                let now_unix = super::unix_now() as i64;
+                let mut id_to_idx: HashMap<String, usize> =
+                    HashMap::with_capacity(merged.sessions.len());
+                for (idx, rec) in merged.sessions.iter().enumerate() {
+                    id_to_idx.insert(rec.id.clone(), idx);
+                }
+                for disk_rec in std::mem::take(&mut disk_tokens.sessions) {
+                    if RoamingSingularityStore::is_expired_or_transient_cookie(&disk_rec, now_unix)
                     {
-                        let _ = write_tokens_encoded_with_backup(&root_dir, &encoded);
+                        continue;
+                    }
+                    if let Some(&idx) = id_to_idx.get(&disk_rec.id) {
+                        if disk_rec.updated_unix > merged.sessions[idx].updated_unix {
+                            merged.sessions[idx] = disk_rec;
+                        }
+                    } else {
+                        let idx = merged.sessions.len();
+                        id_to_idx.insert(disk_rec.id.clone(), idx);
+                        merged.sessions.push(disk_rec);
                     }
                 }
+                if merged.saved_mullvad_account.is_none() {
+                    merged.saved_mullvad_account = disk_tokens.saved_mullvad_account.take();
+                }
+                let encoded = encode_tokens_envelope(&merged, &master_key)?;
+                write_tokens_encoded_with_backup(&root_dir, &encoded)
+            }));
+            match item_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => record_failure(gen_id, "persist_tokens_error", &err),
+                Err(_) => record_failure(
+                    gen_id,
+                    "persist_tokens_panic",
+                    "panic while persisting encrypted tokens",
+                ),
             }
+        }
 
-            for (path, payload, gen_id) in drained.files {
+        for (path, payload, gen_id) in drained.files {
+            let item_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let superseded = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.file_invalidation_gen
@@ -471,7 +524,7 @@ impl ProfilePersistWorker {
                         .is_some_and(|&inv_gen| inv_gen >= gen_id)
                 };
                 if superseded {
-                    continue;
+                    return Ok::<(), String>(());
                 }
                 match payload {
                     PendingFileWrite::AtomicBytes {
@@ -480,25 +533,37 @@ impl ProfilePersistWorker {
                     } => {
                         if let Some(parent) = path.parent() {
                             if !parent.as_os_str().is_empty() {
-                                let _ = std::fs::create_dir_all(parent);
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    format!("Failed creating dir {}: {}", parent.display(), e)
+                                })?;
                             }
                         }
                         if !file_bytes_equal(&path, &bytes) {
-                            let _ = atomic_write(&path, &bytes);
+                            atomic_write(&path, &bytes)?;
                         }
                         if write_backup {
                             let bak = backup_path_for(&path);
                             if !file_bytes_equal(&bak, &bytes) {
-                                let _ = atomic_write(&bak, &bytes);
+                                atomic_write(&bak, &bytes)?;
                             }
                         }
                     }
                     PendingFileWrite::CustomSave(save_fn) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(save_fn));
+                        save_fn();
                     }
                 }
+                Ok(())
+            }));
+            match item_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => record_failure(gen_id, "persist_file_error", &err),
+                Err(_) => record_failure(
+                    gen_id,
+                    "persist_file_panic",
+                    "panic while persisting queued file write",
+                ),
             }
-        }));
+        }
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight_profiles.clear();
@@ -506,12 +571,21 @@ impl ProfilePersistWorker {
         st.in_flight_tokens.clear();
         st.in_flight_files.clear();
         st.in_flight = st.in_flight.saturating_sub(batch_len);
-        if batch_max_gen > st.flushed_generation {
-            st.flushed_generation = batch_max_gen;
+        if let Some(fail_gen) = min_failed_gen {
+            st.last_batch_had_error = true;
+            let safe_gen = fail_gen.saturating_sub(1);
+            if safe_gen > st.flushed_generation {
+                st.flushed_generation = safe_gen;
+            }
+        } else {
+            st.last_batch_had_error = false;
+            if batch_max_gen > st.flushed_generation {
+                st.flushed_generation = batch_max_gen;
+            }
         }
         if st.is_queues_empty() && st.in_flight == 0 {
             st.clear_invalidations_if_idle();
-            if st.generation > st.flushed_generation {
+            if !st.last_batch_had_error && st.generation > st.flushed_generation {
                 st.flushed_generation = st.generation;
             }
             st.flush_requested = false;
@@ -736,14 +810,16 @@ impl ProfilePersistWorker {
             self.execute_drained_batch(drained, &mut last_bak, &mut gens);
             st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         }
+        // Wait for any concurrent thread's in-flight synchronous drain to finish before returning.
+        st = self.wait_done_while(st, |s| s.in_flight > 0);
         st.notify_if_idle(&self.done_cond);
     }
 
     pub(super) fn flush_now(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.worker_alive {
-            // Worker thread failed to spawn or exited unexpectedly: drain synchronously so no
-            // scheduled profiles, settings, tokens, or files are ever silently dropped on shutdown.
+            // Worker thread failed to spawn or exited unexpectedly: drain synchronously and wait
+            // until all in-flight writes finish so no caller exits before disk flushes complete.
             self.drain_synchronously(st);
             return;
         }
@@ -753,8 +829,12 @@ impl ProfilePersistWorker {
         }
         st.flush_requested = true;
         self.wake_cond.notify_one();
-        let st = self.wait_done_while(st, |s| s.worker_alive && s.flushed_generation < target);
-        if !st.worker_alive && !st.is_queues_empty() {
+        let st = self.wait_done_while(st, |s| {
+            s.worker_alive
+                && s.flushed_generation < target
+                && !(s.is_queues_empty() && s.in_flight == 0 && s.last_batch_had_error)
+        });
+        if !st.worker_alive && (!st.is_queues_empty() || st.in_flight > 0) {
             self.drain_synchronously(st);
         }
     }

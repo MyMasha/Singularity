@@ -10,12 +10,12 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# Optional pinned 64-hex-character Ed25519 release signing public key (can also be provided via
-# -ReleasePubKeyHex or the SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX environment variable).
+# Pinned 64-hex-character Ed25519 release signing public key (required by default in production;
+# may be overridden via -ReleasePubKeyHex or the SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX env var).
 $DefaultReleasePubKeyHex = "3af87c325effee5f8f23e1ba7d9b8c5e7cebda70388718e87cf308237e70c155"
 $Repo = "MyMasha/Singularity"
 $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-$Ua = "Singularity-Updater/3.0.1"
+$Ua = "Singularity-Updater/3.0.57"
 $AllowedDownloadHosts = @(
     "github.com",
     "api.github.com",
@@ -24,6 +24,10 @@ $AllowedDownloadHosts = @(
     "github-releases.githubusercontent.com"
 )
 $MaxUpdateRedirects = 5
+$MaxApiBytes = 4L * 1024L * 1024L
+$MaxSetupBytes = 512L * 1024L * 1024L
+$MaxSumsBytes = 1L * 1024L * 1024L
+$MaxSigBytes = 16L * 1024L
 
 function Test-ReparsePoint {
     param([Parameter(Mandatory = $true)][string]$PathToCheck)
@@ -83,8 +87,13 @@ function Invoke-AllowedHttpsRequest {
         [Parameter(Mandatory = $true)][string]$Label,
         [hashtable]$Headers = @{},
         [string]$OutFile = "",
-        [int]$TimeoutSec = 30
+        [int]$TimeoutSec = 30,
+        [long]$MaxBytes = 0,
+        [long]$ExpectedSize = -1
     )
+    if ($ExpectedSize -ge 0 -and $MaxBytes -gt 0 -and $ExpectedSize -gt $MaxBytes) {
+        throw "Refused oversized asset metadata for ${Label}: expected $ExpectedSize bytes exceeds cap of $MaxBytes bytes."
+    }
     Assert-AllowedHttpsUrl -Url $Url -Label $Label
     $initialUri = [System.Uri]$Url
     $currentUrl = $Url
@@ -146,22 +155,62 @@ function Invoke-AllowedHttpsRequest {
                 throw "HTTP request failed with status $status for ${Label}."
             }
 
+            $contentLen = $resp.ContentLength
+            if ($MaxBytes -gt 0 -and $contentLen -gt $MaxBytes) {
+                throw "Refused oversized response for ${Label}: Content-Length $contentLen bytes exceeds cap of $MaxBytes bytes."
+            }
+            if ($ExpectedSize -ge 0 -and $contentLen -ge 0 -and $contentLen -ne $ExpectedSize) {
+                throw "Content-Length mismatch for ${Label}: server reported $contentLen bytes, expected $ExpectedSize bytes."
+            }
+
             $stream = $resp.GetResponseStream()
+            $buffer = New-Object byte[] 65536
+            [long]$totalBytes = 0
             try {
                 if (-not [string]::IsNullOrEmpty($OutFile)) {
+                    $completed = $false
                     $fs = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
                     try {
-                        $stream.CopyTo($fs)
+                        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                            $totalBytes += $read
+                            if ($MaxBytes -gt 0 -and $totalBytes -gt $MaxBytes) {
+                                throw "Download exceeded maximum allowed size ($MaxBytes bytes) for ${Label}."
+                            }
+                            $fs.Write($buffer, 0, $read)
+                        }
+                        if ($contentLen -ge 0 -and $totalBytes -ne $contentLen) {
+                            throw "Truncated or oversized download for ${Label}: received $totalBytes bytes, Content-Length was $contentLen bytes."
+                        }
+                        if ($ExpectedSize -ge 0 -and $totalBytes -ne $ExpectedSize) {
+                            throw "Downloaded size mismatch for ${Label}: received $totalBytes bytes, expected $ExpectedSize bytes."
+                        }
+                        $completed = $true
                     } finally {
                         $fs.Dispose()
+                        if (-not $completed) {
+                            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+                        }
                     }
                     return $null
                 } else {
-                    $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+                    $ms = New-Object System.IO.MemoryStream
                     try {
-                        return $reader.ReadToEnd()
+                        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                            $totalBytes += $read
+                            if ($MaxBytes -gt 0 -and $totalBytes -gt $MaxBytes) {
+                                throw "Response exceeded maximum allowed size ($MaxBytes bytes) for ${Label}."
+                            }
+                            $ms.Write($buffer, 0, $read)
+                        }
+                        if ($contentLen -ge 0 -and $totalBytes -ne $contentLen) {
+                            throw "Truncated or oversized response for ${Label}: received $totalBytes bytes, Content-Length was $contentLen bytes."
+                        }
+                        if ($ExpectedSize -ge 0 -and $totalBytes -ne $ExpectedSize) {
+                            throw "Response size mismatch for ${Label}: received $totalBytes bytes, expected $ExpectedSize bytes."
+                        }
+                        return [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
                     } finally {
-                        $reader.Dispose()
+                        $ms.Dispose()
                     }
                 }
             } finally {
@@ -360,27 +409,58 @@ function New-PrivateUpdateWorkDir {
         }
     }
     $workDir = Join-Path $updatesRoot ([System.Guid]::NewGuid().ToString("N"))
-    [void](New-Item -ItemType Directory -Path $workDir -Force)
-    if (Test-ReparsePoint -PathToCheck $workDir) {
-        throw "Refused symbolic link / junction staging directory: $workDir"
+    if (Test-Path -LiteralPath $workDir) {
+        throw "Refusing pre-existing staging directory path: $workDir"
     }
+
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminsSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    foreach ($sid in @($currentUser, $systemSid, $adminsSid)) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $prop, $allow)
+        $acl.AddAccessRule($rule)
+    }
+
+    $created = $false
     try {
-        $acl = New-Object System.Security.AccessControl.DirectorySecurity
-        $acl.SetAccessRuleProtection($true, $false)
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-        $systemSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-        $adminsSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-        $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
-        $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-        $prop = [System.Security.AccessControl.PropagationFlags]::None
-        $allow = [System.Security.AccessControl.AccessControlType]::Allow
-        foreach ($sid in @($currentUser, $systemSid, $adminsSid)) {
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $prop, $allow)
-            $acl.AddAccessRule($rule)
+        # Apply private DirectorySecurity atomically at creation time on Windows PowerShell 5.1 (.NET Framework).
+        $createWithAcl = [System.IO.Directory].GetMethod(
+            "CreateDirectory",
+            [type[]]@([string], [System.Security.AccessControl.DirectorySecurity])
+        )
+        if ($null -ne $createWithAcl) {
+            [void][System.IO.Directory]::CreateDirectory($workDir, $acl)
+            $created = $true
+        } else {
+            $extType = [type]::GetType("System.IO.FileSystemAclExtensions, System.IO.FileSystem.AccessControl")
+            $extCreate = if ($null -ne $extType) {
+                $extType.GetMethod("CreateDirectory", [type[]]@([System.IO.DirectoryInfo], [System.Security.AccessControl.DirectorySecurity]))
+            } else {
+                $null
+            }
+            if ($null -ne $extCreate) {
+                [void]$extCreate.Invoke($null, @((New-Object System.IO.DirectoryInfo($workDir)), $acl))
+                $created = $true
+            } else {
+                [void][System.IO.Directory]::CreateDirectory($workDir)
+                $created = $true
+                Set-Acl -LiteralPath $workDir -AclObject $acl -ErrorAction Stop
+            }
         }
-        Set-Acl -LiteralPath $workDir -AclObject $acl
+        if (Test-ReparsePoint -PathToCheck $workDir) {
+            throw "Refused symbolic link / junction staging directory: $workDir"
+        }
     } catch {
-        # Best-effort ACL tightening on non-NTFS / restricted contexts while keeping per-user LOCALAPPDATA GUID isolation
+        if ($created -and (Test-Path -LiteralPath $workDir)) {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw "Failed to create private ACL-protected update staging directory '$workDir': $($_.Exception.Message)"
     }
     return $workDir
 }
@@ -572,10 +652,31 @@ function Verify-Sha256SumsEd25519 {
     param(
         [Parameter(Mandatory = $true)][byte[]]$SumsBytes,
         [Parameter(Mandatory = $true)][string]$SigBase64,
-        [Parameter(Mandatory = $true)][string]$PubKeyHex
+        [Parameter(Mandatory = $true)][string]$PubKeyHex,
+        [string]$PrivateTempRoot = ""
     )
     if (-not ("SingularityEd25519Verifier" -as [type])) {
-        Add-Type -TypeDefinition $Ed25519VerifierCs -ReferencedAssemblies @("System.Numerics")
+        if ($ExecutionContext.SessionState.LanguageMode -ne "FullLanguage") {
+            throw "PowerShell is running in $($ExecutionContext.SessionState.LanguageMode) mode and cannot compile the Ed25519 verifier via Add-Type. Use singularity.exe's built-in Rust updater instead."
+        }
+        $prevTemp = [System.Environment]::GetEnvironmentVariable("TEMP", "Process")
+        $prevTmp = [System.Environment]::GetEnvironmentVariable("TMP", "Process")
+        $compileTmp = ""
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($PrivateTempRoot) -and (Test-Path -LiteralPath $PrivateTempRoot)) {
+                $compileTmp = Join-Path $PrivateTempRoot "ed25519-compile"
+                [void](New-Item -ItemType Directory -Path $compileTmp -Force)
+                [System.Environment]::SetEnvironmentVariable("TEMP", $compileTmp, "Process")
+                [System.Environment]::SetEnvironmentVariable("TMP", $compileTmp, "Process")
+            }
+            Add-Type -TypeDefinition $Ed25519VerifierCs -ReferencedAssemblies @("System.Numerics")
+        } finally {
+            [System.Environment]::SetEnvironmentVariable("TEMP", $prevTemp, "Process")
+            [System.Environment]::SetEnvironmentVariable("TMP", $prevTmp, "Process")
+            if (-not [string]::IsNullOrWhiteSpace($compileTmp) -and (Test-Path -LiteralPath $compileTmp)) {
+                Remove-Item -LiteralPath $compileTmp -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     $pkBytes = New-Object byte[] 32
     for ($i = 0; $i -lt 32; $i++) {
@@ -626,12 +727,12 @@ if ($Token -and $Token.Trim().Length -gt 0) {
 
 Write-Host "[1/5] Checking latest public release at https://github.com/$Repo ..." -ForegroundColor Gray
 try {
-    $releaseJson = Invoke-AllowedHttpsRequest -Url $ApiUrl -Label "GitHub Releases API" -Headers $apiHeaders -TimeoutSec 15
+    $releaseJson = Invoke-AllowedHttpsRequest -Url $ApiUrl -Label "GitHub Releases API" -Headers $apiHeaders -TimeoutSec 15 -MaxBytes $MaxApiBytes
     $release = $releaseJson | ConvertFrom-Json
 } catch {
     if ($apiHeaders.ContainsKey("Authorization")) {
         $apiHeaders.Remove("Authorization")
-        $releaseJson = Invoke-AllowedHttpsRequest -Url $ApiUrl -Label "GitHub Releases API" -Headers $apiHeaders -TimeoutSec 15
+        $releaseJson = Invoke-AllowedHttpsRequest -Url $ApiUrl -Label "GitHub Releases API" -Headers $apiHeaders -TimeoutSec 15 -MaxBytes $MaxApiBytes
         $release = $releaseJson | ConvertFrom-Json
     } else {
         throw
@@ -645,24 +746,37 @@ if ($null -eq $tagSem) {
 }
 Write-Host "      Release found: $tag" -ForegroundColor Green
 
-# Anti-downgrade check against currently installed singularity.exe (when present)
+# Anti-downgrade check against currently installed singularity.exe (fail closed on unreadable/malformed version)
 $installedSemVer = $null
 $installedVerStr = $null
 $existingExe = Join-Path $SafeInstallDir "singularity.exe"
 if ((Test-Path -LiteralPath $existingExe) -and -not (Test-ReparsePoint -PathToCheck $existingExe)) {
+    $curStr = ""
+    $curSem = $null
     try {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($existingExe)
-        $curStr = if ($fvi.ProductVersion) { $fvi.ProductVersion } else { $fvi.FileVersion }
-        $curSem = Parse-SemVer -VerText ([string]$curStr)
-        if ($null -ne $curSem) {
-            $installedSemVer = $curSem
-            $installedVerStr = [string]$curStr
-            if ((Compare-SemVer $tagSem $curSem) -lt 0) {
-                throw "Refusing downgrade from installed version $curStr to older release $tag."
-            }
-        }
+        $curStr = if ($fvi.ProductVersion) { [string]$fvi.ProductVersion } else { [string]$fvi.FileVersion }
+        $curSem = Parse-SemVer -VerText $curStr
     } catch {
-        if ($_.Exception.Message -like "Refusing downgrade*") { throw }
+        throw "Failed to read version metadata from installed '$existingExe' for anti-downgrade verification: $($_.Exception.Message)"
+    }
+    if ($null -eq $curSem) {
+        Write-Warning "Installed '$existingExe' has missing or malformed PE version metadata ('$curStr'); attempting '--version' fallback."
+        try {
+            $cliVer = (& $existingExe --version 2>$null | Out-String).Trim()
+            $curStr = $cliVer
+            $curSem = Parse-SemVer -VerText $curStr
+        } catch {
+            throw "Failed to determine installed version via PE metadata or '--version' for '$existingExe': $($_.Exception.Message)"
+        }
+    }
+    if ($null -eq $curSem) {
+        throw "Unable to determine installed singularity.exe version for anti-downgrade verification (metadata and '--version' were missing or malformed: '$curStr'). Update aborted."
+    }
+    $installedSemVer = $curSem
+    $installedVerStr = $curStr
+    if ((Compare-SemVer $tagSem $curSem) -lt 0) {
+        throw "Refusing downgrade from installed version $curStr to older release $tag."
     }
 }
 
@@ -688,19 +802,36 @@ $SetupExe = Join-Path $WorkDir "Singularity-setup.exe"
 $SumsFile = Join-Path $WorkDir "SHA256SUMS.txt"
 $SigFile = Join-Path $WorkDir "SHA256SUMS.txt.sig"
 
+function Get-AssetExpectedSize {
+    param($Asset, [string]$Label, [long]$MaxBytes)
+    if ($null -eq $Asset -or $null -eq $Asset.size) { return [long]-1 }
+    [long]$sz = -1
+    if (-not [long]::TryParse([string]$Asset.size, [ref]$sz) -or $sz -lt 0) {
+        throw "Malformed GitHub API asset size for ${Label}: '$($Asset.size)'."
+    }
+    if ($MaxBytes -gt 0 -and $sz -gt $MaxBytes) {
+        throw "Refused oversized GitHub release asset ${Label}: $sz bytes exceeds cap of $MaxBytes bytes."
+    }
+    return $sz
+}
+
+$setupExpectedSize = Get-AssetExpectedSize -Asset $setupAsset -Label "Singularity-setup.exe" -MaxBytes $MaxSetupBytes
+$sumsExpectedSize = Get-AssetExpectedSize -Asset $sumAsset -Label "SHA256SUMS.txt" -MaxBytes $MaxSumsBytes
+$sigExpectedSize = if ($null -ne $sigAsset) { Get-AssetExpectedSize -Asset $sigAsset -Label "SHA256SUMS.txt.sig" -MaxBytes $MaxSigBytes } else { [long]-1 }
+
 try {
     Write-Host "[2/5] Downloading release artifacts into private per-user staging folder..." -ForegroundColor Gray
-    Invoke-AllowedHttpsRequest -Url $setupAsset.browser_download_url -Label "Singularity-setup.exe" -Headers $pubHeaders -OutFile $SetupExe -TimeoutSec 180 | Out-Null
-    Invoke-AllowedHttpsRequest -Url $sumAsset.browser_download_url -Label "SHA256SUMS.txt" -Headers $pubHeaders -OutFile $SumsFile -TimeoutSec 30 | Out-Null
+    Invoke-AllowedHttpsRequest -Url $setupAsset.browser_download_url -Label "Singularity-setup.exe" -Headers $pubHeaders -OutFile $SetupExe -TimeoutSec 180 -MaxBytes $MaxSetupBytes -ExpectedSize $setupExpectedSize | Out-Null
+    Invoke-AllowedHttpsRequest -Url $sumAsset.browser_download_url -Label "SHA256SUMS.txt" -Headers $pubHeaders -OutFile $SumsFile -TimeoutSec 30 -MaxBytes $MaxSumsBytes -ExpectedSize $sumsExpectedSize | Out-Null
     if (-not [string]::IsNullOrWhiteSpace($EffectivePubKeyHex)) {
-        Invoke-AllowedHttpsRequest -Url $sigAsset.browser_download_url -Label "SHA256SUMS.txt.sig" -Headers $pubHeaders -OutFile $SigFile -TimeoutSec 30 | Out-Null
+        Invoke-AllowedHttpsRequest -Url $sigAsset.browser_download_url -Label "SHA256SUMS.txt.sig" -Headers $pubHeaders -OutFile $SigFile -TimeoutSec 30 -MaxBytes $MaxSigBytes -ExpectedSize $sigExpectedSize | Out-Null
     }
 
     $sumsBytes = [System.IO.File]::ReadAllBytes($SumsFile)
     if (-not [string]::IsNullOrWhiteSpace($EffectivePubKeyHex)) {
         Write-Host "[3/5] Verifying Ed25519 cryptographic signature (SHA256SUMS.txt.sig)..." -ForegroundColor Gray
         $sigB64 = [System.IO.File]::ReadAllText($SigFile, [System.Text.Encoding]::ASCII)
-        Verify-Sha256SumsEd25519 -SumsBytes $sumsBytes -SigBase64 $sigB64 -PubKeyHex $EffectivePubKeyHex
+        Verify-Sha256SumsEd25519 -SumsBytes $sumsBytes -SigBase64 $sigB64 -PubKeyHex $EffectivePubKeyHex -PrivateTempRoot $WorkDir
         Write-Host "      Ed25519 signature verified." -ForegroundColor Green
     } else {
         Write-Host "[3/5] Skipping Ed25519 check (-AllowUnsigned explicitly enabled)." -ForegroundColor Yellow

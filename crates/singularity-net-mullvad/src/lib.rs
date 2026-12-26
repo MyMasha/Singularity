@@ -118,20 +118,34 @@ impl MullvadVpnController {
     }
 
     /// Initializes the local userspace WireGuard cryptographic engine using the selected relay's
-    /// decoded Curve25519 public key and a CSPRNG ephemeral PQ-PSK.
-    /// Does NOT claim a live OS/TUN VPN tunnel is routing WebView2 traffic (`real_os_tunnel_active` stays `false`)
-    /// and keeps the atomic kill-switch fail-closed until `set_real_os_tunnel_active(true)` is called.
+    /// decoded Curve25519 public key (using `entry_relay` when `multihop_enabled` is true) and a
+    /// local ephemeral PSK.
+    ///
+    /// Note: This initializes a **local cryptographic simulation only** (not a real OS/TUN
+    /// WireGuard Noise_IKpsk2 handshake or ML-KEM-1024 exchange). `real_os_tunnel_active` stays
+    /// `false` and the atomic kill-switch remains fail-closed.
     pub fn connect_tunnel(&mut self, enable_pq_psk: bool, enable_daita: bool) -> Result<(), String> {
         if self.account.is_none() {
             return Err("Cannot establish Mullvad tunnel without valid 16-digit account number".into());
         }
 
-        let peer_pub_vec = BASE64
-            .decode(&self.active_route.exit_relay.public_key_base64)
-            .map_err(|_| "Selected relay has invalid Base64 public key".to_string())?;
-        let peer_pub: [u8; 32] = peer_pub_vec
-            .try_into()
-            .map_err(|_| "Selected relay public key is not 32 bytes".to_string())?;
+        let decode_relay_key = |b64: &str, label: &str| -> Result<[u8; 32], String> {
+            let decoded = BASE64
+                .decode(b64)
+                .map_err(|_| format!("Selected {label} relay has invalid Base64 public key"))?;
+            decoded
+                .try_into()
+                .map_err(|_| format!("Selected {label} relay public key is not 32 bytes"))
+        };
+
+        let exit_pub = decode_relay_key(&self.active_route.exit_relay.public_key_base64, "exit")?;
+        let peer_pub = if self.active_route.multihop_enabled
+            && self.active_route.entry_relay.hostname != self.active_route.exit_relay.hostname
+        {
+            decode_relay_key(&self.active_route.entry_relay.public_key_base64, "entry")?
+        } else {
+            exit_pub
+        };
 
         let mut pq_psk = if enable_pq_psk {
             let mut key = [0u8; 32];
@@ -162,10 +176,28 @@ impl MullvadVpnController {
     }
 
     /// Marks the OS/TUN or upstream VPN transport as live and updates the kill-switch accordingly.
+    ///
+    /// In production builds (without `cfg(test)` or `--features simulated-tunnel`), activating
+    /// the tunnel without a verified OS/TUN WireGuard peer handshake is forbidden and stays
+    /// fail-closed (`real_os_tunnel_active = false`, kill-switch engaged).
     pub fn set_real_os_tunnel_active(&mut self, active: bool) {
-        let established = active && self.tunnel.is_some();
-        self.real_os_tunnel_active = established;
-        self.kill_switch.set_tunnel_established(established);
+        if !active {
+            self.real_os_tunnel_active = false;
+            self.kill_switch.set_tunnel_established(false);
+            return;
+        }
+        #[cfg(any(test, feature = "simulated-tunnel"))]
+        {
+            let established = self.tunnel.is_some();
+            self.real_os_tunnel_active = established;
+            self.kill_switch.set_tunnel_established(established);
+        }
+        #[cfg(not(any(test, feature = "simulated-tunnel")))]
+        {
+            // No verified OS/TUN WireGuard peer handshake exists yet: fail closed.
+            self.real_os_tunnel_active = false;
+            self.kill_switch.set_tunnel_established(false);
+        }
     }
 
     /// Drops the WireGuard tunnel and immediately engages the atomic socket kill-switch.
@@ -176,6 +208,8 @@ impl MullvadVpnController {
     }
 
     /// 1-click toolbar country/city/multihop server switcher.
+    /// Immediately engages the kill-switch before mutating `active_route` so traffic never
+    /// leaks during route transitions.
     pub fn switch_relay_route(
         &mut self,
         entry_hostname: &str,
@@ -194,6 +228,10 @@ impl MullvadVpnController {
             .find(|r| r.hostname == exit_hostname)
             .ok_or_else(|| format!("Exit relay '{}' not found in Mullvad catalog", exit_hostname))?
             .clone();
+
+        // Fail-closed: engage kill-switch before replacing the active route.
+        self.kill_switch.set_tunnel_established(false);
+        self.real_os_tunnel_active = false;
 
         let prev_route = std::mem::replace(
             &mut self.active_route,

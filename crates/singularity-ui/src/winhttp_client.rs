@@ -1795,6 +1795,119 @@ mod win32_impl {
         Err("Too many HTTPS redirects".into())
     }
 
+    /// Single-hop HTTPS download that streams any 2xx response body straight to `dest_path` via an
+    /// exclusive temporary file (zero large RAM buffering) and returns `(status_code, location)`
+    /// on 3xx redirects without following them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn winhttp_download_no_redirect_to_file_with_progress<F>(
+        url: &str,
+        dest_path: &Path,
+        user_agent: &str,
+        extra_headers: &[(&str, &str)],
+        connect_timeout_ms: i32,
+        receive_timeout_ms: i32,
+        max_bytes: usize,
+        mut on_progress: F,
+    ) -> Result<(u16, Option<String>), String>
+    where
+        F: FnMut(u64, u64),
+    {
+        let parsed = parse_http_url_parts(url)?;
+        if !parsed.is_https {
+            return Err("Refused non-HTTPS download URL".into());
+        }
+        let h_session = shared_winhttp_session()?;
+        let has_custom_ua = !user_agent.is_empty()
+            && !extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+        let mut headers_storage: Vec<(&str, &str)> =
+            Vec::with_capacity(extra_headers.len() + usize::from(has_custom_ua));
+        if has_custom_ua {
+            headers_storage.push(("User-Agent", user_agent));
+        }
+        headers_storage.extend_from_slice(extra_headers);
+
+        let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+        let base_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download");
+        let mut rnd = [0u8; 16];
+        OsRng.fill_bytes(&mut rnd);
+        let tmp_path = parent.join(format!(
+            ".{}.{}.{}.dl.tmp",
+            base_name,
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+        let mut file_opt: Option<BufWriter<std::fs::File>> = None;
+
+        let (status_code, location, _content_type) = single_hop_get_with_session_timeouts(
+            h_session,
+            url,
+            &headers_storage,
+            connect_timeout_ms,
+            receive_timeout_ms,
+            max_bytes,
+            None,
+            None,
+            |chunk, downloaded, total| {
+                if file_opt.is_none() {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)
+                        .map_err(|e| {
+                            format!("Failed creating temp file {}: {}", tmp_path.display(), e)
+                        })?;
+                    file_opt = Some(BufWriter::with_capacity(64 * 1024, f));
+                }
+                if let Some(ref mut w) = file_opt {
+                    w.write_all(chunk)
+                        .map_err(|e| format!("Failed writing download: {}", e))?;
+                }
+                on_progress(downloaded, total);
+                Ok(())
+            },
+        )?;
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            drop(file_opt);
+            drop(tmp_guard);
+            return Ok((status_code, location));
+        }
+        if !(200..300).contains(&status_code) {
+            drop(file_opt);
+            drop(tmp_guard);
+            return Err(format!("HTTP download error status {}", status_code));
+        }
+
+        if let Some(w) = file_opt.take() {
+            let f = w
+                .into_inner()
+                .map_err(|e| format!("Failed flushing download: {}", e.into_error()))?;
+            f.sync_all()
+                .map_err(|e| format!("Failed syncing download: {}", e))?;
+        } else {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    format!("Failed creating empty download {}: {}", tmp_path.display(), e)
+                })?;
+            f.sync_all()
+                .map_err(|e| format!("Failed syncing download: {}", e))?;
+        }
+
+        crate::common::rename_with_windows_retry(&tmp_path, dest_path)
+            .map_err(|e| format!("Failed committing download {}: {}", dest_path.display(), e))?;
+        tmp_guard.disarm();
+        Ok((status_code, None))
+    }
+
     /// Streams an HTTPS-only download directly to `dest_path` (following up to 6 HTTPS redirects).
     pub fn winhttp_download_https_to_file(
         start_url: &str,
@@ -1821,8 +1934,8 @@ mod win32_impl {
 #[cfg(target_os = "windows")]
 pub use win32_impl::{
     winhttp_download_https_to_file, winhttp_download_https_to_file_with_progress,
-    winhttp_get_https_bytes, winhttp_get_no_redirect, winhttp_get_no_redirect_pinned,
-    winhttp_get_no_redirect_private,
+    winhttp_download_no_redirect_to_file_with_progress, winhttp_get_https_bytes,
+    winhttp_get_no_redirect, winhttp_get_no_redirect_pinned, winhttp_get_no_redirect_private,
 };
 
 #[cfg(target_os = "windows")]

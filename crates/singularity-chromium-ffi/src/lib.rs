@@ -2,7 +2,6 @@
 
 pub mod ffi;
 pub mod hardening;
-#[path = "../../../chromium/strip_telemetry.rs"]
 pub mod strip_telemetry;
 
 pub use ffi::{CBrowserViewHandle, CChromiumInitParams, ChromiumEngineBridge};
@@ -121,6 +120,9 @@ mod tests {
 
     #[test]
     fn test_ffi_bridge_from_registry() {
+        let _guard = crate::ffi::TEST_ENGINE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let reg = SettingsRegistry::new();
         let bridge = init_chromium_from_registry(&reg).expect("FFI bridge init");
         let view = bridge

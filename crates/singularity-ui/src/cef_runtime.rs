@@ -38,7 +38,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const WINDOWS_TO_UNIX_EPOCH_US: i64 = 11_644_473_600_000_000;
 const IPC_MESSAGE_NAME: &str = "sg_ipc";
@@ -108,12 +108,20 @@ extern "system" {
     fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
     fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
     fn DestroyWindow(hwnd: *mut core::ffi::c_void) -> i32;
+    fn GetWindowThreadProcessId(
+        hwnd: *mut core::ffi::c_void,
+        lpdw_process_id: *mut u32,
+    ) -> u32;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
     fn K32EmptyWorkingSet(hprocess: *mut core::ffi::c_void) -> i32;
+    fn CancelIoEx(
+        h_file: *mut core::ffi::c_void,
+        lp_overlapped: *mut core::ffi::c_void,
+    ) -> i32;
     fn CreatePipe(
         h_read_pipe: *mut *mut core::ffi::c_void,
         h_write_pipe: *mut *mut core::ffi::c_void,
@@ -1041,30 +1049,138 @@ fn is_valid_tab_capture_session_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+const MAX_TAB_CAPTURE_SESSIONS_TOTAL: usize = 2;
+const MAX_TAB_CAPTURE_SESSIONS_PER_OWNER: usize = 1;
+
+static EXT_ROAMING_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static EXT_WORKER_EXT_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static BROWSER_TAB_CAPTURE_SESSIONS: OnceLock<Mutex<HashMap<i32, HashSet<String>>>> =
     OnceLock::new();
 static CDP_TAB_CAPTURE_SESSIONS: OnceLock<Mutex<HashMap<String, HashSet<String>>>> =
     OnceLock::new();
 
-fn register_browser_tab_capture_session(browser_id: i32, session_id: &str) {
-    let map = BROWSER_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        guard
-            .entry(browser_id)
-            .or_default()
-            .insert(session_id.to_string());
+fn ext_worker_ext_ids_map() -> &'static Mutex<HashMap<String, String>> {
+    EXT_WORKER_EXT_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn extract_chrome_extension_id(url: &str) -> Option<String> {
+    let rest = strip_prefix_ignore_ascii_case(url.trim(), "chrome-extension://")?;
+    let host = rest
+        .split(['/', '\\', '?', '#'])
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    if crate::extensions::is_chrome_store_id(&host) {
+        Some(host)
+    } else {
+        None
     }
 }
 
-fn unregister_browser_tab_capture_session(session_id: &str) {
-    if let Some(map) = BROWSER_TAB_CAPTURE_SESSIONS.get() {
-        if let Ok(mut guard) = map.lock() {
-            guard.retain(|_, set| {
-                set.remove(session_id);
-                !set.is_empty()
-            });
+fn extension_has_tab_capture_permission(roaming_root: &Path, ext_id: &str) -> bool {
+    if !crate::extensions::is_chrome_store_id(ext_id) {
+        return false;
+    }
+    let check_manifest = |dir: &Path| -> bool {
+        let manifest_path = dir.join("manifest.json");
+        let Ok(meta) = std::fs::metadata(&manifest_path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&manifest_path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        val.get("permissions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|perms| {
+                perms
+                    .iter()
+                    .any(|p| p.as_str().is_some_and(|s| s == "tabCapture"))
+            })
+    };
+    if let Some((dir, true)) = crate::extensions::locate_extension_dir(roaming_root, ext_id) {
+        return check_manifest(&dir);
+    }
+    let enabled_dir = crate::extensions::enabled_extensions_dir(roaming_root);
+    let Ok(entries) = std::fs::read_dir(&enabled_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(dir_id) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if dir_id.eq_ignore_ascii_case(ext_id) {
+            return check_manifest(&path);
+        }
+        let meta = crate::extensions::read_extension_meta(roaming_root, dir_id);
+        if meta
+            .runtime_id
+            .as_deref()
+            .is_some_and(|rid| rid.eq_ignore_ascii_case(ext_id))
+        {
+            return check_manifest(&path);
         }
     }
+    false
+}
+
+fn register_browser_tab_capture_session(browser_id: i32, session_id: &str) -> bool {
+    // Always lock BROWSER_TAB_CAPTURE_SESSIONS before CDP_TAB_CAPTURE_SESSIONS to prevent AB-BA deadlocks.
+    let browser_map = BROWSER_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cdp_map = CDP_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut b_guard) = browser_map.lock() else {
+        return false;
+    };
+    let Ok(c_guard) = cdp_map.lock() else {
+        return false;
+    };
+    if b_guard
+        .iter()
+        .any(|(&bid, set)| bid != browser_id && set.contains(session_id))
+        || c_guard.values().any(|set| set.contains(session_id))
+    {
+        return false;
+    }
+    if b_guard.get(&browser_id).is_some_and(|s| s.contains(session_id)) {
+        return true;
+    }
+    let total_browser: usize = b_guard.values().map(HashSet::len).sum();
+    let total_cdp: usize = c_guard.values().map(HashSet::len).sum();
+    if total_browser.saturating_add(total_cdp) >= MAX_TAB_CAPTURE_SESSIONS_TOTAL {
+        return false;
+    }
+    let entry = b_guard.entry(browser_id).or_default();
+    if entry.len() >= MAX_TAB_CAPTURE_SESSIONS_PER_OWNER {
+        return false;
+    }
+    entry.insert(session_id.to_string());
+    true
+}
+
+fn unregister_browser_tab_capture_session(browser_id: i32, session_id: &str) -> bool {
+    let Some(map) = BROWSER_TAB_CAPTURE_SESSIONS.get() else {
+        return false;
+    };
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    let mut removed = false;
+    guard.retain(|&bid, set| {
+        if bid == browser_id && set.remove(session_id) {
+            removed = true;
+        }
+        !set.is_empty()
+    });
+    removed
 }
 
 fn stop_browser_tab_capture_sessions(browser_id: i32) {
@@ -1079,25 +1195,54 @@ fn stop_browser_tab_capture_sessions(browser_id: i32) {
     }
 }
 
-fn register_cdp_tab_capture_session(cdp_sid: &str, session_id: &str) {
-    let map = CDP_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        guard
-            .entry(cdp_sid.to_string())
-            .or_default()
-            .insert(session_id.to_string());
+fn register_cdp_tab_capture_session(cdp_sid: &str, session_id: &str) -> bool {
+    // Always lock BROWSER_TAB_CAPTURE_SESSIONS before CDP_TAB_CAPTURE_SESSIONS to prevent AB-BA deadlocks.
+    let browser_map = BROWSER_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cdp_map = CDP_TAB_CAPTURE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(b_guard) = browser_map.lock() else {
+        return false;
+    };
+    let Ok(mut c_guard) = cdp_map.lock() else {
+        return false;
+    };
+    if c_guard
+        .iter()
+        .any(|(k, set)| k != cdp_sid && set.contains(session_id))
+        || b_guard.values().any(|set| set.contains(session_id))
+    {
+        return false;
     }
+    if c_guard.get(cdp_sid).is_some_and(|s| s.contains(session_id)) {
+        return true;
+    }
+    let total_browser: usize = b_guard.values().map(HashSet::len).sum();
+    let total_cdp: usize = c_guard.values().map(HashSet::len).sum();
+    if total_browser.saturating_add(total_cdp) >= MAX_TAB_CAPTURE_SESSIONS_TOTAL {
+        return false;
+    }
+    let entry = c_guard.entry(cdp_sid.to_string()).or_default();
+    if entry.len() >= MAX_TAB_CAPTURE_SESSIONS_PER_OWNER {
+        return false;
+    }
+    entry.insert(session_id.to_string());
+    true
 }
 
-fn unregister_cdp_tab_capture_session(session_id: &str) {
-    if let Some(map) = CDP_TAB_CAPTURE_SESSIONS.get() {
-        if let Ok(mut guard) = map.lock() {
-            guard.retain(|_, set| {
-                set.remove(session_id);
-                !set.is_empty()
-            });
+fn unregister_cdp_tab_capture_session(cdp_sid: &str, session_id: &str) -> bool {
+    let Some(map) = CDP_TAB_CAPTURE_SESSIONS.get() else {
+        return false;
+    };
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    let mut removed = false;
+    guard.retain(|k, set| {
+        if k == cdp_sid && set.remove(session_id) {
+            removed = true;
         }
-    }
+        !set.is_empty()
+    });
+    removed
 }
 
 fn stop_cdp_tab_capture_sessions(cdp_sid: &str) {
@@ -1128,6 +1273,10 @@ fn stop_all_tab_capture_sessions() {
 
 fn cef_str_userfree(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
+}
+
+fn cef_str_userfree_zeroizing(s: CefStringUserfree) -> Zeroizing<String> {
+    Zeroizing::new(CefString::from(&s).to_string())
 }
 
 use crate::common::{
@@ -2399,14 +2548,12 @@ wrap_v8_handler! {
             if fn_name != "__sg_pw_report" {
                 return 0;
             }
-            let payload = Zeroizing::new(
-                arguments
-                    .and_then(|args| args.first())
-                    .and_then(|v| v.as_ref())
-                    .filter(|v| v.is_string() != 0)
-                    .map(|v| cef_str_userfree(v.string_value()))
-                    .unwrap_or_default(),
-            );
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree_zeroizing(v.string_value()))
+                .unwrap_or_else(|| Zeroizing::new(String::new()));
             if !payload.is_empty() && payload.len() <= 8_192 {
                 if let Some(ctx) = v8_context_get_current_context() {
                     if let Some(frame) = ctx.frame() {
@@ -2697,7 +2844,8 @@ wrap_v8_handler! {
 }
 
 thread_local! {
-    static PENDING_SNAPSHOT_REQUEST_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PENDING_SNAPSHOT_REQUEST_IDS: RefCell<HashMap<(i32, String), u64>> =
+        RefCell::new(HashMap::new());
 }
 
 wrap_v8_handler! {
@@ -2722,67 +2870,69 @@ wrap_v8_handler! {
                 .filter(|v| v.is_string() != 0)
                 .map(|v| cef_str_userfree(v.string_value()))
                 .unwrap_or_default();
-            let html = arguments
-                .and_then(|args| args.get(1))
-                .and_then(|v| v.as_ref())
-                .filter(|v| v.is_string() != 0)
-                .map(|v| cef_str_userfree(v.string_value()))
-                .unwrap_or_default();
-            let request_authorized = !request_id.is_empty()
-                && request_id.len() <= 64
-                && PENDING_SNAPSHOT_REQUEST_ID.with(|cell| {
-                    cell.try_borrow_mut()
-                        .ok()
-                        .and_then(|mut slot| {
-                            if slot.as_deref() == Some(request_id.as_str()) {
-                                slot.take()
-                            } else {
-                                None
-                            }
-                        })
-                        .is_some()
-                });
-            if request_authorized && !html.is_empty() && html.len() <= MAX_PAGE_HTML_SNAPSHOT_BYTES
-            {
+            if !request_id.is_empty() && request_id.len() <= 64 {
                 if let Some(ctx) = v8_context_get_current_context() {
                     if let Some(frame) = ctx.frame() {
                         if frame.is_valid() != 0 && frame.is_main() != 0 {
                             let frame_url = cef_str_userfree(frame.url());
-                            let authorized = !is_blocked_local_ipc_url(&frame_url, 0)
-                                && frame
-                                    .browser()
-                                    .map(|b| {
-                                        let bid = b.identifier();
-                                        RENDERER_CONFIGS.with(|cell| {
-                                            cell.try_borrow().ok().is_some_and(|map| {
-                                                map.get(&bid).is_some_and(|cfg| {
-                                                    !cfg.is_ui
-                                                        && !cfg.is_ext_popup
-                                                        && (cfg.ui_port == 0
-                                                            || !is_blocked_local_ipc_url(
-                                                                &frame_url,
-                                                                cfg.ui_port,
-                                                            ))
-                                                })
+                            let bid_opt = frame.browser().map(|b| b.identifier());
+                            let authorized = bid_opt.is_some_and(|bid| {
+                                parse_http_host_port(&frame_url).is_some()
+                                    && !is_blocked_local_ipc_url(&frame_url, 0)
+                                    && RENDERER_CONFIGS.with(|cell| {
+                                        cell.try_borrow().ok().is_some_and(|map| {
+                                            map.get(&bid).is_some_and(|cfg| {
+                                                !cfg.is_ui
+                                                    && !cfg.is_ext_popup
+                                                    && (cfg.ui_port == 0
+                                                        || !is_blocked_local_ipc_url(
+                                                            &frame_url,
+                                                            cfg.ui_port,
+                                                        ))
                                             })
                                         })
                                     })
-                                    .unwrap_or(false);
+                            });
                             if authorized {
-                                if let Some(mut msg) = process_message_create(Some(
-                                    &CefString::from(PAGE_HTML_SNAPSHOT_MESSAGE_NAME),
-                                )) {
-                                    if let Some(args) = msg.argument_list() {
-                                        let _ = args.set_string(
-                                            0,
-                                            Some(&CefString::from(request_id.as_str())),
-                                        );
-                                        let _ = args.set_string(
-                                            1,
-                                            Some(&CefString::from(html.as_str())),
-                                        );
+                                let bid = bid_opt.unwrap_or(0);
+                                let now = monotonic_millis();
+                                let request_authorized = PENDING_SNAPSHOT_REQUEST_IDS.with(|cell| {
+                                    cell.try_borrow_mut()
+                                        .ok()
+                                        .and_then(|mut map| {
+                                            map.retain(|_, ts| now.saturating_sub(*ts) < 30_000);
+                                            map.remove(&(bid, request_id.clone()))
+                                        })
+                                        .is_some()
+                                });
+                                if request_authorized {
+                                    let html = arguments
+                                        .and_then(|args| args.get(1))
+                                        .and_then(|v| v.as_ref())
+                                        .filter(|v| v.is_string() != 0)
+                                        .map(|v| cef_str_userfree(v.string_value()))
+                                        .unwrap_or_default();
+                                    if !html.is_empty() && html.len() <= MAX_PAGE_HTML_SNAPSHOT_BYTES
+                                    {
+                                        if let Some(mut msg) = process_message_create(Some(
+                                            &CefString::from(PAGE_HTML_SNAPSHOT_MESSAGE_NAME),
+                                        )) {
+                                            if let Some(args) = msg.argument_list() {
+                                                let _ = args.set_string(
+                                                    0,
+                                                    Some(&CefString::from(request_id.as_str())),
+                                                );
+                                                let _ = args.set_string(
+                                                    1,
+                                                    Some(&CefString::from(html.as_str())),
+                                                );
+                                            }
+                                            frame.send_process_message(
+                                                ProcessId::BROWSER,
+                                                Some(&mut msg),
+                                            );
+                                        }
                                     }
-                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
                                 }
                             }
                         }
@@ -7100,11 +7250,22 @@ wrap_render_process_handler! {
                     .map(|a| cef_str_userfree(a.string(0)))
                     .unwrap_or_default();
                 if !payload.is_empty() && payload.len() <= 524_288 {
-                    if let Ok(json_lit) = serde_json::to_string(&payload) {
-                        let js = format!(
+                    let js = if payload.trim_start().starts_with('{')
+                        && serde_json::from_str::<serde::de::IgnoredAny>(&payload).is_ok()
+                    {
+                        Some(format!(
                             "if (typeof globalThis.__sgTabCaptureOnPcm === 'function') globalThis.__sgTabCaptureOnPcm({});",
-                            json_lit
-                        );
+                            payload
+                        ))
+                    } else {
+                        serde_json::to_string(&payload).ok().map(|json_lit| {
+                            format!(
+                                "if (typeof globalThis.__sgTabCaptureOnPcm === 'function') globalThis.__sgTabCaptureOnPcm({});",
+                                json_lit
+                            )
+                        })
+                    };
+                    if let Some(js) = js {
                         let code = CefString::from(js.as_str());
                         let src_url =
                             CefString::from("singularity://internal/tab_capture_pcm.js");
@@ -7129,7 +7290,8 @@ wrap_render_process_handler! {
             }
             let frame_url = cef_str_userfree(f.url());
             let bid = b.identifier();
-            let authorized = !is_blocked_local_ipc_url(&frame_url, 0)
+            let authorized = parse_http_host_port(&frame_url).is_some()
+                && !is_blocked_local_ipc_url(&frame_url, 0)
                 && RENDERER_CONFIGS.with(|cell| {
                     cell.try_borrow().ok().is_some_and(|map| {
                         map.get(&bid).is_some_and(|cfg| {
@@ -7173,14 +7335,28 @@ wrap_render_process_handler! {
             if !bound {
                 return 1;
             }
-            PENDING_SNAPSHOT_REQUEST_ID.with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    *slot = Some(request_id.clone());
+            let now = monotonic_millis();
+            PENDING_SNAPSHOT_REQUEST_IDS.with(|cell| {
+                if let Ok(mut map) = cell.try_borrow_mut() {
+                    map.retain(|_, ts| now.saturating_sub(*ts) < 30_000);
+                    while map.len() >= 32 {
+                        if let Some(oldest) = map
+                            .iter()
+                            .min_by_key(|(_, ts)| **ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                    map.insert((bid, request_id.clone()), now);
                 }
             });
             let js = format!(
-                "(function(rid){{var fn=window.__sg_page_html_snapshot;try{{delete window.__sg_page_html_snapshot;}}catch(_){{}}try{{if(typeof fn==='function'){{var dt=document.doctype?'<!DOCTYPE '+document.doctype.name+'>\\n':'';var html=document.documentElement?document.documentElement.outerHTML:'';if(html){{fn(rid,dt+html);}}}}}}catch(_){{}}}})({});",
-                req_json
+                "(function(rid){{var fn=window.__sg_page_html_snapshot;try{{delete window.__sg_page_html_snapshot;}}catch(_){{}}try{{if(typeof fn==='function'){{var dt=document.doctype?'<!DOCTYPE '+document.doctype.name+'>\\n':'';var html=document.documentElement?document.documentElement.outerHTML:'';if(html&&html.length<={max_bytes}){{fn(rid,dt+html);}}}}}}catch(_){{}}}})({req});",
+                max_bytes = MAX_PAGE_HTML_SNAPSHOT_BYTES,
+                req = req_json
             );
             let code = CefString::from(js.as_str());
             let src_url = CefString::from("singularity://internal/page_html_snapshot.js");
@@ -7409,6 +7585,117 @@ wrap_app! {
             // (`AUDIO_RENDERER_ERROR`), blank restored surfaces, and stalled hidden OAuth/Turnstile iframes.
             let mut enable_feats = "PlatformHEVCDecoderSupport,DirectCompositionVideoOverlays,D3D11VideoDecoder,UseEcoQoSForBackgroundProcess,IntensiveWakeUpThrottling,QuickIntensiveTimerThrottlingAfterLoading,PdfOopif,PdfCr23,PdfSearchify,PdfUseSkiaRenderer,PdfUseShowSaveFilePicker,InMemoryCodeCache,UsePersistentCacheForCodeCache,LocalCompileHints,ConsumeCodeCacheOffThread,CompressionDictionaryTransport,HttpCacheNoVarySearch,MemoryCacheStrongReference,SimpleCachePrioritizedCaching,HttpDiskCachePrewarming,SpareRendererForSitePerProcess,UseDnsHttpsSvcb,UseDnsHttpsSvcbAlpn,AsyncDns,HappyEyeballsV3,Prerender2,Prerender2FallbackPrefetchSpecRules,LCPPAutoPreconnectLcpOrigin,CanvasOopRasterization,DirectCompositionLetterboxVideoOptimization".to_string();
             let mut extra_flag_switches: Vec<String> = Vec::new();
+            let is_denied_chromium_feature = |feat: &str| -> bool {
+                let base = feat.split([':', '<']).next().unwrap_or(feat).trim();
+                let low = base.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "backforwardcache"
+                        | "back-forward-cache"
+                        | "vulkan"
+                        | "siteisolation"
+                        | "strictoriginisolation"
+                        | "isolateorigins"
+                        | "originisolation"
+                        | "schemefulsamesite"
+                        | "cookieswithoutsamesite"
+                        | "cookieswithoutsamesitemustbesecure"
+                        | "samesitebydefaultcookies"
+                        | "blockinsecureprivatenetworkrequests"
+                        | "privatenetworkaccessrespectpreflightresults"
+                        | "safebrowsing"
+                        | "mixedcontentautoupgrade"
+                        | "httpsupgrades"
+                        | "processsharingwithstrictsiteinstances"
+                )
+            };
+            let blocked_zero_copy = ["enable", "zero", "copy"].join("-");
+            let is_denied_chromium_switch = |key: &str| -> bool {
+                if key.is_empty()
+                    || key.bytes().any(|b| b <= 0x20 || b == 0x7F)
+                    || key.eq_ignore_ascii_case("back-forward-cache")
+                    || key.eq_ignore_ascii_case("enable-unsafe-swiftshader")
+                    || key.eq_ignore_ascii_case(&blocked_zero_copy)
+                {
+                    return true;
+                }
+                const DENIED_SWITCHES: &[&str] = &[
+                    "no-sandbox",
+                    "disable-sandbox-for-testing",
+                    "disable-gpu-sandbox",
+                    "disable-namespace-sandbox",
+                    "disable-seccomp-filter-sandbox",
+                    "disable-setuid-sandbox",
+                    "no-zygote",
+                    "single-process",
+                    "in-process-gpu",
+                    "in-process-broker",
+                    "disable-site-isolation-trials",
+                    "disable-site-isolation-for-policy",
+                    "disable-features",
+                    "enable-features",
+                    "disable-blink-features",
+                    "enable-blink-features",
+                    "disable-web-security",
+                    "allow-running-insecure-content",
+                    "allow-insecure-localhost",
+                    "ignore-certificate-errors",
+                    "ignore-certificate-errors-spki-list",
+                    "ignore-urlfetcher-cert-requests",
+                    "reduce-security-for-testing",
+                    "allow-file-access-from-files",
+                    "allow-universal-access-from-files",
+                    "disable-extensions-file-access-check",
+                    "disable-extensions-http-throttling",
+                    "extensions-not-webstore",
+                    "safebrowsing-disable-download-protection",
+                    "safebrowsing-disable-auto-update",
+                    "disable-client-side-phishing-detection",
+                    "disable-popup-blocking",
+                    "disable-ipc-flooding-protection",
+                    "unsafely-treat-insecure-origin-as-secure",
+                    "unsafely-disable-devtools-self-xss-warnings",
+                    "host-rules",
+                    "host-resolver-rules",
+                    "proxy-server",
+                    "proxy-pac-url",
+                    "proxy-bypass-list",
+                    "no-proxy-server",
+                    "ssl-key-log-file",
+                    "log-net-log",
+                    "net-log-capture-mode",
+                    "log-file",
+                    "enable-logging",
+                    "disk-cache-dir",
+                    "crash-dumps-dir",
+                    "data-path",
+                    "force-fieldtrials",
+                    "force-fieldtrial-params",
+                    "js-flags",
+                    "renderer-cmd-prefix",
+                    "gpu-launcher",
+                    "utility-cmd-prefix",
+                    "browser-subprocess-path",
+                    "user-data-dir",
+                    "profile-directory",
+                    "load-extension",
+                    "disable-extensions-except",
+                    "extensions-on-chrome-urls",
+                    "enable-unsafe-extension-debugging",
+                    "remote-debugging-port",
+                    "remote-debugging-address",
+                    "remote-debugging-pipe",
+                    "remote-debugging-io-pipes",
+                    "remote-allow-origins",
+                    "enable-automation",
+                    "use-fake-device-for-media-stream",
+                    "use-fake-ui-for-media-stream",
+                    "auto-accept-camera-and-microphone-capture",
+                    "allow-http-screen-capture",
+                    "enable-usermedia-screen-capturing",
+                ];
+                DENIED_SWITCHES.iter().any(|d| key.eq_ignore_ascii_case(d))
+            };
             if let Some(roaming_dir) = self.extensions_dir.as_ref().and_then(|d| d.parent()) {
                 let flags_toml = roaming_dir.join("flags.toml");
                 if let Ok(raw) = std::fs::read_to_string(&flags_toml) {
@@ -7430,18 +7717,30 @@ wrap_app! {
                                     eprintln!("[singularity-cef] Guarded experimental Windows DirectComposition feature '{}' ignored.", f);
                                     return false;
                                 }
+                                if is_denied_chromium_feature(f) {
+                                    eprintln!("[singularity-cef] Ignoring security-guarded flags.toml enable-feature '{}'.", f);
+                                    return false;
+                                }
                                 true
                             })
                             .collect();
-                        let blocked_zero_copy = ["enable", "zero", "copy"].join("-");
+                        let df: Vec<String> = df
+                            .into_iter()
+                            .filter(|f| {
+                                if is_denied_chromium_feature(f) {
+                                    eprintln!("[singularity-cef] Ignoring security-guarded flags.toml disable-feature '{}'.", f);
+                                    return false;
+                                }
+                                true
+                            })
+                            .collect();
                         let sws: Vec<String> = sws
                             .into_iter()
                             .filter(|sw| {
-                                let clean = sw.trim_start_matches('-');
+                                let clean = sw.trim().trim_start_matches('-');
                                 let key = clean.split('=').next().unwrap_or("");
-                                if key.eq_ignore_ascii_case("back-forward-cache")
-                                    || key.eq_ignore_ascii_case("enable-unsafe-swiftshader")
-                                    || key.eq_ignore_ascii_case(&blocked_zero_copy)
+                                if is_denied_chromium_switch(key)
+                                    || sw.bytes().any(|b| b < 0x20 || b == 0x7F)
                                 {
                                     eprintln!("[singularity-cef] Ignoring guarded flags.toml switch '{}'.", key);
                                     return false;
@@ -7506,28 +7805,52 @@ wrap_app! {
                 cmd.append_switch_with_value(Some(&CefString::from(k)), Some(&CefString::from(v)));
             }
             for sw in extra_flag_switches {
-                let clean = sw.trim_start_matches('-');
+                if sw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                    continue;
+                }
+                let clean = sw.trim().trim_start_matches('-');
                 if let Some((k, v)) = clean.split_once('=') {
-                    cmd.append_switch_with_value(
-                        Some(&CefString::from(k)),
-                        Some(&CefString::from(v)),
-                    );
-                } else if !clean.is_empty() {
+                    if !is_denied_chromium_switch(k) {
+                        cmd.append_switch_with_value(
+                            Some(&CefString::from(k)),
+                            Some(&CefString::from(v)),
+                        );
+                    }
+                } else if !clean.is_empty() && !is_denied_chromium_switch(clean) {
                     cmd.append_switch(Some(&CefString::from(clean)));
                 }
             }
 
+            let allow_dynamic_ext_debug = self.extensions_dir.is_some()
+                && std::env::var("SINGULARITY_DISABLE_DYNAMIC_EXTENSIONS")
+                    .map(|v| v.trim() != "1")
+                    .unwrap_or(true);
             if let Some(io_pipes) = cdp_pipe_io_arg() {
-                // Zero-restart dynamic Chrome Extensions bridge over private in-process Win32
-                // anonymous kernel pipes (zero TCP port, zero external process access).
-                // Extensions are synced live via `Extensions.loadUnpacked` / `Extensions.uninstall`
-                // so Chromium registers them as `kUnpacked` instead of read-only `kCommandLine`.
-                cmd.append_switch(Some(&CefString::from("remote-debugging-pipe")));
-                cmd.append_switch_with_value(
-                    Some(&CefString::from("remote-debugging-io-pipes")),
-                    Some(&CefString::from(io_pipes.as_str())),
-                );
-                cmd.append_switch(Some(&CefString::from("enable-unsafe-extension-debugging")));
+                if allow_dynamic_ext_debug {
+                    // Zero-restart dynamic Chrome Extensions bridge over private in-process Win32
+                    // anonymous kernel pipes (zero TCP port, zero external process access).
+                    // Extensions are synced live via `Extensions.loadUnpacked` / `Extensions.uninstall`
+                    // so Chromium registers them as `kUnpacked` instead of read-only `kCommandLine`.
+                    cmd.append_switch(Some(&CefString::from("remote-debugging-pipe")));
+                    cmd.append_switch_with_value(
+                        Some(&CefString::from("remote-debugging-io-pipes")),
+                        Some(&CefString::from(io_pipes.as_str())),
+                    );
+                    cmd.append_switch(Some(&CefString::from("enable-unsafe-extension-debugging")));
+                } else if let Some(ref ext_dir) = self.extensions_dir {
+                    let enabled = collect_enabled_extension_dirs(ext_dir);
+                    if !enabled.is_empty() {
+                        let joined = enabled
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        cmd.append_switch_with_value(
+                            Some(&CefString::from("load-extension")),
+                            Some(&CefString::from(joined.as_str())),
+                        );
+                    }
+                }
             } else if let Some(ref ext_dir) = self.extensions_dir {
                 let enabled = collect_enabled_extension_dirs(ext_dir);
                 if !enabled.is_empty() {
@@ -7665,13 +7988,35 @@ pub fn maybe_run_cef_subprocess() -> Option<i32> {
     }
 }
 
+fn should_reject_inactive_sandbox_with_policy(
+    disable_sandbox: bool,
+    sandbox_linked: bool,
+    sandbox_active: bool,
+    is_debug_build: bool,
+    allow_unsandboxed_release: bool,
+) -> bool {
+    if disable_sandbox || is_debug_build {
+        return false;
+    }
+    if !sandbox_linked {
+        return !allow_unsandboxed_release;
+    }
+    !sandbox_active
+}
+
 fn should_reject_inactive_sandbox(
     disable_sandbox: bool,
     sandbox_linked: bool,
     sandbox_active: bool,
     is_debug_build: bool,
 ) -> bool {
-    !disable_sandbox && sandbox_linked && !sandbox_active && !is_debug_build
+    should_reject_inactive_sandbox_with_policy(
+        disable_sandbox,
+        sandbox_linked,
+        sandbox_active,
+        is_debug_build,
+        option_env!("SINGULARITY_ALLOW_UNSANDBOXED_RELEASE") == Some("1"),
+    )
 }
 
 /// RAII guard for the single process-wide Chromium Embedded Framework runtime.
@@ -7719,9 +8064,20 @@ impl CefRuntimeGuard {
             false
         };
 
+        let roaming_root_guess = extensions_dir
+            .parent()
+            .unwrap_or(extensions_dir)
+            .to_path_buf();
+        let _ = EXT_ROAMING_ROOT.set(roaming_root_guess);
+
         // Create private in-process Win32 anonymous pipes BEFORE `cef::initialize` so
         // `on_before_command_line_processing` attaches `--remote-debugging-io-pipes`.
-        let _ = init_cdp_pipe_bridge();
+        if let Err(err) = init_cdp_pipe_bridge() {
+            eprintln!(
+                "[singularity-cef] CDP anonymous pipe bridge unavailable ({}); falling back to read-only --load-extension.",
+                err
+            );
+        }
 
         let _ = CEF_ROOT_CACHE_DIR.set(profile_dir.to_path_buf());
         let context_initialized = Arc::new(AtomicBool::new(false));
@@ -7756,10 +8112,14 @@ impl CefRuntimeGuard {
             cfg!(debug_assertions),
         ) {
             teardown_cdp_pipe_bridge();
-            return Err(
-                "Refusing to start Singularity release build: cef_sandbox.lib is linked but cef_sandbox_info_create returned NULL."
-                    .to_string(),
-            );
+            let reason = if cfg!(singularity_cef_sandbox) {
+                "cef_sandbox.lib is linked but cef_sandbox_info_create returned NULL"
+            } else {
+                "cef_sandbox.lib is not linked into this release build (set compile-time SINGULARITY_ALLOW_UNSANDBOXED_RELEASE=1 only for controlled test builds)"
+            };
+            return Err(format!(
+                "Refusing to start Singularity release build unsandboxed: {reason}."
+            ));
         }
         let no_sandbox_flag: ::std::os::raw::c_int = if disable_sandbox {
             eprintln!(
@@ -7846,8 +8206,16 @@ impl CefRuntimeGuard {
             if start.elapsed() >= timeout {
                 return false;
             }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            let wait_dur = remaining.min(std::time::Duration::from_millis(1));
+            if take_cef_pump_needs_reschedule() {
+                continue;
+            }
+            let elapsed = start.elapsed();
+            if elapsed < std::time::Duration::from_millis(20) {
+                std::thread::yield_now();
+                continue;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let wait_dur = remaining.min(std::time::Duration::from_micros(250));
             if let Ok(guard) = self.context_init_signal.0.lock() {
                 if !*guard {
                     let _ = self.context_init_signal.1.wait_timeout(guard, wait_dur);
@@ -7999,7 +8367,14 @@ pub fn create_ui_shell_request_context() -> Option<RequestContext> {
             if ready.load(Ordering::Acquire) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            if take_cef_pump_needs_reschedule() {
+                continue;
+            }
+            if start.elapsed() < std::time::Duration::from_millis(20) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
         }
         if !ready.load(Ordering::Acquire) {
             eprintln!(
@@ -8766,8 +9141,16 @@ impl ClientConfig {
             if map.len() >= 64 {
                 map.retain(|_, ts| now.saturating_sub(*ts) < 15_000);
             }
-            if map.len() >= 64 {
-                map.clear();
+            while map.len() >= 64 {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
             }
             map.insert(url.to_string(), now);
         }
@@ -9236,15 +9619,31 @@ pub fn drain_browsers_before_shutdown(timeout: std::time::Duration) -> usize {
         let _ = mgr.flush_store(None);
     }
     let start = std::time::Instant::now();
+    let force_destroy_after = (effective_timeout / 2)
+        .max(std::time::Duration::from_millis(500))
+        .min(std::time::Duration::from_millis(1500))
+        .min(effective_timeout);
+    let my_pid = std::process::id();
+    let mut destroyed_hwnds: HashSet<isize> = HashSet::new();
     while open_cef_browser_count() > 0 && start.elapsed() < effective_timeout {
         drain_pending_direct_destroy_hwnds();
-        if start.elapsed() >= std::time::Duration::from_millis(50) {
+        if start.elapsed() >= force_destroy_after {
             for &hwnd in &collected_hwnds {
+                if hwnd == 0 || destroyed_hwnds.contains(&hwnd) {
+                    continue;
+                }
                 let ptr = hwnd as *mut core::ffi::c_void;
-                if hwnd != 0 && unsafe { IsWindow(ptr) != 0 } {
-                    unsafe {
-                        let _ = DestroyWindow(ptr);
+                let mut wnd_pid: u32 = 0;
+                if unsafe { IsWindow(ptr) != 0 } {
+                    let _ = unsafe { GetWindowThreadProcessId(ptr, &mut wnd_pid) };
+                    if wnd_pid == my_pid {
+                        destroyed_hwnds.insert(hwnd);
+                        unsafe {
+                            let _ = DestroyWindow(ptr);
+                        }
                     }
+                } else {
+                    destroyed_hwnds.insert(hwnd);
                 }
             }
         }
@@ -9507,9 +9906,47 @@ wrap_life_span_handler! {
             let is_explicit_popup = popup_features
                 .map(|f| f.is_popup != 0 || f.width_set != 0 || f.height_set != 0)
                 .unwrap_or(false);
+            let allow_popup_new_tab_rate = |tab_key: u64| -> bool {
+                static POPUP_RATE: OnceLock<Mutex<HashMap<u64, VecDeque<u64>>>> = OnceLock::new();
+                let now = monotonic_millis();
+                let map = POPUP_RATE.get_or_init(|| Mutex::new(HashMap::new()));
+                let Ok(mut guard) = map.lock() else {
+                    return false;
+                };
+                if guard.len() > 256 {
+                    guard.retain(|_, q| q.back().is_some_and(|&t| now.saturating_sub(t) < 5_000));
+                    while guard.len() > 256 {
+                        if let Some(oldest_key) = guard
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().copied().unwrap_or(0))
+                            .map(|(k, _)| *k)
+                        {
+                            guard.remove(&oldest_key);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let q = guard.entry(tab_key).or_default();
+                while q.front().is_some_and(|&t| now.saturating_sub(t) >= 5_000) {
+                    q.pop_front();
+                }
+                if q.len() >= 3 {
+                    return false;
+                }
+                q.push_back(now);
+                true
+            };
+            let popup_gesture_ok = user_gesture != 0 || is_ctrl_or_mbutton_down_cef();
             if self.cfg.is_ext_popup {
                 let trimmed = url.trim();
                 if starts_with_ignore_ascii_case(trimmed, "chrome-extension://") {
+                    if user_gesture == 0
+                        || is_blocked_local_ipc_url(trimmed, self.cfg.bind_port)
+                        || self.cfg.is_blocked_by_kill_switch(trimmed)
+                    {
+                        return 1;
+                    }
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
                     }
@@ -9517,7 +9954,8 @@ wrap_life_span_handler! {
                         s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     if let Some(client_slot) = client {
-                        let ext_popup_cfg = Arc::new(self.cfg.for_standalone_popup(true, monotonic_millis()));
+                        let ext_popup_cfg =
+                            Arc::new(self.cfg.for_standalone_popup(true, monotonic_millis()));
                         *client_slot = Some(SingularityCefClient::new(ext_popup_cfg));
                     }
                     return 0;
@@ -9532,15 +9970,18 @@ wrap_life_span_handler! {
                         s.background_color = CEF_WEB_BACKGROUND_COLOR;
                     }
                     if let Some(client_slot) = client {
-                        let popup_cfg = Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
+                        let popup_cfg =
+                            Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
                     return 0;
                 }
                 if is_explicit_popup
+                    && user_gesture != 0
                     && parse_http_host_port(trimmed).is_some()
                     && !is_blocked_local_ipc_url(trimmed, self.cfg.bind_port)
                     && !self.cfg.is_blocked_by_kill_switch(trimmed)
+                    && !self.cfg.is_blocked_main_frame_by_adblocker(trimmed)
                 {
                     if let Some(wi) = window_info {
                         wi.runtime_style = RuntimeStyle::ALLOY;
@@ -9553,18 +9994,19 @@ wrap_life_span_handler! {
                     // with `is_ext_popup: false` so `ResourceRequestHandler` (adblocker + local IPC
                     // guard) stays fully enforced on the external web popup!
                     if let Some(client_slot) = client {
-                        let popup_cfg = Arc::new(self.cfg.for_standalone_popup(
-                            false,
-                            if user_gesture != 0 { monotonic_millis() } else { 0 },
-                        ));
+                        let popup_cfg =
+                            Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
                         *client_slot = Some(SingularityCefClient::new(popup_cfg));
                     }
                     return 0;
                 }
                 if !is_explicit_popup
+                    && popup_gesture_ok
                     && parse_http_host_port(trimmed).is_some()
                     && !is_blocked_local_ipc_url(trimmed, self.cfg.bind_port)
                     && !self.cfg.is_blocked_by_kill_switch(trimmed)
+                    && !self.cfg.is_blocked_main_frame_by_adblocker(trimmed)
+                    && allow_popup_new_tab_rate(self.cfg.tab_id())
                 {
                     let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                         || is_ctrl_or_mbutton_down_cef();
@@ -9576,10 +10018,16 @@ wrap_life_span_handler! {
                     return 1;
                 }
             }
+            let url_trimmed = url.trim();
             if target_disposition == WindowOpenDisposition::NEW_PICTURE_IN_PICTURE
                 && !self.cfg.is_ui
+                && user_gesture != 0
+                && (url_trimmed.is_empty()
+                    || url_trimmed.eq_ignore_ascii_case("about:blank")
+                    || starts_with_ignore_ascii_case(url_trimmed, "https://"))
                 && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
                 && !self.cfg.is_blocked_by_kill_switch(&url)
+                && !self.cfg.is_blocked_main_frame_by_adblocker(&url)
             {
                 if let Some(wi) = window_info {
                     wi.runtime_style = RuntimeStyle::ALLOY;
@@ -9588,12 +10036,12 @@ wrap_life_span_handler! {
                     s.background_color = CEF_WEB_BACKGROUND_COLOR;
                 }
                 if let Some(client_slot) = client {
-                    let pip_cfg = Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
+                    let pip_cfg =
+                        Arc::new(self.cfg.for_standalone_popup(false, monotonic_millis()));
                     *client_slot = Some(SingularityCefClient::new(pip_cfg));
                 }
                 return 0;
             }
-            let url_trimmed = url.trim();
             let is_popup_window =
                 is_explicit_popup || target_disposition == WindowOpenDisposition::NEW_POPUP;
             let frame_is_trusted_oauth = frame
@@ -9637,9 +10085,12 @@ wrap_life_span_handler! {
                 return 0;
             }
             if !self.cfg.is_ui
+                && popup_gesture_ok
                 && parse_http_host_port(&url).is_some()
                 && !is_blocked_local_ipc_url(&url, self.cfg.bind_port)
                 && !self.cfg.is_blocked_by_kill_switch(&url)
+                && !self.cfg.is_blocked_main_frame_by_adblocker(&url)
+                && allow_popup_new_tab_rate(self.cfg.tab_id())
             {
                 let background = !is_explicit_popup
                     && (target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
@@ -10493,22 +10944,39 @@ wrap_resource_handler! {
                 return 0;
             }
             let total = self.body.len();
-            let cur = self.cursor.load(Ordering::Acquire);
-            if cur >= total {
-                if let Some(out) = bytes_read {
-                    *out = 0;
+            let want = bytes_to_read as usize;
+            let mut cur = self.cursor.load(Ordering::Acquire);
+            loop {
+                if cur >= total {
+                    if let Some(out) = bytes_read {
+                        *out = 0;
+                    }
+                    return 0;
                 }
-                return 0;
+                let to_copy = want.min(total - cur);
+                let next = cur + to_copy;
+                match self.cursor.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                self.body.as_ptr().add(cur),
+                                data_out,
+                                to_copy,
+                            );
+                        }
+                        if let Some(out) = bytes_read {
+                            *out = to_copy as i32;
+                        }
+                        return 1;
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
-            let to_copy = (bytes_to_read as usize).min(total - cur);
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.body.as_ptr().add(cur), data_out, to_copy);
-            }
-            self.cursor.store(cur + to_copy, Ordering::Release);
-            if let Some(out) = bytes_read {
-                *out = to_copy as i32;
-            }
-            1
         }
 
         fn cancel(&self) {}
@@ -10543,6 +11011,14 @@ unsafe extern "C" fn static_tap_filter(
         return sys::cef_response_filter_status_t::RESPONSE_FILTER_ERROR;
     }
     let rc_impl = rc::RcImpl::<sys::_cef_response_filter_t, Mutex<StaticAssetTapState>>::get(self_);
+    if data_in_size > 0 && data_in.is_null() {
+        if let Ok(mut state) = rc_impl.interface.lock() {
+            state.aborted = true;
+            state.buf.clear();
+            state.guard.complete();
+        }
+        return sys::cef_response_filter_status_t::RESPONSE_FILTER_ERROR;
+    }
     let to_copy = if data_in.is_null() || data_out.is_null() || data_in_size == 0 || data_out_size == 0 {
         0
     } else {
@@ -10581,10 +11057,10 @@ unsafe extern "C" fn static_tap_filter(
             return sys::cef_response_filter_status_t::RESPONSE_FILTER_DONE;
         }
     }
-    if to_copy < data_in_size {
-        sys::cef_response_filter_status_t::RESPONSE_FILTER_NEED_MORE_DATA
-    } else {
+    if data_in_size == 0 {
         sys::cef_response_filter_status_t::RESPONSE_FILTER_DONE
+    } else {
+        sys::cef_response_filter_status_t::RESPONSE_FILTER_NEED_MORE_DATA
     }
 }
 
@@ -10784,13 +11260,12 @@ wrap_resource_request_handler! {
                             .as_deref()
                             .is_some_and(is_local_or_ambiguous_host);
                         let is_http_allowed = parsed_host.as_deref().is_some_and(|h| {
-                            crate::adblock_cache::is_http_exception_cached(h)
-                                || crate::adblock_cache::is_http_exception_cached(&effective_url)
-                                || crate::api_v3::is_http_allowed_for_host_or_url(
-                                    &self.cfg.shared_shell,
-                                    h,
-                                    &effective_url,
-                                )
+                            // Strictly isolated from `threat_guard` / `adblock_cache` and `cert_bypass`.
+                            crate::api_v3::is_http_allowed_for_host_or_url(
+                                &self.cfg.shared_shell,
+                                h,
+                                &effective_url,
+                            )
                         });
                         if !is_local && !is_http_allowed {
                             let upgraded = format!("https://{}", rest);
@@ -10973,11 +11448,21 @@ wrap_resource_request_handler! {
                         etld_raw
                     };
                     let key = (etld.clone(), canon_url.clone());
+                    let req_origin =
+                        cef_str_userfree(req.header_by_name(Some(&CefString::from("Origin"))));
                     if let Some(hit) = static_asset_cache().get(&etld, &canon_url, unix_now()) {
-                        if let Ok(mut slot) = self.cached_hit.lock() {
-                            *slot = Some(hit);
+                        let acao_ok = hit.meta.acao.as_deref().is_none_or(|acao| {
+                            let t = acao.trim();
+                            t.is_empty()
+                                || t == "*"
+                                || (!req_origin.trim().is_empty() && t == req_origin.trim())
+                        });
+                        if acao_ok {
+                            if let Ok(mut slot) = self.cached_hit.lock() {
+                                *slot = Some(hit);
+                            }
+                            return ReturnValue::CONTINUE;
                         }
-                        return ReturnValue::CONTINUE;
                     }
                     let mut is_leader = false;
                     let mut queued_async = false;
@@ -11102,22 +11587,30 @@ wrap_resource_request_handler! {
                     let cc = cef_str_userfree(resp.header_by_name(Some(&CefString::from("cache-control"))));
                     let set_cookie = cef_str_userfree(resp.header_by_name(Some(&CefString::from("set-cookie"))));
                     let cl_raw = cef_str_userfree(resp.header_by_name(Some(&CefString::from("content-length"))));
-                    let cl_ok = cl_raw
-                        .trim()
-                        .parse::<usize>()
-                        .map_or(true, |n| n <= MAX_STATIC_ASSET_BODY_BYTES);
-                    if set_cookie.trim().is_empty() && cl_ok {
+                    let cl_trimmed = cl_raw.trim();
+                    let cl_ok = cl_trimmed.is_empty()
+                        || cl_trimmed
+                            .parse::<usize>()
+                            .is_ok_and(|n| n <= MAX_STATIC_ASSET_BODY_BYTES);
+                    let vary_raw = cef_str_userfree(resp.header_by_name(Some(&CefString::from("vary"))));
+                    let vary_ok = !vary_raw.split(',').any(|tok| {
+                        let t = tok.trim();
+                        !t.is_empty() && !t.eq_ignore_ascii_case("accept-encoding")
+                    });
+                    let acao = cef_str_userfree(resp.header_by_name(Some(&CefString::from("access-control-allow-origin"))));
+                    let acao_trimmed = acao.trim();
+                    let acao_cacheable = acao_trimmed.is_empty() || acao_trimmed == "*";
+                    if set_cookie.trim().is_empty() && cl_ok && vary_ok && acao_cacheable {
                         if let Some(ttl_secs) = parse_static_cache_ttl_secs(&cc) {
                             let mime = cef_str_userfree(resp.mime_type());
                             let etag = cef_str_userfree(resp.header_by_name(Some(&CefString::from("etag"))));
-                            let acao = cef_str_userfree(resp.header_by_name(Some(&CefString::from("access-control-allow-origin"))));
                             let corp = cef_str_userfree(resp.header_by_name(Some(&CefString::from("cross-origin-resource-policy"))));
                             if let Ok(mut slot) = self.sf_meta.lock() {
                                 *slot = Some(StaticAssetMetadata {
                                     content_type: Arc::from(if mime.is_empty() { "application/octet-stream" } else { mime.as_str() }),
                                     etag: if etag.is_empty() { None } else { Some(Arc::from(etag)) },
                                     cache_control: if cc.is_empty() { None } else { Some(Arc::from(cc)) },
-                                    acao: if acao.is_empty() { None } else { Some(Arc::from(acao)) },
+                                    acao: if acao_trimmed.is_empty() { None } else { Some(Arc::from(acao_trimmed)) },
                                     corp: if corp.is_empty() { None } else { Some(Arc::from(corp)) },
                                     status_code: 200,
                                     created_unix: unix_now(),
@@ -11650,6 +12143,7 @@ struct PendingBeforeDownloadFallback {
     emit_started_now: bool,
     downloads: Arc<Mutex<HashMap<u32, TrackedDownload>>>,
     sink: CefEventSink,
+    cancel: Arc<AtomicBool>,
 }
 
 struct PrismHandoffJob {
@@ -11658,10 +12152,13 @@ struct PrismHandoffJob {
     req: crate::prism::PrismDownloadRequest,
     filename_display: String,
     sink: CefEventSink,
+    cancel: Arc<AtomicBool>,
 }
 
-fn spawn_prism_download_handoff_thread(mut job: PrismHandoffJob, cookies: Option<String>) {
-    job.req.cookies = cookies;
+fn spawn_prism_download_handoff_thread(mut job: PrismHandoffJob, cookies: Option<Zeroizing<String>>) {
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
     let dl_id = job.download_id;
     let url_for_err = job.req.url.clone();
     let filename_for_err = job.filename_display.clone();
@@ -11669,7 +12166,17 @@ fn spawn_prism_download_handoff_thread(mut job: PrismHandoffJob, cookies: Option
     let spawned = std::thread::Builder::new()
         .name("sg-prism-handoff".into())
         .spawn(move || {
+            if job.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(c) = cookies {
+                job.req.cookies = Some(c.as_str().to_string());
+                drop(c);
+            }
             let outcome = crate::prism::handoff_download_to_prism(&job.roaming_root, job.req);
+            if job.cancel.load(Ordering::Acquire) {
+                return;
+            }
             (job.sink)(CefCallbackEvent::PrismDownloadHandoffResult {
                 download_id: job.download_id,
                 accepted: outcome.accepted,
@@ -11690,22 +12197,39 @@ fn spawn_prism_download_handoff_thread(mut job: PrismHandoffJob, cookies: Option
 }
 
 struct PrismUrlCookieFinalize {
-    pairs: Mutex<Vec<String>>,
+    pairs: Mutex<Vec<Zeroizing<String>>>,
     total_bytes: AtomicUsize,
     job: Mutex<Option<PrismHandoffJob>>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Drop for PrismUrlCookieFinalize {
     fn drop(&mut self) {
         let Some(job) = self.job.lock().ok().and_then(|mut g| g.take()) else {
+            if let Ok(mut pairs) = self.pairs.lock() {
+                pairs.clear();
+            }
             return;
         };
-        let cookies = self
-            .pairs
-            .lock()
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| v.join("; "));
+        if self.cancel.load(Ordering::Acquire) || job.cancel.load(Ordering::Acquire) {
+            if let Ok(mut pairs) = self.pairs.lock() {
+                pairs.clear();
+            }
+            return;
+        }
+        let cookies = self.pairs.lock().ok().and_then(|mut v| {
+            if v.is_empty() {
+                return None;
+            }
+            let mut joined = Zeroizing::new(String::new());
+            for (idx, part) in v.drain(..).enumerate() {
+                if idx > 0 {
+                    joined.push_str("; ");
+                }
+                joined.push_str(part.as_str());
+            }
+            Some(joined)
+        });
         spawn_prism_download_handoff_thread(job, cookies);
     }
 }
@@ -11723,18 +12247,40 @@ wrap_cookie_visitor! {
             _total: ::std::os::raw::c_int,
             _delete_cookie: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            if self.fin.cancel.load(Ordering::Acquire) {
+                return 0;
+            }
             if let Some(c) = cookie {
-                let name = c.name.to_string();
-                let value = c.value.to_string();
-                if !name.is_empty() && !name.contains(['\r', '\n', ';', '=']) && !value.contains(['\r', '\n']) {
+                if c.httponly != 0 {
+                    return 1;
+                }
+                let domain = c.domain.to_string();
+                let name = Zeroizing::new(c.name.to_string());
+                if is_singularity_loopback_session_cookie_cef(&domain, name.as_str()) {
+                    return 1;
+                }
+                let value = Zeroizing::new(c.value.to_string());
+                if !name.is_empty()
+                    && !name.contains(['\r', '\n', ';', '='])
+                    && !value.contains(['\r', '\n'])
+                {
                     let pair_len = name.len().saturating_add(value.len()).saturating_add(3);
                     let prev = self.fin.total_bytes.fetch_add(pair_len, Ordering::AcqRel);
-                    if prev.saturating_add(pair_len) <= 32 * 1024 {
+                    let mut pushed = false;
+                    if prev.saturating_add(pair_len) <= 4 * 1024 {
                         if let Ok(mut pairs) = self.fin.pairs.lock() {
-                            if pairs.len() < 256 {
-                                pairs.push(format!("{}={}", name, value));
+                            if pairs.len() < 32 {
+                                let mut pair = Zeroizing::new(String::with_capacity(pair_len));
+                                pair.push_str(name.as_str());
+                                pair.push('=');
+                                pair.push_str(value.as_str());
+                                pairs.push(pair);
+                                pushed = true;
                             }
                         }
+                    }
+                    if !pushed {
+                        self.fin.total_bytes.fetch_sub(pair_len, Ordering::AcqRel);
                     }
                 }
             }
@@ -11757,6 +12303,7 @@ thread_local! {
     /// callback (even after a prior `pause()` consumed an older callback handle or before the
     /// first progress tick) immediately invokes `callback.cancel()` and terminates the stream.
     static USER_CANCELED_DOWNLOADS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    static USER_CANCELED_DOWNLOADS_ORDER: RefCell<VecDeque<u32>> = RefCell::new(VecDeque::new());
     /// Recently user-canceled download URLs (15s cooldown) used to block runaway website scripts
     /// from infinitely re-triggering the exact same download without a fresh user gesture.
     static RECENT_CANCELED_DOWNLOAD_URLS: RefCell<HashMap<String, std::time::Instant>> =
@@ -11772,8 +12319,16 @@ fn record_recently_canceled_download_url(url: &str) {
     RECENT_CANCELED_DOWNLOAD_URLS.with(|cell| {
         if let Ok(mut map) = cell.try_borrow_mut() {
             map.retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(15));
-            if map.len() >= 64 {
-                map.clear();
+            while map.len() >= 64 {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
             }
             map.insert(trimmed.to_string(), now);
         }
@@ -11792,6 +12347,19 @@ fn is_recently_canceled_download_url(url: &str) -> bool {
             .and_then(|map| map.get(trimmed).copied())
             .is_some_and(|ts| now.saturating_duration_since(ts) < std::time::Duration::from_secs(15))
     })
+}
+
+fn remove_user_canceled_download(dl_id: u32) {
+    USER_CANCELED_DOWNLOADS.with(|cell| {
+        if let Ok(mut set) = cell.try_borrow_mut() {
+            set.remove(&dl_id);
+        }
+    });
+    USER_CANCELED_DOWNLOADS_ORDER.with(|ord_cell| {
+        if let Ok(mut ord) = ord_cell.try_borrow_mut() {
+            ord.retain(|&id| id != dl_id);
+        }
+    });
 }
 
 fn dispatch_download_callback_action(cb: DownloadItemCallback, action: &str) -> bool {
@@ -11818,10 +12386,20 @@ pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &s
     if act.eq_ignore_ascii_case("cancel") {
         USER_CANCELED_DOWNLOADS.with(|cell| {
             if let Ok(mut set) = cell.try_borrow_mut() {
-                if set.len() >= 256 {
-                    set.clear();
+                if set.insert(cef_id) {
+                    USER_CANCELED_DOWNLOADS_ORDER.with(|ord_cell| {
+                        if let Ok(mut ord) = ord_cell.try_borrow_mut() {
+                            while ord.len() >= 256 {
+                                if let Some(oldest) = ord.pop_front() {
+                                    set.remove(&oldest);
+                                } else {
+                                    break;
+                                }
+                            }
+                            ord.push_back(cef_id);
+                        }
+                    });
                 }
-                set.insert(cef_id);
             }
         });
         let pending_before = PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
@@ -11829,7 +12407,12 @@ pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &s
                 .ok()
                 .and_then(|mut map| map.remove(&cef_id))
         });
-        let had_pending_before = pending_before.is_some();
+        let had_pending_before = if let Some(ref p) = pending_before {
+            p.cancel.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        };
         drop(pending_before);
         // Collect and remove ALL matching callbacks outside any RefCell borrow before invoking
         // `cb.cancel()` so CEF re-entrancy into `on_download_updated` can never hit a live borrow.
@@ -11854,11 +12437,7 @@ pub fn cef_control_download_for_browser(browser_id: i32, cef_id: u32, action: &s
         return had_cb;
     }
     if act.eq_ignore_ascii_case("resume") {
-        USER_CANCELED_DOWNLOADS.with(|cell| {
-            if let Ok(mut set) = cell.try_borrow_mut() {
-                set.remove(&cef_id);
-            }
-        });
+        remove_user_canceled_download(cef_id);
     }
     let cb_opt = ACTIVE_DOWNLOAD_CALLBACKS.with(|cell| {
         cell.try_borrow().ok().and_then(|map| {
@@ -12007,7 +12586,23 @@ fn choose_unique_path_in_dir(dir: &Path, filename: &str) -> (PathBuf, String) {
             return (candidate, candidate_name);
         }
     }
-    (first, clean_name.to_string())
+    static UNIQUE_DL_SEQ: AtomicU64 = AtomicU64::new(0);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    loop {
+        let seq = UNIQUE_DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate_name = if ext.is_empty() {
+            format!("{stem} ({ts_ms}-{seq})")
+        } else {
+            format!("{stem} ({ts_ms}-{seq}).{ext}")
+        };
+        let candidate = dir.join(&candidate_name);
+        if !candidate.exists() {
+            return (candidate, candidate_name);
+        }
+    }
 }
 
 wrap_download_handler! {
@@ -12070,7 +12665,7 @@ wrap_download_handler! {
             let (custom_download_dir, ask_where_to_save, prism_enabled, is_private, roaming_root) =
                 self.cfg
                     .shared_shell
-                    .lock()
+                    .try_lock()
                     .map(|shell| {
                         (
                             shell.roaming.profile.download_dir.clone(),
@@ -12080,7 +12675,15 @@ wrap_download_handler! {
                             shell.roaming.root_dir().to_path_buf(),
                         )
                     })
-                    .unwrap_or_else(|_| (None, false, false, true, PathBuf::new()));
+                    .unwrap_or_else(|_| {
+                        (
+                            None,
+                            false,
+                            false,
+                            self.cfg.is_private,
+                            self.cfg.roaming_root.as_ref().clone(),
+                        )
+                    });
 
             let (default_dest_path, default_filename) = (self.cfg.download_resolver)(&suggested, &uri);
             let (dest_path, filename) = if let Some(valid_dir) = custom_download_dir
@@ -12140,6 +12743,7 @@ wrap_download_handler! {
                 && crate::prism::is_prism_interceptable_url(&effective_url)
                 && crate::prism::is_prism_available_for_handoff(&roaming_root)
             {
+                let cancel = Arc::new(AtomicBool::new(false));
                 let fallback = PendingBeforeDownloadFallback {
                     callback: cb.clone(),
                     effective_url: effective_url.clone(),
@@ -12149,13 +12753,17 @@ wrap_download_handler! {
                     emit_started_now,
                     downloads: Arc::clone(&self.cfg.downloads),
                     sink: Arc::clone(&self.cfg.sink),
+                    cancel: Arc::clone(&cancel),
                 };
                 let replaced = PENDING_BEFORE_DOWNLOAD_CALLBACKS.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
                         .and_then(|mut map| map.insert(dl_id, fallback))
                 });
-                drop(replaced);
+                if let Some(prev) = replaced {
+                    prev.cancel.store(true, Ordering::Release);
+                    drop(prev);
+                }
 
                 let prism_req = crate::prism::PrismDownloadRequest {
                     url: effective_url.clone(),
@@ -12176,17 +12784,20 @@ wrap_download_handler! {
                     req: prism_req,
                     filename_display: filename,
                     sink: Arc::clone(&self.cfg.sink),
+                    cancel: Arc::clone(&cancel),
                 };
                 if let Some(mgr) = cookie_manager_get_global_manager(None) {
                     let fin = Arc::new(PrismUrlCookieFinalize {
                         pairs: Mutex::new(Vec::new()),
                         total_bytes: AtomicUsize::new(0),
                         job: Mutex::new(Some(job)),
+                        cancel,
                     });
                     let mut visitor = SingularityPrismUrlCookieVisitor::new(fin);
+                    // SECURITY: never export HttpOnly cookies to external processes (`include_http_only = 0`).
                     let _ = mgr.visit_url_cookies(
                         Some(&CefString::from(effective_url.as_str())),
-                        1,
+                        0,
                         Some(&mut visitor),
                     );
                 } else {
@@ -12317,11 +12928,7 @@ wrap_download_handler! {
                 });
                 drop(removed);
                 if raw_is_canceled || is_complete {
-                    USER_CANCELED_DOWNLOADS.with(|cell| {
-                        if let Ok(mut set) = cell.try_borrow_mut() {
-                            set.remove(&dl_id);
-                        }
-                    });
+                    remove_user_canceled_download(dl_id);
                 }
             } else if let Some(cb) = callback {
                 // Keep callback live for both in-progress AND paused/interrupted items until
@@ -13621,6 +14228,10 @@ pub fn resolve_pending_before_download_cef(download_id: u32, accepted: bool) {
     let Some(entry) = pending else {
         return;
     };
+    if entry.cancel.load(Ordering::Acquire) {
+        drop(entry);
+        return;
+    }
     if accepted {
         PRISM_ACCEPTED_DOWNLOADS.with(|cell| {
             if let Ok(mut set) = cell.try_borrow_mut() {
@@ -13698,6 +14309,11 @@ fn drain_cef_thread_local_callbacks() {
     USER_CANCELED_DOWNLOADS.with(|cell| {
         if let Ok(mut set) = cell.try_borrow_mut() {
             set.clear();
+        }
+    });
+    USER_CANCELED_DOWNLOADS_ORDER.with(|cell| {
+        if let Ok(mut ord) = cell.try_borrow_mut() {
+            ord.clear();
         }
     });
     RECENT_CANCELED_DOWNLOAD_URLS.with(|cell| {
@@ -13925,23 +14541,33 @@ wrap_client! {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .trim();
-                        if is_valid_tab_capture_session_id(session_id) {
+                        let ext_id = extract_chrome_extension_id(&frame_url);
+                        let permitted = !self.cfg.is_private
+                            && ext_id.as_deref().is_some_and(|id| {
+                                extension_has_tab_capture_permission(&self.cfg.roaming_root, id)
+                            });
+                        if permitted && is_valid_tab_capture_session_id(session_id) {
                             let bid = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
-                            register_browser_tab_capture_session(bid, session_id);
-                            let sink = Arc::clone(&self.cfg.sink);
-                            let sid_cb = session_id.to_string();
-                            let _ = crate::wasapi_loopback::start_wasapi_loopback_capture(
-                                session_id.to_string(),
-                                Arc::new(move |sample_rate, channels, pcm_b64| {
-                                    (sink)(CefCallbackEvent::ExtensionTabCapturePcm {
-                                        session_id: sid_cb.clone(),
-                                        sample_rate,
-                                        channels,
-                                        pcm_b64,
-                                    });
-                                    true
-                                }),
-                            );
+                            if register_browser_tab_capture_session(bid, session_id) {
+                                let sink = Arc::clone(&self.cfg.sink);
+                                let sid_cb = session_id.to_string();
+                                if crate::wasapi_loopback::start_wasapi_loopback_capture(
+                                    session_id.to_string(),
+                                    Arc::new(move |sample_rate, channels, pcm_b64| {
+                                        (sink)(CefCallbackEvent::ExtensionTabCapturePcm {
+                                            session_id: sid_cb.clone(),
+                                            sample_rate,
+                                            channels,
+                                            pcm_b64,
+                                        });
+                                        true
+                                    }),
+                                )
+                                .is_err()
+                                {
+                                    let _ = unregister_browser_tab_capture_session(bid, session_id);
+                                }
+                            }
                         }
                     }
                     "tab_capture_stop" => {
@@ -13951,8 +14577,10 @@ wrap_client! {
                             .unwrap_or("")
                             .trim();
                         if is_valid_tab_capture_session_id(session_id) {
-                            unregister_browser_tab_capture_session(session_id);
-                            crate::wasapi_loopback::stop_wasapi_loopback_capture(session_id);
+                            let bid = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+                            if unregister_browser_tab_capture_session(bid, session_id) {
+                                crate::wasapi_loopback::stop_wasapi_loopback_capture(session_id);
+                            }
                         }
                     }
                     "ext_offscreen_created" => {
@@ -14058,40 +14686,41 @@ wrap_client! {
                 let Some((frame_host, frame_port)) = parse_http_host_port(&frame_url) else {
                     return 1;
                 };
-                let body = Zeroizing::new(
-                    msg.argument_list()
-                        .filter(|a| a.size() > 0)
-                        .map(|a| cef_str_userfree(a.string(0)))
-                        .unwrap_or_default(),
-                );
+                let body = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree_zeroizing(a.string(0)))
+                    .unwrap_or_else(|| Zeroizing::new(String::new()));
                 if body.is_empty() || body.len() > 8_192 {
                     return 1;
                 }
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                #[derive(serde::Deserialize)]
+                struct PwFormPayload {
+                    #[serde(default)]
+                    username: String,
+                    #[serde(default)]
+                    password: String,
+                    #[serde(default)]
+                    is_registration: bool,
+                }
+                impl Drop for PwFormPayload {
+                    fn drop(&mut self) {
+                        self.password.zeroize();
+                    }
+                }
+                let Ok(mut parsed) = serde_json::from_str::<PwFormPayload>(body.as_str()) else {
                     return 1;
                 };
-                let password = Zeroizing::new(
-                    val.get("password")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                );
+                drop(body);
+                let password = Zeroizing::new(std::mem::take(&mut parsed.password));
                 if password.is_empty() || password.len() > 1024 {
                     return 1;
                 }
-                let username = val
-                    .get("username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let username = parsed.username.trim().to_string();
                 if username.len() > 512 {
                     return 1;
                 }
-                let is_registration = val
-                    .get("is_registration")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let is_registration = parsed.is_registration;
                 // Derive authoritative origin & domain from browser-verified `frame_url`
                 let scheme = if starts_with_ignore_ascii_case(&frame_url, "https://") {
                     "https"
@@ -14605,6 +15234,7 @@ impl CefBrowserHandle {
         let script =
             crate::api_v3::build_vault_autofill_script(&live_origin, username, password);
         let code = CefString::from(script.as_str());
+        drop(script);
         let src = CefString::from("singularity://vault/autofill");
         frame.execute_java_script(Some(&code), Some(&src), 0);
         true
@@ -16712,11 +17342,15 @@ pub fn clear_all_cookies_cef() {
     let deleted = Arc::new(AtomicUsize::new(0));
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let fin = Arc::new(CookieDeleteVisitorFinalize {
-        done,
+        done: Arc::clone(&done),
         flush_manager: Some(mgr.clone()),
     });
     let mut visitor = SingularityTimeRangeCookieDeleteVisitor::new(i64::MIN, deleted, fin);
-    let _ = mgr.visit_all_cookies(Some(&mut visitor));
+    let visited = mgr.visit_all_cookies(Some(&mut visitor)) != 0;
+    drop(visitor);
+    if visited {
+        let _ = wait_condvar_flag(&done, std::time::Duration::from_millis(2000));
+    }
 }
 
 struct CookieListFinalize {
@@ -16856,6 +17490,10 @@ wrap_cookie_visitor! {
         ) -> ::std::os::raw::c_int {
             if let Some(c) = cookie {
                 let dom = c.domain.to_string();
+                let name = c.name.to_string();
+                if is_singularity_loopback_session_cookie_cef(&dom, &name) {
+                    return 1;
+                }
                 let clean = dom.trim().trim_start_matches('.').to_ascii_lowercase();
                 let matches = clean == self.target_domain
                     || (clean.len() > self.target_domain.len()
@@ -16898,6 +17536,9 @@ wrap_cookie_visitor! {
                     .trim_start_matches('.')
                     .to_ascii_lowercase();
                 let name = c.name.to_string();
+                if is_singularity_loopback_session_cookie_cef(&dom, &name) {
+                    return 1;
+                }
                 let raw_path = c.path.to_string();
                 let path = if raw_path.trim().is_empty() {
                     "/".to_string()
@@ -16919,21 +17560,22 @@ wrap_cookie_visitor! {
     }
 }
 
-fn wait_condvar_flag(pair: &Arc<(Mutex<bool>, Condvar)>, timeout: std::time::Duration) {
+fn wait_condvar_flag(pair: &Arc<(Mutex<bool>, Condvar)>, timeout: std::time::Duration) -> bool {
     let (lock, cvar) = &**pair;
     let Ok(mut finished) = lock.lock() else {
-        return;
+        return false;
     };
     let start = std::time::Instant::now();
     while !*finished {
         let Some(rem) = timeout.checked_sub(start.elapsed()) else {
-            break;
+            return false;
         };
-        let Ok((next, _)) = cvar.wait_timeout(finished, rem) else {
-            break;
-        };
-        finished = next;
+        match cvar.wait_timeout(finished, rem) {
+            Ok((next, _)) => finished = next,
+            Err(_) => return false,
+        }
     }
+    true
 }
 
 /// Lists all Chromium cookies grouped by domain (STRICTLY metadata only — NEVER reads `value`).
@@ -17037,14 +17679,24 @@ pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Dura
     };
 
     let start = std::time::Instant::now();
-    let urls = [
-        format!("https://{}/", clean_dom),
-        format!("http://{}/", clean_dom),
-    ];
-    let cb_deleted = delete_cookies_for_urls_sync(&mgr, &urls, None, start, timeout);
+    let is_loopback_dom = clean_dom == "127.0.0.1"
+        || clean_dom == "localhost"
+        || clean_dom == "::1"
+        || clean_dom == "[::1]"
+        || clean_dom.ends_with(".localhost");
+    let cb_deleted = if is_loopback_dom {
+        0
+    } else {
+        let urls = [
+            format!("https://{}/", clean_dom),
+            format!("http://{}/", clean_dom),
+        ];
+        delete_cookies_for_urls_sync(&mgr, &urls, None, start, timeout)
+    };
 
     // Subdomain & path sweep for any cookies scoped to `.domain` or `sub.domain`.
     let vis_deleted = Arc::new(AtomicUsize::new(0));
+    let mut vis_completed = false;
     if let Some(rem) = timeout.checked_sub(start.elapsed()) {
         let vis_done = Arc::new((Mutex::new(false), Condvar::new()));
         let fin = Arc::new(CookieDeleteVisitorFinalize {
@@ -17058,12 +17710,15 @@ pub fn delete_cookies_for_domain_cef_sync(domain: &str, timeout: std::time::Dura
         );
         if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
             drop(visitor);
-            wait_condvar_flag(&vis_done, rem);
+            vis_completed = wait_condvar_flag(&vis_done, rem);
         }
     }
 
-    let _ = mgr.flush_store(None);
-    let total = cb_deleted.saturating_add(vis_deleted.load(Ordering::Acquire));
+    let vis_count = vis_deleted.load(Ordering::Acquire);
+    if cb_deleted > 0 || (vis_completed && vis_count > 0) {
+        let _ = mgr.flush_store(None);
+    }
+    let total = cb_deleted.saturating_add(vis_count);
     total.min(u32::MAX as usize) as u32
 }
 
@@ -17078,6 +17733,9 @@ pub fn delete_single_cookie_cef_sync(
     let clean_dom = domain.trim().trim_start_matches('.').to_ascii_lowercase();
     let clean_name = name.trim();
     if !is_valid_cookie_domain_token(&clean_dom) || clean_name.is_empty() {
+        return false;
+    }
+    if is_singularity_loopback_session_cookie_cef(&clean_dom, clean_name) {
         return false;
     }
     let eff_path = {
@@ -17099,7 +17757,10 @@ pub fn delete_single_cookie_cef_sync(
         format!("https://{}{}", clean_dom, eff_path),
         format!("http://{}{}", clean_dom, eff_path),
     ];
-    let mut total = delete_cookies_for_urls_sync(&mgr, &urls, Some(clean_name), start, timeout);
+    let cb_deleted = delete_cookies_for_urls_sync(&mgr, &urls, Some(clean_name), start, timeout);
+    let mut total = cb_deleted;
+    let mut vis_completed = false;
+    let mut vis_count = 0usize;
     if total == 0 {
         if let Some(rem) = timeout.checked_sub(start.elapsed()) {
             let vis_deleted = Arc::new(AtomicUsize::new(0));
@@ -17117,13 +17778,14 @@ pub fn delete_single_cookie_cef_sync(
             );
             if mgr.visit_all_cookies(Some(&mut visitor)) != 0 {
                 drop(visitor);
-                wait_condvar_flag(&vis_done, rem);
+                vis_completed = wait_condvar_flag(&vis_done, rem);
             }
-            total = total.saturating_add(vis_deleted.load(Ordering::Acquire));
+            vis_count = vis_deleted.load(Ordering::Acquire);
+            total = total.saturating_add(vis_count);
         }
     }
 
-    if total > 0 {
+    if cb_deleted > 0 || (vis_completed && vis_count > 0) {
         let _ = mgr.flush_store(None);
     }
     total > 0
@@ -17407,13 +18069,17 @@ fn cdp_try_enqueue_write(
     bytes: Vec<u8>,
 ) -> Result<(), std::sync::mpsc::TrySendError<(u64, Vec<u8>)>> {
     CDP_WRITE_QUEUE_DEPTH.fetch_add(1, Ordering::AcqRel);
-    match bridge.write_tx.try_send((id, bytes)) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            CDP_WRITE_QUEUE_DEPTH.fetch_sub(1, Ordering::AcqRel);
-            Err(err)
-        }
+    let res = match bridge.write_tx.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(tx) => tx.try_send((id, bytes)),
+            None => Err(std::sync::mpsc::TrySendError::Disconnected((id, bytes))),
+        },
+        Err(_) => Err(std::sync::mpsc::TrySendError::Disconnected((id, bytes))),
+    };
+    if res.is_err() {
+        CDP_WRITE_QUEUE_DEPTH.fetch_sub(1, Ordering::AcqRel);
     }
+    res
 }
 
 /// Bounded LRU map for non-extension auto-attached SW sessions waiting for
@@ -17661,58 +18327,106 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if !cdp_sid.is_empty() && is_valid_tab_capture_session_id(session_id) {
-            register_cdp_tab_capture_session(cdp_sid, session_id);
+        let ext_id = ext_worker_ext_ids_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(cdp_sid).cloned());
+        let permitted = ext_id.as_deref().is_some_and(|id| {
+            EXT_ROAMING_ROOT
+                .get()
+                .is_some_and(|root| extension_has_tab_capture_permission(root, id))
+        });
+        if permitted
+            && !cdp_sid.is_empty()
+            && is_valid_tab_capture_session_id(session_id)
+            && register_cdp_tab_capture_session(cdp_sid, session_id)
+        {
+            static PCM_CDP_TX: OnceLock<
+                std::sync::mpsc::SyncSender<(String, String, u32, u16, String, Arc<AtomicUsize>)>,
+            > = OnceLock::new();
+            let pcm_tx = PCM_CDP_TX.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                    String,
+                    String,
+                    u32,
+                    u16,
+                    String,
+                    Arc<AtomicUsize>,
+                )>(8);
+                let _ = std::thread::Builder::new()
+                    .name("singularity-tabcap-cdp".into())
+                    .stack_size(512 * 1024)
+                    .spawn(move || {
+                        while let Ok((target_cdp_sid, sid_cb, sample_rate, channels, pcm_b64, errs)) =
+                            rx.recv()
+                        {
+                            let still_attached = ext_worker_sessions_set()
+                                .lock()
+                                .map(|reg| reg.contains(&target_cdp_sid))
+                                .unwrap_or(false);
+                            if !still_attached {
+                                continue;
+                            }
+                            let Ok(sid_lit) = serde_json::to_string(&sid_cb) else {
+                                continue;
+                            };
+                            let Ok(pcm_lit) = serde_json::to_string(&pcm_b64) else {
+                                continue;
+                            };
+                            let expr = format!(
+                                "try{{globalThis.__sgTabCaptureOnPcm&&globalThis.__sgTabCaptureOnPcm({{\"sessionId\":{},\"sampleRate\":{},\"channels\":{},\"pcm\":{}}})}}catch(_){{}}",
+                                sid_lit, sample_rate, channels, pcm_lit
+                            );
+                            match cdp_call_session(
+                                Some(&target_cdp_sid),
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": expr,
+                                    "silent": true,
+                                    "returnByValue": false
+                                }),
+                                std::time::Duration::from_millis(500),
+                                false,
+                            ) {
+                                Ok(_) => errs.store(0, Ordering::Relaxed),
+                                Err(_) => {
+                                    errs.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                        }
+                    });
+                tx
+            });
             let target_cdp_sid = cdp_sid.to_string();
             let sid_cb = session_id.to_string();
             let consecutive_errors = Arc::new(AtomicUsize::new(0));
-            let _ = crate::wasapi_loopback::start_wasapi_loopback_capture(
+            let tx = pcm_tx.clone();
+            if crate::wasapi_loopback::start_wasapi_loopback_capture(
                 session_id.to_string(),
                 Arc::new(move |sample_rate, channels, pcm_b64| {
                     let still_attached = ext_worker_sessions_set()
                         .lock()
                         .map(|reg| reg.contains(&target_cdp_sid))
                         .unwrap_or(false);
-                    if !still_attached {
+                    if !still_attached || consecutive_errors.load(Ordering::Acquire) >= 3 {
                         return false;
                     }
-                    let Ok(payload_str) = serde_json::to_string(&serde_json::json!({
-                        "sessionId": sid_cb,
-                        "sampleRate": sample_rate,
-                        "channels": channels,
-                        "pcm": pcm_b64,
-                    })) else {
-                        return true;
-                    };
-                    let Ok(json_lit) = serde_json::to_string(&payload_str) else {
-                        return true;
-                    };
-                    let expr = format!(
-                        "try{{globalThis.__sgTabCaptureOnPcm&&globalThis.__sgTabCaptureOnPcm({})}}catch(_){{}}",
-                        json_lit
-                    );
-                    match cdp_call_session(
-                        Some(&target_cdp_sid),
-                        "Runtime.evaluate",
-                        serde_json::json!({
-                            "expression": expr,
-                            "silent": true,
-                            "returnByValue": false
-                        }),
-                        std::time::Duration::from_millis(500),
-                        false,
-                    ) {
-                        Ok(_) => {
-                            consecutive_errors.store(0, Ordering::Relaxed);
-                            true
-                        }
-                        Err(_) => {
-                            let errs = consecutive_errors.fetch_add(1, Ordering::AcqRel) + 1;
-                            errs < 3
-                        }
-                    }
+                    // Never block the WASAPI audio callback thread; drop frame on backpressure.
+                    let _ = tx.try_send((
+                        target_cdp_sid.clone(),
+                        sid_cb.clone(),
+                        sample_rate,
+                        channels,
+                        pcm_b64,
+                        Arc::clone(&consecutive_errors),
+                    ));
+                    true
                 }),
-            );
+            )
+            .is_err()
+            {
+                let _ = unregister_cdp_tab_capture_session(cdp_sid, session_id);
+            }
         }
         return;
     }
@@ -17722,8 +18436,9 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if is_valid_tab_capture_session_id(session_id) {
-            unregister_cdp_tab_capture_session(session_id);
+        if is_valid_tab_capture_session_id(session_id)
+            && unregister_cdp_tab_capture_session(cdp_sid, session_id)
+        {
             crate::wasapi_loopback::stop_wasapi_loopback_capture(session_id);
         }
         return;
@@ -17971,6 +18686,11 @@ fn dispatch_cdp_frame(
                                 }
                             }
                         }
+                        if let Some(ext_id) = extract_chrome_extension_id(&target_url) {
+                            if let Ok(mut ids) = ext_worker_ext_ids_map().lock() {
+                                ids.insert(sid.to_string(), ext_id);
+                            }
+                        }
                         enqueue_cdp_attached_target(CdpAttachedEvent {
                             session_id: sid.to_string(),
                             target_id,
@@ -18018,6 +18738,9 @@ fn dispatch_cdp_frame(
                     if let Ok(mut reg) = ext_worker_sessions_set().lock() {
                         reg.remove(sid);
                     }
+                    if let Ok(mut ids) = ext_worker_ext_ids_map().lock() {
+                        ids.remove(sid);
+                    }
                     stop_cdp_tab_capture_sessions(sid);
                 }
             }
@@ -18027,7 +18750,7 @@ fn dispatch_cdp_frame(
 }
 
 struct CdpPipeBridge {
-    write_tx: std::sync::mpsc::SyncSender<(u64, Vec<u8>)>,
+    write_tx: Mutex<Option<std::sync::mpsc::SyncSender<(u64, Vec<u8>)>>>,
     chrome_io_arg: String,
     pending: Arc<Mutex<CdpPendingMap>>,
     auto_detach_on_reply: Arc<Mutex<AutoDetachLru>>,
@@ -18035,6 +18758,12 @@ struct CdpPipeBridge {
     alive: Arc<AtomicBool>,
     chrome_read_raw: AtomicUsize,
     chrome_write_raw: AtomicUsize,
+    rust_read_cancel_raw: Arc<Mutex<usize>>,
+    rust_write_cancel_raw: Arc<Mutex<usize>>,
+    writer_done: Arc<(Mutex<bool>, Condvar)>,
+    reader_done: Arc<(Mutex<bool>, Condvar)>,
+    writer_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    reader_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 static CDP_PIPE_BRIDGE: OnceLock<RwLock<Option<Arc<CdpPipeBridge>>>> = OnceLock::new();
@@ -18067,6 +18796,23 @@ fn teardown_cdp_pipe_bridge() {
     };
     if let Some(bridge) = taken {
         bridge.alive.store(false, Ordering::Release);
+        if let Ok(mut tx_slot) = bridge.write_tx.lock() {
+            drop(tx_slot.take());
+        }
+        if let Ok(raw) = bridge.rust_read_cancel_raw.lock() {
+            if *raw != 0 && *raw != usize::MAX {
+                unsafe {
+                    let _ = CancelIoEx(*raw as *mut core::ffi::c_void, std::ptr::null_mut());
+                }
+            }
+        }
+        if let Ok(raw) = bridge.rust_write_cancel_raw.lock() {
+            if *raw != 0 && *raw != usize::MAX {
+                unsafe {
+                    let _ = CancelIoEx(*raw as *mut core::ffi::c_void, std::ptr::null_mut());
+                }
+            }
+        }
         if let Ok(mut map) = bridge.pending.lock() {
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err("CDP pipe bridge torn down".into()));
@@ -18088,14 +18834,25 @@ fn teardown_cdp_pipe_bridge() {
                 let _ = CloseHandle(cw as *mut core::ffi::c_void);
             }
         }
+        let wait_and_join = |done: &Arc<(Mutex<bool>, Condvar)>,
+                             handle_slot: &Mutex<Option<std::thread::JoinHandle<()>>>| {
+            let finished = wait_condvar_flag(done, std::time::Duration::from_millis(500));
+            if finished {
+                if let Some(h) = handle_slot.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = h.join();
+                }
+            }
+        };
+        wait_and_join(&bridge.writer_done, &bridge.writer_handle);
+        wait_and_join(&bridge.reader_done, &bridge.reader_handle);
         drop(bridge);
     }
 }
 
-fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
+fn init_cdp_pipe_bridge() -> Result<Arc<CdpPipeBridge>, String> {
     if let Some(existing) = current_cdp_bridge() {
         if existing.alive.load(Ordering::Acquire) {
-            return Some(existing);
+            return Ok(existing);
         }
     }
 
@@ -18110,10 +18867,15 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
         )
     } == 0
     {
-        return None;
+        return Err(format!(
+            "CreatePipe #1 failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    let chrome_read = OwnedHandle::from_raw(raw_chrome_read)?;
-    let rust_write = OwnedHandle::from_raw(raw_rust_write)?;
+    let chrome_read = OwnedHandle::from_raw(raw_chrome_read)
+        .ok_or_else(|| "CreatePipe #1 returned invalid chrome_read handle".to_string())?;
+    let rust_write = OwnedHandle::from_raw(raw_rust_write)
+        .ok_or_else(|| "CreatePipe #1 returned invalid rust_write handle".to_string())?;
 
     let mut raw_rust_read: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut raw_chrome_write: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -18126,29 +18888,42 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
         )
     } == 0
     {
-        return None;
+        return Err(format!(
+            "CreatePipe #2 failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    let rust_read = OwnedHandle::from_raw(raw_rust_read)?;
-    let chrome_write = OwnedHandle::from_raw(raw_chrome_write)?;
+    let rust_read = OwnedHandle::from_raw(raw_rust_read)
+        .ok_or_else(|| "CreatePipe #2 returned invalid rust_read handle".to_string())?;
+    let chrome_write = OwnedHandle::from_raw(raw_chrome_write)
+        .ok_or_else(|| "CreatePipe #2 returned invalid chrome_write handle".to_string())?;
 
     let cr_val = chrome_read.raw_usize();
     let cw_val = chrome_write.raw_usize();
     if cr_val > u32::MAX as usize || cw_val > u32::MAX as usize {
         // All 4 OwnedHandles close automatically on Drop.
-        return None;
+        return Err(format!(
+            "Win32 pipe HANDLE exceeds u32::MAX (chrome_read=0x{cr_val:x}, chrome_write=0x{cw_val:x})"
+        ));
     }
 
     let pending: Arc<Mutex<CdpPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
     let auto_detach_on_reply: Arc<Mutex<AutoDetachLru>> =
         Arc::new(Mutex::new(AutoDetachLru::new()));
     let alive = Arc::new(AtomicBool::new(true));
+    let rust_write_cancel_raw = Arc::new(Mutex::new(rust_write.raw_usize()));
+    let rust_read_cancel_raw = Arc::new(Mutex::new(rust_read.raw_usize()));
+    let writer_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
     let (write_tx, write_rx) =
         std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(CDP_WRITE_QUEUE_CAPACITY);
 
     // Dedicated bounded writer thread so blocking Win32 `WriteFile` NEVER stalls the UI thread.
     let writer_pending = Arc::clone(&pending);
     let writer_alive = Arc::clone(&alive);
-    if std::thread::Builder::new()
+    let writer_cancel_raw = Arc::clone(&rust_write_cancel_raw);
+    let writer_done_sig = Arc::clone(&writer_done);
+    let writer_handle = std::thread::Builder::new()
         .name("singularity-cdp-writer".into())
         .spawn(move || {
             let write_handle = rust_write;
@@ -18192,17 +18967,23 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
                     break;
                 }
             }
-            // `write_handle` drops here and calls `CloseHandle`.
+            if let Ok(mut raw) = writer_cancel_raw.lock() {
+                *raw = 0;
+                drop(write_handle);
+            }
+            if let Ok(mut finished) = writer_done_sig.0.lock() {
+                *finished = true;
+                writer_done_sig.1.notify_all();
+            }
         })
-        .is_err()
-    {
-        return None;
-    }
+        .map_err(|e| format!("Failed spawning singularity-cdp-writer: {e}"))?;
 
     let reader_pending = Arc::clone(&pending);
     let reader_auto_detach = Arc::clone(&auto_detach_on_reply);
     let reader_alive = Arc::clone(&alive);
-    if std::thread::Builder::new()
+    let reader_cancel_raw = Arc::clone(&rust_read_cancel_raw);
+    let reader_done_sig = Arc::clone(&reader_done);
+    let reader_handle = match std::thread::Builder::new()
         .name("singularity-cdp-reader".into())
         .spawn(move || {
             let read_handle = rust_read;
@@ -18295,14 +19076,24 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
             if let Ok(mut map) = reader_auto_detach.lock() {
                 let _ = map.drain_all();
             }
-            // `read_handle` drops here and calls `CloseHandle`.
-        })
-        .is_err()
-    {
-        // Dropping `write_tx` signals the writer thread to exit and close `rust_write`;
-        // `chrome_read` and `chrome_write` drop and close automatically.
-        return None;
-    }
+            if let Ok(mut raw) = reader_cancel_raw.lock() {
+                *raw = 0;
+                drop(read_handle);
+            }
+            if let Ok(mut finished) = reader_done_sig.0.lock() {
+                *finished = true;
+                reader_done_sig.1.notify_all();
+            }
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(write_tx);
+            if wait_condvar_flag(&writer_done, std::time::Duration::from_millis(500)) {
+                let _ = writer_handle.join();
+            }
+            return Err(format!("Failed spawning singularity-cdp-reader: {e}"));
+        }
+    };
 
     // Ownership of Chromium's pipe ends transfers to Chromium's in-process DevTools pipe
     // handler once `cef::initialize` succeeds; keep raw handles until then so teardown on
@@ -18311,7 +19102,7 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
     let cw_owned = chrome_write.into_raw();
 
     let bridge = Arc::new(CdpPipeBridge {
-        write_tx,
+        write_tx: Mutex::new(Some(write_tx)),
         chrome_io_arg: format!("{},{}", cr_owned as u32, cw_owned as u32),
         pending,
         auto_detach_on_reply,
@@ -18319,12 +19110,18 @@ fn init_cdp_pipe_bridge() -> Option<Arc<CdpPipeBridge>> {
         alive,
         chrome_read_raw: AtomicUsize::new(cr_owned),
         chrome_write_raw: AtomicUsize::new(cw_owned),
+        rust_read_cancel_raw,
+        rust_write_cancel_raw,
+        writer_done,
+        reader_done,
+        writer_handle: Mutex::new(Some(writer_handle)),
+        reader_handle: Mutex::new(Some(reader_handle)),
     });
     let mut slot = cdp_bridge_slot()
         .write()
         .unwrap_or_else(|e| e.into_inner());
     *slot = Some(Arc::clone(&bridge));
-    Some(bridge)
+    Ok(bridge)
 }
 
 fn cdp_pipe_io_arg() -> Option<String> {
@@ -23556,13 +24353,16 @@ mod tests {
                 disallowed_ui_route
             );
         }
-        // Release builds with static cef_sandbox.lib linked MUST refuse to start if sandbox init returns NULL;
-        // CEF 150 builds without legacy cef_sandbox.lib (replaced upstream by CEF_USE_BOOTSTRAP) log a warning and proceed.
-        assert!(should_reject_inactive_sandbox(false, true, false, false));
-        assert!(!should_reject_inactive_sandbox(false, true, true, false));
-        assert!(!should_reject_inactive_sandbox(false, false, false, false));
-        assert!(!should_reject_inactive_sandbox(false, true, false, true));
-        assert!(!should_reject_inactive_sandbox(true, true, false, true));
+        // Release builds fail closed unless cef_sandbox.lib is linked and initializes cleanly,
+        // or the controlled compile-time policy override SINGULARITY_ALLOW_UNSANDBOXED_RELEASE=1 is set.
+        assert!(should_reject_inactive_sandbox_with_policy(false, true, false, false, false));
+        assert!(should_reject_inactive_sandbox_with_policy(false, true, false, false, true));
+        assert!(!should_reject_inactive_sandbox_with_policy(false, true, true, false, false));
+        assert!(should_reject_inactive_sandbox_with_policy(false, false, false, false, false));
+        assert!(!should_reject_inactive_sandbox_with_policy(false, false, false, false, true));
+        assert!(!should_reject_inactive_sandbox_with_policy(false, true, false, true, false));
+        assert!(!should_reject_inactive_sandbox_with_policy(false, false, false, true, false));
+        assert!(!should_reject_inactive_sandbox_with_policy(true, true, false, true, false));
         assert_eq!(
             classify_ui_browser_navigation("about:blank", port),
             UiBrowserNavigationAction::AllowInUi

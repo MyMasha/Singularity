@@ -32,12 +32,24 @@ fn main() {
     }
 
     if has_cli_flag(&args, "--mullvad-direct-proxy") {
-        let allowlist_path = cli_flag_value(&args, "--allowlist")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("mullvad_bypass_allowlist.json"));
+        let raw_allowlist = match cli_flag_value(&args, "--allowlist") {
+            Some(v) => v,
+            None => {
+                eprintln!("Missing required --allowlist <PATH> for --mullvad-direct-proxy");
+                std::process::exit(2);
+            }
+        };
+        let allowlist_path = match validate_smoke_path(std::path::Path::new(raw_allowlist), false) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Refused unsafe --allowlist path: {}", err);
+                std::process::exit(2);
+            }
+        };
         let parent_pid = cli_flag_value(&args, "--parent-pid")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
+        // Diverges (`-> !`): helper process always exits explicitly inside this function.
         singularity_ui::mullvad_cli::run_mullvad_direct_proxy_helper(allowlist_path, parent_pid);
     }
 
@@ -226,6 +238,7 @@ fn main() {
             }
             if let Err(err) = singularity_ui::updater::bootstrap_missing_cef_runtime() {
                 singularity_ui::updater::show_missing_cef_error_dialog(&err);
+                std::process::exit(1);
             }
             return;
         }
@@ -269,11 +282,15 @@ fn main() {
     ) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to boot Singularity Browser Engine: {}", e);
-            if smoke_test_cef {
-                std::process::exit(1);
+            if !smoke_test_cef {
+                singularity_ui::crash_guard::record_runtime_diagnostic("startup_error", &e);
             }
-            return;
+            eprintln!("Failed to boot Singularity Browser Engine: {}", e);
+            #[cfg(target_os = "windows")]
+            if let Some(handle) = cef_preload_handle {
+                let _ = handle.join();
+            }
+            std::process::exit(1);
         }
     };
 
@@ -356,7 +373,9 @@ fn main() {
     }
 
     if let Err(err) = run_interactive_browser_app(shell) {
+        singularity_ui::crash_guard::record_runtime_diagnostic("runtime_error", &err);
         eprintln!("Singularity runtime error: {}", err);
+        std::process::exit(1);
     }
 }
 
@@ -430,13 +449,30 @@ fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Validates a CLI path supplied to `--smoke-log`, `--smoke-cef-log`, or `--smoke-profile`:
-/// rejects empty paths, NUL bytes, symbolic links/reparse points on the target or any existing
-/// ancestor directory, and mismatched file/directory types.
+/// Validates a CLI path supplied to `--allowlist`, `--cef-log`, `--smoke-log`, `--smoke-cef-log`,
+/// or `--smoke-profile`: rejects empty paths, control/NUL bytes, Windows UNC/device prefixes,
+/// relative paths, `'..'` traversal components, symbolic links/reparse points on the target or
+/// any existing ancestor directory, and mismatched file/directory types.
 fn validate_smoke_path(path: &std::path::Path, expect_dir: bool) -> Result<std::path::PathBuf, String> {
     let raw = path.to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Err("path is empty or contains NUL byte".into());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("path is empty or contains control/NUL bytes".into());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("refusing UNC or device path".into());
+    }
+    if !path.is_absolute() {
+        return Err(format!("path must be absolute, got '{}'", trimmed));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing parent-directory traversal ('..') in '{}'",
+            trimmed
+        ));
     }
     for ancestor in path.ancestors().skip(1) {
         if ancestor.as_os_str().is_empty() {
@@ -532,24 +568,53 @@ fn create_private_smoke_profile_dir(roaming_root: &std::path::Path) -> Result<st
 fn write_smoke_log_no_symlink(log_path: &std::path::Path, contents: &str) -> Result<(), String> {
     use std::io::Write;
     let validated = validate_smoke_path(log_path, false)?;
+    let mut f = open_smoke_log_no_follow(&validated)?;
+    f.set_len(0)
+        .map_err(|e| format!("failed truncating smoke log: {}", e))?;
+    f.write_all(contents.as_bytes())
+        .map_err(|e| format!("failed writing smoke log: {}", e))
+}
+
+fn open_smoke_log_no_follow(path: &std::path::Path) -> Result<std::fs::File, String> {
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+        const O_NOFOLLOW: i32 = 0x0000_8000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64"))
+        ))]
+        const O_NOFOLLOW: i32 = 0x0002_0000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
     }
-    let mut f = opts
-        .open(&validated)
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f = opts
+        .open(path)
         .map_err(|e| format!("failed opening smoke log: {}", e))?;
     let opened_meta = f
         .metadata()
         .map_err(|e| format!("failed inspecting opened smoke log: {}", e))?;
-    if !opened_meta.is_file() {
-        return Err("refusing non-regular smoke log target".into());
+    if is_symlink_or_reparse_point(&opened_meta) || !opened_meta.is_file() {
+        return Err("refusing symlink, reparse point, or non-regular smoke log target".into());
     }
-    f.write_all(contents.as_bytes())
-        .map_err(|e| format!("failed writing smoke log: {}", e))
+    Ok(f)
 }
 
 #[cfg(test)]

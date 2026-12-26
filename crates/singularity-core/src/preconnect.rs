@@ -5,7 +5,11 @@ use crate::blocker::{FilterDecision, NetworkResourceType, UBlockNetworkEngine};
 use crate::memory_pressure::{
     AdaptiveMemoryMode, MemoryPressureLevel, MemoryPressureReaction, MemoryPressureReactor,
 };
-use crate::net_util::{normalize_host_cow, starts_with_ascii_ci, to_ascii_lowercase_cow};
+use crate::net_util::{
+    host_ends_in_ipv4_number, is_non_global_ip, normalize_host_cow, parse_non_canonical_ipv4,
+    starts_with_ascii_ci, to_ascii_lowercase_cow,
+};
+use std::net::IpAddr;
 use crate::power::{PowerAdaptationDecision, PowerPolicyReactor};
 use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
@@ -23,6 +27,47 @@ fn is_valid_origin_host(host: &str) -> bool {
                 || c.is_whitespace()
                 || matches!(c, '/' | '\\' | '?' | '#' | '@')
         })
+}
+
+fn is_allowed_preconnect_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if !is_valid_origin_host(trimmed) {
+        return false;
+    }
+    // Reject explicit `:port`, malformed brackets, and unbracketed IPv6 literals.
+    // Only allow a bare hostname/IPv4 or a bracketed IPv6 literal without a port.
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((v6_str, "")) = rest.split_once(']') else {
+            return false;
+        };
+        let Ok(ip) = v6_str.parse::<IpAddr>() else {
+            return false;
+        };
+        return !is_non_global_ip(ip);
+    }
+    if trimmed.contains([':', '[', ']']) {
+        return false;
+    }
+    let norm = normalize_host_cow(trimmed);
+    if norm.is_empty()
+        || norm.contains('%')
+        || norm == "localhost"
+        || norm.ends_with(".localhost")
+        || norm.ends_with(".local")
+        || norm.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = norm.parse::<IpAddr>() {
+        return !is_non_global_ip(ip);
+    }
+    if let Some(v4) = parse_non_canonical_ipv4(&norm) {
+        return !is_non_global_ip(IpAddr::V4(v4));
+    }
+    if host_ends_in_ipv4_number(&norm) {
+        return false;
+    }
+    true
 }
 
 /// Normalizes a full URL or bare hostname into a valid lowercase origin host.
@@ -144,7 +189,7 @@ impl SpeculationPolicyGate {
     ) -> SpeculationDecision {
         let host = target_host.trim();
         let url_trimmed = target_url.trim();
-        if !is_valid_origin_host(host)
+        if !is_allowed_preconnect_host(host)
             || url_trimmed.is_empty()
             || url_trimmed.chars().any(|c| c.is_control())
             || !(starts_with_ascii_ci(url_trimmed, "https://")
@@ -157,6 +202,7 @@ impl SpeculationPolicyGate {
         if norm_url_host.is_empty()
             || norm_target_host.is_empty()
             || norm_url_host.as_ref() != norm_target_host.as_ref()
+            || !is_allowed_preconnect_host(norm_url_host.as_ref())
         {
             return SpeculationDecision::DeniedInvalidOrigin;
         }
@@ -203,8 +249,9 @@ impl SpeculationPolicyGate {
         first_party_host: &str,
         blocker: &UBlockNetworkEngine,
     ) -> SpeculationDecision {
-        let purpose = SpeculationPurpose::parse_sec_purpose_header(sec_purpose_header)
-            .unwrap_or(SpeculationPurpose::Prefetch);
+        let Some(purpose) = SpeculationPurpose::parse_sec_purpose_header(sec_purpose_header) else {
+            return SpeculationDecision::DeniedInvalidOrigin;
+        };
         self.evaluate_speculation(purpose, target_url, target_host, first_party_host, blocker)
     }
 }
@@ -317,10 +364,10 @@ impl SpeculativePreConnectPool {
         }
 
         let host_trimmed = target_origin_host.trim();
-        if !is_valid_origin_host(host_trimmed) {
+        if !is_allowed_preconnect_host(host_trimmed) {
             return None;
         }
-        let host_cow = to_ascii_lowercase_cow(host_trimmed);
+        let host_cow = normalize_host_cow(host_trimmed);
         if let Some(existing) = self.warm_sessions.get_mut(host_cow.as_ref()) {
             existing.tls13_zero_rtt_ticket_ready = true;
             existing.h3_quic_stream_warm = true;

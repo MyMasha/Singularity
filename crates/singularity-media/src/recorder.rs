@@ -16,6 +16,61 @@ use std::path::{Path, PathBuf};
 /// Disk streaming mode (`start_file_recording`) bypasses this ceiling via `BufWriter<File>`.
 pub const MAX_RECORDING_BYTES: usize = 256 * 1024 * 1024;
 
+/// Conservative per-packet heap allocator overhead added to `size_of::<RamPacket>()`
+/// when accounting RAM recording capacity (covers malloc chunk metadata / alignment).
+const RAM_PACKET_ALLOC_OVERHEAD_BYTES: usize = 16;
+
+/// Maximum PCM payload size representable in a standard 32-bit RIFF/WAVE container (`u32::MAX - 36`).
+const MAX_WAV_DATA_BYTES: u64 = (u32::MAX - 36) as u64;
+
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn validate_output_ancestors(parent: &Path) -> Result<(), RecorderError> {
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            anc,
+            p if p == Path::new("/var") || p == Path::new("/tmp") || p == Path::new("/etc")
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
+                    return Err(RecorderError::InvalidParameters(
+                        "Refused symlinked, reparse-point, or non-directory output ancestor path"
+                            .into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(RecorderError::InvalidParameters(format!(
+                    "Failed to inspect output ancestor path: {}",
+                    e
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Maximum buffered cluster size in RAM during EBML disk streaming before flushing to disk.
 const DISK_EBML_CLUSTER_FLUSH_BYTES: usize = 64 * 1024;
 
@@ -187,6 +242,7 @@ pub struct DirectStreamRecorder {
     tab_id: Option<u64>,
     drm_protected_tab: bool,
     disk_sink: Option<DiskStreamSink>,
+    last_error: Option<RecorderError>,
 }
 
 impl Default for DirectStreamRecorder {
@@ -221,6 +277,7 @@ impl DirectStreamRecorder {
             tab_id: None,
             drm_protected_tab: false,
             disk_sink: None,
+            last_error: None,
         }
     }
 
@@ -330,6 +387,7 @@ impl DirectStreamRecorder {
             }
         }
         self.disk_sink = None;
+        self.last_error = None;
         self.is_recording = true;
         self.target_format = Some(format);
         self.audio_only = self.explicit_audio_only || format.is_audio_only();
@@ -393,18 +451,22 @@ impl DirectStreamRecorder {
             )));
         }
         if let Some(parent) = path_buf.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(meta) = std::fs::symlink_metadata(parent) {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(RecorderError::InvalidParameters(
-                        "Refused symlinked or non-directory output parent path".into(),
-                    ));
-                }
-            }
+            validate_output_ancestors(parent)?;
         }
-        if std::fs::symlink_metadata(&path_buf).is_ok() {
-            return Err(RecorderError::InvalidParameters(
-                "Refused to overwrite existing file or symlink at recording destination".into(),
-            ));
+        match std::fs::symlink_metadata(&path_buf) {
+            Ok(_) => {
+                return Err(RecorderError::InvalidParameters(
+                    "Refused to overwrite existing file or symlink at recording destination"
+                        .into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(RecorderError::InvalidParameters(format!(
+                    "Failed to inspect recording destination: {}",
+                    e
+                )));
+            }
         }
 
         let effective_audio_only = audio_only || container.is_audio_only();
@@ -431,6 +493,24 @@ impl DirectStreamRecorder {
             .create_new(true)
             .open(&path_buf)
             .map_err(|e| RecorderError::IoError(format!("Failed to create output file: {}", e)))?;
+        let fmeta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path_buf);
+                return Err(RecorderError::IoError(format!(
+                    "Failed to inspect created output file: {}",
+                    e
+                )));
+            }
+        };
+        if !fmeta.file_type().is_file() || is_windows_reparse_point(&fmeta) {
+            drop(file);
+            let _ = std::fs::remove_file(&path_buf);
+            return Err(RecorderError::InvalidParameters(
+                "Refused non-regular or reparse-point output file handle".into(),
+            ));
+        }
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
 
         let init_res: Result<DiskFormatState, RecorderError> = match container {
@@ -500,11 +580,23 @@ impl DirectStreamRecorder {
             }
         };
 
+        // Finalize any already-active disk recording before replacing `self.disk_sink` so its
+        // container headers are patched and no open/truncated file descriptor is leaked.
+        if self.disk_sink.is_some() {
+            if let Err(err) = self.stop_and_finalize_file() {
+                drop(writer);
+                let _ = std::fs::remove_file(&path_buf);
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+
         self.video_width = eff_w;
         self.video_height = eff_h;
         self.audio_only = effective_audio_only;
         self.explicit_audio_only = false;
         self.target_format = Some(container);
+        self.last_error = None;
         self.reset_session_counters();
         self.disk_sink = Some(DiskStreamSink {
             path: path_buf,
@@ -537,60 +629,102 @@ impl DirectStreamRecorder {
             return false;
         }
 
-        if let Some(sink) = self.disk_sink.as_mut() {
-            let write_res: std::io::Result<()> = match &mut sink.state {
-                DiskFormatState::Ebml {
-                    cluster_base_ts_ms,
-                    cluster_opened,
-                    current_cluster_body,
-                    ..
-                } => (|| {
-                    if !*cluster_opened {
-                        *cluster_base_ts_ms = pts_ms;
-                        current_cluster_body.clear();
-                        push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
-                        *cluster_opened = true;
-                    } else if pts_ms < *cluster_base_ts_ms
-                        || pts_ms.saturating_sub(*cluster_base_ts_ms) > i16::MAX as u64
-                        || current_cluster_body.len() >= DISK_EBML_CLUSTER_FLUSH_BYTES
-                    {
-                        write_ebml_element_to(
-                            &mut sink.writer,
-                            &[0x1F, 0x43, 0xB6, 0x75],
-                            current_cluster_body,
-                        )?;
-                        current_cluster_body.clear();
-                        *cluster_base_ts_ms = pts_ms;
-                        push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
-                    }
-
-                    let rel_i16 =
-                        pts_ms.saturating_sub(*cluster_base_ts_ms).min(i16::MAX as u64) as i16;
-                    push_ebml_simple_block(current_cluster_body, rel_i16, is_keyframe, packet_bytes);
-                    Ok(())
-                })(),
-                DiskFormatState::Mp4 { samples, .. } => {
-                    if samples.len() >= MAX_MP4_DISK_SAMPLES {
-                        Err(std::io::Error::other(
-                            "MP4 disk sample index cap reached",
-                        ))
-                    } else {
-                        let res = sink.writer.write_all(packet_bytes);
-                        if res.is_ok() {
-                            samples.push(Mp4DiskSampleRecord {
-                                size: packet_bytes.len().min(u32::MAX as usize) as u32,
-                                pts_ms,
-                                dts_ms,
-                            });
+        if self.disk_sink.is_some() {
+            let current_payload_bytes = self.total_payload_bytes_u64;
+            let mut reject_reason: Option<String> = None;
+            let write_res: std::io::Result<()> = {
+                let sink = self.disk_sink.as_mut().expect("checked is_some");
+                match &mut sink.state {
+                    DiskFormatState::Ebml {
+                        cluster_base_ts_ms,
+                        cluster_opened,
+                        current_cluster_body,
+                        ..
+                    } => (|| {
+                        if !*cluster_opened {
+                            *cluster_base_ts_ms = pts_ms;
+                            current_cluster_body.clear();
+                            push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
+                            *cluster_opened = true;
+                        } else if pts_ms < *cluster_base_ts_ms
+                            || pts_ms.saturating_sub(*cluster_base_ts_ms) > i16::MAX as u64
+                            || current_cluster_body.len() >= DISK_EBML_CLUSTER_FLUSH_BYTES
+                        {
+                            write_ebml_element_to(
+                                &mut sink.writer,
+                                &[0x1F, 0x43, 0xB6, 0x75],
+                                current_cluster_body,
+                            )?;
+                            current_cluster_body.clear();
+                            *cluster_base_ts_ms = pts_ms;
+                            push_ebml_uint(current_cluster_body, &[0xE7], *cluster_base_ts_ms);
                         }
-                        res
+
+                        let rel_i16 =
+                            pts_ms.saturating_sub(*cluster_base_ts_ms).min(i16::MAX as u64) as i16;
+                        push_ebml_simple_block(
+                            current_cluster_body,
+                            rel_i16,
+                            is_keyframe,
+                            packet_bytes,
+                        );
+                        Ok(())
+                    })(),
+                    DiskFormatState::Mp4 { samples, .. } => {
+                        match u32::try_from(packet_bytes.len()) {
+                            Err(_) => {
+                                reject_reason =
+                                    Some("MP4 sample size exceeds u32::MAX stsz limit".into());
+                                Ok(())
+                            }
+                            Ok(_) if samples.len() >= MAX_MP4_DISK_SAMPLES => {
+                                reject_reason = Some("MP4 disk sample index cap reached".into());
+                                Ok(())
+                            }
+                            Ok(sample_size) => {
+                                let res = sink.writer.write_all(packet_bytes);
+                                if res.is_ok() {
+                                    samples.push(Mp4DiskSampleRecord {
+                                        size: sample_size,
+                                        pts_ms,
+                                        dts_ms,
+                                    });
+                                }
+                                res
+                            }
+                        }
+                    }
+                    DiskFormatState::Wav => {
+                        if current_payload_bytes.saturating_add(packet_bytes.len() as u64)
+                            > MAX_WAV_DATA_BYTES
+                        {
+                            reject_reason = Some(
+                                "WAV payload exceeds 4 GiB RIFF/WAVE size limit".into(),
+                            );
+                            Ok(())
+                        } else {
+                            sink.writer.write_all(packet_bytes)
+                        }
                     }
                 }
-                DiskFormatState::Wav => sink.writer.write_all(packet_bytes),
             };
 
-            if write_res.is_err() {
+            if let Some(reason) = reject_reason {
+                // Pre-write rejection: previous bytes remain consistent, so finalize headers and
+                // close the file descriptor cleanly before reporting the error.
                 self.is_recording = false;
+                let _ = self.stop_and_finalize_file();
+                self.last_error = Some(RecorderError::InvalidParameters(reason));
+                return false;
+            }
+
+            if let Err(err) = write_res {
+                // Real I/O write error: close the active file descriptor immediately without
+                // writing further corrupt cluster/header data and preserve the root error.
+                self.is_recording = false;
+                self.disk_sink.take();
+                self.reset_session_counters();
+                self.last_error = Some(io_err(err));
                 return false;
             }
 
@@ -599,29 +733,34 @@ impl DirectStreamRecorder {
         }
 
         // Bounded RAM recording mode
+        if self.target_format == Some(StreamContainerFormat::FragmentedMp4)
+            && u32::try_from(packet_bytes.len()).is_err()
+        {
+            self.is_recording = false;
+            self.last_error = Some(RecorderError::InvalidParameters(
+                "MP4 sample size exceeds u32::MAX stsz limit".into(),
+            ));
+            return false;
+        }
         let limit = if self.max_capacity_bytes == 0 {
             MAX_RECORDING_BYTES
         } else {
             self.max_capacity_bytes
         };
-        let exceeds_cap = if packet_bytes.is_empty() {
-            let packet_meta_bytes = std::mem::size_of::<RamPacket>().max(8);
-            self.total_bytes_captured
-                .saturating_add(
-                    self.captured_packets
-                        .len()
-                        .saturating_add(1)
-                        .saturating_mul(packet_meta_bytes),
-                )
-                > limit
-        } else {
-            self.total_bytes_captured.saturating_add(packet_bytes.len()) > limit
-        };
-        if exceeds_cap {
+        let packet_cost = std::mem::size_of::<RamPacket>()
+            .saturating_add(RAM_PACKET_ALLOC_OVERHEAD_BYTES)
+            .saturating_add(packet_bytes.len());
+        if self.total_bytes_captured.saturating_add(packet_cost) > limit {
             self.is_recording = false;
             return false;
         }
-        self.record_packet_stats(packet_bytes.len(), pts_ms);
+        self.total_bytes_captured = self.total_bytes_captured.saturating_add(packet_cost);
+        self.total_payload_bytes_u64 = self
+            .total_payload_bytes_u64
+            .saturating_add(packet_bytes.len() as u64);
+        self.packet_count = self.packet_count.saturating_add(1);
+        self.first_pts_ms = Some(self.first_pts_ms.map_or(pts_ms, |f| f.min(pts_ms)));
+        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
         self.captured_packets.push(RamPacket {
             data: packet_bytes.to_vec(),
             meta: RecordedPacketMeta {
@@ -734,7 +873,13 @@ impl DirectStreamRecorder {
             }
             DiskFormatState::Wav => {
                 sink.writer.flush().map_err(io_err)?;
-                let data_u32 = payload_bytes.min((u32::MAX - 36) as u64) as u32;
+                if payload_bytes > MAX_WAV_DATA_BYTES {
+                    return Err(RecorderError::InvalidParameters(format!(
+                        "WAV payload ({} bytes) exceeds 4 GiB RIFF/WAVE limit ({} bytes)",
+                        payload_bytes, MAX_WAV_DATA_BYTES
+                    )));
+                }
+                let data_u32 = payload_bytes as u32;
                 let riff_size = data_u32.saturating_add(36);
                 sink.writer.seek(SeekFrom::Start(4)).map_err(io_err)?;
                 sink.writer
@@ -787,7 +932,9 @@ impl DirectStreamRecorder {
             return Vec::new();
         }
         if self.disk_sink.is_some() {
-            let _ = self.stop_and_finalize_file();
+            if let Err(err) = self.stop_and_finalize_file() {
+                self.last_error = Some(err);
+            }
             return Vec::new();
         }
 
@@ -859,6 +1006,11 @@ impl DirectStreamRecorder {
 
     pub fn is_audio_only(&self) -> bool {
         self.audio_only
+    }
+
+    /// Returns the most recent disk write or finalization error recorded on a non-`Result` path.
+    pub fn last_error(&self) -> Option<&RecorderError> {
+        self.last_error.as_ref()
     }
 }
 
@@ -1174,7 +1326,10 @@ fn mux_wav_pcm_container(
     let total_data: usize = packets
         .iter()
         .fold(0usize, |acc, p| acc.saturating_add(p.data.len()));
-    let data_u32 = total_data.min((u32::MAX - 36) as usize) as u32;
+    if (total_data as u64) > MAX_WAV_DATA_BYTES {
+        return Vec::new();
+    }
+    let data_u32 = total_data as u32;
     let header = build_wav_header(data_u32, sample_rate_hz, channels, bits_per_sample);
 
     let mut out = Vec::with_capacity(44usize.saturating_add(total_data));
@@ -1520,9 +1675,12 @@ fn mux_iso_bmff_mp4_container(packets: &[RamPacket], params: TrackStreamParams) 
     let mut total_payload: usize = 0;
     let mut records = Vec::with_capacity(packets.len());
     for pkt in packets {
+        let Ok(sample_size) = u32::try_from(pkt.data.len()) else {
+            return Vec::new();
+        };
         total_payload = total_payload.saturating_add(pkt.data.len());
         records.push(Mp4DiskSampleRecord {
-            size: pkt.data.len().min(u32::MAX as usize) as u32,
+            size: sample_size,
             pts_ms: pkt.meta.pts_ms,
             dts_ms: pkt.meta.dts_ms,
         });

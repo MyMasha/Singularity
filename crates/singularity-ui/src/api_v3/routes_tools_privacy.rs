@@ -3,6 +3,7 @@ use super::{
     host_matches_domain, jbool, jstr, jstr_opt, jstr_or, normalize_history_domain, ok_json,
     ok_true, parse_canonical_http_origin, try_resp, validate_bounded_str, validate_http_url,
     validate_nonempty_str, ApiRouteModule, CookieDomainSummary, CookieMetadataItem, RouteContext,
+    CEF_DOWNLOAD_CONTROL_HOOK,
 };
 #[cfg(not(target_os = "windows"))]
 use super::{build_pinned_https_curl_command, parse_curl_http_response, run_curl_bounded};
@@ -22,12 +23,183 @@ use singularity_core::{
     FingerprintProtectionLevel, SiteShieldsPolicy, UBlockNetworkEngine,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_NOTE_MARKDOWN_BYTES: usize = 256 * 1024;
 const MAX_PAGE_HTML_BYTES: usize = 512 * 1024;
+
+struct FilterListUpdateJobState {
+    in_flight: bool,
+    pending_rerun: bool,
+    pending_target_id: Option<String>,
+    job_id: u64,
+    last_started_unix: u64,
+    last_finished_unix: Option<u64>,
+    last_updated: Vec<serde_json::Value>,
+    last_errors: Vec<serde_json::Value>,
+}
+
+impl Default for FilterListUpdateJobState {
+    fn default() -> Self {
+        Self {
+            in_flight: false,
+            pending_rerun: false,
+            pending_target_id: None,
+            job_id: 0,
+            last_started_unix: 0,
+            last_finished_unix: None,
+            last_updated: Vec::new(),
+            last_errors: Vec::new(),
+        }
+    }
+}
+
+/// Serializes all adblocker rebuilds and `custom_adblock_rules.txt` read-modify-writes.
+/// Lock hierarchy: `adblock_rebuild_lock -> shell_mutex`.
+fn adblock_rebuild_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn filter_list_update_job_state() -> &'static Mutex<FilterListUpdateJobState> {
+    static STATE: OnceLock<Mutex<FilterListUpdateJobState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(FilterListUpdateJobState::default()))
+}
+
+fn spawn_filter_list_update_worker(shell_mutex: Arc<Mutex<SingularityBrowserShell>>) {
+    let spawn_res = std::thread::Builder::new()
+        .name("filter-list-update".to_string())
+        .spawn(move || loop {
+            let target_id = {
+                let mut st = filter_list_update_job_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !st.pending_rerun {
+                    st.in_flight = false;
+                    break;
+                }
+                st.pending_rerun = false;
+                st.pending_target_id.take()
+            };
+
+            let (targets, roaming_root, kill_switch) = {
+                let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let subs: Vec<(String, String)> = shell
+                    .core
+                    .adblocker
+                    .subscriptions()
+                    .iter()
+                    .filter(|s| match target_id.as_deref() {
+                        Some(tid) => s.id == tid,
+                        None => s.enabled,
+                    })
+                    .map(|s| (s.id.clone(), s.source_url.clone()))
+                    .collect();
+                (
+                    subs,
+                    shell.roaming.root_dir().to_path_buf(),
+                    Arc::clone(shell.core.mullvad_vpn.kill_switch()),
+                )
+            };
+
+            let lists_dir = roaming_root.join("filter_lists");
+            let mut updated = Vec::new();
+            let mut errors = Vec::new();
+            let mut fetched: Vec<(String, String)> = Vec::new();
+
+            if let Err(e) = std::fs::create_dir_all(&lists_dir) {
+                errors.push(serde_json::json!({
+                    "id": target_id.as_deref().unwrap_or("*"),
+                    "error": format!("Failed to create filter_lists directory: {}", e),
+                }));
+            } else {
+                for (id, source_url) in targets {
+                    if !is_safe_filter_list_id(&id) {
+                        errors.push(serde_json::json!({
+                            "id": id,
+                            "error": "Invalid filter list id",
+                        }));
+                        continue;
+                    }
+                    match fetch_filter_list_https_safe(&source_url, &kill_switch) {
+                        Ok(text) => fetched.push((id, text)),
+                        Err(err_msg) => {
+                            errors.push(serde_json::json!({ "id": id, "error": err_msg }));
+                        }
+                    }
+                }
+            }
+
+            if !fetched.is_empty() {
+                let _rebuild_guard = adblock_rebuild_lock();
+                let mut persisted = Vec::with_capacity(fetched.len());
+                for (id, text) in fetched {
+                    let out_path = lists_dir.join(format!("{}.txt", id));
+                    match crate::roaming_store::atomic_write(&out_path, text.as_bytes()) {
+                        Ok(()) => persisted.push((id, text)),
+                        Err(e) => {
+                            errors.push(serde_json::json!({
+                                "id": id,
+                                "error": format!("Failed to persist filter list: {}", e),
+                            }));
+                        }
+                    }
+                }
+                if !persisted.is_empty() {
+                    let mut cloned_engine = shell_mutex
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .core
+                        .adblocker
+                        .clone();
+                    let now = unix_now();
+                    for (id, text) in persisted {
+                        let stats = cloned_engine.update_subscription_content(
+                            &id,
+                            &text,
+                            None,
+                            None,
+                            now,
+                        );
+                        updated.push(serde_json::json!({
+                            "id": id,
+                            "rules_added": stats.map(|s| s.total_added).unwrap_or(0),
+                            "bytes": text.len(),
+                        }));
+                    }
+                    shell_mutex
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .swap_rebuilt_adblocker(cloned_engine);
+                }
+            }
+
+            let mut st = filter_list_update_job_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.last_updated = updated;
+            st.last_errors = errors;
+            st.last_finished_unix = Some(unix_now());
+            if !st.pending_rerun {
+                st.in_flight = false;
+                break;
+            }
+        });
+    if let Err(e) = spawn_res {
+        let mut st = filter_list_update_job_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
+        st.pending_rerun = false;
+        st.last_finished_unix = Some(unix_now());
+        st.last_errors = vec![serde_json::json!({
+            "id": "*",
+            "error": format!("Failed to spawn filter list update worker: {}", e),
+        })];
+    }
+}
 
 #[cfg(test)]
 use super::{clear_cef_cookie_control_hook, register_cef_cookie_control_hook, CefCookieControlHook};
@@ -37,8 +209,6 @@ use crate::history_store::VisitTransitionType;
 use rand_core::{OsRng, RngCore};
 #[cfg(test)]
 use std::path::PathBuf;
-#[cfg(test)]
-use std::sync::OnceLock;
 #[cfg(test)]
 use zeroize::Zeroizing;
 
@@ -511,7 +681,14 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "selected",
                 2048
             ));
-            match build_text_fragment_url(url, jstr(&body, "page_text"), selected) {
+            let page_text = jstr(&body, "page_text");
+            if page_text.len() > MAX_PAGE_HTML_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "page_text payload exceeds maximum size",
+                ));
+            }
+            match build_text_fragment_url(url, page_text, selected) {
                 Some(frag_url) => ok_json(&serde_json::json!({ "ok": true, "url": frag_url })),
                 None => err_json("400 Bad Request", "Unable to build text fragment"),
             }
@@ -552,8 +729,16 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/page_tools/diff" => {
             let body = try_resp!(ctx.post_json());
+            let left = jstr(&body, "left");
+            let right = jstr(&body, "right");
+            if left.len() > MAX_PAGE_HTML_BYTES || right.len() > MAX_PAGE_HTML_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Diff payload exceeds maximum size",
+                ));
+            }
             ok_json(&serde_json::json!({
-                "lines": compute_line_diff(jstr(&body, "left"), jstr(&body, "right"))
+                "lines": compute_line_diff(left, right)
             }))
         }
         "/api/page_tools/jsonpath" => {
@@ -573,7 +758,14 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         "/api/page_tools/xml" => {
             let body = try_resp!(ctx.post_json());
             let xpath = try_resp!(validate_bounded_str(jstr(&body, "xpath"), "xpath", 512, false));
-            match parse_xml_tree(jstr(&body, "xml")) {
+            let xml = jstr(&body, "xml");
+            if xml.len() > MAX_PAGE_HTML_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "XML payload exceeds maximum size",
+                ));
+            }
+            match parse_xml_tree(xml) {
                 Ok(root) => {
                     let nodes = if xpath.is_empty() {
                         Vec::new()
@@ -750,8 +942,19 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
                 return Some(err_json("400 Bad Request", "Missing boolean enabled field"));
             };
-            let (state_json_bytes, lists_dir, rebuild_snapshot) = {
+            let _rebuild_guard = adblock_rebuild_lock();
+            let (prev_enabled, state_json_bytes, lists_dir, rebuild_snapshot) = {
                 let mut shell = ctx.lock_shell();
+                let Some(prev) = shell
+                    .core
+                    .adblocker
+                    .subscriptions()
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.enabled)
+                else {
+                    return Some(err_json("404 Not Found", "Filter list subscription not found"));
+                };
                 if !shell.core.adblocker.set_subscription_enabled(id, enabled) {
                     return Some(err_json("404 Not Found", "Filter list subscription not found"));
                 }
@@ -763,16 +966,39 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     .map(|s| (s.id.as_str(), s.enabled))
                     .collect();
                 let lists_dir = shell.roaming.root_dir().join("filter_lists");
-                let json_bytes = serde_json::to_vec_pretty(&state_map).ok();
-                (json_bytes, lists_dir, shell.snapshot_adblocker_rebuild())
+                let json_bytes = serde_json::to_vec_pretty(&state_map)
+                    .map_err(|e| format!("Failed to serialize filter list state: {}", e));
+                (prev, json_bytes, lists_dir, shell.snapshot_adblocker_rebuild())
             };
-            if let Some(json_bytes) = state_json_bytes {
-                if std::fs::create_dir_all(&lists_dir).is_ok() {
-                    let _ = crate::roaming_store::atomic_write(
+            let json_bytes = match state_json_bytes {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = ctx
+                        .lock_shell()
+                        .core
+                        .adblocker
+                        .set_subscription_enabled(id, prev_enabled);
+                    return Some(err_json("500 Internal Server Error", e));
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&lists_dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    crate::roaming_store::atomic_write(
                         &lists_dir.join("subscriptions_state.json"),
                         &json_bytes,
-                    );
-                }
+                    )
+                })
+            {
+                let _ = ctx
+                    .lock_shell()
+                    .core
+                    .adblocker
+                    .set_subscription_enabled(id, prev_enabled);
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist filter list state: {}", e),
+                ));
             }
             let fresh = crate::shell::rebuild_adblocker_from_snapshot(rebuild_snapshot);
             let lists = {
@@ -787,98 +1013,89 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "lists": lists,
             }))
         }
+        "/api/shields/filter_lists/update_status" => {
+            let st = filter_list_update_job_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ok_json(&serde_json::json!({
+                "ok": true,
+                "in_flight": st.in_flight,
+                "pending_rerun": st.pending_rerun,
+                "job_id": st.job_id,
+                "last_started_unix": st.last_started_unix,
+                "last_finished_unix": st.last_finished_unix,
+                "updated": st.last_updated,
+                "errors": st.last_errors,
+            }))
+        }
         "/api/shields/filter_lists/update" => {
             let body = try_resp!(ctx.post_json());
-            let target_id = jstr_opt(&body, "id").map(str::trim).filter(|s| !s.is_empty());
-            if let Some(tid) = target_id {
+            let target_id = jstr_opt(&body, "id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(ref tid) = target_id {
                 if !is_safe_filter_list_id(tid) {
                     return Some(err_json("400 Bad Request", "Invalid filter list id"));
                 }
             }
 
-            let (targets, roaming_root, kill_switch) = {
+            let lists = {
                 let shell = ctx.lock_shell();
-                let subs: Vec<(String, String)> = shell
-                    .core
-                    .adblocker
-                    .subscriptions()
-                    .iter()
-                    .filter(|s| match target_id {
-                        Some(tid) => s.id == tid,
-                        None => s.enabled,
-                    })
-                    .map(|s| (s.id.clone(), s.source_url.clone()))
-                    .collect();
-                (
-                    subs,
-                    shell.roaming.root_dir().to_path_buf(),
-                    Arc::clone(shell.core.mullvad_vpn.kill_switch()),
-                )
+                let subs = shell.core.adblocker.subscriptions();
+                if let Some(ref tid) = target_id {
+                    if !subs.iter().any(|s| &s.id == tid) {
+                        return Some(err_json("404 Not Found", "Filter list subscription not found"));
+                    }
+                }
+                subs.to_vec()
             };
 
-            if target_id.is_some() && targets.is_empty() {
-                return Some(err_json("404 Not Found", "Filter list subscription not found"));
-            }
-
-            let lists_dir = roaming_root.join("filter_lists");
-            let _ = std::fs::create_dir_all(&lists_dir);
-
-            let mut updated = Vec::new();
-            let mut errors = Vec::new();
-            for (id, source_url) in targets {
-                if !is_safe_filter_list_id(&id) {
-                    errors.push(serde_json::json!({ "id": id, "error": "Invalid filter list id" }));
-                    continue;
-                }
-                match fetch_filter_list_https_safe(&source_url, &kill_switch) {
-                    Ok(text) => {
-                        let out_path = lists_dir.join(format!("{}.txt", id));
-                        if let Err(e) =
-                            crate::roaming_store::atomic_write(&out_path, text.as_bytes())
-                        {
-                            errors.push(serde_json::json!({
-                                "id": id,
-                                "error": format!("Failed to persist filter list: {}", e),
-                            }));
-                            continue;
-                        }
-                        let mut cloned_engine = ctx.lock_shell().core.adblocker.clone();
-                        let stats = cloned_engine.update_subscription_content(
-                            &id,
-                            &text,
-                            None,
-                            None,
-                            unix_now(),
-                        );
-                        {
-                            let mut shell = ctx.lock_shell();
-                            shell.swap_rebuilt_adblocker(cloned_engine);
-                        }
-                        updated.push(serde_json::json!({
-                            "id": id,
-                            "rules_added": stats.map(|s| s.total_added).unwrap_or(0),
-                            "bytes": text.len(),
-                        }));
+            let (job_id, status, should_spawn) = {
+                let mut st = filter_list_update_job_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if st.in_flight {
+                    st.pending_rerun = true;
+                    match (&st.pending_target_id, &target_id) {
+                        (Some(existing), Some(next)) if existing == next => {}
+                        _ => st.pending_target_id = None,
                     }
-                    Err(err_msg) => {
-                        errors.push(serde_json::json!({ "id": id, "error": err_msg }));
-                    }
+                    (st.job_id, "coalesced", false)
+                } else {
+                    st.job_id = st.job_id.saturating_add(1);
+                    st.in_flight = true;
+                    st.pending_rerun = true;
+                    st.pending_target_id = target_id;
+                    st.last_started_unix = unix_now();
+                    st.last_updated.clear();
+                    st.last_errors.clear();
+                    (st.job_id, "queued", true)
                 }
+            };
+            if should_spawn {
+                spawn_filter_list_update_worker(Arc::clone(ctx.shell_mutex));
             }
-
-            let lists = ctx.lock_shell().core.adblocker.subscriptions().to_vec();
-            ok_json(&serde_json::json!({
-                "ok": true,
-                "updated": updated,
-                "errors": errors,
-                "lists": lists,
-            }))
+            HttpResponse::json(
+                "202 Accepted",
+                &serde_json::json!({
+                    "ok": true,
+                    "accepted": true,
+                    "queued": true,
+                    "status": status,
+                    "job_id": job_id,
+                    "updated": [],
+                    "errors": [],
+                    "lists": lists,
+                }),
+            )
         }
         "/api/shields/custom_rules" => {
             const MAX_CUSTOM_RULES_BYTES: usize = 512 * 1024;
             const MAX_CUSTOM_RULES_LINES: usize = 10_000;
             if ctx.is_post() {
                 let body = try_resp!(ctx.parse_json_strict());
+                let _rebuild_guard = adblock_rebuild_lock();
                 let rules_path = ctx
                     .lock_shell()
                     .roaming
@@ -888,7 +1105,10 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 let (final_text, added_count) =
                     if let Some(single_rule) = jstr_opt(&body, "rule") {
                         let trimmed = single_rule.trim();
-                        if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.contains('\0') {
+                        if trimmed.is_empty()
+                            || trimmed.len() > 2048
+                            || has_control_chars(trimmed)
+                        {
                             return Some(err_json("400 Bad Request", "Invalid custom filter rule"));
                         }
                         let mut existing =
@@ -1045,14 +1265,26 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "Invalid PermissionDecision"
             ));
             let mut shell = ctx.lock_shell();
+            let scope = if shell.private_browsing_active {
+                PermissionScope::Session
+            } else {
+                PermissionScope::Permanent
+            };
             shell.permissions.set_permission(
                 &origin,
                 kind,
                 decision,
-                PermissionScope::Permanent,
+                scope,
                 unix_now(),
             );
-            let _ = shell.save_permissions();
+            if !shell.private_browsing_active {
+                if let Err(e) = shell.save_permissions() {
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        format!("Failed to persist permissions: {}", e),
+                    ));
+                }
+            }
             ok_true()
         }
         "/api/permissions/reset_site" => {
@@ -1063,7 +1295,14 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
             let mut shell = ctx.lock_shell();
             let removed = shell.permissions.reset_origin(&origin);
-            let _ = shell.save_permissions();
+            if !shell.private_browsing_active {
+                if let Err(e) = shell.save_permissions() {
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        format!("Failed to persist permissions: {}", e),
+                    ));
+                }
+            }
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/permissions/all" => {
@@ -1295,7 +1534,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
 
             let cef_deleted = get_cef_cookie_control_hook()
-                .map(|hook| hook.delete_one(raw_domain, name, cookie_path))
+                .map(|hook| hook.delete_one(&norm_target_dom, name, cookie_path))
                 .unwrap_or(false);
 
             let roaming_deleted = remove_roaming_tokens_where(&mut ctx.lock_shell(), |t| {
@@ -1314,7 +1553,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             ok_json(&serde_json::json!({
                 "ok": true,
                 "deleted": cef_deleted || roaming_deleted > 0,
-                "domain": raw_domain,
+                "domain": norm_target_dom,
                 "name": name,
                 "path": cookie_path,
             }))
@@ -1352,8 +1591,12 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 cache_entries_removed,
                 save_hist_opt,
                 save_perm_opt,
+                cancel_cef_ids,
+                persist_errors,
             ) = {
                 let mut shell = ctx.lock_shell();
+                let mut persist_errors: Vec<String> = Vec::new();
+                let mut cancel_cef_ids: Vec<u32> = Vec::new();
 
                 let (hist_removed, save_hist_opt) = if clear_history {
                     let removed = if let Some(since_ts) = cutoff {
@@ -1375,7 +1618,9 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         count
                     };
                     let save_hist = shell.take_history_store_saver();
-                    let _ = shell.roaming.save_profile();
+                    if let Err(e) = shell.roaming.save_profile() {
+                        persist_errors.push(format!("history profile save failed: {}", e));
+                    }
                     (removed, Some(save_hist))
                 } else {
                     (0, None)
@@ -1383,7 +1628,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
 
                 let dl_removed = if clear_downloads {
                     let removed = if let Some(since_ts) = cutoff {
-                        let target_ids: Vec<u64> = shell
+                        let targets: Vec<(u64, Option<u32>)> = shell
                             .core
                             .download_manager
                             .records()
@@ -1393,18 +1638,31 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                                     && (r.updated_at_unix >= since_ts
                                         || r.created_at_unix >= since_ts)
                             })
-                            .map(|r| r.id)
+                            .map(|r| {
+                                let cancel_id = matches!(r.state, DownloadState::Paused)
+                                    .then_some(r.cef_download_id)
+                                    .flatten();
+                                (r.id, cancel_id)
+                            })
                             .collect();
-                        target_ids
-                            .into_iter()
-                            .filter(|&id| shell.core.download_manager.remove_record(id))
-                            .count()
+                        let mut count = 0usize;
+                        for (id, cancel_id) in targets {
+                            if shell.core.download_manager.remove_record(id) {
+                                count += 1;
+                                if let Some(cid) = cancel_id {
+                                    cancel_cef_ids.push(cid);
+                                }
+                            }
+                        }
+                        count
                     } else {
                         shell.core.download_manager.clear_completed()
                     };
                     if !shell.private_browsing_active {
                         let persistent = shell.core.download_manager.persistent_records();
-                        let _ = shell.roaming.save_downloads_history(&persistent);
+                        if let Err(e) = shell.roaming.save_downloads_history(&persistent) {
+                            persist_errors.push(format!("downloads history save failed: {}", e));
+                        }
                     }
                     if removed > 0 {
                         super::bump_downloads_revision();
@@ -1439,10 +1697,12 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         remove_roaming_tokens_where(&mut shell, |t| t.updated_unix >= since_ts)
                     } else {
                         let total = shell.roaming.tokens.sessions.len();
-                        if shell.roaming.clear_all_tokens().is_ok() {
-                            total
-                        } else {
-                            0
+                        match shell.roaming.clear_all_tokens() {
+                            Ok(()) => total,
+                            Err(e) => {
+                                persist_errors.push(format!("auth tokens clear failed: {}", e));
+                                0
+                            }
                         }
                     }
                 } else {
@@ -1471,8 +1731,18 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     cache_removed,
                     save_hist_opt,
                     save_perm_opt,
+                    cancel_cef_ids,
+                    persist_errors,
                 )
             };
+            if clear_history {
+                super::invalidate_omnibox_mirror();
+            }
+            if let Some(hook) = CEF_DOWNLOAD_CONTROL_HOOK.get() {
+                for cid in cancel_cef_ids {
+                    hook(cid, "cancel");
+                }
+            }
             if let Some(save_hist) = save_hist_opt {
                 save_hist();
             }
@@ -1485,6 +1755,13 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     let cutoff_i64 = cutoff.and_then(|ts| i64::try_from(ts).ok());
                     hook.clear_cookies_and_cache_since(clear_cookies, clear_cache, cutoff_i64);
                 }
+            }
+
+            if !persist_errors.is_empty() {
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    persist_errors.join("; "),
+                ));
             }
 
             ok_json(&serde_json::json!({
@@ -1509,7 +1786,7 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             if norm.is_empty() {
                 return Some(err_json("400 Bad Request", "Missing domain"));
             }
-            let (hist_removed, perm_removed, tokens_removed, save_hist, save_perm) = {
+            let (hist_removed, perm_removed, tokens_removed, save_hist, save_perm, save_err) = {
                 let mut shell = ctx.lock_shell();
                 crate::adblock_cache::hydrate_persisted_profile_prefs(&mut shell);
                 let hist_removed = shell.history_store.delete_domain(&norm);
@@ -1538,21 +1815,70 @@ fn handle_ctx(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 });
                 shell.core.hsts_store.purge_partition(&norm);
                 shell.core.asset_cache.purge_first_party_partition(&norm);
+                let matching_engine_policies: Vec<String> = shell
+                    .core
+                    .adblocker
+                    .site_policies()
+                    .keys()
+                    .filter(|k| {
+                        let host = normalize_history_domain(k);
+                        !host.is_empty() && host_matches_domain(&host, &norm)
+                    })
+                    .cloned()
+                    .collect();
+                for key in &matching_engine_policies {
+                    shell.core.adblocker.remove_site_policy(key);
+                }
                 shell.core.adblocker.remove_site_policy(&norm);
-                let policy_removed = shell.roaming.profile.site_policies.remove(&norm).is_some();
+                let matching_profile_policies: Vec<String> = shell
+                    .roaming
+                    .profile
+                    .site_policies
+                    .keys()
+                    .filter(|k| {
+                        let host = normalize_history_domain(k);
+                        !host.is_empty() && host_matches_domain(&host, &norm)
+                    })
+                    .cloned()
+                    .collect();
+                let mut policy_removed = false;
+                for key in matching_profile_policies {
+                    if shell.roaming.profile.site_policies.remove(&key).is_some() {
+                        shell.core.adblocker.remove_site_policy(&key);
+                        policy_removed = true;
+                    }
+                }
                 crate::adblock_cache::invalidate();
                 let save_hist = shell.take_history_store_saver();
                 let save_perm = shell.take_permissions_saver();
-                if shell.roaming.profile.history.len() < prof_before || policy_removed {
-                    let _ = shell.roaming.save_profile();
-                }
-                (hist_removed, perm_removed, tokens_removed, save_hist, save_perm)
+                let save_err = if shell.roaming.profile.history.len() < prof_before
+                    || policy_removed
+                {
+                    shell.roaming.save_profile().err()
+                } else {
+                    None
+                };
+                (
+                    hist_removed,
+                    perm_removed,
+                    tokens_removed,
+                    save_hist,
+                    save_perm,
+                    save_err,
+                )
             };
+            super::invalidate_omnibox_mirror();
             save_hist();
             save_perm();
             let cookies_removed = get_cef_cookie_control_hook()
                 .map(|hook| hook.delete_domain(&norm))
                 .unwrap_or(0);
+            if let Some(err) = save_err {
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist shredded site state: {}", err),
+                ));
+            }
             ok_json(&serde_json::json!({
                 "ok": true,
                 "domain": norm,
@@ -2108,10 +2434,27 @@ mod feat06_shields_routes_tests {
             None,
         )
         .expect("update handled");
-        assert_eq!(resp.status, "200 OK");
-        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(j["updated"].as_array().unwrap().len(), 0);
-        assert_eq!(j["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(resp.status, "202 Accepted");
+        let mut final_status = serde_json::Value::Null;
+        for _ in 0..100 {
+            let req_st = make_req("GET", "/api/shields/filter_lists/update_status", "");
+            let st_resp = handle(
+                "/api/shields/filter_lists/update_status",
+                &req_st,
+                &HashMap::new(),
+                &shell,
+                None,
+            )
+            .expect("status handled");
+            let j: serde_json::Value = serde_json::from_slice(&st_resp.body).unwrap();
+            if j["in_flight"] == false {
+                final_status = j;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(final_status["updated"].as_array().unwrap().len(), 0);
+        assert_eq!(final_status["errors"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,7 +10,52 @@ mod privacy_security_vault;
 mod roadmap;
 mod ui;
 
-use crate::schema::{hydrate_static_catalog, SettingEntry, SettingsCatalogProvider};
+use crate::schema::{
+    hydrate_static_catalog, is_sensitive_setting_key, SettingEntry, SettingsCatalogProvider,
+};
+
+/// Exact catalog keys verified as referenced by live runtime consumers outside
+/// `singularity-settings-registry`. All remaining catalog keys are tagged `experimental = true`
+/// with an explicit description prefix so users are not misled by unwired toggles.
+const WIRED_RUNTIME_KEYS: &[&str] = &[
+    "bookmarks.bar.visibility_mode",
+    "downloads.storage.ask_where_to_save",
+    "downloads.storage.default_dir_path",
+    "extensions.ui.developer_mode",
+    "media.audio.volume_boost_percent",
+    "media.drm.widevine_cdm_opt_in",
+    "mullvad.killswitch.block_lan_traffic",
+    "mullvad.killswitch.strict_socket_drop",
+    "omnibox.suggestions.search_autocomplete_enabled",
+    "performance.energy.throttle_shaders_on_battery",
+    "performance.tabs.freeze_exceptions_audible",
+    "performance.tabs.freeze_exceptions_pinned",
+    "privacy.canvas.session_master_seed",
+    "rendering.frame_pacing.target_refresh_rate_hz",
+    "security.sandbox.level",
+    "security.site_isolation.strict_origin_keyed_processes",
+    "security.v8.jit.maglev_midtier_enabled",
+    "security.v8.jit.sparkplug_baseline_enabled",
+    "security.v8.jit.turbofan_optimizing_enabled",
+    "security.v8.jitless_strict_mode",
+    "shields.bounce_tracking.auto_purge_enabled",
+    "shields.cosmetic.block_cookie_consent_banners",
+    "shields.global.block_scripts_default",
+    "shields.global.cookie_blocking_policy",
+    "shields.global.enabled",
+    "shields.global.fingerprinting_protection_level",
+    "shields.global.trackers_ads_blocking_level",
+    "shields.global.upgrade_connections_to_https",
+    "ui.sidebar.auto_hide_enabled",
+    "ui.sidebar.enabled",
+];
+
+const EXPERIMENTAL_DESC_PREFIX: &str = "[Experimental — not yet wired to runtime subsystem] ";
+
+/// Returns `true` if `key` is currently wired to an external runtime consumer crate.
+pub fn is_wired_setting_key(key: &str) -> bool {
+    WIRED_RUNTIME_KEYS.binary_search(&key).is_ok()
+}
 
 /// Built-in [`SettingsCatalogProvider`] that supplies Singularity's 2,500+ core browser settings.
 #[derive(Debug, Clone, Copy, Default)]
@@ -26,9 +71,10 @@ impl SettingsCatalogProvider for BuiltinCatalogProvider {
     }
 }
 
-/// Builds the complete catalog of 2,500+ wired-up settings across all 9 categories.
+/// Builds the complete catalog of 2,500+ settings across all 9 categories, explicitly marking
+/// sensitive secrets and unwired experimental entries.
 pub fn build_full_settings_catalog() -> Vec<SettingEntry> {
-    hydrate_static_catalog(&[
+    let mut entries = hydrate_static_catalog(&[
         privacy_security_vault::SECURITY_SECTIONS,
         privacy_security_vault::PRIVACY_SECTIONS,
         network_mullvad::SECTIONS,
@@ -37,7 +83,23 @@ pub fn build_full_settings_catalog() -> Vec<SettingEntry> {
         media_rendering::MEDIA_SECTIONS,
         ui::SECTIONS,
         roadmap::SECTIONS,
-    ])
+    ]);
+    for entry in &mut entries {
+        if is_sensitive_setting_key(&entry.key) {
+            entry.sensitive = true;
+        }
+        if !is_wired_setting_key(&entry.key) {
+            entry.experimental = true;
+            if !entry.description.starts_with(EXPERIMENTAL_DESC_PREFIX) {
+                let mut prefixed =
+                    String::with_capacity(EXPERIMENTAL_DESC_PREFIX.len() + entry.description.len());
+                prefixed.push_str(EXPERIMENTAL_DESC_PREFIX);
+                prefixed.push_str(&entry.description);
+                entry.description = prefixed;
+            }
+        }
+    }
+    entries
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use crate::hardening::{
 use std::collections::HashSet;
 use std::ffi::{c_char, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, RwLock};
 
 const MAX_FFI_URL_BYTES: usize = 65_536;
 const MAX_FFI_ORIGIN_BYTES: usize = 2_048;
@@ -15,7 +15,7 @@ const MAX_FFI_ORIGIN_BYTES: usize = 2_048;
 /// C-ABI configuration struct passed across the FFI boundary into `singularity_chromium_init`.
 /// Boolean flags use `u8` (`0` = false, non-zero = true) to avoid C-ABI `bool` invalid-bit-pattern UB.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CChromiumInitParams {
     pub sandbox_level: u32,
     pub strict_site_isolation: u8,
@@ -69,16 +69,63 @@ pub struct CBrowserViewHandle {
     pub os_process_id: u32,
 }
 
+struct EngineLifecycleState {
+    initialized: bool,
+    bridge_refs: usize,
+    shim_refs: usize,
+    active_params: Option<CChromiumInitParams>,
+    #[cfg(not(linked_external_chromium))]
+    shim_live_views: Option<HashSet<(u64, u32)>>,
+}
+
+impl EngineLifecycleState {
+    #[cfg(not(linked_external_chromium))]
+    fn ensure_shim_views_cleared(&mut self) {
+        if let Some(views) = self.shim_live_views.as_mut() {
+            views.clear();
+        } else {
+            self.shim_live_views = Some(HashSet::new());
+        }
+    }
+}
+
 static ENGINE_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static ENGINE_REF_COUNT: Mutex<usize> = Mutex::new(0);
+static ENGINE_STATE: Mutex<EngineLifecycleState> = Mutex::new(EngineLifecycleState {
+    initialized: false,
+    bridge_refs: 0,
+    shim_refs: 0,
+    active_params: None,
+    #[cfg(not(linked_external_chromium))]
+    shim_live_views: None,
+});
 static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(not(linked_external_chromium))]
-static SHIM_LIVE_VIEWS: OnceLock<Mutex<HashSet<(u64, u32)>>> = OnceLock::new();
+#[cfg(test)]
+pub(crate) static TEST_ENGINE_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(not(linked_external_chromium))]
-fn shim_live_views() -> &'static Mutex<HashSet<(u64, u32)>> {
-    SHIM_LIVE_VIEWS.get_or_init(|| Mutex::new(HashSet::new()))
+fn is_allowed_view_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let rest = trimmed
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])
+        .or_else(|| {
+            trimmed
+                .get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("http://"))
+                .map(|_| &trimmed[7..])
+        });
+    let Some(after_scheme) = rest else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("");
+    !authority.is_empty()
 }
 
 // Self-contained C-ABI implementation exported when not linking external prebuilt libchromiumcontent.so
@@ -108,8 +155,41 @@ pub mod c_abi_shim {
             return false;
         }
         let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
+        if bytes.iter().any(|&b| b < 0x20 || b == 0x7F) {
+            return false;
+        }
         std::str::from_utf8(bytes)
-            .is_ok_and(|s| !s.trim().is_empty() && !s.bytes().any(|b| b == b'\r' || b == b'\n'))
+            .is_ok_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    }
+
+    pub(super) fn shim_init_locked(
+        state: &mut EngineLifecycleState,
+        init_params: &CChromiumInitParams,
+    ) -> i32 {
+        if init_params.validate().is_err() {
+            return -2;
+        }
+        if state.initialized {
+            if state.active_params.as_ref() != Some(init_params) {
+                return -3;
+            }
+            return 0;
+        }
+        state.initialized = true;
+        state.active_params = Some(*init_params);
+        state.ensure_shim_views_cleared();
+        ENGINE_INITIALIZED.store(true, Ordering::SeqCst);
+        0
+    }
+
+    pub(super) fn shim_shutdown_locked(state: &mut EngineLifecycleState) {
+        if state.bridge_refs > 0 || state.shim_refs > 0 {
+            return;
+        }
+        state.initialized = false;
+        state.active_params = None;
+        state.ensure_shim_views_cleared();
+        ENGINE_INITIALIZED.store(false, Ordering::SeqCst);
     }
 
     /// Initializes the C-ABI Chromium engine shim.
@@ -129,8 +209,18 @@ pub mod c_abi_shim {
         if init_params.validate().is_err() {
             return -2;
         }
-        ENGINE_INITIALIZED.store(true, Ordering::SeqCst);
-        0
+        let Ok(mut state) = ENGINE_STATE.lock() else {
+            return -4;
+        };
+        let next_shim_refs = match state.shim_refs.checked_add(1) {
+            Some(n) => n,
+            None => return -4,
+        };
+        let rc = shim_init_locked(&mut state, init_params);
+        if rc == 0 {
+            state.shim_refs = next_shim_refs;
+        }
+        rc
     }
 
     /// Creates a new isolated browser view handle in the C-ABI shim.
@@ -144,12 +234,15 @@ pub mod c_abi_shim {
         initial_url: *const c_char,
         isolated_origin: *const c_char,
     ) -> CBrowserViewHandle {
-        if !ENGINE_INITIALIZED.load(Ordering::SeqCst) {
-            return INVALID_VIEW_HANDLE;
-        }
         if !validate_c_str_bounded(initial_url, MAX_FFI_URL_BYTES)
             || !validate_c_str_bounded(isolated_origin, MAX_FFI_ORIGIN_BYTES)
         {
+            return INVALID_VIEW_HANDLE;
+        }
+        let Ok(mut state) = ENGINE_STATE.lock() else {
+            return INVALID_VIEW_HANDLE;
+        };
+        if !state.initialized {
             return INVALID_VIEW_HANDLE;
         }
         let mut id = NEXT_VIEW_ID.fetch_add(1, Ordering::SeqCst);
@@ -165,9 +258,10 @@ pub mod c_abi_shim {
             view_id: id,
             os_process_id: pid,
         };
-        if let Ok(mut live) = shim_live_views().lock() {
-            live.insert((handle.view_id, handle.os_process_id));
-        }
+        state
+            .shim_live_views
+            .get_or_insert_with(HashSet::new)
+            .insert((handle.view_id, handle.os_process_id));
         handle
     }
 
@@ -179,13 +273,18 @@ pub mod c_abi_shim {
     /// that has not yet been destroyed.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_freeze_view(handle: CBrowserViewHandle) -> i32 {
-        if handle.view_id == 0 || !ENGINE_INITIALIZED.load(Ordering::SeqCst) {
+        if handle.view_id == 0 {
             return -1;
         }
-        let Ok(live) = shim_live_views().lock() else {
+        let Ok(state) = ENGINE_STATE.lock() else {
             return -1;
         };
-        if !live.contains(&(handle.view_id, handle.os_process_id)) {
+        if !state.initialized
+            || !state
+                .shim_live_views
+                .as_ref()
+                .is_some_and(|v| v.contains(&(handle.view_id, handle.os_process_id)))
+        {
             return -1;
         }
         0
@@ -199,13 +298,18 @@ pub mod c_abi_shim {
     /// that has not yet been destroyed.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_resume_view(handle: CBrowserViewHandle) -> i32 {
-        if handle.view_id == 0 || !ENGINE_INITIALIZED.load(Ordering::SeqCst) {
+        if handle.view_id == 0 {
             return -1;
         }
-        let Ok(live) = shim_live_views().lock() else {
+        let Ok(state) = ENGINE_STATE.lock() else {
             return -1;
         };
-        if !live.contains(&(handle.view_id, handle.os_process_id)) {
+        if !state.initialized
+            || !state
+                .shim_live_views
+                .as_ref()
+                .is_some_and(|v| v.contains(&(handle.view_id, handle.os_process_id)))
+        {
             return -1;
         }
         0
@@ -219,19 +323,26 @@ pub mod c_abi_shim {
     /// (or have `view_id == 0`, in which case `-1` is returned) and must not be used afterward.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_destroy_view(handle: CBrowserViewHandle) -> i32 {
-        if handle.view_id == 0 || !ENGINE_INITIALIZED.load(Ordering::SeqCst) {
+        if handle.view_id == 0 {
             return -1;
         }
-        let Ok(mut live) = shim_live_views().lock() else {
+        let Ok(mut state) = ENGINE_STATE.lock() else {
             return -1;
         };
-        if !live.remove(&(handle.view_id, handle.os_process_id)) {
+        if !state.initialized
+            || !state
+                .shim_live_views
+                .as_mut()
+                .is_some_and(|v| v.remove(&(handle.view_id, handle.os_process_id)))
+        {
             return -1;
         }
         0
     }
 
     /// Shuts down the C-ABI Chromium engine shim.
+    /// Refuses to tear down initialized state or clear live views while any bridge or shim
+    /// reference remains active.
     ///
     /// # Safety
     ///
@@ -239,10 +350,11 @@ pub mod c_abi_shim {
     /// initialized engine state while shutting down.
     #[no_mangle]
     pub unsafe extern "C" fn singularity_chromium_shutdown() {
-        ENGINE_INITIALIZED.store(false, Ordering::SeqCst);
-        if let Ok(mut live) = shim_live_views().lock() {
-            live.clear();
+        let mut state = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shim_refs > 0 {
+            state.shim_refs -= 1;
         }
+        shim_shutdown_locked(&mut state);
     }
 }
 
@@ -267,7 +379,7 @@ pub struct ChromiumEngineBridge {
     params: CChromiumInitParams,
     cli_switches: Vec<String>,
     session_seed: String,
-    live_views: Mutex<HashSet<(u64, u32)>>,
+    live_views: RwLock<HashSet<(u64, u32)>>,
 }
 
 impl ChromiumEngineBridge {
@@ -277,24 +389,38 @@ impl ChromiumEngineBridge {
         session_seed: String,
     ) -> Result<Self, String> {
         params.validate()?;
-        let mut refs = ENGINE_REF_COUNT
+        let mut state = ENGINE_STATE
             .lock()
             .map_err(|_| "ChromiumEngineBridge lifecycle mutex poisoned".to_string())?;
-        let next_refs = refs
+        let next_refs = state
+            .bridge_refs
             .checked_add(1)
             .ok_or_else(|| "ChromiumEngineBridge reference count overflow".to_string())?;
-        if *refs == 0 {
+        if state.initialized {
+            if state.active_params != Some(params) {
+                return Err(
+                    "ChromiumEngineBridge init params mismatch against active engine instance"
+                        .to_string(),
+                );
+            }
+        } else {
+            #[cfg(not(linked_external_chromium))]
+            let rc = shim_init_locked(&mut state, &params);
+            #[cfg(linked_external_chromium)]
             let rc = unsafe { singularity_chromium_init(&params as *const CChromiumInitParams) };
             if rc != 0 {
                 return Err(format!("singularity_chromium_init failed with error code {}", rc));
             }
+            state.initialized = true;
+            state.active_params = Some(params);
+            ENGINE_INITIALIZED.store(true, Ordering::SeqCst);
         }
-        *refs = next_refs;
+        state.bridge_refs = next_refs;
         Ok(Self {
             params,
             cli_switches,
             session_seed,
-            live_views: Mutex::new(HashSet::new()),
+            live_views: RwLock::new(HashSet::new()),
         })
     }
 
@@ -305,20 +431,25 @@ impl ChromiumEngineBridge {
         if origin_domain.trim().is_empty() || origin_domain.len() > MAX_FFI_ORIGIN_BYTES {
             return Err("Invalid origin domain length for isolated view".into());
         }
-        if url.bytes().any(|b| b == b'\r' || b == b'\n')
-            || origin_domain.bytes().any(|b| b == b'\r' || b == b'\n')
-        {
+        if url.chars().any(char::is_control) || origin_domain.chars().any(char::is_control) {
             return Err("Control characters are forbidden in view URL or origin".into());
+        }
+        if !is_allowed_view_url(url) {
+            return Err("Disallowed URL scheme for isolated view (expected http://, https://, or about:blank)".into());
         }
         let c_url = CString::new(url).map_err(|e| e.to_string())?;
         let c_origin = CString::new(origin_domain).map_err(|e| e.to_string())?;
+        let mut live = self
+            .live_views
+            .write()
+            .map_err(|_| "ChromiumEngineBridge live_views lock poisoned".to_string())?;
+        // SAFETY: `c_url` and `c_origin` are valid NUL-terminated C strings live for the duration
+        // of the call, and `self.live_views` is held exclusively to synchronize view insertion.
         let handle = unsafe { singularity_chromium_create_view(c_url.as_ptr(), c_origin.as_ptr()) };
         if handle.view_id == 0 {
             return Err("singularity_chromium_create_view returned invalid handle (view_id=0)".into());
         }
-        if let Ok(mut live) = self.live_views.lock() {
-            live.insert((handle.view_id, handle.os_process_id));
-        }
+        live.insert((handle.view_id, handle.os_process_id));
         Ok(handle)
     }
 
@@ -326,13 +457,14 @@ impl ChromiumEngineBridge {
         if handle.view_id == 0 {
             return false;
         }
-        let Ok(live) = self.live_views.lock() else {
+        let Ok(live) = self.live_views.read() else {
             return false;
         };
         if !live.contains(&(handle.view_id, handle.os_process_id)) {
             return false;
         }
-        drop(live);
+        // SAFETY: Holding the shared read lock guarantees no concurrent `destroy_view` or `Drop`
+        // can destroy `handle` while the C call is executing.
         (unsafe { singularity_chromium_freeze_view(handle) }) == 0
     }
 
@@ -340,13 +472,14 @@ impl ChromiumEngineBridge {
         if handle.view_id == 0 {
             return false;
         }
-        let Ok(live) = self.live_views.lock() else {
+        let Ok(live) = self.live_views.read() else {
             return false;
         };
         if !live.contains(&(handle.view_id, handle.os_process_id)) {
             return false;
         }
-        drop(live);
+        // SAFETY: Holding the shared read lock guarantees no concurrent `destroy_view` or `Drop`
+        // can destroy `handle` while the C call is executing.
         (unsafe { singularity_chromium_resume_view(handle) }) == 0
     }
 
@@ -354,14 +487,19 @@ impl ChromiumEngineBridge {
         if handle.view_id == 0 {
             return false;
         }
-        let Ok(mut live) = self.live_views.lock() else {
+        let Ok(mut live) = self.live_views.write() else {
             return false;
         };
-        if !live.remove(&(handle.view_id, handle.os_process_id)) {
+        if !live.contains(&(handle.view_id, handle.os_process_id)) {
             return false;
         }
-        drop(live);
-        (unsafe { singularity_chromium_destroy_view(handle) }) == 0
+        // SAFETY: Holding the exclusive write lock guarantees no concurrent freeze/resume/destroy
+        // touches `handle` during the C call. Only remove on success so failures remain tracked.
+        let ok = (unsafe { singularity_chromium_destroy_view(handle) }) == 0;
+        if ok {
+            live.remove(&(handle.view_id, handle.os_process_id));
+        }
+        ok
     }
 
     pub fn scrub_canvas_readback(&self, rgba_buffer: &mut [u8], origin: &str) {
@@ -395,13 +533,34 @@ impl ChromiumEngineBridge {
 
 impl Drop for ChromiumEngineBridge {
     fn drop(&mut self) {
-        if let Ok(mut refs) = ENGINE_REF_COUNT.lock() {
-            if *refs > 0 {
-                *refs -= 1;
-                if *refs == 0 {
+        {
+            let mut live = self.live_views.write().unwrap_or_else(|e| e.into_inner());
+            let pending: Vec<(u64, u32)> = live.drain().collect();
+            for (view_id, os_process_id) in pending {
+                // SAFETY: `self.live_views` is exclusively held (and `&mut self` proves no
+                // concurrent bridge calls exist); destroy remaining views before decrementing refs.
+                let _ = unsafe {
+                    singularity_chromium_destroy_view(CBrowserViewHandle {
+                        view_id,
+                        os_process_id,
+                    })
+                };
+            }
+        }
+        let mut state = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.bridge_refs > 0 {
+            state.bridge_refs -= 1;
+            if state.bridge_refs == 0 && state.shim_refs == 0 {
+                #[cfg(not(linked_external_chromium))]
+                shim_shutdown_locked(&mut state);
+                #[cfg(linked_external_chromium)]
+                {
                     unsafe {
                         singularity_chromium_shutdown();
                     }
+                    state.initialized = false;
+                    state.active_params = None;
+                    ENGINE_INITIALIZED.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -427,10 +586,22 @@ mod tests {
 
     #[test]
     fn test_refcounted_bridge_lifecycle_and_destroy_view() {
+        let _guard = TEST_ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let b1 = ChromiumEngineBridge::initialize(test_params(), vec![], "seed1".into())
             .expect("first bridge init");
         let b2 = ChromiumEngineBridge::initialize(test_params(), vec![], "seed2".into())
             .expect("second bridge init");
+        assert!(ENGINE_INITIALIZED.load(Ordering::SeqCst));
+
+        // Second init with mismatched security params must fail closed
+        let mut stricter = test_params();
+        stricter.sandbox_level = 4;
+        assert!(ChromiumEngineBridge::initialize(stricter, vec![], "seed3".into()).is_err());
+
+        // Stray C shutdown while bridges remain active must be rejected
+        unsafe {
+            singularity_chromium_shutdown();
+        }
         assert!(ENGINE_INITIALIZED.load(Ordering::SeqCst));
 
         let handle = b1
@@ -445,14 +616,22 @@ mod tests {
             os_process_id: 0,
         }));
 
+        // Spawn a view left alive across bridge Drop; it must be destroyed cleanly
+        let leaked_guard = b1
+            .spawn_isolated_view("https://example.org/drop", "example.org")
+            .expect("valid handle before drop");
         drop(b1);
-        // Second bridge is still alive: engine must remain initialized
+        // Second bridge is still alive: engine must remain initialized, dropped view gone
         assert!(ENGINE_INITIALIZED.load(Ordering::SeqCst));
+        unsafe {
+            assert_eq!(singularity_chromium_freeze_view(leaked_guard), -1);
+        }
         let handle2 = b2
             .spawn_isolated_view("https://mullvad.net", "mullvad.net")
             .expect("valid handle2");
         assert!(b2.destroy_view(handle2));
         drop(b2);
+        assert!(!ENGINE_INITIALIZED.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -470,6 +649,7 @@ mod tests {
 
     #[test]
     fn test_ffi_null_pointers_param_bounds_and_invalid_urls_rejected() {
+        let _guard = TEST_ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Null params pointer returns -1
         unsafe {
             assert_eq!(singularity_chromium_init(std::ptr::null()), -1);
@@ -490,7 +670,7 @@ mod tests {
         bad_params.target_frame_rate_hz = 0;
         assert!(ChromiumEngineBridge::initialize(bad_params, vec![], "seed".into()).is_err());
 
-        // Initialize valid bridge and verify null/empty/control-char URL rejections
+        // Initialize valid bridge and verify null/empty/control-char/scheme URL rejections
         let bridge = ChromiumEngineBridge::initialize(test_params(), vec![], "seed-ok".into())
             .expect("valid bridge");
         unsafe {
@@ -507,6 +687,22 @@ mod tests {
         assert!(bridge
             .spawn_isolated_view("https://example.org\r\nInjected", "example.org")
             .is_err());
+        assert!(bridge
+            .spawn_isolated_view("https://example.org/\tbad", "example.org")
+            .is_err());
+        assert!(bridge
+            .spawn_isolated_view("javascript:alert(1)", "example.org")
+            .is_err());
+        assert!(bridge
+            .spawn_isolated_view("file:///etc/passwd", "example.org")
+            .is_err());
+        assert!(bridge
+            .spawn_isolated_view("chrome://settings", "example.org")
+            .is_err());
+        let about_view = bridge
+            .spawn_isolated_view("about:blank", "example.org")
+            .expect("about:blank allowed");
+        assert!(bridge.destroy_view(about_view));
 
         // Verify HardeningPipeline integration on bridge
         let ctx = bridge.evaluate_hardening_pipeline(&HardeningPipeline::mullvad_default());

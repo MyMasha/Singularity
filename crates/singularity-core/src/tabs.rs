@@ -749,7 +749,8 @@ impl TabSuspensionManager {
         };
         let snapshot =
             serde_json::to_vec(&(&tab.url, &tab.title, safe_scroll)).unwrap_or_default();
-        if !bridge.freeze_view(handle) {
+        let already_frozen = matches!(tab.lifecycle, TabLifecycleState::FrozenZeroCpu { .. });
+        if !already_frozen && !bridge.freeze_view(handle) {
             return false;
         }
         let reclaimed_mb = u32::try_from(reclaimed_ram_bytes / (1024 * 1024)).unwrap_or(u32::MAX);
@@ -765,12 +766,17 @@ impl TabSuspensionManager {
         tab: &mut BrowserTab,
         handle: Option<CBrowserViewHandle>,
         bridge: Option<&ChromiumEngineBridge>,
-    ) {
+    ) -> bool {
         match tab.lifecycle {
             TabLifecycleState::SuspendedFrozen {
                 ref compressed_snapshot_bytes,
                 ..
             } => {
+                if let (Some(b), Some(h)) = (bridge, handle) {
+                    if !b.resume_view(h) {
+                        return false;
+                    }
+                }
                 if let Ok((_url, _title, saved_scroll)) =
                     serde_json::from_slice::<(String, String, f64)>(compressed_snapshot_bytes)
                 {
@@ -780,18 +786,18 @@ impl TabSuspensionManager {
                         0.0
                     };
                 }
-                if let (Some(b), Some(h)) = (bridge, handle) {
-                    let _ = b.resume_view(h);
-                }
             }
             TabLifecycleState::FrozenZeroCpu { .. } => {
                 if let (Some(b), Some(h)) = (bridge, handle) {
-                    let _ = b.resume_view(h);
+                    if !b.resume_view(h) {
+                        return false;
+                    }
                 }
             }
             TabLifecycleState::ActiveForeground | TabLifecycleState::BackgroundWarm { .. } => {}
         }
         tab.lifecycle = TabLifecycleState::ActiveForeground;
+        true
     }
 
     fn is_tab_entry_protected(&self, tab: &BrowserTab) -> bool {
@@ -1048,11 +1054,16 @@ impl TabSuspensionManager {
         let target_idx = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
         let target_handle = self.tab_view_handle(tab_id);
 
+        if !Self::restore_tab_to_foreground(
+            &mut self.tabs[target_idx],
+            target_handle,
+            Some(bridge),
+        ) {
+            return None;
+        }
+        self.active_tab_id = tab_id;
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if idx == target_idx {
-                Self::restore_tab_to_foreground(tab, target_handle, Some(bridge));
-                self.active_tab_id = tab_id;
-            } else if matches!(tab.lifecycle, TabLifecycleState::ActiveForeground) {
+            if idx != target_idx && matches!(tab.lifecycle, TabLifecycleState::ActiveForeground) {
                 tab.lifecycle = TabLifecycleState::BackgroundWarm { idle_seconds: 0 };
             }
         }
@@ -1124,9 +1135,12 @@ impl TabSuspensionManager {
                 let fallback_id = self.tabs[fallback_idx].tab_id;
                 let fallback_handle = self.tab_view_handle(fallback_id);
                 if let Some(fallback_tab) = self.tabs.get_mut(fallback_idx) {
-                    Self::restore_tab_to_foreground(fallback_tab, fallback_handle, bridge);
+                    if Self::restore_tab_to_foreground(fallback_tab, fallback_handle, bridge) {
+                        self.active_tab_id = fallback_id;
+                    } else {
+                        self.active_tab_id = 0;
+                    }
                 }
-                self.active_tab_id = fallback_id;
             } else {
                 self.active_tab_id = 0;
             }

@@ -16,7 +16,8 @@ rustflags = [
 ]
 
 [target.x86_64-pc-windows-gnullvm]
-rustflags = ["-C", "target-feature=+crt-static", "-C", "strip=symbols"]
+# Keep symbols intact for dev/dev-debug/test; release/dist profiles control `strip = "symbols"` in Cargo.toml.
+rustflags = ["-C", "target-feature=+crt-static"]
 
 [env]
 # Default local Windows CEF 150 (OBS 7871, H.264/AAC) SDK staged via `python scripts/prepare-cef-win64.py .cef-sdk`.

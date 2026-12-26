@@ -1340,7 +1340,8 @@ impl RoamingSingularityStore {
             &handoff_dir,
         ]);
 
-        let master_key = Zeroizing::new(load_or_create_master_key(&root_dir)?);
+        recover_interrupted_key_rotation(&root_dir)?;
+        let master_key = load_or_create_master_key(&root_dir)?;
         let mut profile = load_profile(&root_dir)?;
         let mut migrated_profile = false;
         if !profile.session_restore_v2_migrated {
@@ -1367,6 +1368,7 @@ impl RoamingSingularityStore {
         let mut is_secondary_live_window = false;
         let mut claimed_dead_paths: Vec<PathBuf> = Vec::new();
 
+        let mut startup_sessions_lock: Option<InterProcessFileLock> = None;
         if let Some(ref h) = startup_handoff {
             // Torn-off tab window: boot cleanly with ONLY this detached tab (never steal or
             // duplicate another window's open tabs!).
@@ -1422,6 +1424,10 @@ impl RoamingSingularityStore {
             // - On restart, Window #1 claims the first dead session and queues each remaining
             //   non-empty dead window session as a single-use `--restore-session <id>` handoff
             //   so EVERY previously open window reopens separately with its own tabs (never merged!).
+            // Serialize startup session claiming & planned_restart.flag consumption across
+            // concurrent cold starts so dead sessions and restore handoffs are never duplicated.
+            startup_sessions_lock =
+                Some(InterProcessFileLock::acquire(&root_dir.join(".startup_sessions.lock"))?);
             let crashed_prev = crate::crash_guard::has_unclean_crash_sentinel(&root_dir);
             let planned_restart = crate::crash_guard::consume_planned_restart_flag(&root_dir);
             let restore_all_checkpoint = crashed_prev || planned_restart;
@@ -1551,12 +1557,6 @@ impl RoamingSingularityStore {
             }
         }
 
-        if !store.tokens_file_path().exists() {
-            let _lock = InterProcessFileLock::acquire(&store.root_dir.join(".tokens.lock"))?;
-            if !store.tokens_file_path().exists() {
-                store.write_tokens_unlocked()?;
-            }
-        }
         if !claimed_dead_paths.is_empty() {
             let _ = store.save_window_session();
             if !store.is_secondary_live_window {
@@ -1572,6 +1572,14 @@ impl RoamingSingularityStore {
             let _ = store.save_profile();
         } else if !store.profile.saved_tabs.is_empty() {
             let _ = store.save_window_session();
+        }
+        drop(startup_sessions_lock);
+
+        if !store.tokens_file_path().exists() {
+            let _lock = InterProcessFileLock::acquire(&store.root_dir.join(".tokens.lock"))?;
+            if !store.tokens_file_path().exists() {
+                store.write_tokens_unlocked()?;
+            }
         }
 
         Ok(store)
@@ -2719,7 +2727,8 @@ impl RoamingSingularityStore {
         }
 
         // Merge any newer tokens written on disk under the current master key before rotating.
-        let _ = self.merge_disk_tokens_unlocked();
+        // Fail closed if existing token files cannot be read or decrypted.
+        let _ = self.merge_disk_tokens_unlocked()?;
 
         let new_key = derive_hybrid_dynamic_master_key();
         let encoded_new = encode_tokens_envelope(&self.tokens, &new_key)?;
@@ -2739,54 +2748,74 @@ impl RoamingSingularityStore {
 
         let tokens_path = self.tokens_file_path();
         let tokens_bak_path = self.tokens_backup_file_path();
-        let old_tokens_bytes = std::fs::read(&tokens_path).ok();
-        let old_sync_chain_bytes = std::fs::read(&sync_chain_path).ok();
-
-        let commit_reencrypted = || -> Result<(), String> {
-            atomic_write(&tokens_path, &encoded_new)?;
-            if let Err(bak_err) = atomic_write(&tokens_bak_path, &encoded_new) {
-                if let Some(ref old_tok) = old_tokens_bytes {
-                    let _ = atomic_write(&tokens_path, old_tok);
-                }
-                return Err(bak_err);
-            }
-            if let Some(ref sync_bytes) = encoded_sync_chain {
-                if let Err(sync_err) = atomic_write(&sync_chain_path, sync_bytes) {
-                    if let Some(ref old_tok) = old_tokens_bytes {
-                        let _ = atomic_write(&tokens_path, old_tok);
-                        let _ = atomic_write(&tokens_bak_path, old_tok);
-                    }
-                    if let Some(ref old_sync) = old_sync_chain_bytes {
-                        let _ = atomic_write(&sync_chain_path, old_sync);
-                    }
-                    return Err(sync_err);
-                }
-            }
-            Ok(())
+        let old_tokens_bytes = if is_regular_non_symlink_file(&tokens_path) {
+            Some(std::fs::read(&tokens_path).map_err(|e| format!("Failed reading tokens.enc: {}", e))?)
+        } else {
+            None
+        };
+        let old_tokens_bak_bytes = if is_regular_non_symlink_file(&tokens_bak_path) {
+            Some(std::fs::read(&tokens_bak_path).map_err(|e| format!("Failed reading tokens.enc.bak: {}", e))?)
+        } else {
+            None
+        };
+        let old_sync_chain_bytes = if is_regular_non_symlink_file(&sync_chain_path) {
+            Some(std::fs::read(&sync_chain_path).map_err(|e| format!("Failed reading sync_chain.enc: {}", e))?)
+        } else {
+            None
+        };
+        let old_pre_update_bytes = if is_regular_non_symlink_file(&pre_update_path) {
+            Some(std::fs::read(&pre_update_path).map_err(|e| format!("Failed reading tokens.pre-update.enc: {}", e))?)
+        } else {
+            None
         };
 
+        let restore_data_files = |tok_old: &Option<Vec<u8>>,
+                                  bak_old: &Option<Vec<u8>>,
+                                  sync_old: &Option<Vec<u8>>,
+                                  pre_old: &Option<Vec<u8>>| {
+            if let Some(ref b) = tok_old {
+                let _ = atomic_write(&tokens_path, b);
+            }
+            match bak_old {
+                Some(ref b) => {
+                    let _ = atomic_write(&tokens_bak_path, b);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&tokens_bak_path);
+                }
+            }
+            if let Some(ref b) = sync_old {
+                let _ = atomic_write(&sync_chain_path, b);
+            }
+            if let Some(ref b) = pre_old {
+                let _ = atomic_write(&pre_update_path, b);
+            }
+        };
+
+        // Determine key storage mode and prepare staged key bytes (if file-backed).
         #[cfg(target_os = "windows")]
-        {
+        let (key_file_name, old_key_bytes, staged_key_bytes, also_keyring): (
+            Option<&'static str>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            bool,
+        ) = {
             let dpapi_path = self.root_dir.join("master.dpapi");
             let sealed_new = dpapi_protect(new_key.as_ref())?;
-            let old_dpapi_bytes = std::fs::read(&dpapi_path).ok();
-
-            atomic_write(&dpapi_path, &sealed_new)?;
-            if let Err(err) = commit_reencrypted() {
-                if let Some(old_bytes) = old_dpapi_bytes {
-                    let _ = atomic_write(&dpapi_path, &old_bytes);
-                } else if let Ok(re_sealed) = dpapi_protect(self.master_key.as_ref()) {
-                    let _ = atomic_write(&dpapi_path, &re_sealed);
-                }
-                return Err(format!(
-                    "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
-                    err
-                ));
-            }
-        }
-
+            let old_dpapi = if is_regular_non_symlink_file(&dpapi_path) {
+                Some(std::fs::read(&dpapi_path).map_err(|e| format!("Failed reading master.dpapi: {}", e))?)
+            } else {
+                None
+            };
+            (Some("master.dpapi"), old_dpapi, Some(sealed_new), false)
+        };
         #[cfg(not(target_os = "windows"))]
-        {
+        let (key_file_name, old_key_bytes, staged_key_bytes, also_keyring): (
+            Option<&'static str>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            bool,
+        ) = {
             let key_path = self.root_dir.join("master.key");
             let key_meta = std::fs::symlink_metadata(&key_path).ok();
             if let Some(ref meta) = key_meta {
@@ -2799,58 +2828,149 @@ impl RoamingSingularityStore {
             }
             if key_meta.is_some() {
                 let encoded_key = encode_unix_sealed_master_key(&self.root_dir, &new_key)?;
-                let old_key_bytes = std::fs::read(&key_path).ok();
-                atomic_write(&key_path, &encoded_key)?;
-                if let Err(err) = commit_reencrypted() {
-                    if let Some(old_bytes) = old_key_bytes {
-                        let _ = atomic_write(&key_path, &old_bytes);
-                    } else if let Ok(re_encoded) =
-                        encode_unix_sealed_master_key(&self.root_dir, &self.master_key)
-                    {
-                        let _ = atomic_write(&key_path, &re_encoded);
-                    }
-                    return Err(format!(
-                        "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
-                        err
-                    ));
-                }
-                if try_load_unix_keyring_key(&self.root_dir).is_some() {
-                    let _ = try_store_unix_keyring_key(&self.root_dir, &new_key);
-                }
-            } else if try_store_unix_keyring_key(&self.root_dir, &new_key) {
-                if let Err(err) = commit_reencrypted() {
-                    let _ = try_store_unix_keyring_key(&self.root_dir, &self.master_key);
-                    return Err(format!(
-                        "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
-                        err
-                    ));
-                }
+                let old_k = Some(
+                    std::fs::read(&key_path)
+                        .map_err(|e| format!("Failed reading master.key: {}", e))?,
+                );
+                let has_keyring = try_load_unix_keyring_key(&self.root_dir).is_some();
+                (Some("master.key"), old_k, Some(encoded_key), has_keyring)
+            } else if try_load_unix_keyring_key(&self.root_dir).is_some() {
+                (None, None, None, true)
             } else if std::env::var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK").as_deref()
                 == Ok("1")
                 || cfg!(test)
             {
                 let encoded_key = encode_unix_sealed_master_key(&self.root_dir, &new_key)?;
-                atomic_write(&key_path, &encoded_key)?;
-                if let Err(err) = commit_reencrypted() {
-                    let _ = std::fs::remove_file(&key_path);
-                    return Err(format!(
-                        "Failed re-encrypting tokens.enc during master key rotation (rolled back): {}",
-                        err
-                    ));
-                }
+                (Some("master.key"), None, Some(encoded_key), false)
             } else {
                 return Err(
                     "OS keyring unavailable during master key rotation; refusing insecure fallback."
                         .into(),
                 );
             }
+        };
+
+        // Phase 0: Durably back up exact original files BEFORE touching any live file.
+        let stage_res = (|| -> Result<(), String> {
+            if let Some(ref b) = old_tokens_bytes {
+                atomic_write(&self.root_dir.join("tokens.enc.rot.old"), b)?;
+            }
+            if let Some(ref b) = old_tokens_bak_bytes {
+                atomic_write(&self.root_dir.join("tokens.enc.bak.rot.old"), b)?;
+            }
+            if let Some(ref b) = old_sync_chain_bytes {
+                atomic_write(&self.root_dir.join("sync_chain.enc.rot.old"), b)?;
+            }
+            if let Some(ref b) = old_pre_update_bytes {
+                atomic_write(&self.root_dir.join("tokens.pre-update.enc.rot.old"), b)?;
+            }
+            if let (Some(kname), Some(ref b)) = (key_file_name, &old_key_bytes) {
+                atomic_write(&self.root_dir.join(format!("{}.rot.old", kname)), b)?;
+            }
+            // Phase 1: Stage ALL newly encrypted ciphertexts + key file BEFORE commit.
+            atomic_write(&self.root_dir.join("tokens.enc.rot.new"), &encoded_new)?;
+            if let Some(ref b) = encoded_sync_chain {
+                atomic_write(&self.root_dir.join("sync_chain.enc.rot.new"), b)?;
+            }
+            if let Some(ref b) = encoded_pre_update {
+                atomic_write(&self.root_dir.join("tokens.pre-update.enc.rot.new"), b)?;
+            }
+            if let (Some(kname), Some(ref b)) = (key_file_name, &staged_key_bytes) {
+                atomic_write(&self.root_dir.join(format!("{}.rot.new", kname)), b)?;
+            }
+            let journal = KeyRotationJournal {
+                phase: "prepared".to_string(),
+                key_file_name: key_file_name.map(str::to_string),
+                old_key_existed: old_key_bytes.is_some(),
+                old_tokens_existed: old_tokens_bytes.is_some(),
+                old_tokens_bak_existed: old_tokens_bak_bytes.is_some(),
+                has_sync_chain: encoded_sync_chain.is_some(),
+                has_pre_update: encoded_pre_update.is_some(),
+                keyring_only: key_file_name.is_none(),
+            };
+            write_key_rotation_journal(&self.root_dir, &journal)
+        })();
+        if let Err(err) = stage_res {
+            cleanup_key_rotation_artifacts(&self.root_dir, key_file_name);
+            return Err(format!(
+                "Failed staging master key rotation (no live files modified): {}",
+                err
+            ));
         }
 
-        if let Some(ref pre_bytes) = encoded_pre_update {
-            if atomic_write(&pre_update_path, pre_bytes).is_err() {
-                let _ = std::fs::remove_file(&pre_update_path);
-            }
+        // Phase 2: Mark journal committing, then commit re-encrypted ciphertexts and key.
+        let commit_phase = if key_file_name.is_none() {
+            "committing_keyring"
+        } else {
+            "committing"
+        };
+        let commit_journal = KeyRotationJournal {
+            phase: commit_phase.to_string(),
+            key_file_name: key_file_name.map(str::to_string),
+            old_key_existed: old_key_bytes.is_some(),
+            old_tokens_existed: old_tokens_bytes.is_some(),
+            old_tokens_bak_existed: old_tokens_bak_bytes.is_some(),
+            has_sync_chain: encoded_sync_chain.is_some(),
+            has_pre_update: encoded_pre_update.is_some(),
+            keyring_only: key_file_name.is_none(),
+        };
+        if let Err(err) = write_key_rotation_journal(&self.root_dir, &commit_journal) {
+            cleanup_key_rotation_artifacts(&self.root_dir, key_file_name);
+            return Err(format!("Failed advancing key rotation journal: {}", err));
         }
+
+        let commit_res = (|| -> Result<(), String> {
+            atomic_write(&tokens_path, &encoded_new)?;
+            atomic_write(&tokens_bak_path, &encoded_new)?;
+            if let Some(ref b) = encoded_sync_chain {
+                atomic_write(&sync_chain_path, b)?;
+            }
+            if let Some(ref b) = encoded_pre_update {
+                atomic_write(&pre_update_path, b)?;
+            }
+            if let (Some(kname), Some(ref b)) = (key_file_name, &staged_key_bytes) {
+                atomic_write(&self.root_dir.join(kname), b)?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            if also_keyring && !try_store_unix_keyring_key(&self.root_dir, &new_key) {
+                return Err("OS keyring rejected updated master key during rotation".into());
+            }
+            #[cfg(target_os = "windows")]
+            let _ = also_keyring;
+            Ok(())
+        })();
+
+        if let Err(err) = commit_res {
+            restore_data_files(
+                &old_tokens_bytes,
+                &old_tokens_bak_bytes,
+                &old_sync_chain_bytes,
+                &old_pre_update_bytes,
+            );
+            if let Some(kname) = key_file_name {
+                let kp = self.root_dir.join(kname);
+                match old_key_bytes {
+                    Some(ref b) => {
+                        let _ = atomic_write(&kp, b);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&kp);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            if also_keyring {
+                let _ = try_store_unix_keyring_key(&self.root_dir, &self.master_key);
+            }
+            cleanup_key_rotation_artifacts(&self.root_dir, key_file_name);
+            return Err(format!(
+                "Failed committing master key rotation (rolled back cleanly): {}",
+                err
+            ));
+        }
+
+        // Phase 3: Remove journal FIRST while all live files are durable, then delete temp artifacts.
+        cleanup_key_rotation_artifacts(&self.root_dir, key_file_name);
 
         self.master_key.zeroize();
         self.master_key.copy_from_slice(&*new_key);
@@ -2975,60 +3095,62 @@ impl RoamingSingularityStore {
         changed
     }
 
-    fn merge_disk_tokens_unlocked(&mut self) -> bool {
+    fn merge_disk_tokens_unlocked(&mut self) -> Result<bool, String> {
         let now_unix = unix_now() as i64;
         let mut disk_needs_rewrite = false;
         // Skip redundant XChaCha20-Poly1305 decrypt only when `tokens.enc` (mtime, size, SHA-256)
         // is unchanged since this store instance last merged or wrote it.
         let stamp_opt = read_tokens_disk_stamp(&self.root_dir);
         if stamp_opt.is_some() && self.last_merged_tokens_stamp == stamp_opt {
-            return false;
+            return Ok(false);
         }
-        if let Ok((mut disk_tokens, loaded_from_primary)) =
-            load_encrypted_tokens_unlocked_with_source(&self.root_dir, &self.master_key)
-        {
-            let mut id_to_idx: HashMap<String, usize> =
-                HashMap::with_capacity(self.tokens.sessions.len());
-            for (idx, rec) in self.tokens.sessions.iter().enumerate() {
-                id_to_idx.insert(rec.id.clone(), idx);
-            }
-            for disk_rec in std::mem::take(&mut disk_tokens.sessions) {
-                if Self::is_expired_or_transient_cookie(&disk_rec, now_unix) {
-                    disk_needs_rewrite = true;
-                    continue;
+        let (mut disk_tokens, loaded_from_primary) =
+            match load_encrypted_tokens_unlocked_with_source(&self.root_dir, &self.master_key) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.last_merged_tokens_stamp = None;
+                    return Err(err);
                 }
-                if self
-                    .deleted_token_ids
-                    .get(&disk_rec.id)
-                    .is_some_and(|&deleted_at| disk_rec.updated_unix <= deleted_at)
-                {
-                    disk_needs_rewrite = true;
-                    continue;
-                }
-                if let Some(&idx) = id_to_idx.get(&disk_rec.id) {
-                    let existing = &mut self.tokens.sessions[idx];
-                    if disk_rec.updated_unix > existing.updated_unix {
-                        *existing = disk_rec;
-                    }
-                } else {
-                    let idx = self.tokens.sessions.len();
-                    let id = disk_rec.id.clone();
-                    self.tokens.sessions.push(disk_rec);
-                    id_to_idx.insert(id, idx);
-                }
-            }
-            if self.tokens.saved_mullvad_account.is_none() {
-                self.tokens.saved_mullvad_account = disk_tokens.saved_mullvad_account.take();
-            }
-            self.last_merged_tokens_stamp = if loaded_from_primary && !disk_needs_rewrite {
-                stamp_opt
-            } else {
-                None
             };
-        } else {
-            self.last_merged_tokens_stamp = None;
+        let mut id_to_idx: HashMap<String, usize> =
+            HashMap::with_capacity(self.tokens.sessions.len());
+        for (idx, rec) in self.tokens.sessions.iter().enumerate() {
+            id_to_idx.insert(rec.id.clone(), idx);
         }
-        disk_needs_rewrite
+        for disk_rec in std::mem::take(&mut disk_tokens.sessions) {
+            if Self::is_expired_or_transient_cookie(&disk_rec, now_unix) {
+                disk_needs_rewrite = true;
+                continue;
+            }
+            if self
+                .deleted_token_ids
+                .get(&disk_rec.id)
+                .is_some_and(|&deleted_at| disk_rec.updated_unix <= deleted_at)
+            {
+                disk_needs_rewrite = true;
+                continue;
+            }
+            if let Some(&idx) = id_to_idx.get(&disk_rec.id) {
+                let existing = &mut self.tokens.sessions[idx];
+                if disk_rec.updated_unix > existing.updated_unix {
+                    *existing = disk_rec;
+                }
+            } else {
+                let idx = self.tokens.sessions.len();
+                let id = disk_rec.id.clone();
+                self.tokens.sessions.push(disk_rec);
+                id_to_idx.insert(id, idx);
+            }
+        }
+        if self.tokens.saved_mullvad_account.is_none() {
+            self.tokens.saved_mullvad_account = disk_tokens.saved_mullvad_account.take();
+        }
+        self.last_merged_tokens_stamp = if loaded_from_primary && !disk_needs_rewrite {
+            stamp_opt
+        } else {
+            None
+        };
+        Ok(disk_needs_rewrite)
     }
 
     fn record_deleted_token_id(&mut self, token_id: String, deleted_at: u64) {
@@ -3062,7 +3184,7 @@ impl RoamingSingularityStore {
     pub fn upsert_token(&mut self, record: EncryptedAuthTokenRecord) -> Result<(), String> {
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked()?;
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         if Self::is_expired_or_transient_cookie(&record, now_unix) {
@@ -3111,7 +3233,7 @@ impl RoamingSingularityStore {
         }
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked()?;
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
@@ -3151,7 +3273,7 @@ impl RoamingSingularityStore {
     ) -> Result<usize, String> {
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked()?;
         let now_u64 = unix_now();
         let now_unix = now_u64 as i64;
         let mut changed = self.prune_expired_or_transient_cookie_tokens_unlocked(now_u64);
@@ -3192,7 +3314,7 @@ impl RoamingSingularityStore {
     pub fn remove_tokens_by_provider_or_id(&mut self, target: &str) -> Result<usize, String> {
         let had_pending = profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let disk_needs_rewrite = self.merge_disk_tokens_unlocked();
+        let disk_needs_rewrite = self.merge_disk_tokens_unlocked()?;
         let before = self.tokens.sessions.len();
         let mut removed_entries: Vec<(String, u64)> = Vec::new();
         if target.eq_ignore_ascii_case("ALL") {
@@ -3228,7 +3350,7 @@ impl RoamingSingularityStore {
     pub fn clear_all_tokens(&mut self) -> Result<(), String> {
         profile_persist_worker().invalidate_tokens_key(&self.root_dir);
         let _lock = InterProcessFileLock::acquire(&self.root_dir.join(".tokens.lock"))?;
-        let _ = self.merge_disk_tokens_unlocked();
+        let _ = self.merge_disk_tokens_unlocked()?;
         let removed_entries: Vec<(String, u64)> = self
             .tokens
             .sessions
@@ -3460,24 +3582,38 @@ fn normalize_lock_path_key(lock_path: &Path) -> PathBuf {
 /// Owned intra-process mutex guard keyed by canonical lock-file path.
 /// Serializes threads inside the same process BEFORE touching the NTFS lock file so concurrent
 /// test threads / multi-window workers never collide on `owner_pid == std::process::id()`.
+/// Uses `Weak` map entries and prunes unused entries on `Drop` to prevent unbounded map growth.
 #[cfg(not(unix))]
 struct OwnedIntraProcessLock {
+    key: PathBuf,
     state: std::sync::Arc<(Mutex<bool>, Condvar)>,
+}
+
+#[cfg(not(unix))]
+type IntraLockMap = HashMap<PathBuf, std::sync::Weak<(Mutex<bool>, Condvar)>>;
+
+#[cfg(not(unix))]
+fn intra_process_lock_map() -> &'static Mutex<IntraLockMap> {
+    static LOCK_MAP: OnceLock<Mutex<IntraLockMap>> = OnceLock::new();
+    LOCK_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(not(unix))]
 impl OwnedIntraProcessLock {
     fn lock(lock_path: &Path) -> Self {
-        type IntraLockMap = HashMap<PathBuf, std::sync::Arc<(Mutex<bool>, Condvar)>>;
-        static LOCK_MAP: OnceLock<Mutex<IntraLockMap>> = OnceLock::new();
         let key = normalize_lock_path_key(lock_path);
         let state = {
-            let map_mutex = LOCK_MAP.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            std::sync::Arc::clone(
-                map.entry(key)
-                    .or_insert_with(|| std::sync::Arc::new((Mutex::new(false), Condvar::new()))),
-            )
+            let mut map = intra_process_lock_map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                if map.len() > 128 {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                let arc = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+                map.insert(key.clone(), std::sync::Arc::downgrade(&arc));
+                arc
+            }
         };
         let mut held = state.0.lock().unwrap_or_else(|e| e.into_inner());
         while *held {
@@ -3485,7 +3621,7 @@ impl OwnedIntraProcessLock {
         }
         *held = true;
         drop(held);
-        Self { state }
+        Self { key, state }
     }
 }
 
@@ -3495,6 +3631,13 @@ impl Drop for OwnedIntraProcessLock {
         let mut held = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         *held = false;
         self.state.1.notify_one();
+        drop(held);
+        // Remove the map entry iff we hold the sole strong reference under `map_mutex`
+        // (no other thread can upgrade the Weak while `map_mutex` is held).
+        let mut map = intra_process_lock_map().lock().unwrap_or_else(|e| e.into_inner());
+        if std::sync::Arc::strong_count(&self.state) == 1 {
+            map.remove(&self.key);
+        }
     }
 }
 
@@ -4034,10 +4177,9 @@ pub fn purge_stale_pre_update_tokens_backup_at(root_dir: &Path) {
     // (`MASTER_KEY_INIT_LOCK` -> `.keyring.lock` -> `.tokens.lock`) used by `rotate_master_key()`.
     // If a key rotation happens before `.tokens.lock` is acquired, AEAD decryption below fails
     // safely and `tokens.pre-update.enc` is preserved.
-    let Ok(raw_key) = load_or_create_master_key(root_dir) else {
+    let Ok(master_key) = load_or_create_master_key(root_dir) else {
         return;
     };
-    let master_key = Zeroizing::new(raw_key);
     let Ok(_lock) = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock")) else {
         return;
     };
@@ -4065,6 +4207,157 @@ pub fn purge_stale_pre_update_tokens_backup() {
 pub(crate) use crate::common::atomic_write_file_safe as atomic_write;
 use crate::common::atomic_write_create_new;
 
+#[derive(Serialize, Deserialize)]
+struct KeyRotationJournal {
+    phase: String,
+    key_file_name: Option<String>,
+    old_key_existed: bool,
+    old_tokens_existed: bool,
+    old_tokens_bak_existed: bool,
+    has_sync_chain: bool,
+    has_pre_update: bool,
+    keyring_only: bool,
+}
+
+fn key_rotation_journal_path(root_dir: &Path) -> PathBuf {
+    root_dir.join("key_rotation.journal")
+}
+
+fn write_key_rotation_journal(root_dir: &Path, journal: &KeyRotationJournal) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(journal)
+        .map_err(|e| format!("Failed serializing key rotation journal: {}", e))?;
+    atomic_write(&key_rotation_journal_path(root_dir), &bytes)
+}
+
+fn cleanup_key_rotation_artifacts(root_dir: &Path, key_file_name: Option<&str>) {
+    // Remove journal FIRST so a crash during cleanup never triggers a spurious rollback.
+    let _ = std::fs::remove_file(key_rotation_journal_path(root_dir));
+    for base in [
+        "tokens.enc",
+        "tokens.enc.bak",
+        "sync_chain.enc",
+        "tokens.pre-update.enc",
+    ] {
+        let _ = std::fs::remove_file(root_dir.join(format!("{}.rot.new", base)));
+        let _ = std::fs::remove_file(root_dir.join(format!("{}.rot.old", base)));
+    }
+    for kname in key_file_name.into_iter().chain(["master.dpapi", "master.key"]) {
+        let _ = std::fs::remove_file(root_dir.join(format!("{}.rot.new", kname)));
+        let _ = std::fs::remove_file(root_dir.join(format!("{}.rot.old", kname)));
+    }
+}
+
+/// Recovers any interrupted `rotate_master_key` transaction found at startup before loading the
+/// master key or encrypted token store.
+fn recover_interrupted_key_rotation(root_dir: &Path) -> Result<(), String> {
+    let jpath = key_rotation_journal_path(root_dir);
+    if !is_regular_non_symlink_file(&jpath) {
+        return Ok(());
+    }
+    let _guard = MASTER_KEY_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _key_lock = InterProcessFileLock::acquire(&root_dir.join(".keyring.lock"))?;
+    let _tokens_lock = InterProcessFileLock::acquire(&root_dir.join(".tokens.lock"))?;
+    let _sync_lock = InterProcessFileLock::acquire(&root_dir.join(".sync_chain.lock"))?;
+    if !is_regular_non_symlink_file(&jpath) {
+        return Ok(());
+    }
+    let raw = read_regular_file_bounded(&jpath, 64 * 1024)
+        .map_err(|e| format!("Failed reading {}: {}", jpath.display(), e))?;
+    let journal: KeyRotationJournal = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Corrupted key_rotation.journal: {}", e))?;
+    let key_name = journal
+        .key_file_name
+        .as_deref()
+        .filter(|n| matches!(*n, "master.dpapi" | "master.key"));
+
+    let restore_from_old = || -> Result<(), String> {
+        let restore_one = |live: &str, existed: bool| -> Result<(), String> {
+            let old_p = root_dir.join(format!("{}.rot.old", live));
+            let live_p = root_dir.join(live);
+            if is_regular_non_symlink_file(&old_p) {
+                let bytes = std::fs::read(&old_p)
+                    .map_err(|e| format!("Failed reading {}: {}", old_p.display(), e))?;
+                atomic_write(&live_p, &bytes)?;
+            } else if !existed {
+                let _ = std::fs::remove_file(&live_p);
+            }
+            Ok(())
+        };
+        restore_one("tokens.enc", journal.old_tokens_existed)?;
+        restore_one("tokens.enc.bak", journal.old_tokens_bak_existed)?;
+        if journal.has_sync_chain {
+            restore_one("sync_chain.enc", true)?;
+        }
+        if journal.has_pre_update {
+            restore_one("tokens.pre-update.enc", true)?;
+        }
+        if let Some(kname) = key_name {
+            restore_one(kname, journal.old_key_existed)?;
+        }
+        Ok(())
+    };
+
+    if journal.phase == "committing" {
+        let tok_new = root_dir.join("tokens.enc.rot.new");
+        let sync_new = root_dir.join("sync_chain.enc.rot.new");
+        let pre_new = root_dir.join("tokens.pre-update.enc.rot.new");
+        let key_new = key_name.map(|k| root_dir.join(format!("{}.rot.new", k)));
+        let all_staged_present = is_regular_non_symlink_file(&tok_new)
+            && (!journal.has_sync_chain || is_regular_non_symlink_file(&sync_new))
+            && (!journal.has_pre_update || is_regular_non_symlink_file(&pre_new))
+            && key_new
+                .as_ref()
+                .is_none_or(|p| is_regular_non_symlink_file(p));
+        if all_staged_present {
+            let tok_bytes = std::fs::read(&tok_new)
+                .map_err(|e| format!("Failed reading {}: {}", tok_new.display(), e))?;
+            atomic_write(&root_dir.join("tokens.enc"), &tok_bytes)?;
+            atomic_write(&root_dir.join("tokens.enc.bak"), &tok_bytes)?;
+            if journal.has_sync_chain {
+                let b = std::fs::read(&sync_new)
+                    .map_err(|e| format!("Failed reading {}: {}", sync_new.display(), e))?;
+                atomic_write(&root_dir.join("sync_chain.enc"), &b)?;
+            }
+            if journal.has_pre_update {
+                let b = std::fs::read(&pre_new)
+                    .map_err(|e| format!("Failed reading {}: {}", pre_new.display(), e))?;
+                atomic_write(&root_dir.join("tokens.pre-update.enc"), &b)?;
+            }
+            if let (Some(kname), Some(ref kp)) = (key_name, key_new) {
+                let b = std::fs::read(kp)
+                    .map_err(|e| format!("Failed reading {}: {}", kp.display(), e))?;
+                atomic_write(&root_dir.join(kname), &b)?;
+            }
+        } else {
+            restore_from_old()?;
+        }
+    } else if journal.phase == "committing_keyring" && journal.keyring_only {
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(cur_key) = try_load_unix_keyring_key(root_dir) {
+                let live_ok = load_encrypted_tokens_from_path(
+                    &root_dir.join("tokens.enc"),
+                    &cur_key,
+                )
+                .is_ok();
+                if !live_ok {
+                    let old_tok = root_dir.join("tokens.enc.rot.old");
+                    let old_ok = is_regular_non_symlink_file(&old_tok)
+                        && load_encrypted_tokens_from_path(&old_tok, &cur_key).is_ok();
+                    if old_ok {
+                        restore_from_old()?;
+                    }
+                }
+            }
+        }
+    }
+    // For "prepared" (crash before commit started), live files were never modified; just clean up.
+    cleanup_key_rotation_artifacts(root_dir, key_name);
+    Ok(())
+}
+
 #[cfg(not(target_os = "windows"))]
 #[derive(Serialize, Deserialize)]
 struct UnixSealedMasterKey {
@@ -4072,6 +4365,10 @@ struct UnixSealedMasterKey {
     salt_b64: String,
     xnonce_b64: String,
     ciphertext_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf_memory_kib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf_iterations: Option<u32>,
 }
 
 #[cfg(not(target_os = "windows"))]

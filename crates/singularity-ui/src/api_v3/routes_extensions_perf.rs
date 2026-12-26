@@ -118,10 +118,22 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let id = try_resp!(validate_slug_id(jstr(&body, "id"), "id", 128, true));
             let text = try_resp!(validate_bounded_str(jstr(&body, "text"), "text", 32, false));
-            let bg_color = jstr_opt(&body, "bg_color")
-                .map(|s| validate_bounded_str(s, "bg_color", 32, false))
-                .transpose();
-            let bg_color = try_resp!(bg_color).map(String::from);
+            let bg_color = match jstr_opt(&body, "bg_color")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_color) => {
+                    let s = try_resp!(validate_bounded_str(raw_color, "bg_color", 32, false));
+                    if !singularity_browser_data::appearance::theme::is_valid_hex_color(s) {
+                        return Some(err_json(
+                            "400 Bad Request",
+                            "Invalid bg_color: expected strict CSS hex color (#RGB, #RGBA, #RRGGBB, or #RRGGBBAA)",
+                        ));
+                    }
+                    Some(s.to_string())
+                }
+                None => None,
+            };
             let root = ctx.lock_shell().roaming.root_dir().to_path_buf();
             ok_or_bad_req(set_extension_action_badge(
                 &root,
@@ -324,17 +336,23 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             ok_json(&serde_json::json!({ "ok": discarded, "tab_id": tab_id }))
         }
         "/api/tracing/toggle" => {
-            let body = try_resp!(ctx.post_json());
-            ok_json(&serde_json::json!({ "ok": true, "active": jbool(&body, "active", false) }))
+            let _body = try_resp!(ctx.post_json());
+            err_json(
+                "501 Not Implemented",
+                "Tracing toggle is not implemented in this build",
+            )
         }
         "/api/devtools/inspect" => {
             let body = try_resp!(ctx.post_json());
-            let target_id = try_resp!(validate_nonempty_str(
+            let _target_id = try_resp!(validate_nonempty_str(
                 jstr(&body, "target_id"),
                 "target_id",
                 128
             ));
-            ok_json(&serde_json::json!({ "ok": true, "target_id": target_id }))
+            err_json(
+                "501 Not Implemented",
+                "DevTools inspect endpoint is not implemented in this build",
+            )
         }
         "/api/security/cert_bypass" | "/api/security/allow_http_once" => {
             let body = try_resp!(ctx.post_json());
@@ -362,19 +380,18 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             } else {
                 return Some(err_json("400 Bad Request", "Missing host or url"));
             };
-            {
-                let mut shell = ctx.lock_shell();
-                shell.core.threat_guard.add_session_exception(&indicator);
-                crate::adblock_cache::sync_threat_guard_from_engine(&shell.core.threat_guard);
-            }
-            if ctx.path == "/api/security/cert_bypass" {
+            // Keep cert_bypass, allow_http_once, and threat_guard strictly disjoint:
+            // never add cert_bypass or allow_http_once grants into threat_guard/adblock_cache.
+            let scope = if ctx.path == "/api/security/cert_bypass" {
                 super::record_cert_bypass_exception(&indicator);
+                "session"
             } else {
                 super::record_allow_http_once_exception(&indicator);
-            }
+                "once"
+            };
             ok_json(&serde_json::json!({
                 "ok": true,
-                "scope": "session",
+                "scope": scope,
                 "host": host,
                 "url": url,
             }))

@@ -97,6 +97,38 @@ impl DownloadDangerLevel {
     }
 }
 
+impl std::fmt::Display for DownloadDangerLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadDangerLevel::Safe => write!(f, "Safe download"),
+            DownloadDangerLevel::Uncommon { reason } => {
+                write!(f, "Uncommon download: {reason}")
+            }
+            DownloadDangerLevel::PotentiallyDangerousExecutable { extension } => {
+                write!(f, "Potentially dangerous executable file (.{extension})")
+            }
+            DownloadDangerLevel::DangerousDoubleExtension { filename } => {
+                write!(f, "Dangerous double-extension filename ({filename})")
+            }
+            DownloadDangerLevel::DangerousUnicodeSpoofing { codepoint } => {
+                write!(
+                    f,
+                    "Filename contains bidirectional spoofing character ({codepoint})"
+                )
+            }
+            DownloadDangerLevel::MixedContentDownload { .. } => {
+                write!(
+                    f,
+                    "Insecure mixed-content download over HTTP from an HTTPS page"
+                )
+            }
+            DownloadDangerLevel::Malicious { reason } => {
+                write!(f, "Malicious download blocked: {reason}")
+            }
+        }
+    }
+}
+
 /// Strategy when a destination filename already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollisionPolicy {
@@ -586,11 +618,31 @@ fn resolve_safe_routing_target_dir(base_dir: &str, dir: &str) -> Option<PathBuf>
 
     let candidate: PathBuf = if dir_pre.is_some() || dir_root {
         // Absolute path must be a strict lexical descendant of `base_dir`
-        if dir_pre != base_pre
-            || dir_root != base_root
-            || dir_parts.len() < base_parts.len()
-            || !dir_parts.starts_with(&base_parts)
-        {
+        #[cfg(target_os = "windows")]
+        let os_seg_eq_ci = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| -> bool {
+            a.to_str()
+                .zip(b.to_str())
+                .map_or(a == b, |(sa, sb)| sa.eq_ignore_ascii_case(sb))
+        };
+        #[cfg(target_os = "windows")]
+        let prefixes_match = match (&dir_pre, &base_pre) {
+            (Some(a), Some(b)) => os_seg_eq_ci(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let prefixes_match = dir_pre == base_pre;
+
+        #[cfg(target_os = "windows")]
+        let parts_match = dir_parts.len() >= base_parts.len()
+            && base_parts
+                .iter()
+                .zip(dir_parts.iter())
+                .all(|(b, d)| os_seg_eq_ci(b, d));
+        #[cfg(not(target_os = "windows"))]
+        let parts_match = dir_parts.len() >= base_parts.len() && dir_parts.starts_with(&base_parts);
+
+        if !prefixes_match || dir_root != base_root || !parts_match {
             return None;
         }
         PathBuf::from(trimmed)
@@ -742,11 +794,17 @@ pub fn render_filename_template(
     sanitize_filename_component(&rendered)
 }
 
+enum CollisionOutcome {
+    Resolved(String),
+    Skipped,
+    Exhausted,
+}
+
 fn resolve_collision_from_iter<'a, I>(
     desired_name: &str,
     policy: CollisionPolicy,
     existing_iter: I,
-) -> Option<String>
+) -> CollisionOutcome
 where
     I: Iterator<Item = &'a str> + Clone,
 {
@@ -755,12 +813,14 @@ where
         .clone()
         .any(|e| e.eq_ignore_ascii_case(desired_name))
     {
-        return Some(desired_name.to_string());
+        return CollisionOutcome::Resolved(desired_name.to_string());
     }
 
     match policy {
-        CollisionPolicy::Overwrite | CollisionPolicy::Prompt => Some(desired_name.to_string()),
-        CollisionPolicy::Skip => None,
+        CollisionPolicy::Overwrite | CollisionPolicy::Prompt => {
+            CollisionOutcome::Resolved(desired_name.to_string())
+        }
+        CollisionPolicy::Skip => CollisionOutcome::Skipped,
         CollisionPolicy::AutoRename => {
             use std::fmt::Write as _;
 
@@ -780,10 +840,10 @@ where
                 probe.clear();
                 let _ = write!(&mut probe, "{} ({}){}", stem_lower, n, ext_lower);
                 if !existing_lower.contains(&probe) {
-                    return Some(format!("{} ({}){}", stem, n, ext));
+                    return CollisionOutcome::Resolved(format!("{} ({}){}", stem, n, ext));
                 }
             }
-            None
+            CollisionOutcome::Exhausted
         }
     }
 }
@@ -794,11 +854,14 @@ pub fn resolve_collision_filename(
     existing_names: &[String],
     policy: CollisionPolicy,
 ) -> Option<String> {
-    resolve_collision_from_iter(
+    match resolve_collision_from_iter(
         desired_name,
         policy,
         existing_names.iter().map(String::as_str),
-    )
+    ) {
+        CollisionOutcome::Resolved(name) => Some(name),
+        CollisionOutcome::Skipped | CollisionOutcome::Exhausted => None,
+    }
 }
 
 /// Classifies a download into a [`DownloadCategory`] based on compound extension and MIME type.
@@ -1068,11 +1131,12 @@ pub fn classify_download_danger(
         }
     }
 
-    // 2. Unicode RLO (U+202E) / bidi override spoofing check (before mixed-content so spoofing keeps priority)
-    if let Some(ch) = filename.chars().find(|&ch| is_bidi_spoofing_char(ch)) {
-        return DownloadDangerLevel::DangerousUnicodeSpoofing {
-            codepoint: format!("U+{:04X}", ch as u32),
-        };
+    // 2. Delegate filename checks (NUL truncation, NTFS ADS colon, bidi spoofing,
+    // double-extensions, dangerous executables) to `classify_filename_danger`.
+    // Return auto-block filename verdicts before mixed-content so they keep priority.
+    let filename_verdict = classify_filename_danger(filename);
+    if filename_verdict.should_auto_block() {
+        return filename_verdict;
     }
 
     // 3. Mixed-content download check (HTTPS page -> cleartext HTTP download)
@@ -1087,8 +1151,11 @@ pub fn classify_download_danger(
         }
     }
 
-    // 4 & 5. Double-extension masquerading + dangerous executable/NTLM extension check
-    classify_filename_extensions(filename)
+    // 4 & 5. Non-auto-blocked filename verdicts (double-extension / dangerous executable)
+    if !filename_verdict.is_safe() {
+        return filename_verdict;
+    }
+    DownloadDangerLevel::Safe
 }
 
 /// Hard upper bound on planned parallel HTTP Range segments to prevent OOM DoS on adversarial inputs.
@@ -1278,8 +1345,7 @@ pub fn write_mark_of_the_web(
         let mut ads_os = file_path.as_os_str().to_os_string();
         ads_os.push(":Zone.Identifier");
         let ads_path = PathBuf::from(&ads_os);
-        std::fs::write(&ads_path, zone_payload.as_bytes())
-            .map_err(|e| format!("Failed writing NTFS Zone.Identifier ADS: {}", e))?;
+        write_windows_zone_identifier_no_reparse(file_path, &ads_path, zone_payload.as_bytes())?;
         Ok(MotwWriteOutcome::WindowsZoneIdentifierAds(
             ads_path.to_string_lossy().into_owned(),
         ))
@@ -1305,6 +1371,218 @@ pub fn write_mark_of_the_web(
             sidecar.to_string_lossy().into_owned(),
         ))
     }
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_zone_identifier_no_reparse(
+    file_path: &Path,
+    ads_path: &Path,
+    payload: &[u8],
+) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    impl ByHandleFileInformation {
+        fn zeroed() -> Self {
+            Self {
+                dw_file_attributes: 0,
+                ft_creation_time: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                ft_last_access_time: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                ft_last_write_time: FileTime {
+                    dw_low_date_time: 0,
+                    dw_high_date_time: 0,
+                },
+                dw_volume_serial_number: 0,
+                n_file_size_high: 0,
+                n_file_size_low: 0,
+                n_number_of_links: 0,
+                n_file_index_high: 0,
+                n_file_index_low: 0,
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileType(h_file: *mut c_void) -> u32;
+    }
+
+    fn encode_wide_nul(path: &Path) -> Result<Vec<u16>, String> {
+        let mut wide: Vec<u16> = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(format!("Path '{}' contains interior NUL", path.display()));
+            }
+            wide.push(unit);
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let base_wide = encode_wide_nul(file_path)?;
+    // Hold the base file handle without FILE_SHARE_DELETE so it cannot be unlinked or renamed
+    // while the alternate data stream is opened and verified.
+    // SAFETY: `base_wide` is NUL-terminated UTF-16 valid for the duration of the call, and
+    // nullable pointer parameters are intentionally passed as null per Win32 `CreateFileW`.
+    let base_raw = unsafe {
+        CreateFileW(
+            base_wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if base_raw.is_null() || base_raw as isize == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "Failed opening base file '{}' for MOTW verification: {}",
+            file_path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `base_raw` is a newly acquired, non-null, non-INVALID_HANDLE_VALUE kernel handle.
+    let base_handle = unsafe { OwnedHandle::from_raw_handle(base_raw) };
+
+    let mut base_info = ByHandleFileInformation::zeroed();
+    // SAFETY: `base_handle` is a valid open handle with `FILE_READ_ATTRIBUTES`, and
+    // `&mut base_info` points to a valid, properly aligned `BY_HANDLE_FILE_INFORMATION`.
+    let base_ok = unsafe { GetFileInformationByHandle(base_handle.as_raw_handle(), &mut base_info) };
+    if base_ok == 0 {
+        return Err(format!(
+            "Failed querying base file handle attributes for '{}': {}",
+            file_path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `base_handle` is a valid open handle.
+    if unsafe { GetFileType(base_handle.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(format!(
+            "Refusing to apply MOTW to non-disk file '{}'",
+            file_path.display()
+        ));
+    }
+    if (base_info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "Refusing to apply MOTW to reparse point '{}'",
+            file_path.display()
+        ));
+    }
+    if (base_info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(format!(
+            "Refusing to apply MOTW to directory '{}'",
+            file_path.display()
+        ));
+    }
+
+    let ads_wide = encode_wide_nul(ads_path)?;
+    // Open with OPEN_ALWAYS (never CREATE_ALWAYS) and FILE_FLAG_OPEN_REPARSE_POINT so a
+    // swapped symlink/junction target is never truncated before handle identity verification.
+    // SAFETY: `ads_wide` is NUL-terminated UTF-16 valid for the duration of the call.
+    let ads_raw = unsafe {
+        CreateFileW(
+            ads_wide.as_ptr(),
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if ads_raw.is_null() || ads_raw as isize == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "Failed opening NTFS Zone.Identifier ADS: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `ads_raw` is a newly acquired, non-null, non-INVALID_HANDLE_VALUE kernel file handle.
+    let mut ads_file = unsafe { File::from_raw_handle(ads_raw) };
+
+    let mut ads_info = ByHandleFileInformation::zeroed();
+    // SAFETY: `ads_file` holds a valid open handle with `FILE_READ_ATTRIBUTES`, and
+    // `&mut ads_info` points to a valid, properly aligned `BY_HANDLE_FILE_INFORMATION`.
+    let ads_ok = unsafe { GetFileInformationByHandle(ads_file.as_raw_handle(), &mut ads_info) };
+    if ads_ok == 0 {
+        return Err(format!(
+            "Failed querying NTFS Zone.Identifier ADS handle attributes: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `ads_file` holds a valid open handle.
+    if unsafe { GetFileType(ads_file.as_raw_handle()) } != FILE_TYPE_DISK
+        || (ads_info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (ads_info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        || ads_info.dw_volume_serial_number != base_info.dw_volume_serial_number
+        || ads_info.n_file_index_high != base_info.n_file_index_high
+        || ads_info.n_file_index_low != base_info.n_file_index_low
+    {
+        return Err(format!(
+            "Refusing to write MOTW ADS after handle mismatch on '{}'",
+            file_path.display()
+        ));
+    }
+
+    ads_file
+        .set_len(0)
+        .map_err(|e| format!("Failed truncating NTFS Zone.Identifier ADS: {}", e))?;
+    ads_file
+        .write_all(payload)
+        .map_err(|e| format!("Failed writing NTFS Zone.Identifier ADS: {}", e))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1361,6 +1639,8 @@ fn apply_linux_xdg_origin_xattr(
     }
 
     let clean_src = strip_xattr_ctl(source_url);
+    // SAFETY: `c_path` and `c_attr` are valid NUL-terminated C strings, and `clean_src`
+    // provides a valid readable byte slice of length `clean_src.len()` for the duration of the call.
     let rc = unsafe {
         lsetxattr(
             c_path.as_ptr(),
@@ -1378,6 +1658,8 @@ fn apply_linux_xdg_origin_xattr(
         let clean_ref = strip_xattr_ctl(ref_url);
         if !clean_ref.is_empty() {
             if let Ok(c_ref_attr) = CString::new("user.xdg.referrer.url") {
+                // SAFETY: `c_path` and `c_ref_attr` are valid NUL-terminated C strings, and
+                // `clean_ref` provides a valid readable byte slice of length `clean_ref.len()`.
                 let _ = unsafe {
                     lsetxattr(
                         c_path.as_ptr(),
@@ -1520,7 +1802,7 @@ impl DownloadManager {
         }
 
         let target_dir_path = Path::new(&target_dir);
-        let resolved_filename = resolve_collision_from_iter(
+        let collision_outcome = resolve_collision_from_iter(
             &templated_name,
             self.collision_policy,
             self.records.iter().filter_map(|r| {
@@ -1530,15 +1812,18 @@ impl DownloadManager {
                     .map(|_| r.filename.as_str())
             }),
         );
-        let collision_skipped = resolved_filename.is_none();
-        let final_filename = resolved_filename.unwrap_or(templated_name);
+        let (collision_skipped, collision_exhausted, final_filename) = match collision_outcome {
+            CollisionOutcome::Resolved(name) => (false, false, name),
+            CollisionOutcome::Skipped => (true, false, templated_name),
+            CollisionOutcome::Exhausted => (false, true, templated_name),
+        };
 
         let dest_path = Path::new(&target_dir)
             .join(&final_filename)
             .to_string_lossy()
             .into_owned();
 
-        let segments = if collision_skipped {
+        let segments = if collision_skipped || collision_exhausted {
             Vec::new()
         } else {
             total_bytes
@@ -1555,7 +1840,11 @@ impl DownloadManager {
 
         let initial_state = if danger_level.should_auto_block() {
             DownloadState::BlockedDanger {
-                reason: format!("{:?}", danger_level),
+                reason: danger_level.to_string(),
+            }
+        } else if collision_exhausted {
+            DownloadState::Failed {
+                reason: "AutoRename exhausted after 10,000 filename collision attempts".into(),
             }
         } else if collision_skipped {
             DownloadState::Canceled

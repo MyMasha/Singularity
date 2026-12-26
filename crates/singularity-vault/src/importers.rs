@@ -309,14 +309,35 @@ fn zeroize_json_value(root: &mut Value) {
     }
 }
 
-fn write_csv_field_rfc4180(out: &mut String, field: &str) {
-    if field
+/// Neutralizes spreadsheet formula / DDE injection by prefixing leading dangerous
+/// characters (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`) with a single quote (`'`).
+fn neutralize_csv_formula(field: &str) -> std::borrow::Cow<'_, str> {
+    if field.as_bytes().first().is_some_and(|&b| {
+        matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r' | b'\n')
+    }) {
+        let mut s = String::with_capacity(field.len() + 1);
+        s.push('\'');
+        s.push_str(field);
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(field)
+    }
+}
+
+fn write_csv_field_rfc4180(out: &mut String, field: &str, neutralize_formulas: bool) {
+    let safe = if neutralize_formulas {
+        neutralize_csv_formula(field)
+    } else {
+        std::borrow::Cow::Borrowed(field)
+    };
+    let val = safe.as_ref();
+    if val
         .as_bytes()
         .iter()
         .any(|&b| matches!(b, b',' | b'"' | b'\n' | b'\r'))
     {
         out.push('"');
-        for (i, chunk) in field.split('"').enumerate() {
+        for (i, chunk) in val.split('"').enumerate() {
             if i > 0 {
                 out.push_str("\"\"");
             }
@@ -324,16 +345,16 @@ fn write_csv_field_rfc4180(out: &mut String, field: &str) {
         }
         out.push('"');
     } else {
-        out.push_str(field);
+        out.push_str(val);
     }
 }
 
-fn write_csv_row_rfc4180(out: &mut String, fields: &[&str]) {
+fn write_csv_row_rfc4180(out: &mut String, fields: &[&str], neutralize_formulas: bool) {
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        write_csv_field_rfc4180(out, field);
+        write_csv_field_rfc4180(out, field, neutralize_formulas);
     }
 }
 
@@ -1735,8 +1756,19 @@ pub fn apply_import_atomic(
 // EXPORTERS: CSV, PLAIN JSON, PASSWORD-PROTECTED ENCRYPTED JSON
 // ============================================================================
 
-/// Exports active (non-trashed) Login items into RFC 4180 CSV (`name,url,username,password,totp,folder,favorite,notes`).
+/// Exports active (non-trashed) Login items into RFC 4180 CSV (`name,url,username,password,totp,folder,favorite,notes`),
+/// neutralizing leading formula-trigger characters (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`) by default.
 pub fn export_to_csv(items: &[VaultItem], folders: &[VaultFolder]) -> String {
+    export_to_csv_with_options(items, folders, true)
+}
+
+/// Exports active (non-trashed) Login items into RFC 4180 CSV with explicit control over
+/// spreadsheet formula neutralization (set `neutralize_formulas = false` only for strict raw roundtrip).
+pub fn export_to_csv_with_options(
+    items: &[VaultItem],
+    folders: &[VaultFolder],
+    neutralize_formulas: bool,
+) -> String {
     let folder_names: HashMap<&str, &str> = folders
         .iter()
         .map(|f| (f.id.as_str(), f.name.as_str()))
@@ -1791,6 +1823,7 @@ pub fn export_to_csv(items: &[VaultItem], folders: &[VaultFolder]) -> String {
                 fav,
                 l.notes.as_str(),
             ],
+            neutralize_formulas,
         );
     }
 

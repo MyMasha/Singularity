@@ -31,6 +31,9 @@ pub const TELEMETRY_DOMAINS_BLACKLIST: &[&str] = &[
     "clients4.google.com",
     "clients5.google.com",
     "clients6.google.com",
+    // NOTE: `clients2.googleusercontent.com` (CRX downloads) and `apis.google.com` (OAuth/API endpoints)
+    // remain cataloged here for strict privacy stripping; file scanning restricts replacements to
+    // runtime URL/exact-host string literals outside comments and test trees.
     "clients2.googleusercontent.com",
     "update.googleapis.com",
     "safebrowsing.googleapis.com",
@@ -83,9 +86,15 @@ pub const TELEMETRY_SCAN_SUBDIRS: &[&str] = &[
 ];
 
 const SCANNABLE_EXTENSIONS: &[&str] = &[
-    "cc", "cpp", "c", "h", "hh", "hpp", "mm", "m", "gn", "gni", "json", "grd", "grdp", "xml",
-    "py", "js", "ts", "txt",
+    "cc", "cpp", "c", "h", "hh", "hpp", "mm", "m", "json", "py", "js", "ts",
 ];
+
+const CANVAS2D_PATCH_PATH: &str =
+    "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc";
+const CANVAS2D_TARGET_PATTERN: &str = "BaseRenderingContext2D::getImageDataInternal(";
+const CANVAS2D_PATCH_MARKER: &str =
+    "// [SINGULARITY] deterministic per-session per-origin Canvas2D sub-LSB noise";
+const CANVAS2D_RAND_UTIL_INCLUDE: &str = "#include \"base/rand_util.h\"";
 
 const MAX_SCANNABLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -122,9 +131,9 @@ pub const CHROMIUM_SOURCE_PATCHES: &[SourcePatch] = &[
         replacement: "network_context_params->enable_referrers = false; // [SINGULARITY] minimize network leakage",
     },
     SourcePatch {
-        relative_path: "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc",
+        relative_path: CANVAS2D_PATCH_PATH,
         description: "Inject deterministic per-session per-origin sub-LSB noise into Canvas2D getImageData",
-        target_pattern: "return image_data;",
+        target_pattern: CANVAS2D_TARGET_PATTERN,
         replacement: concat!(
             "if (image_data && image_data->data()) {\n",
             "    // [SINGULARITY] deterministic per-session per-origin Canvas2D sub-LSB noise\n",
@@ -261,9 +270,479 @@ fn is_scannable_source_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    SCANNABLE_EXTENSIONS
+    if !SCANNABLE_EXTENSIONS
         .iter()
         .any(|&allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        return false;
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let lower = stem.to_ascii_lowercase();
+        if lower == "test"
+            || lower.ends_with("_test")
+            || lower.ends_with("_unittest")
+            || lower.ends_with("_browsertest")
+            || lower.ends_with("_perftest")
+            || lower.ends_with("_test_support")
+            || lower.ends_with("_fuzzer")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn scrub_mode_for_path(path: &Path) -> ScrubMode {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("py") => ScrubMode::PythonStringLiteral,
+        _ => ScrubMode::RuntimeStringLiteral,
+    }
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Scans C/C++ source and yields `(start, end, is_string_literal)` spans while excluding
+/// `//` line comments and `/* ... */` block comments. Handles escaped quotes and raw strings
+/// `R"delim(...)delim"`. When `single_quote_is_string` is false (C/C++), `'...'` is kept as
+/// code rather than a string literal.
+fn collect_c_like_spans(hay: &[u8], single_quote_is_string: bool) -> Vec<(usize, usize, bool)> {
+    let mut spans = Vec::new();
+    let len = hay.len();
+    let mut i = 0usize;
+    let mut code_start = 0usize;
+
+    while i < len {
+        let b = hay[i];
+        // Line comment //
+        if b == b'/' && i + 1 < len && hay[i + 1] == b'/' {
+            if i > code_start {
+                spans.push((code_start, i, false));
+            }
+            i += 2;
+            while i < len && hay[i] != b'\n' {
+                i += 1;
+            }
+            code_start = i;
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && i + 1 < len && hay[i + 1] == b'*' {
+            if i > code_start {
+                spans.push((code_start, i, false));
+            }
+            i += 2;
+            while i + 1 < len && !(hay[i] == b'*' && hay[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            code_start = i;
+            continue;
+        }
+        // C++ raw string literal R"delim(...)delim"
+        if b == b'R'
+            && i + 1 < len
+            && hay[i + 1] == b'"'
+            && (i == 0 || !is_ascii_ident_byte(hay[i - 1]))
+        {
+            let delim_start = i + 2;
+            let mut d = delim_start;
+            while d < len && d - delim_start <= 16 && hay[d] != b'(' && hay[d] != b'\\' && !hay[d].is_ascii_whitespace() {
+                d += 1;
+            }
+            if d < len && hay[d] == b'(' {
+                let delim = &hay[delim_start..d];
+                let inner_start = d + 1;
+                let mut scan = inner_start;
+                let mut close_pos = None;
+                while scan < len {
+                    if hay[scan] == b')'
+                        && scan + 1 + delim.len() < len
+                        && &hay[scan + 1..scan + 1 + delim.len()] == delim
+                        && hay[scan + 1 + delim.len()] == b'"'
+                    {
+                        close_pos = Some(scan);
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(inner_end) = close_pos {
+                    if i > code_start {
+                        spans.push((code_start, i, false));
+                    }
+                    if inner_end > inner_start {
+                        spans.push((inner_start, inner_end, true));
+                    }
+                    i = inner_end + 1 + delim.len() + 1;
+                    code_start = i;
+                    continue;
+                }
+            }
+        }
+        // Double-quoted or single-quoted literal (skip C++14 digit separators like 1'000'000)
+        if b == b'"' || b == b'\'' {
+            if b == b'\''
+                && i > 0
+                && i + 1 < len
+                && hay[i - 1].is_ascii_digit()
+                && hay[i + 1].is_ascii_digit()
+            {
+                i += 1;
+                continue;
+            }
+            let quote = b;
+            let is_str = quote == b'"' || single_quote_is_string;
+            if i > code_start {
+                spans.push((code_start, i, false));
+            }
+            let inner_start = i + 1;
+            i += 1;
+            while i < len {
+                if hay[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if hay[i] == quote {
+                    break;
+                }
+                i += 1;
+            }
+            let inner_end = i;
+            if i < len {
+                i += 1;
+            }
+            if is_str && inner_end > inner_start {
+                spans.push((inner_start, inner_end, true));
+            }
+            code_start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    if code_start < len {
+        spans.push((code_start, len, false));
+    }
+    spans
+}
+
+/// Scans Python source and yields `(start, end, is_string_literal)` spans while excluding
+/// `#` line comments. Handles single/double and triple-quoted strings with backslash escapes.
+fn collect_python_spans(hay: &[u8]) -> Vec<(usize, usize, bool)> {
+    let mut spans = Vec::new();
+    let len = hay.len();
+    let mut i = 0usize;
+    let mut code_start = 0usize;
+
+    while i < len {
+        let b = hay[i];
+        if b == b'#' {
+            if i > code_start {
+                spans.push((code_start, i, false));
+            }
+            while i < len && hay[i] != b'\n' {
+                i += 1;
+            }
+            code_start = i;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let triple = i + 2 < len && hay[i + 1] == quote && hay[i + 2] == quote;
+            if i > code_start {
+                spans.push((code_start, i, false));
+            }
+            if triple {
+                let inner_start = i + 3;
+                i += 3;
+                while i < len {
+                    if hay[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < len && hay[i] == quote && hay[i + 1] == quote && hay[i + 2] == quote {
+                        break;
+                    }
+                    i += 1;
+                }
+                let inner_end = i;
+                i = if i + 2 < len { i + 3 } else { len };
+                if inner_end > inner_start {
+                    spans.push((inner_start, inner_end, true));
+                }
+            } else {
+                let inner_start = i + 1;
+                i += 1;
+                while i < len {
+                    if hay[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if hay[i] == quote || hay[i] == b'\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let inner_end = i;
+                if i < len && hay[i] == quote {
+                    i += 1;
+                }
+                if inner_end > inner_start {
+                    spans.push((inner_start, inner_end, true));
+                }
+            }
+            code_start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    if code_start < len {
+        spans.push((code_start, len, false));
+    }
+    spans
+}
+
+fn find_cpp_function_body(src: &str, signature_anchor: &str) -> Option<(usize, usize)> {
+    let hay = src.as_bytes();
+    let spans = collect_c_like_spans(hay, false);
+    let anchor_bytes = signature_anchor.as_bytes();
+
+    let mut search_from = 0usize;
+    while let Some(rel) = src[search_from..].find(signature_anchor) {
+        let sig_pos = search_from + rel;
+        search_from = sig_pos + anchor_bytes.len();
+
+        // Ensure signature anchor sits in real code (not inside a comment or string literal)
+        let in_code = spans
+            .iter()
+            .any(|&(s, e, is_str)| !is_str && sig_pos >= s && sig_pos + anchor_bytes.len() <= e);
+        if !in_code {
+            continue;
+        }
+
+        // Balance parameter list parentheses (signature_anchor ends with '(')
+        let mut idx = sig_pos + anchor_bytes.len();
+        let mut paren_depth = 1usize;
+        let mut found_paren_close = false;
+        while idx < hay.len() {
+            if let Some((_, e, _)) = spans.iter().find(|&&(s, e, is_str)| is_str && idx >= s && idx < e) {
+                idx = *e;
+                continue;
+            }
+            let in_code_byte = spans
+                .iter()
+                .any(|&(s, e, is_str)| !is_str && idx >= s && idx < e);
+            if !in_code_byte {
+                idx += 1;
+                continue;
+            }
+            match hay[idx] {
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        idx += 1;
+                        found_paren_close = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        if !found_paren_close {
+            continue;
+        }
+
+        // Locate opening '{' (skip forward declarations ending with ';')
+        let mut body_open = None;
+        while idx < hay.len() {
+            let in_code_byte = spans
+                .iter()
+                .any(|&(s, e, is_str)| !is_str && idx >= s && idx < e);
+            if !in_code_byte {
+                idx += 1;
+                continue;
+            }
+            match hay[idx] {
+                b'{' => {
+                    body_open = Some(idx);
+                    break;
+                }
+                b';' => break,
+                _ => idx += 1,
+            }
+        }
+        let Some(open_brace) = body_open else {
+            continue;
+        };
+
+        // Locate matching closing '}'
+        let mut brace_depth = 1usize;
+        let mut scan = open_brace + 1;
+        while scan < hay.len() {
+            let in_code_byte = spans
+                .iter()
+                .any(|&(s, e, is_str)| !is_str && scan >= s && scan < e);
+            if !in_code_byte {
+                scan += 1;
+                continue;
+            }
+            match hay[scan] {
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        return Some((open_brace + 1, scan));
+                    }
+                }
+                _ => {}
+            }
+            scan += 1;
+        }
+        return None;
+    }
+    None
+}
+
+fn ensure_cpp_include(src: &str, include_line: &str) -> String {
+    let spans = collect_c_like_spans(src.as_bytes(), false);
+    let already_included = src.line_indices_and_text().any(|(start, line)| {
+        let trimmed = line.trim();
+        let in_code = spans
+            .iter()
+            .any(|&(s, e, is_str)| !is_str && start >= s && start < e);
+        in_code
+            && (trimmed == include_line
+                || trimmed == "#include <base/rand_util.h>")
+    });
+    if already_included {
+        return src.to_string();
+    }
+
+    let mut insert_at = 0usize;
+    let mut found_include = false;
+    for (start, line) in src.line_indices_and_text() {
+        let in_code = spans
+            .iter()
+            .any(|&(s, e, is_str)| !is_str && start >= s && start < e);
+        let trimmed = line.trim_start();
+        if in_code && trimmed.starts_with("#include ") {
+            let end = start + line.len();
+            insert_at = if src.as_bytes().get(end) == Some(&b'\n') {
+                end + 1
+            } else {
+                end
+            };
+            found_include = true;
+        }
+    }
+
+    let mut out = String::with_capacity(src.len() + include_line.len() + 2);
+    if found_include {
+        out.push_str(&src[..insert_at]);
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(include_line);
+        out.push('\n');
+        out.push_str(&src[insert_at..]);
+    } else {
+        out.push_str(include_line);
+        out.push('\n');
+        out.push_str(src);
+    }
+    out
+}
+
+trait LineIndicesExt {
+    fn line_indices_and_text(&self) -> LineIndicesIter<'_>;
+}
+
+struct LineIndicesIter<'a> {
+    src: &'a str,
+    offset: usize,
+}
+
+impl<'a> Iterator for LineIndicesIter<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset >= self.src.len() {
+            return None;
+        }
+        let start = self.offset;
+        let rest = &self.src[start..];
+        let (line, next_offset) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], start + pos + 1),
+            None => (rest, self.src.len()),
+        };
+        self.offset = next_offset;
+        Some((start, line))
+    }
+}
+
+impl LineIndicesExt for str {
+    fn line_indices_and_text(&self) -> LineIndicesIter<'_> {
+        LineIndicesIter {
+            src: self,
+            offset: 0,
+        }
+    }
+}
+
+fn apply_canvas2d_get_image_data_patch(src: &str, replacement: &str) -> Option<String> {
+    let (body_start, body_end) = find_cpp_function_body(src, CANVAS2D_TARGET_PATTERN)?;
+    if src[body_start..body_end].contains(CANVAS2D_PATCH_MARKER) {
+        return None;
+    }
+
+    let hay = src.as_bytes();
+    let code_spans = collect_c_like_spans(hay, false);
+    let target = b"return image_data;";
+    let mut matches = Vec::new();
+    for &(span_start, span_end, is_str) in &code_spans {
+        if is_str {
+            continue;
+        }
+        let lo = span_start.max(body_start);
+        let hi = span_end.min(body_end);
+        if hi < lo || hi - lo < target.len() {
+            continue;
+        }
+        let mut pos = lo;
+        while pos + target.len() <= hi {
+            if let Some(rel) = hay[pos..hi]
+                .windows(target.len())
+                .position(|w| w == target)
+            {
+                let start = pos + rel;
+                let left_ok = start == 0 || !is_ascii_ident_byte(hay[start - 1]);
+                if left_ok {
+                    matches.push((start, start + target.len()));
+                }
+                pos = start + target.len();
+            } else {
+                break;
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        return None;
+    }
+
+    let mut patched = String::with_capacity(src.len() + matches.len() * replacement.len());
+    let mut cursor = 0usize;
+    for (start, end) in matches {
+        patched.push_str(&src[cursor..start]);
+        patched.push_str(replacement);
+        cursor = end;
+    }
+    patched.push_str(&src[cursor..]);
+    Some(ensure_cpp_include(&patched, CANVAS2D_RAND_UTIL_INCLUDE))
 }
 
 /// Resolves a strictly relative subpath inside `canon_root`, rejecting path traversal (`..`, root,
@@ -409,7 +888,7 @@ fn scrub_file_telemetry_domains(
     };
     report.summary.files_scanned = report.summary.files_scanned.saturating_add(1);
 
-    if let Some((scrubbed, count)) = scrub_source_buffer_if_matched(&content) {
+    if let Some((scrubbed, count)) = scrub_source_with_mode(&content, scrub_mode_for_path(&canonical)) {
         report.summary.urls_neutered = report.summary.urls_neutered.saturating_add(count);
         if !options.dry_run {
             atomic_write_bytes(&canonical, scrubbed.as_bytes())?;
@@ -473,7 +952,12 @@ fn walk_dir_scrub(
                 let skip = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|name| matches!(name, ".git" | "out" | "target" | "node_modules"));
+                    .is_some_and(|name| {
+                        matches!(
+                            name,
+                            ".git" | "out" | "target" | "node_modules" | "test" | "tests" | "testing" | "unittests"
+                        )
+                    });
                 if !skip {
                     stack.push(path);
                 }
@@ -563,7 +1047,14 @@ pub fn apply_chromium_telemetry_strip_with_options(
         let mut changed = false;
 
         for patch in patches {
-            if modified.contains(patch.target_pattern) && !modified.contains(patch.replacement) {
+            if patch.relative_path == CANVAS2D_PATCH_PATH && patch.target_pattern == CANVAS2D_TARGET_PATTERN {
+                if let Some(patched) = apply_canvas2d_get_image_data_patch(&modified, patch.replacement) {
+                    modified = std::borrow::Cow::Owned(patched);
+                    report.summary.patches_applied = report.summary.patches_applied.saturating_add(1);
+                    report.applied_patches.push(patch.description.to_string());
+                    changed = true;
+                }
+            } else if modified.contains(patch.target_pattern) && !modified.contains(patch.replacement) {
                 modified = std::borrow::Cow::Owned(modified.replacen(
                     patch.target_pattern,
                     patch.replacement,
@@ -575,7 +1066,7 @@ pub fn apply_chromium_telemetry_strip_with_options(
             }
         }
 
-        if let Some((scrubbed, count)) = scrub_source_buffer_if_matched(&modified) {
+        if let Some((scrubbed, count)) = scrub_source_with_mode(&modified, scrub_mode_for_path(&canon_path)) {
             modified = std::borrow::Cow::Owned(scrubbed);
             report.summary.urls_neutered = report.summary.urls_neutered.saturating_add(count);
             changed = true;
@@ -668,77 +1159,141 @@ const TELEMETRY_DOMAIN_PARTS: &[(&[u8], &[u8])] = &[
     (b"pagead2", b"syndication.com"),
 ];
 
-#[inline]
-fn is_hostname_label_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrubMode {
+    /// Direct buffer API: skips C/C++/JS comments, enforces strict `.` hostname boundaries.
+    Buffer,
+    /// Runtime source files (C/C++/JS/TS/JSON): skips comments and matches only URL/exact-host string literals.
+    RuntimeStringLiteral,
+    /// Python source files: skips `#` comments and matches only URL/exact-host string literals.
+    PythonStringLiteral,
 }
 
-/// Scrubs telemetry endpoints in a single pass anchored on `b".google"` (present in every
-/// blacklisted domain), returning `None` with zero heap allocation on clean files.
-fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
-    let hay = source.as_bytes();
+#[inline]
+fn is_hostname_boundary_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+}
+
+fn contains_google_anchor(hay: &[u8]) -> bool {
     let anchor_len = TELEMETRY_DOMAIN_ANCHOR.len();
     if hay.len() < anchor_len {
+        return false;
+    }
+    let search_limit = hay.len() - (anchor_len - 1);
+    let mut scan_pos = 0usize;
+    while scan_pos < search_limit {
+        let Some(rel_dot) = hay[scan_pos..search_limit].iter().position(|&b| b == b'.') else {
+            return false;
+        };
+        let dot_pos = scan_pos + rel_dot;
+        if (hay[dot_pos + 1] | 0x20) == b'g'
+            && hay[dot_pos..dot_pos + anchor_len].eq_ignore_ascii_case(TELEMETRY_DOMAIN_ANCHOR)
+        {
+            return true;
+        }
+        scan_pos = dot_pos + 1;
+    }
+    false
+}
+
+/// Scrubs telemetry endpoints within code/string spans while excluding comments and enforcing
+/// strict hostname boundaries (including `.`, preventing partial subdomain/superdomain rewrites).
+/// Returns `None` with zero heap allocation on clean files.
+fn scrub_source_with_mode(source: &str, mode: ScrubMode) -> Option<(String, usize)> {
+    let hay = source.as_bytes();
+    let anchor_len = TELEMETRY_DOMAIN_ANCHOR.len();
+    if !contains_google_anchor(hay) {
         return None;
     }
 
-    let search_limit = hay.len() - (anchor_len - 1);
-    let mut scan_pos = 0usize;
+    let spans = match mode {
+        ScrubMode::Buffer => collect_c_like_spans(hay, true),
+        ScrubMode::RuntimeStringLiteral => collect_c_like_spans(hay, true),
+        ScrubMode::PythonStringLiteral => collect_python_spans(hay),
+    };
+
+    let require_url_or_exact_host = matches!(
+        mode,
+        ScrubMode::RuntimeStringLiteral | ScrubMode::PythonStringLiteral
+    );
+
     let mut cursor = 0usize;
     let mut total_replaced = 0usize;
     let mut out: Option<String> = None;
 
-    while scan_pos < search_limit {
-        let Some(rel_dot) = hay[scan_pos..search_limit]
-            .iter()
-            .position(|&b| b == b'.')
-        else {
-            break;
-        };
-        let dot_pos = scan_pos + rel_dot;
-        if (hay[dot_pos + 1] | 0x20) != b'g'
-            || !hay[dot_pos..dot_pos + anchor_len].eq_ignore_ascii_case(TELEMETRY_DOMAIN_ANCHOR)
-        {
-            scan_pos = dot_pos + 1;
+    for (span_start, span_end, is_str) in spans {
+        if require_url_or_exact_host && !is_str {
+            continue;
+        }
+        if span_end - span_start < anchor_len {
             continue;
         }
 
-        let after_anchor = dot_pos + anchor_len;
-        let mut matched_span: Option<(usize, usize)> = None;
-        for &(prefix, suffix) in TELEMETRY_DOMAIN_PARTS {
-            let Some(start) = dot_pos.checked_sub(prefix.len()) else {
-                continue;
-            };
-            if start < cursor {
-                continue;
-            }
-            let Some(end) = after_anchor.checked_add(suffix.len()) else {
-                continue;
-            };
-            if end > hay.len() {
-                continue;
-            }
-            let valid_left = start == 0 || !is_hostname_label_byte(hay[start - 1]);
-            let valid_right = end == hay.len() || !is_hostname_label_byte(hay[end]);
-            if valid_left
-                && valid_right
-                && hay[start..dot_pos].eq_ignore_ascii_case(prefix)
-                && hay[after_anchor..end].eq_ignore_ascii_case(suffix)
-            {
-                matched_span = Some((start, end));
-                break;
-            }
-        }
+        let search_limit = span_end - (anchor_len - 1);
+        let mut scan_pos = span_start;
 
-        if let Some((start, end)) = matched_span {
-            let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
-            buf.push_str(&source[cursor..start]);
-            buf.push_str(NEUTERED_TELEMETRY_HOST);
-            cursor = end;
-            scan_pos = end;
-            total_replaced = total_replaced.saturating_add(1);
-        } else {
-            scan_pos = dot_pos + 1;
+        while scan_pos < search_limit {
+            let Some(rel_dot) = hay[scan_pos..search_limit]
+                .iter()
+                .position(|&b| b == b'.')
+            else {
+                break;
+            };
+            let dot_pos = scan_pos + rel_dot;
+            if (hay[dot_pos + 1] | 0x20) != b'g'
+                || !hay[dot_pos..dot_pos + anchor_len].eq_ignore_ascii_case(TELEMETRY_DOMAIN_ANCHOR)
+            {
+                scan_pos = dot_pos + 1;
+                continue;
+            }
+
+            let after_anchor = dot_pos + anchor_len;
+            let mut matched_span: Option<(usize, usize)> = None;
+            for &(prefix, suffix) in TELEMETRY_DOMAIN_PARTS {
+                let Some(start) = dot_pos.checked_sub(prefix.len()) else {
+                    continue;
+                };
+                if start < span_start || start < cursor {
+                    continue;
+                }
+                let Some(end) = after_anchor.checked_add(suffix.len()) else {
+                    continue;
+                };
+                if end > span_end {
+                    continue;
+                }
+                let valid_left = start == 0 || !is_hostname_boundary_byte(hay[start - 1]);
+                let valid_right = end == hay.len() || !is_hostname_boundary_byte(hay[end]);
+                if !valid_left || !valid_right {
+                    continue;
+                }
+                if require_url_or_exact_host {
+                    let left_url_or_start = start == span_start
+                        || (start >= span_start + 3 && &hay[start - 3..start] == b"://");
+                    let right_url_or_end = end == span_end
+                        || matches!(hay[end], b'/' | b':' | b'?' | b'#');
+                    if !left_url_or_start || !right_url_or_end {
+                        continue;
+                    }
+                }
+                if hay[start..dot_pos].eq_ignore_ascii_case(prefix)
+                    && hay[after_anchor..end].eq_ignore_ascii_case(suffix)
+                {
+                    matched_span = Some((start, end));
+                    break;
+                }
+            }
+
+            if let Some((start, end)) = matched_span {
+                let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
+                buf.push_str(&source[cursor..start]);
+                buf.push_str(NEUTERED_TELEMETRY_HOST);
+                cursor = end;
+                scan_pos = end;
+                total_replaced = total_replaced.saturating_add(1);
+            } else {
+                scan_pos = dot_pos + 1;
+            }
         }
     }
 
@@ -746,6 +1301,12 @@ fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
         buf.push_str(&source[cursor..]);
         (buf, total_replaced)
     })
+}
+
+/// Scrubs telemetry endpoints in a single pass anchored on `b".google"` (present in every
+/// blacklisted domain), returning `None` with zero heap allocation on clean files.
+fn scrub_source_buffer_if_matched(source: &str) -> Option<(String, usize)> {
+    scrub_source_with_mode(source, ScrubMode::Buffer)
 }
 
 /// Scrubs an arbitrary C++ source buffer of all Google telemetry endpoints in-memory (case-insensitive).
@@ -1086,6 +1647,83 @@ mod tests {
 
             let _ = fs::remove_dir_all(&outside);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_canvas2d_function_scoping_header_insertion_and_boundary_safety() {
+        let root = unique_temp_root("canvas_boundary");
+
+        let canvas_path = root.join(CANVAS2D_PATCH_PATH);
+        fs::create_dir_all(canvas_path.parent().expect("canvas parent")).expect("mkdir canvas");
+        let original = concat!(
+            "#include \"third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h\"\n\n",
+            "ImageData* UnrelatedHelper() {\n",
+            "  ImageData* image_data = nullptr;\n",
+            "  return image_data;\n",
+            "}\n\n",
+            "ImageData* BaseRenderingContext2D::getImageDataInternal(int sx, int sy) {\n",
+            "  // literal braces in comment { } return image_data;\n",
+            "  const char* msg = \"return image_data;\";\n",
+            "  (void)msg;\n",
+            "  ImageData* image_data = MakeImageData(sx, sy);\n",
+            "  return image_data;\n",
+            "}\n",
+        );
+        fs::write(&canvas_path, original).expect("write canvas");
+
+        // Subdomain, superdomain, comment, prose, test file, and .gn/.txt must be untouched
+        let sb_dir = root.join("components/metrics");
+        fs::create_dir_all(sb_dir.join("test")).expect("mkdir test");
+        let runtime_file = sb_dir.join("runtime_urls.cc");
+        let runtime_src = concat!(
+            "// https://safebrowsing.googleapis.com/v4\n",
+            "/* https://update.googleapis.com/v2 */\n",
+            "const char* kSub = \"https://foo.apis.google.com/v1\";\n",
+            "const char* kSup = \"https://apis.google.com.evil/v1\";\n",
+            "const char* kProse = \"mentions apis.google.com in text\";\n",
+            "const char* kReal = \"https://update.googleapis.com/v1\";\n",
+        );
+        fs::write(&runtime_file, runtime_src).expect("write runtime");
+        fs::write(sb_dir.join("metrics_unittest.cc"), "const char* u = \"https://update.googleapis.com\";\n").expect("write unittest");
+        fs::write(sb_dir.join("test/helper.cc"), "const char* u = \"https://update.googleapis.com\";\n").expect("write test helper");
+        fs::write(sb_dir.join("BUILD.gn"), "url = \"https://update.googleapis.com\"\n").expect("write gn");
+        fs::write(sb_dir.join("notes.txt"), "https://update.googleapis.com\n").expect("write txt");
+
+        let report = apply_chromium_telemetry_strip(&root).expect("strip");
+        assert_eq!(report.patches_applied, 1);
+        assert_eq!(report.urls_neutered, 1);
+
+        let canvas_after = fs::read_to_string(&canvas_path).expect("read canvas");
+        assert_eq!(canvas_after.matches(CANVAS2D_RAND_UTIL_INCLUDE).count(), 1);
+        let helper_end = canvas_after.find("BaseRenderingContext2D::getImageDataInternal").expect("sig");
+        assert!(!canvas_after[..helper_end].contains(CANVAS2D_PATCH_MARKER));
+        assert!(canvas_after[helper_end..].contains(CANVAS2D_PATCH_MARKER));
+        assert!(canvas_after.contains("const char* msg = \"return image_data;\";"));
+
+        let runtime_after = fs::read_to_string(&runtime_file).expect("read runtime");
+        assert!(runtime_after.contains("// https://safebrowsing.googleapis.com/v4"));
+        assert!(runtime_after.contains("/* https://update.googleapis.com/v2 */"));
+        assert!(runtime_after.contains("foo.apis.google.com"));
+        assert!(runtime_after.contains("apis.google.com.evil"));
+        assert!(runtime_after.contains("mentions apis.google.com in text"));
+        assert!(runtime_after.contains("const char* kReal = \"https://0.0.0.0.invalid/v1\";"));
+
+        assert!(fs::read_to_string(sb_dir.join("metrics_unittest.cc")).unwrap().contains("update.googleapis.com"));
+        assert!(fs::read_to_string(sb_dir.join("test/helper.cc")).unwrap().contains("update.googleapis.com"));
+        assert!(fs::read_to_string(sb_dir.join("BUILD.gn")).unwrap().contains("update.googleapis.com"));
+        assert!(fs::read_to_string(sb_dir.join("notes.txt")).unwrap().contains("update.googleapis.com"));
+
+        // Direct buffer check rejects subdomain/superdomain boundaries and comments
+        assert!(scrub_source_buffer_if_matched("foo.apis.google.com").is_none());
+        assert!(scrub_source_buffer_if_matched("apis.google.com.evil").is_none());
+        assert!(scrub_source_buffer_if_matched("*.apis.google.com").is_none());
+        assert!(scrub_source_buffer_if_matched("// https://safebrowsing.googleapis.com/v4").is_none());
+
+        // Second pass must be strictly idempotent
+        let report2 = apply_chromium_telemetry_strip(&root).expect("2nd pass");
+        assert!(report2.is_clean());
 
         let _ = fs::remove_dir_all(&root);
     }

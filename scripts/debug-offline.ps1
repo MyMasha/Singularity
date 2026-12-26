@@ -49,18 +49,46 @@ function Ensure-Dir([string]$Path) {
     }
 }
 
+function ConvertTo-Win32QuotedArg {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+    # RFC / Win32 CommandLineToArgvW quoting: double backslashes before '"' and before closing '"'
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bsCount = 0
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $ch = $Value[$i]
+        if ($ch -eq '\') {
+            $bsCount++
+        } elseif ($ch -eq '"') {
+            [void]$sb.Append('\', $bsCount * 2 + 1)
+            [void]$sb.Append('"')
+            $bsCount = 0
+        } else {
+            if ($bsCount -gt 0) {
+                [void]$sb.Append('\', $bsCount)
+                $bsCount = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bsCount -gt 0) {
+        [void]$sb.Append('\', $bsCount * 2)
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Copy-FileIfChanged([string]$Src, [string]$Dst) {
-    $srcItem = Get-Item -LiteralPath $Src
+    $srcItem = Get-Item -LiteralPath $Src -Force
     if ($srcItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         throw "Refusing symlink/reparse point source file: $Src"
     }
     if (Test-Path -LiteralPath $Dst) {
-        $dstItem = Get-Item -LiteralPath $Dst
-        if (($dstItem.Length -eq $srcItem.Length) -and ($dstItem.LastWriteTimeUtc -eq $srcItem.LastWriteTimeUtc)) {
-            return
-        }
+        $dstItem = Get-Item -LiteralPath $Dst -Force
         if ($dstItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
             Remove-Item -LiteralPath $Dst -Force
+        } elseif (($dstItem.Length -eq $srcItem.Length) -and ($dstItem.LastWriteTimeUtc -eq $srcItem.LastWriteTimeUtc)) {
+            return
         }
     }
     Copy-Item -LiteralPath $Src -Destination $Dst -Force
@@ -156,17 +184,49 @@ function Run-Win32SyntaxCheck {
 
 function Stop-LabServerIfTracked {
     if (Test-Path -LiteralPath $LabPidFile) {
-        $savedPid = (Get-Content -LiteralPath $LabPidFile -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-        if ($savedPid -match '^\d+$') {
-            $proc = Get-Process -Id ([int]$savedPid) -ErrorAction SilentlyContinue
+        $rawLine = Get-Content -LiteralPath $LabPidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+        $savedPid = if ($null -ne $rawLine) { ([string]$rawLine).Trim() } else { "" }
+        [int]$pidInt = 0
+        if (($savedPid -match '^\d+$') -and [int]::TryParse($savedPid, [ref]$pidInt) -and $pidInt -gt 0) {
+            $proc = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
             if ($proc) {
-                Stop-Process -Id ([int]$savedPid) -Force -ErrorAction SilentlyContinue
+                $isLabServer = $false
+                if ($proc.ProcessName -match '^(python|python3|py)(\d(\.\d+)*)?$') {
+                    try {
+                        $cimProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $pidInt" -ErrorAction SilentlyContinue
+                        if ($null -ne $cimProc -and $null -ne $cimProc.CommandLine -and $cimProc.CommandLine -like "*offline-test-server.py*") {
+                            $isLabServer = $true
+                        }
+                    } catch {
+                        $isLabServer = $false
+                    }
+                }
+                if ($isLabServer) {
+                    Stop-Process -Id $pidInt -Force -ErrorAction SilentlyContinue
+                } else {
+                    Write-Warning "Refusing to stop PID $pidInt from lab.pid: process '$($proc.ProcessName)' does not match offline-test-server.py."
+                }
             }
         }
         Remove-Item -Force -LiteralPath $LabPidFile -ErrorAction SilentlyContinue
     }
 }
 
+$SavedEnvNames = @(
+    "CEF_PATH",
+    "CEF_DOWNLOAD_URL",
+    "SINGULARITY_ALLOW_SMOKE_TEST_CEF",
+    "SINGULARITY_OFFLINE_DEBUG",
+    "SINGULARITY_CEF_VERBOSE",
+    "SINGULARITY_ROAMING_DIR"
+)
+$SavedEnv = @{}
+foreach ($envName in $SavedEnvNames) {
+    $SavedEnv[$envName] = [System.Environment]::GetEnvironmentVariable($envName, "Process")
+}
+
+Push-Location $RepoRoot
+try {
 switch ($Mode) {
     "clean" {
         Stop-LabServerIfTracked
@@ -233,8 +293,12 @@ switch ($Mode) {
         $env:SINGULARITY_ROAMING_DIR = $SmokeRoamingDir
 
         Write-Host "[smoke] Running real Windows CEF 150 smoke test (offline, isolated)..." -ForegroundColor Cyan
+        $smokeArgs = (
+            @("--debug-offline", "--smoke-test-cef", "--smoke-log", $SmokeLogPath, "--smoke-cef-log", $SmokeCefLogPath, "--smoke-profile", $SmokeProfileDir) |
+                ForEach-Object { ConvertTo-Win32QuotedArg $_ }
+        ) -join " "
         $proc = Start-Process -FilePath $exe `
-            -ArgumentList @("--debug-offline", "--smoke-test-cef", "--smoke-log", $SmokeLogPath, "--smoke-cef-log", $SmokeCefLogPath, "--smoke-profile", $SmokeProfileDir) `
+            -ArgumentList $smokeArgs `
             -WorkingDirectory $DebugRoot -PassThru
 
         if (-not $proc.WaitForExit(60000)) {
@@ -291,8 +355,10 @@ switch ($Mode) {
         if (-not $NoLab) {
             Stop-LabServerIfTracked
             Write-Host "[lab] Starting loopback test server on http://127.0.0.1:$Port/" -ForegroundColor Cyan
+            $labScript = Join-Path $RepoRoot "scripts\offline-test-server.py"
+            $labArgs = (@($labScript, "--port", "$Port") | ForEach-Object { ConvertTo-Win32QuotedArg $_ }) -join " "
             $labProc = Start-Process -FilePath "python" `
-                -ArgumentList @((Join-Path $RepoRoot "scripts\offline-test-server.py"), "--port", "$Port") `
+                -ArgumentList $labArgs `
                 -WorkingDirectory $RepoRoot -PassThru -WindowStyle Hidden
             Set-Content -LiteralPath $LabPidFile -Value $labProc.Id
             $ready = $false
@@ -316,10 +382,11 @@ switch ($Mode) {
         $env:SINGULARITY_CEF_VERBOSE = "1"
         $env:SINGULARITY_ROAMING_DIR = $ProfileDir
 
-        $launchArgs = @("--debug-offline", "--roaming-dir", $ProfileDir, "--cef-log", $CefLogPath)
+        $launchArgItems = @("--debug-offline", "--roaming-dir", $ProfileDir, "--cef-log", $CefLogPath)
         if (-not [string]::IsNullOrWhiteSpace($targetUrl)) {
-            $launchArgs += @("--", $targetUrl)
+            $launchArgItems += @("--", $targetUrl)
         }
+        $launchArgs = ($launchArgItems | ForEach-Object { ConvertTo-Win32QuotedArg $_ }) -join " "
 
         Write-Host "[launch] Starting isolated offline debug Singularity..." -ForegroundColor Green
         Write-Host "  Profile : $ProfileDir"
@@ -339,4 +406,10 @@ switch ($Mode) {
             Remove-Item -Force -LiteralPath $LabPidFile -ErrorAction SilentlyContinue
         }
     }
+}
+} finally {
+    foreach ($envName in $SavedEnvNames) {
+        [System.Environment]::SetEnvironmentVariable($envName, $SavedEnv[$envName], "Process")
+    }
+    Pop-Location
 }

@@ -22,6 +22,8 @@ use singularity_media::{
 use std::path::{Component, Path, PathBuf};
 
 const MAX_DOWNLOAD_ROUTING_RULES: usize = 256;
+const MAX_VERIFY_SHA256_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_MEDIA_SESSIONS: usize = 256;
 const MAX_SUBTITLE_TEXT_BYTES: usize = 512 * 1024;
 const MAX_TTS_TEXT_BYTES: usize = 256 * 1024;
 
@@ -40,12 +42,33 @@ fn push_non_unc_canonical_dir(out: &mut Vec<PathBuf>, dir: &Path) {
     }
 }
 
-fn validate_routing_rule(rule: &mut DownloadRoutingRule) -> Result<(), HttpResponse> {
+fn collect_allowed_download_roots(shell: &SingularityBrowserShell) -> Vec<PathBuf> {
+    let mut allowed_roots = Vec::with_capacity(3);
+    push_non_unc_canonical_dir(&mut allowed_roots, &crate::server::resolve_downloads_dir());
+    let profile_dl = shell.roaming.root_dir().join("downloads");
+    push_non_unc_canonical_dir(&mut allowed_roots, &profile_dl);
+    if let Some(ref custom) = shell.roaming.profile.download_dir {
+        let trimmed_dir = custom.trim();
+        if !trimmed_dir.is_empty()
+            && !is_unc_or_device_path(trimmed_dir)
+            && !has_parent_dir_component(trimmed_dir)
+        {
+            push_non_unc_canonical_dir(&mut allowed_roots, Path::new(trimmed_dir));
+        }
+    }
+    allowed_roots
+}
+
+fn validate_routing_rule(
+    rule: &mut DownloadRoutingRule,
+    allowed_roots: &[PathBuf],
+) -> Result<(), HttpResponse> {
     let id = validate_nonempty_str(&rule.id, "id", 128)?.to_string();
     rule.id = id;
     let target_dir = rule.target_dir.trim();
     if target_dir.is_empty()
         || target_dir.len() > 1024
+        || has_control_chars(target_dir)
         || is_unc_or_device_path(target_dir)
         || has_parent_dir_component(target_dir)
     {
@@ -54,7 +77,14 @@ fn validate_routing_rule(rule: &mut DownloadRoutingRule) -> Result<(), HttpRespo
             "Invalid or disallowed download routing target_dir",
         ));
     }
-    for comp in Path::new(target_dir).components() {
+    let target_path = Path::new(target_dir);
+    if !target_path.is_absolute() {
+        return Err(err_json(
+            "400 Bad Request",
+            "Download routing target_dir must be an absolute path",
+        ));
+    }
+    for comp in target_path.components() {
         match comp {
             Component::ParentDir => {
                 return Err(err_json(
@@ -76,6 +106,79 @@ fn validate_routing_rule(rule: &mut DownloadRoutingRule) -> Result<(), HttpRespo
             }
             _ => {}
         }
+    }
+    // Walk up to the deepest existing ancestor, reject symlinks/reparse points, and canonicalize
+    // so both existing and not-yet-created subdirectories are confined inside allowed_roots.
+    let mut existing = target_path;
+    let mut missing_tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let canon_base = loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if super::is_unsafe_symlink_or_reparse(existing, &meta) || !meta.file_type().is_dir()
+                {
+                    return Err(err_json(
+                        "400 Bad Request",
+                        "Download routing target_dir must reside in a real non-symlink directory",
+                    ));
+                }
+                for anc in existing.ancestors().skip(1) {
+                    if anc.as_os_str().is_empty() || anc.parent().is_none() {
+                        break;
+                    }
+                    let ameta = std::fs::symlink_metadata(anc).map_err(|_| {
+                        err_json("400 Bad Request", "Parent directory is not accessible")
+                    })?;
+                    if super::is_unsafe_symlink_or_reparse(anc, &ameta) {
+                        return Err(err_json(
+                            "400 Bad Request",
+                            "Symbolic links or reparse points in target_dir are not permitted",
+                        ));
+                    }
+                }
+                let canon = std::fs::canonicalize(existing).map_err(|_| {
+                    err_json("400 Bad Request", "Unable to canonicalize target_dir")
+                })?;
+                if is_unc_canonical_path(&canon) {
+                    return Err(err_json(
+                        "400 Bad Request",
+                        "UNC network paths are not permitted in target_dir",
+                    ));
+                }
+                break canon;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err(err_json(
+                        "400 Bad Request",
+                        "Download routing target_dir must reside inside an allowed downloads root",
+                    ));
+                };
+                missing_tail.push(name);
+                let Some(parent) = existing.parent() else {
+                    return Err(err_json(
+                        "400 Bad Request",
+                        "Download routing target_dir must reside inside an allowed downloads root",
+                    ));
+                };
+                existing = parent;
+            }
+            Err(_) => {
+                return Err(err_json(
+                    "400 Bad Request",
+                    "Download routing target_dir is not accessible",
+                ));
+            }
+        }
+    };
+    let mut resolved = canon_base;
+    for seg in missing_tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if !allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+        return Err(err_json(
+            "403 Forbidden",
+            "Download routing target_dir must reside inside the configured downloads directory",
+        ));
     }
     rule.target_dir = target_dir.to_string();
 
@@ -529,30 +632,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let expected_sha256 =
                 try_resp!(validate_nonempty_str(jstr(&body, "expected_sha256"), "expected_sha256", 128));
-            let canon_target =
-                match verify_safe_local_path(jstr(&body, "path"), true, Some(2048), None) {
-                    Ok(c) => c,
-                    Err(e) => return Some(err_json("400 Bad Request", e)),
-                };
-            let mut allowed_roots = Vec::with_capacity(3);
-            push_non_unc_canonical_dir(&mut allowed_roots, &crate::server::resolve_downloads_dir());
-            let (profile_dl, custom_dl_dir) = {
-                let shell = ctx.lock_shell();
-                (
-                    shell.roaming.root_dir().join("downloads"),
-                    shell.roaming.profile.download_dir.clone(),
-                )
+            let canon_target = match verify_safe_local_path(
+                jstr(&body, "path"),
+                true,
+                Some(2048),
+                Some(MAX_VERIFY_SHA256_BYTES),
+            ) {
+                Ok(c) => c,
+                Err(e) => return Some(err_json("400 Bad Request", e)),
             };
-            push_non_unc_canonical_dir(&mut allowed_roots, &profile_dl);
-            if let Some(ref custom) = custom_dl_dir {
-                let trimmed_dir = custom.trim();
-                if !trimmed_dir.is_empty()
-                    && !is_unc_or_device_path(trimmed_dir)
-                    && !has_parent_dir_component(trimmed_dir)
-                {
-                    push_non_unc_canonical_dir(&mut allowed_roots, Path::new(trimmed_dir));
-                }
-            }
+            let allowed_roots = collect_allowed_download_roots(&ctx.lock_shell());
             if !allowed_roots.iter().any(|root| canon_target.starts_with(root)) {
                 return Some(err_json(
                     "403 Forbidden",
@@ -569,8 +658,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 let body = try_resp!(ctx.parse_json_strict());
                 let mut rule: DownloadRoutingRule =
                     try_resp!(deserialize_json(body, "Invalid DownloadRoutingRule"));
-                try_resp!(validate_routing_rule(&mut rule));
                 let mut shell = ctx.lock_shell();
+                let allowed_roots = collect_allowed_download_roots(&shell);
+                try_resp!(validate_routing_rule(&mut rule, &allowed_roots));
                 if shell.core.download_manager.routing_rules().len() >= MAX_DOWNLOAD_ROUTING_RULES {
                     return Some(err_json(
                         "400 Bad Request",
@@ -629,9 +719,16 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let next_enabled = try_resp!(next_enabled);
             let (root, is_private) = {
                 let mut shell = ctx.lock_shell();
+                let prev = shell.roaming.profile.prism_download_manager_enabled;
                 shell.roaming.profile.prism_download_manager_enabled = next_enabled;
                 if !shell.private_browsing_active {
-                    let _ = shell.roaming.save_profile();
+                    if let Err(e) = shell.roaming.save_profile() {
+                        shell.roaming.profile.prism_download_manager_enabled = prev;
+                        return Some(err_json(
+                            "500 Internal Server Error",
+                            format!("Failed to persist Prism setting: {}", e),
+                        ));
+                    }
                 }
                 (
                     shell.roaming.root_dir().to_path_buf(),
@@ -729,7 +826,29 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let session: TabMediaSession =
                 try_resp!(deserialize_json(body, "Invalid TabMediaSession"));
-            ctx.lock_shell().media_sessions.register_or_update(session);
+            try_resp!(validate_bounded_str(&session.title, "title", 512, false));
+            try_resp!(validate_bounded_str(&session.artist, "artist", 256, false));
+            try_resp!(validate_bounded_str(&session.album, "album", 256, false));
+            try_resp!(validate_bounded_str(&session.origin, "origin", 512, false));
+            if let Some(ref art) = session.artwork_url {
+                try_resp!(validate_bounded_str(art, "artwork_url", 2048, false));
+            }
+            if let Some(ref dev) = session.output_device_id {
+                try_resp!(validate_bounded_str(dev, "output_device_id", 256, false));
+            }
+            let mut shell = ctx.lock_shell();
+            let exists = shell
+                .media_sessions
+                .sessions()
+                .iter()
+                .any(|s| s.tab_id == session.tab_id);
+            if !exists && shell.media_sessions.sessions().len() >= MAX_MEDIA_SESSIONS {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Maximum number of media sessions reached",
+                ));
+            }
+            shell.media_sessions.register_or_update(session);
             ok_true()
         }
         "/api/media/control" => {

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs the locally built Singularity release bundle into %LOCALAPPDATA%\Programs\Singularity and launches it.
 .PARAMETER Build
@@ -38,8 +38,50 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-    Write-Host "[Singularity] Installation du build local dans $installDir ..."
-    Expand-Archive -Path $bundleZip -DestinationPath $installDir -Force
+    $installItem = Get-Item -LiteralPath $installDir -Force
+    if ($installItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing symbolic link / junction install directory: $installDir"
+    }
+
+    $stageExtractDir = Join-Path (Split-Path -Parent $installDir) ("Singularity.staging." + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $stageExtractDir | Out-Null
+    try {
+        Write-Host "[Singularity] Extraction et vérification dans $stageExtractDir ..."
+        Expand-Archive -Path $bundleZip -DestinationPath $stageExtractDir -Force
+        foreach ($req in @("singularity.exe", "libcef.dll")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $stageExtractDir $req))) {
+                throw "Bundle missing required file: $req"
+            }
+        }
+
+        Write-Host "[Singularity] Nettoyage des DLL/ressources obsolètes et installation dans $installDir ..."
+        $newRootNames = @{}
+        Get-ChildItem -LiteralPath $stageExtractDir -File -Force | ForEach-Object {
+            $newRootNames[$_.Name.ToLowerInvariant()] = $true
+        }
+        $runtimeSuffixes = @(".dll", ".dat", ".bin", ".pak")
+        Get-ChildItem -LiteralPath $installDir -File -Force | ForEach-Object {
+            $ext = $_.Extension.ToLowerInvariant()
+            $nameLower = $_.Name.ToLowerInvariant()
+            $isRuntime = ($runtimeSuffixes -contains $ext) -or ($nameLower -eq "vk_swiftshader_icd.json")
+            if ($isRuntime -and -not $newRootNames.ContainsKey($nameLower)) {
+                Remove-Item -LiteralPath $_.FullName -Force
+            }
+        }
+        $oldLocales = Join-Path $installDir "locales"
+        if (Test-Path -LiteralPath $oldLocales) {
+            $locItem = Get-Item -LiteralPath $oldLocales -Force
+            if ($locItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing symbolic link / junction locales directory: $oldLocales"
+            }
+            Remove-Item -LiteralPath $oldLocales -Recurse -Force
+        }
+        Copy-Item -Path (Join-Path $stageExtractDir "*") -Destination $installDir -Recurse -Force
+    } finally {
+        if (Test-Path -LiteralPath $stageExtractDir) {
+            Remove-Item -LiteralPath $stageExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     $installedExe = Join-Path $installDir "singularity.exe"
     $ver = & $installedExe --version

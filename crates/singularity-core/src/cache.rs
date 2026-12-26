@@ -4,7 +4,7 @@
 use crate::memory_pressure::{
     AdaptiveMemoryMode, MemoryPressureLevel, MemoryPressureReaction, MemoryPressureReactor,
 };
-use crate::net_util::now_unix_sec;
+use crate::net_util::{now_unix_sec, validate_url_authority};
 use crate::telemetry::{HealthStatus, SubsystemDiagnostics, SubsystemHealthSnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -853,7 +853,66 @@ struct SieveStaticSlot {
     gen_id: u64,
 }
 
-type StaticCacheKey = (Arc<str>, Arc<str>);
+trait StaticKeyParts {
+    fn parts(&self) -> (&str, &str);
+}
+
+#[derive(Clone)]
+struct StaticCacheKey(Arc<str>, Arc<str>);
+
+impl StaticKeyParts for StaticCacheKey {
+    #[inline]
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl StaticKeyParts for (&str, &str) {
+    #[inline]
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl PartialEq for dyn StaticKeyParts + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn StaticKeyParts + '_ {}
+
+impl Hash for dyn StaticKeyParts + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for StaticCacheKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for StaticCacheKey {}
+
+impl Hash for StaticCacheKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn StaticKeyParts + 'a> for StaticCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn StaticKeyParts + 'a) {
+        self
+    }
+}
+
 type StaticCacheQueue = VecDeque<(StaticCacheKey, u64)>;
 
 struct StaticCacheShard {
@@ -994,35 +1053,35 @@ impl ShardedStaticAssetCache {
     ) -> Option<StaticAssetEntry> {
         let idx = static_shard_index(first_party_etld, canonical_url);
         let mut shard = self.shards[idx].lock().ok()?;
-        let lookup_key = (
-            Arc::<str>::from(first_party_etld),
-            Arc::<str>::from(canonical_url),
-        );
-        let (expired, entry_opt) = match shard.map.get_mut(&lookup_key) {
+        let lookup = (first_party_etld, canonical_url);
+        let key_ref: &dyn StaticKeyParts = &lookup;
+        let (should_evict, entry_opt) = match shard.map.get_mut(key_ref) {
             Some(slot) if slot.meta.is_expired(now_unix) => (true, None),
             Some(slot) => {
-                slot.visited = true;
-                let body = if slot.compressed {
-                    match decompress_lossless(&slot.body) {
-                        Ok(raw) => Arc::from(raw),
-                        Err(_) => return None,
-                    }
+                let body_opt = if slot.compressed {
+                    decompress_lossless(&slot.body).ok().map(Arc::from)
                 } else {
-                    Arc::clone(&slot.body)
+                    Some(Arc::clone(&slot.body))
                 };
-                (
-                    false,
-                    Some(StaticAssetEntry {
-                        body,
-                        meta: slot.meta.clone(),
-                        compressed: slot.compressed,
-                    }),
-                )
+                match body_opt {
+                    Some(body) => {
+                        slot.visited = true;
+                        (
+                            false,
+                            Some(StaticAssetEntry {
+                                body,
+                                meta: slot.meta.clone(),
+                                compressed: slot.compressed,
+                            }),
+                        )
+                    }
+                    None => (true, None),
+                }
             }
             None => (false, None),
         };
-        if expired {
-            if let Some(removed) = shard.map.remove(&lookup_key) {
+        if should_evict {
+            if let Some(removed) = shard.map.remove(key_ref) {
                 shard.current_bytes = shard.current_bytes.saturating_sub(removed.accounted_bytes);
                 self.total_bytes
                     .fetch_sub(removed.accounted_bytes, Ordering::Relaxed);
@@ -1067,11 +1126,9 @@ impl ShardedStaticAssetCache {
             return false;
         }
 
-        let key = (
-            Arc::<str>::from(first_party_etld),
-            Arc::<str>::from(canonical_url),
-        );
-        if let Some(old) = shard.map.remove(&key) {
+        let lookup = (first_party_etld, canonical_url);
+        let key_ref: &dyn StaticKeyParts = &lookup;
+        if let Some(old) = shard.map.remove(key_ref) {
             shard.current_bytes = shard.current_bytes.saturating_sub(old.accounted_bytes);
             self.total_bytes
                 .fetch_sub(old.accounted_bytes, Ordering::Relaxed);
@@ -1089,6 +1146,10 @@ impl ShardedStaticAssetCache {
             return false;
         }
 
+        let key = StaticCacheKey(
+            Arc::<str>::from(first_party_etld),
+            Arc::<str>::from(canonical_url),
+        );
         let gen_id = shard.next_gen;
         shard.next_gen = shard.next_gen.wrapping_add(1).max(1);
         shard.queue.push_back((key.clone(), gen_id));
@@ -1118,7 +1179,7 @@ impl ShardedStaticAssetCache {
             };
             let mut freed_bytes = 0usize;
             let mut removed_count = 0usize;
-            shard.map.retain(|(etld, _), slot| {
+            shard.map.retain(|StaticCacheKey(etld, _), slot| {
                 if etld.as_ref() == first_party_etld {
                     freed_bytes = freed_bytes.saturating_add(slot.accounted_bytes);
                     removed_count += 1;
@@ -1170,6 +1231,15 @@ fn is_dynamic_cdn_path(path_lower: &str) -> bool {
         || path_lower.contains("/token")
         || path_lower.contains("/session")
         || path_lower.contains("..")
+        || path_lower.contains('\\')
+        || path_lower.contains("%2e%2e")
+        || path_lower.contains("%2e.")
+        || path_lower.contains(".%2e")
+        || path_lower.contains("%2f")
+        || path_lower.contains("%5c")
+        || path_lower.contains("%252e")
+        || path_lower.contains("%252f")
+        || path_lower.contains("%255c")
         || path_lower.ends_with(".php")
         || path_lower.ends_with(".asp")
         || path_lower.ends_with(".aspx")
@@ -1225,11 +1295,33 @@ pub fn canonicalize_static_cdn_url(url: &str) -> Option<String> {
         None => (without_frag, None),
     };
     let (authority, path) = authority_path.split_once('/')?;
-    if authority.is_empty() || authority.contains('@') || path.is_empty() {
+    if path.is_empty()
+        || authority.contains('\\')
+        || authority.starts_with('[')
+        || validate_url_authority(authority).is_err()
+    {
         return None;
     }
-    let host_raw = authority.split(':').next().unwrap_or(authority);
+    let (host_raw, port_opt) = if let Some((h, p)) = authority.split_once(':') {
+        let port = if p.is_empty() {
+            None
+        } else {
+            let parsed = p.parse::<u16>().ok().filter(|&v| v > 0)?;
+            if parsed == 443 {
+                None
+            } else {
+                Some(parsed)
+            }
+        };
+        (h, port)
+    } else {
+        (authority, None)
+    };
     let host_lower = host_raw.to_ascii_lowercase();
+    let canonical_authority = match port_opt {
+        Some(port) => format!("{host_lower}:{port}"),
+        None => host_lower.clone(),
+    };
     let full_path = format!("/{path}");
     let path_lower = full_path.to_ascii_lowercase();
     if is_dynamic_cdn_path(&path_lower) {
@@ -1283,9 +1375,9 @@ pub fn canonicalize_static_cdn_url(url: &str) -> Option<String> {
     };
 
     if kept_query.is_empty() {
-        Some(format!("https://{host_lower}{full_path}"))
+        Some(format!("https://{canonical_authority}{full_path}"))
     } else {
-        Some(format!("https://{host_lower}{full_path}?{kept_query}"))
+        Some(format!("https://{canonical_authority}{full_path}?{kept_query}"))
     }
 }
 

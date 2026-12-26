@@ -21,25 +21,24 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 258;
     const ERROR_ACCESS_DENIED: u32 = 5;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
-        fn GetExitCodeProcess(handle: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
         if h.is_null() {
             return GetLastError() == ERROR_ACCESS_DENIED;
         }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &mut code);
+        let status = WaitForSingleObject(h, 0);
         let _ = CloseHandle(h);
-        ok != 0 && code == STILL_ACTIVE
+        status == WAIT_TIMEOUT
     }
 }
 
@@ -198,10 +197,69 @@ pub(crate) fn is_chrome_web_store_url(url: &str) -> bool {
     if host.eq_ignore_ascii_case("chrome.google.com") {
         let path_end = remainder.find(['?', '#']).unwrap_or(remainder.len());
         let path = &remainder[..path_end];
-        if path.contains('\\') || path.split('/').any(|seg| seg == "..") {
+        if has_unsafe_webstore_path(path) {
             return false;
         }
         return path == "/webstore" || path.starts_with("/webstore/");
+    }
+    false
+}
+
+/// Rejects literal or percent-encoded dot/separator traversal sequences (`..`, `\`, `%2e`,
+/// `%2f`, `%5c`, including double-encoded `%25xx` forms) and NUL/control bytes in Web Store paths.
+#[allow(dead_code)]
+fn has_unsafe_webstore_path(path: &str) -> bool {
+    if path.contains('\\') || path.split('/').any(|seg| seg == "..") {
+        return true;
+    }
+    if !path.contains('%') {
+        return false;
+    }
+    let decode_once = |src: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(src.len());
+        let mut i = 0usize;
+        while i < src.len() {
+            if src[i] == b'%' && i + 2 < src.len() {
+                if let (Some(h), Some(l)) = (
+                    (src[i + 1] as char).to_digit(16),
+                    (src[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(src[i]);
+            i += 1;
+        }
+        out
+    };
+    let contains_encoded_sep_or_dot = |bytes: &[u8]| -> bool {
+        bytes.windows(3).any(|w| {
+            w[0] == b'%'
+                && (w.eq_ignore_ascii_case(b"%2e")
+                    || w.eq_ignore_ascii_case(b"%2f")
+                    || w.eq_ignore_ascii_case(b"%5c"))
+        })
+    };
+    let raw = path.as_bytes();
+    if contains_encoded_sep_or_dot(raw) {
+        return true;
+    }
+    let pass1 = decode_once(raw);
+    if contains_encoded_sep_or_dot(&pass1)
+        || pass1.iter().any(|&b| b <= 0x20 || b == 0x7F || b == b'\\')
+        || pass1.split(|&b| b == b'/').any(|seg| seg == b"..")
+    {
+        return true;
+    }
+    if pass1.contains(&b'%') {
+        let pass2 = decode_once(&pass1);
+        if pass2.iter().any(|&b| b <= 0x20 || b == 0x7F || b == b'\\')
+            || pass2.split(|&b| b == b'/').any(|seg| seg == b"..")
+        {
+            return true;
+        }
     }
     false
 }
@@ -689,24 +747,106 @@ fn write_unique_temp(target: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBu
     ))
 }
 
+/// Opens a file for writing (optionally creating and/or appending) without following symbolic
+/// links or Windows reparse points, verifying the opened handle refers to a regular file.
+/// Callers needing truncation should call `file.set_len(0)` after this function returns.
+pub(crate) fn open_no_follow_write(
+    path: &Path,
+    create: bool,
+    append: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(create);
+    if append {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+        const O_NOFOLLOW: i32 = 0x0000_8000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64"))
+        ))]
+        const O_NOFOLLOW: i32 = 0x0002_0000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing reparse point target",
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular file target",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn fsync_parent_dir_unix(target: &Path) {
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn fsync_parent_dir_unix(_target: &Path) {}
+
 /// Atomically writes `bytes` to `target` using an exclusive random temporary file (`0o600` on Unix),
-/// `sync_all`, and Windows-retry atomic rename.
+/// `sync_all`, Windows-retry atomic rename, and parent-directory fsync on Unix.
 pub(crate) fn atomic_write_file_safe(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = write_unique_temp(target, ".tmp", bytes)?;
     if let Err(e) = rename_with_windows_retry(&tmp, target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Failed committing {}: {}", target.display(), e));
     }
+    fsync_parent_dir_unix(target);
     Ok(())
 }
 
 /// Atomically creates `target` ONLY if it does not already exist.
 /// Returns `Ok(true)` if created by this caller, or `Ok(false)` if another thread/process won the race.
+/// On filesystems lacking hard-link support (e.g., FAT32/exFAT), falls back to an exclusive
+/// `create_new` write after verifying `target` does not exist; concurrent readers on those
+/// filesystems must tolerate and reject short/incomplete reads until `sync_all` completes.
 pub(crate) fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<bool, String> {
     let tmp = write_unique_temp(target, ".init.tmp", bytes)?;
     match std::fs::hard_link(&tmp, target) {
         Ok(()) => {
             let _ = std::fs::remove_file(&tmp);
+            fsync_parent_dir_unix(target);
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -714,8 +854,12 @@ pub(crate) fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<boo
             Ok(false)
         }
         Err(_) => {
-            // Fallback for filesystems without hard-link support (e.g., FAT32/exFAT)
+            // Non-atomic fallback for filesystems without hard-link support (e.g., FAT32/exFAT).
+            // Refuse to proceed if `target` already exists as any entry (including symlink).
             let _ = std::fs::remove_file(&tmp);
+            if std::fs::symlink_metadata(target).is_ok() {
+                return Ok(false);
+            }
             let mut f = match open_create_new_private(target) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
@@ -726,6 +870,7 @@ pub(crate) fn atomic_write_create_new(target: &Path, bytes: &[u8]) -> Result<boo
                 let _ = std::fs::remove_file(target);
                 return Err(format!("Failed creating {}: {}", target.display(), e));
             }
+            fsync_parent_dir_unix(target);
             Ok(true)
         }
     }

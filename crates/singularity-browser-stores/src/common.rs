@@ -5,11 +5,12 @@
 
 use serde::Serialize;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Returns the current Unix timestamp in seconds (clamped to 0 if clock precedes epoch).
 #[inline]
@@ -292,17 +293,214 @@ impl From<serde_json::Error> for AtomicJsonWriteError {
     }
 }
 
+/// Thread-safe transient flag (`Send + Sync + Clone + PartialEq + Eq + Default`)
+/// used by stores to remember that records were deleted or stripped in memory and
+/// the sibling `.bak` file must be purged on the next save.
+///
+/// Equality intentionally ignores flag state so stores with identical persisted data
+/// still compare equal.
+pub struct SyncFlag(AtomicBool);
+
+impl SyncFlag {
+    pub const fn new(val: bool) -> Self {
+        Self(AtomicBool::new(val))
+    }
+
+    #[inline]
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Default for SyncFlag {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl Clone for SyncFlag {
+    fn clone(&self) -> Self {
+        Self::new(self.is_set())
+    }
+}
+
+impl fmt::Debug for SyncFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SyncFlag").field(&self.is_set()).finish()
+    }
+}
+
+impl PartialEq for SyncFlag {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SyncFlag {}
+
+/// Reads a file up to `max_bytes`, failing with `InvalidData` if it exceeds the limit.
+pub fn read_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Removes the sibling `.bak` backup file for `path` (ignoring `NotFound`) and syncs its parent dir on Unix.
+pub fn purge_backup_file(path: &Path) -> io::Result<()> {
+    let bak_path = backup_path_for(path);
+    match fs::remove_file(&bak_path) {
+        Ok(()) => {
+            sync_parent_dir(&bak_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    match path.file_name() {
+        Some(f) if !f.is_empty() => name.push(f),
+        _ => name.push("store"),
+    }
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+struct LockFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_store_lock(path: &Path) -> io::Result<LockFileGuard> {
+    const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+    const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
+    let lock_path = lock_path_for(path);
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    let mut backoff_ms = 1u64;
+
+    let mut perm_retries = 0u32;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(LockFileGuard { path: lock_path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > STALE_LOCK_AGE)
+                        {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "timed out acquiring store lockfile",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(10);
+            }
+            // On Windows, opening a lockfile with `create_new` while a sibling thread/process
+            // has just unlinked it returns ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32)
+            // during the brief delete-pending window.
+            Err(err)
+                if cfg!(windows)
+                    && (err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32)))
+                    && Instant::now() < deadline
+                    && (lock_path.exists() || perm_retries < 25) =>
+            {
+                perm_retries = perm_retries.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(10);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < 4
+                    && (err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32))) =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt + 1)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+}
+
 fn atomic_write_json_impl<T: Serialize>(
     path: &Path,
     value: &T,
     pretty: bool,
     with_backup: bool,
+    purge_backup: bool,
 ) -> Result<(), AtomicJsonWriteError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
+
+    let _lock = acquire_store_lock(path)?;
 
     let (tmp_path, tmp_file) = create_unique_tmp_file(path, "tmp")?;
     let write_res: Result<(), AtomicJsonWriteError> = (|| {
@@ -324,22 +522,40 @@ fn atomic_write_json_impl<T: Serialize>(
         return Err(err);
     }
 
-    if with_backup && path.exists() {
+    if with_backup && !purge_backup && path.exists() {
         let bak_path = backup_path_for(path);
         let bak_tmp_path = unique_tmp_path_for(path, "bak.tmp");
-        let staged =
-            fs::hard_link(path, &bak_tmp_path).is_ok() || fs::copy(path, &bak_tmp_path).is_ok();
+        let staged = if fs::hard_link(path, &bak_tmp_path).is_ok() {
+            true
+        } else if fs::copy(path, &bak_tmp_path).is_ok() {
+            if let Ok(f) = OpenOptions::new().write(true).open(&bak_tmp_path) {
+                f.sync_all()?;
+            }
+            true
+        } else {
+            false
+        };
         if staged {
-            let _ = fs::rename(&bak_tmp_path, &bak_path);
+            let rename_res = rename_with_retry(&bak_tmp_path, &bak_path);
+            // Always unlink bak_tmp_path: POSIX rename(2) is a no-op returning Ok(()) when
+            // src and dst are hard links to the same inode.
+            let _ = fs::remove_file(&bak_tmp_path);
+            if let Err(err) = rename_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            sync_parent_dir(&bak_path);
         }
-        // Always unlink bak_tmp_path: POSIX rename(2) is a no-op returning Ok(()) when
-        // src and dst are hard links to the same inode (e.g. concurrent saves before primary swap).
-        let _ = fs::remove_file(&bak_tmp_path);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = rename_with_retry(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err.into());
+    }
+    sync_parent_dir(path);
+
+    if purge_backup {
+        purge_backup_file(path)?;
     }
     Ok(())
 }
@@ -350,7 +566,7 @@ pub fn atomic_write_json<T: Serialize>(
     value: &T,
     pretty: bool,
 ) -> Result<(), AtomicJsonWriteError> {
-    atomic_write_json_impl(path, value, pretty, false)
+    atomic_write_json_impl(path, value, pretty, false, false)
 }
 
 /// Atomically writes `value` as JSON while safely rotating the prior primary file into `.bak`.
@@ -359,5 +575,15 @@ pub fn atomic_write_with_backup<T: Serialize>(
     value: &T,
     pretty: bool,
 ) -> Result<(), AtomicJsonWriteError> {
-    atomic_write_json_impl(path, value, pretty, true)
+    atomic_write_json_impl(path, value, pretty, true, false)
+}
+
+/// Atomically writes `value` as JSON without creating a `.bak` and purges any existing `.bak`
+/// after the new primary file is durably renamed into place.
+pub fn atomic_write_json_purge_backup<T: Serialize>(
+    path: &Path,
+    value: &T,
+    pretty: bool,
+) -> Result<(), AtomicJsonWriteError> {
+    atomic_write_json_impl(path, value, pretty, false, true)
 }

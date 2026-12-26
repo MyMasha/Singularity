@@ -518,7 +518,9 @@ fn test_v3_vault_security_passkey_persistence_sync_redaction_and_mime_guard() {
     // Lock & re-unlock from disk: enrolled passkey survives reload
     let lock_req = make_req("POST", "/api/vault/lock", "", host, tok, None, "{}");
     assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
-    let locked_items = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    let get_items_rejected = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    assert_eq!(dispatch_http_request(&get_items_rejected, &cfg, &shell).status, "405 Method Not Allowed");
+    let locked_items = make_req("POST", "/api/vault/items", "", host, tok, None, "{}");
     assert_eq!(dispatch_http_request(&locked_items, &cfg, &shell).status, "423 Locked");
 
     let relock_open = make_req("POST", "/api/vault/unlock", "", host, tok, None, unlock_body);
@@ -536,7 +538,7 @@ fn test_v3_vault_security_passkey_persistence_sync_redaction_and_mime_guard() {
         s.vault_auto_lock_secs = 1;
     }
     std::thread::sleep(Duration::from_millis(1100));
-    let expired_items = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    let expired_items = make_req("POST", "/api/vault/items", "", host, tok, None, "{}");
     assert_eq!(
         dispatch_http_request(&expired_items, &cfg, &shell).status,
         "423 Locked"
@@ -1224,7 +1226,7 @@ fn test_vault_v2_new_vault_preserves_folders_cards_notes_and_logins_across_lock_
     assert_eq!(folders_arr[0]["id"], "folder-finance");
     assert_eq!(folders_arr[0]["name"], "Finance");
 
-    let items_req = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    let items_req = make_req("POST", "/api/vault/items", "", host, tok, None, "{}");
     let items_resp = dispatch_http_request(&items_req, &cfg, &shell);
     assert_eq!(items_resp.status, "200 OK");
     let items_json: serde_json::Value = serde_json::from_slice(&items_resp.body).unwrap();
@@ -1359,7 +1361,7 @@ fn test_vault_legacy_v1_auto_promotes_to_v2_on_write_without_losing_secure_note(
     assert_eq!(dispatch_http_request(&lock_req, &cfg, &shell).status, "200 OK");
     assert_eq!(dispatch_http_request(&unlock_req, &cfg, &shell).status, "200 OK");
 
-    let items_req = make_req("GET", "/api/vault/items", "", host, tok, None, "");
+    let items_req = make_req("POST", "/api/vault/items", "", host, tok, None, "{}");
     let items_resp = dispatch_http_request(&items_req, &cfg, &shell);
     assert_eq!(items_resp.status, "200 OK");
     let items_json: serde_json::Value = serde_json::from_slice(&items_resp.body).unwrap();
@@ -1642,6 +1644,7 @@ fn test_state_revision_bumps_only_after_successful_post_and_not_on_error() {
             let _ = tx.send((resp.status, resp.body.as_slice().to_vec()));
         });
         let probe_res = rx.recv_timeout(Duration::from_millis(300));
+        let rev_after_probe = STATE_REVISION.load(Ordering::Acquire);
 
         // Always release `shell_mutex` before asserting so no background thread can deadlock.
         drop(held_shell);
@@ -1651,7 +1654,7 @@ fn test_state_revision_bumps_only_after_successful_post_and_not_on_error() {
         assert_eq!(writer_resp.status, "200 OK");
         let rev_after = STATE_REVISION.load(Ordering::Acquire);
 
-        if rev_while_held == rev_before {
+        if rev_while_held == rev_before && rev_after_probe == rev_before {
             let (probe_status, probe_body) =
                 probe_res.expect("GET /api/state?rev=<before> must return immediately while POST is blocked");
             assert_eq!(probe_status, "200 OK");

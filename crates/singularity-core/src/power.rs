@@ -65,6 +65,8 @@ impl PowerTelemetry {
                 battery_life_time: u32::MAX,
                 battery_full_life_time: u32::MAX,
             };
+            // SAFETY: `&mut status` points to a valid, properly aligned, writable
+            // `SystemPowerStatus` struct matching the Win32 `SYSTEM_POWER_STATUS` layout.
             let ok = unsafe { GetSystemPowerStatus(&mut status) };
             if ok != 0 {
                 Self::from_windows_power_status(

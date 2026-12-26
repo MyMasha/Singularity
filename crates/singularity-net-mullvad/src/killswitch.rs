@@ -110,7 +110,9 @@ impl AtomicSocketKillSwitch {
         Ok(())
     }
 
-    /// Evaluates a resolved `IpAddr` directly (blocks loopback, RFC1918, CGNAT, link-local, ULA, IPv4-mapped IPv6).
+    /// Evaluates a resolved `IpAddr` directly.
+    /// Always blocks loopback, RFC1918, CGNAT, link-local, ULA, unspecified, and IPv4-mapped
+    /// non-global IPv6 addresses for SSRF defense regardless of `block_lan_rfc1918`.
     pub fn authorize_outbound_ip(&self, ip: IpAddr) -> Result<(), KillSwitchBlockReason> {
         if self.emergency_lockdown.load(Ordering::SeqCst) {
             return Err(self.drop_with(KillSwitchBlockReason::EmergencyLockdown));
@@ -126,7 +128,9 @@ impl AtomicSocketKillSwitch {
 
     /// Resolves `destination_host` via DNS and verifies EVERY returned IP is globally routable,
     /// blocking SSRF and DNS-rebinding attacks against localhost/LAN/metadata endpoints.
-    /// Fails closed on port `0`, invalid host syntax, zone-scoped IPv6, or empty/failed DNS resolution.
+    /// Always blocks non-global IPs and local hostnames for SSRF defense regardless of
+    /// `block_lan_rfc1918`. Fails closed on port `0`, invalid host syntax, zone-scoped IPv6,
+    /// or empty/failed DNS resolution.
     pub fn authorize_outbound_host_and_dns(
         &self,
         destination_host: &str,
@@ -148,14 +152,11 @@ impl AtomicSocketKillSwitch {
             .flatten();
         let is_local_or_non_global = is_local_name || parsed_ip.is_some_and(is_non_global_ip);
 
-        if self.block_lan_rfc1918.load(Ordering::SeqCst) && is_local_or_non_global {
+        if is_local_or_non_global {
             return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
         if self.is_strict_disconnected() {
             return Err(self.drop_with(KillSwitchBlockReason::TunnelDisconnected));
-        }
-        if is_local_or_non_global {
-            return Err(self.drop_with(KillSwitchBlockReason::LanAccessBlocked));
         }
         if let Some(ip) = parsed_ip {
             return Ok(vec![ip]);

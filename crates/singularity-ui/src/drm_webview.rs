@@ -1478,6 +1478,12 @@ mod windows_drm {
         }
     }
 
+    fn drm_devtools_enabled() -> bool {
+        cfg!(debug_assertions)
+            || std::env::var("SINGULARITY_DRM_DEVTOOLS")
+                .is_ok_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    }
+
     /// Embedded Windows WebView2 child browser used exclusively for signed VMP/PlayReady DRM tabs.
     /// Never exposes `window.ipc` to web content.
     pub struct DrmWebViewHandle {
@@ -1544,7 +1550,7 @@ mod windows_drm {
                 .with_theme(wry::Theme::Dark)
                 .with_autoplay(true)
                 .with_incognito(is_private)
-                .with_devtools(true)
+                .with_devtools(drm_devtools_enabled())
                 // SECURITY (WIN-01): Defer initial `load_url(url)` until AFTER COM
                 // `FrameNavigationStarting` and `WebResourceRequested` filters are registered
                 // so the first document/subresource fetch cannot bypass shield/kill-switch policy.
@@ -2006,6 +2012,9 @@ mod windows_drm {
         }
 
         pub fn open_devtools(&self) {
+            if !drm_devtools_enabled() {
+                return;
+            }
             unsafe {
                 let _ = self.webview.webview().OpenDevToolsWindow();
             }

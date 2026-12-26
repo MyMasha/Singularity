@@ -305,6 +305,26 @@ pub(super) fn fetch_and_rewrite_external_page(
             );
         }
 
+        // Build up to 4 validated global candidate IPs, prioritizing the first record and the
+        // first record of the opposite IP family so dual-stack blackholes fail over cleanly.
+        let mut candidate_ips: Vec<IpAddr> = Vec::with_capacity(resolved_ips.len().min(4));
+        let first_ip = resolved_ips[0];
+        candidate_ips.push(first_ip);
+        if let Some(&alt_family) = resolved_ips
+            .iter()
+            .find(|ip| ip.is_ipv4() != first_ip.is_ipv4())
+        {
+            candidate_ips.push(alt_family);
+        }
+        for &ip in &resolved_ips {
+            if candidate_ips.len() >= 4 {
+                break;
+            }
+            if !candidate_ips.contains(&ip) {
+                candidate_ips.push(ip);
+            }
+        }
+
         #[cfg(target_os = "windows")]
         let (status_code, location, raw_content_type, mut body_vec): (
             u16,
@@ -312,14 +332,29 @@ pub(super) fn fetch_and_rewrite_external_page(
             Option<String>,
             Vec<u8>,
         ) = {
-            let Ok(resp) = crate::winhttp_client::winhttp_get_no_redirect_pinned(
-                &current_url,
-                MAX_PROXY_BODY_BYTES,
-                uniform_ua,
-                10_000,
-                resolved_ips.first().copied(),
-                Some(is_allowed_public_ip),
-            ) else {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut win_resp = None;
+            for ip in candidate_ips {
+                let rem_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1_000, 10_000) as u32;
+                if let Ok(resp) = crate::winhttp_client::winhttp_get_no_redirect_pinned(
+                    &current_url,
+                    MAX_PROXY_BODY_BYTES,
+                    uniform_ua,
+                    rem_ms,
+                    Some(ip),
+                    Some(is_allowed_public_ip),
+                ) {
+                    win_resp = Some(resp);
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            let Some(resp) = win_resp else {
                 break;
             };
             (resp.status_code, resp.location, resp.content_type, resp.body)
@@ -332,30 +367,7 @@ pub(super) fn fetch_and_rewrite_external_page(
             Option<String>,
             Vec<u8>,
         ) = {
-            let mut cmd = system_curl_command();
-            cmd.args([
-                "-sS",
-                "-i",
-                "-g",
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "--max-filesize",
-                &MAX_PROXY_BODY_BYTES.to_string(),
-                "--connect-timeout",
-                "6",
-                "--max-time",
-                "10",
-                "-A",
-                uniform_ua,
-                "-H",
-                "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "-H",
-                "Accept-Language: en-US,en;q=0.9",
-            ]);
-
-            // Pin curl to the already-validated global IP to defeat TOCTOU DNS rebinding.
+            // Pin curl to each already-validated global IP to defeat TOCTOU DNS rebinding.
             // Both `current_url` and `--resolve` use the dot-stripped hostname.
             let bare_host = host
                 .trim_start_matches('[')
@@ -364,39 +376,73 @@ pub(super) fn fetch_and_rewrite_external_page(
             if bare_host.is_empty() {
                 break;
             }
-            if bare_host.parse::<IpAddr>().is_err() {
-                let Some(ip) = resolved_ips.first() else {
-                    break;
-                };
-                let ip_str = match ip {
-                    IpAddr::V4(v4) => v4.to_string(),
-                    IpAddr::V6(v6) => format!("[{}]", v6),
-                };
-                cmd.arg("--resolve")
-                    .arg(format!("{}:{}:{}", bare_host, port, ip_str));
-            }
-            cmd.arg("--").arg(&current_url);
+            let is_ip_lit = bare_host.parse::<IpAddr>().is_ok();
+            let attempts: &[IpAddr] = if is_ip_lit {
+                &candidate_ips[..1]
+            } else {
+                &candidate_ips[..]
+            };
+            let max_bytes_str = MAX_PROXY_BODY_BYTES.to_string();
+            let mut curl_resp = None;
+            for &ip in attempts {
+                let mut cmd = system_curl_command();
+                cmd.args([
+                    "-sS",
+                    "-i",
+                    "-g",
+                    "--proto",
+                    "=http,https",
+                    "--proto-redir",
+                    "=http,https",
+                    "--max-filesize",
+                    &max_bytes_str,
+                    "--connect-timeout",
+                    "6",
+                    "--max-time",
+                    "10",
+                    "-A",
+                    uniform_ua,
+                    "-H",
+                    "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "-H",
+                    "Accept-Language: en-US,en;q=0.9",
+                ]);
+                if !is_ip_lit {
+                    let ip_str = match ip {
+                        IpAddr::V4(v4) => v4.to_string(),
+                        IpAddr::V6(v6) => format!("[{}]", v6),
+                    };
+                    cmd.arg("--resolve")
+                        .arg(format!("{}:{}:{}", bare_host, port, ip_str));
+                }
+                cmd.arg("--").arg(&current_url);
 
-            let Some(mut raw_stdout) = run_curl_bounded(cmd, MAX_PROXY_BODY_BYTES + 32 * 1024)
-            else {
+                let Some(mut raw_stdout) = run_curl_bounded(cmd, MAX_PROXY_BODY_BYTES + 32 * 1024)
+                else {
+                    continue;
+                };
+                let Some((code, loc, ct, body_offset)) =
+                    parse_curl_http_response(&raw_stdout).map(|(c, l, ct, body_slice)| {
+                        (
+                            c,
+                            l,
+                            ct,
+                            (body_slice.as_ptr() as usize)
+                                .saturating_sub(raw_stdout.as_ptr() as usize)
+                                .min(raw_stdout.len()),
+                        )
+                    })
+                else {
+                    continue;
+                };
+                raw_stdout.drain(..body_offset);
+                curl_resp = Some((code, loc, ct, raw_stdout));
+                break;
+            }
+            let Some(res) = curl_resp else {
                 break;
             };
-            let Some((code, loc, ct, body_offset)) =
-                parse_curl_http_response(&raw_stdout).map(|(c, l, ct, body_slice)| {
-                    (
-                        c,
-                        l,
-                        ct,
-                        (body_slice.as_ptr() as usize)
-                            .saturating_sub(raw_stdout.as_ptr() as usize)
-                            .min(raw_stdout.len()),
-                    )
-                })
-            else {
-                break;
-            };
-            raw_stdout.drain(..body_offset);
-            (code, loc, ct, raw_stdout)
+            res
         };
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
@@ -603,8 +649,88 @@ pub(super) fn parse_curl_http_response(raw: &[u8]) -> Option<ParsedCurlHttpRespo
     None
 }
 
+/// Finds the end byte offset of an opening tag starting at `start` (respecting quoted
+/// attributes), returning `None` if a quote or `>` is unclosed.
+fn find_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Computes a safe fallback `<base>`/`<style>` insertion point after any leading BOM, ASCII
+/// whitespace, XML prolog, HTML comments, `<!DOCTYPE ...>`, and opening `<html ...>` tag so
+/// standards-mode documents never drop into Quirks Mode when `<head>` is absent or malformed.
+fn find_fallback_head_insert_pos(html: &str) -> usize {
+    let bytes = html.as_bytes();
+    let mut pos = if html.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut saw_doctype = false;
+
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes[pos..].starts_with(b"<!--") {
+            if let Some(rel) = bytes[pos + 4..].windows(3).position(|w| w == b"-->") {
+                pos = pos + 4 + rel + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes[pos..].starts_with(b"<?") {
+            if let Some(rel) = bytes[pos + 2..].windows(2).position(|w| w == b"?>") {
+                pos = pos + 2 + rel + 2;
+                continue;
+            }
+            break;
+        }
+        if !saw_doctype
+            && bytes.len().saturating_sub(pos) >= 9
+            && bytes[pos..pos + 9].eq_ignore_ascii_case(b"<!doctype")
+            && bytes
+                .get(pos + 9)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>')
+        {
+            if let Some(end) = find_tag_end(bytes, pos + 9) {
+                pos = end;
+                saw_doctype = true;
+                continue;
+            }
+            break;
+        }
+        if bytes.len().saturating_sub(pos) >= 5
+            && bytes[pos..pos + 5].eq_ignore_ascii_case(b"<html")
+            && bytes
+                .get(pos + 5)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>')
+        {
+            if let Some(end) = find_tag_end(bytes, pos + 5) {
+                pos = end;
+            }
+        }
+        break;
+    }
+    pos
+}
+
 /// Finds the UTF-8-safe byte offset right after `<head>` or `<head ...>` (respecting quoted
-/// attributes), returning `0` when no `<head` opening tag is present.
+/// attributes), falling back after leading BOM/prolog/`<!DOCTYPE ...>`/`<html ...>` when no
+/// well-formed `<head>` opening tag is present.
 fn find_head_tag_insert_pos(html: &str) -> usize {
     let bytes = html.as_bytes();
     let mut offset = 0usize;
@@ -616,27 +742,15 @@ fn find_head_tag_insert_pos(html: &str) -> usize {
                 return after + 1;
             }
             if next.is_ascii_whitespace() {
-                let mut i = after + 1;
-                let mut quote: Option<u8> = None;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if let Some(q) = quote {
-                        if b == q {
-                            quote = None;
-                        }
-                    } else if b == b'"' || b == b'\'' {
-                        quote = Some(b);
-                    } else if b == b'>' {
-                        return i + 1;
-                    }
-                    i += 1;
+                if let Some(end) = find_tag_end(bytes, after + 1) {
+                    return end;
                 }
-                return 0;
+                break;
             }
         }
         offset = after;
     }
-    0
+    find_fallback_head_insert_pos(html)
 }
 
 /// RFC 3986 §5.2.4 dot-segment removal for resolved HTTP redirect paths.

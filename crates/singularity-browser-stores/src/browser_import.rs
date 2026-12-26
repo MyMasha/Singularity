@@ -221,7 +221,54 @@ fn clean_title(raw: &str, url: &str) -> String {
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_file_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x8000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -248,10 +295,21 @@ fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_file_no_follow(path).ok()?;
     let file_meta = file.metadata().ok()?;
-    if !file_meta.is_file() || file_meta.len() == 0 || file_meta.len() > MAX_SESSION_FILE_BYTES {
+    if is_symlink_or_reparse(&file_meta)
+        || !file_meta.is_file()
+        || file_meta.len() == 0
+        || file_meta.len() > MAX_SESSION_FILE_BYTES
+    {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != file_meta.dev() || sym_meta.ino() != file_meta.ino() {
+            return None;
+        }
     }
     let mut buf = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
     file.take(MAX_SESSION_FILE_BYTES + 1)
@@ -355,27 +413,158 @@ fn build_browser_catalog() -> Vec<BrowserSpec> {
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let cfg = home.join(".config");
-            const UNIX_SPECS: &[(&str, &str, BrowserEngineKind, &str, bool, &str, &str)] = &[
-                ("chrome", "Google Chrome", BrowserEngineKind::Chromium, "#4285F4", true, "google-chrome", "/usr/bin/google-chrome"),
-                ("edge", "Microsoft Edge", BrowserEngineKind::Chromium, "#00A4EF", true, "microsoft-edge", "/usr/bin/microsoft-edge"),
-                ("brave", "Brave", BrowserEngineKind::Chromium, "#FB542B", true, "BraveSoftware/Brave-Browser", "/usr/bin/brave-browser"),
-                ("opera", "Opera", BrowserEngineKind::ChromiumRootProfile, "#FF1B2D", true, "opera", "/usr/bin/opera"),
-                ("vivaldi", "Vivaldi", BrowserEngineKind::Chromium, "#EF3939", true, "vivaldi", "/usr/bin/vivaldi"),
-                ("chromium", "Chromium", BrowserEngineKind::Chromium, "#5E97F6", true, "chromium", "/usr/bin/chromium"),
-                ("firefox", "Mozilla Firefox", BrowserEngineKind::Firefox, "#FF7139", false, ".mozilla/firefox", "/usr/bin/firefox"),
-                ("librewolf", "LibreWolf", BrowserEngineKind::Firefox, "#00ACFF", false, ".librewolf", "/usr/bin/librewolf"),
-                ("zen", "Zen Browser", BrowserEngineKind::Firefox, "#F0B254", false, ".zen", "/usr/bin/zen-browser"),
+            let cfg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(".config"));
+            let unix_specs: &[(&str, &str, BrowserEngineKind, &str, &[&str], &[&str])] = &[
+                (
+                    "chrome",
+                    "Google Chrome",
+                    BrowserEngineKind::Chromium,
+                    "#4285F4",
+                    &["CFG/google-chrome", "HOME/.var/app/com.google.Chrome/config/google-chrome"],
+                    &["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"],
+                ),
+                (
+                    "edge",
+                    "Microsoft Edge",
+                    BrowserEngineKind::Chromium,
+                    "#00A4EF",
+                    &["CFG/microsoft-edge", "HOME/.var/app/com.microsoft.Edge/config/microsoft-edge"],
+                    &["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"],
+                ),
+                (
+                    "opera_gx",
+                    "Opera GX",
+                    BrowserEngineKind::ChromiumRootProfile,
+                    "#FA1E4E",
+                    &["CFG/opera-gx", "CFG/opera_gx"],
+                    &["/usr/bin/opera-gx"],
+                ),
+                (
+                    "opera",
+                    "Opera",
+                    BrowserEngineKind::ChromiumRootProfile,
+                    "#FF1B2D",
+                    &["CFG/opera", "HOME/snap/opera/current/.config/opera"],
+                    &["/usr/bin/opera"],
+                ),
+                (
+                    "brave",
+                    "Brave",
+                    BrowserEngineKind::Chromium,
+                    "#FB542B",
+                    &[
+                        "CFG/BraveSoftware/Brave-Browser",
+                        "HOME/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser",
+                        "HOME/snap/brave/current/.config/BraveSoftware/Brave-Browser",
+                    ],
+                    &["/usr/bin/brave-browser", "/usr/bin/brave"],
+                ),
+                (
+                    "vivaldi",
+                    "Vivaldi",
+                    BrowserEngineKind::Chromium,
+                    "#EF3939",
+                    &["CFG/vivaldi", "HOME/.var/app/com.vivaldi.Vivaldi/config/vivaldi"],
+                    &["/usr/bin/vivaldi", "/usr/bin/vivaldi-stable"],
+                ),
+                (
+                    "chromium",
+                    "Chromium",
+                    BrowserEngineKind::Chromium,
+                    "#5E97F6",
+                    &[
+                        "CFG/chromium",
+                        "HOME/.var/app/org.chromium.Chromium/config/chromium",
+                        "HOME/snap/chromium/current/.config/chromium",
+                    ],
+                    &["/usr/bin/chromium", "/usr/bin/chromium-browser"],
+                ),
+                (
+                    "thorium",
+                    "Thorium",
+                    BrowserEngineKind::Chromium,
+                    "#8AB4F8",
+                    &["CFG/thorium"],
+                    &["/usr/bin/thorium-browser", "/usr/bin/thorium"],
+                ),
+                (
+                    "firefox",
+                    "Mozilla Firefox",
+                    BrowserEngineKind::Firefox,
+                    "#FF7139",
+                    &[
+                        "HOME/.mozilla/firefox",
+                        "HOME/.var/app/org.mozilla.firefox/.mozilla/firefox",
+                        "HOME/snap/firefox/common/.mozilla/firefox",
+                    ],
+                    &["/usr/bin/firefox"],
+                ),
+                (
+                    "librewolf",
+                    "LibreWolf",
+                    BrowserEngineKind::Firefox,
+                    "#00ACFF",
+                    &[
+                        "HOME/.librewolf",
+                        "HOME/.var/app/io.gitlab.librewolf-community/.librewolf",
+                    ],
+                    &["/usr/bin/librewolf"],
+                ),
+                (
+                    "zen",
+                    "Zen Browser",
+                    BrowserEngineKind::Firefox,
+                    "#F0B254",
+                    &[
+                        "HOME/.zen",
+                        "HOME/.var/app/app.zen_browser.zen/.zen",
+                    ],
+                    &["/usr/bin/zen-browser"],
+                ),
+                (
+                    "floorp",
+                    "Floorp",
+                    BrowserEngineKind::Firefox,
+                    "#5B8DEF",
+                    &[
+                        "HOME/.floorp",
+                        "HOME/.var/app/one.ablaze.floorp/.floorp",
+                    ],
+                    &["/usr/bin/floorp"],
+                ),
+                (
+                    "waterfox",
+                    "Waterfox",
+                    BrowserEngineKind::Firefox,
+                    "#00AEF0",
+                    &[
+                        "HOME/.waterfox",
+                        "HOME/.var/app/net.waterfox.waterfox/.waterfox",
+                    ],
+                    &["/usr/bin/waterfox"],
+                ),
             ];
-            for &(id, name, engine, accent, in_cfg, rel_dir, exe) in UNIX_SPECS {
-                let base = if in_cfg { &cfg } else { &home };
+            for &(id, name, engine, accent, raw_dirs, exes) in unix_specs {
+                let data_dirs = raw_dirs
+                    .iter()
+                    .filter_map(|entry| {
+                        if let Some(rel) = entry.strip_prefix("CFG/") {
+                            Some(cfg.join(rel))
+                        } else {
+                            entry.strip_prefix("HOME/").map(|rel| home.join(rel))
+                        }
+                    })
+                    .collect();
                 specs.push(BrowserSpec {
                     id,
                     name,
                     engine,
                     accent,
-                    data_dirs: vec![base.join(rel_dir)],
-                    exe_paths: vec![PathBuf::from(exe)],
+                    data_dirs,
+                    exe_paths: exes.iter().copied().map(PathBuf::from).collect(),
                 });
             }
         }
@@ -884,6 +1073,12 @@ pub fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         }
     }
 
+    if out.len() != expected_len {
+        return Err(format!(
+            "LZ4 decompressed length mismatch: expected {expected_len}, got {}",
+            out.len()
+        ));
+    }
     Ok(out)
 }
 
@@ -1176,14 +1371,18 @@ fn extract_spec_data(spec: &BrowserSpec) -> ExtractedBrowserData {
         let profile_dirs: Vec<PathBuf> = match spec.engine {
             BrowserEngineKind::Chromium => collect_chromium_profile_dirs(data_dir, false),
             BrowserEngineKind::ChromiumRootProfile => collect_chromium_profile_dirs(data_dir, true),
-            BrowserEngineKind::Firefox => std::fs::read_dir(data_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| is_real_dir(p))
-                .collect(),
+            BrowserEngineKind::Firefox => {
+                let mut dirs: Vec<PathBuf> = std::fs::read_dir(data_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| is_real_dir(p))
+                    .collect();
+                dirs.sort();
+                dirs
+            }
         };
 
         for pdir in profile_dirs {
@@ -1632,6 +1831,7 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
     if looks_json {
         // Single typed JSON parse covering Chromium `roots`, Firefox JSON backup,
         // Singularity JSON, and generic bookmark arrays without `serde_json::Value`.
+        // Never fall back to HTML scraping after a valid JSON parse or for `.json` files.
         if trimmed.starts_with('[') {
             if let Ok(nodes) = serde_json::from_str::<Vec<ExportedBookmarkNode<'_>>>(trimmed) {
                 let mut out = Vec::new();
@@ -1642,9 +1842,7 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
                         break;
                     }
                 }
-                if !out.is_empty() {
-                    return out;
-                }
+                return out;
             }
         } else if let Ok(root) = serde_json::from_str::<ExportedBookmarkNode<'_>>(trimmed) {
             let mut out = Vec::new();
@@ -1668,9 +1866,10 @@ pub fn parse_exported_bookmarks_file(filename: &str, content: &str) -> Vec<Impor
                 }
             }
             collect_generic_exported_node(&root, 0, &mut out, &mut seen);
-            if !out.is_empty() {
-                return out;
-            }
+            return out;
+        }
+        if has_json_ext {
+            return Vec::new();
         }
     }
 

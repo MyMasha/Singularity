@@ -22,12 +22,19 @@ members = [
 [workspace.package]
 version = "3.0.57"
 edition = "2021"
+rust-version = "1.98.1"
 authors = ["Singularity Browser Architecture Team"]
 license = "MPL-2.0"
+
+# Opt-in workspace lint baseline (member crates inherit via `[lints] workspace = true`).
+[workspace.lints.clippy]
+all = "warn"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+# Note: `toml` stays locked at 0.8.2 while Linux-target `tao 0.37.2` -> `gtk 0.18.2` -> `glib-macros 0.18.5`
+# pulls `proc-macro-crate 2.0.2`, which pins `toml_datetime = "=0.6.3"` (0.8.23 requires `^0.6.11`).
 toml = "0.8"
 sha2 = "0.10"
 sha1 = "0.10"
@@ -44,16 +51,20 @@ hex = "0.4"
 thiserror = "2.0"
 # Enables `flate2/rust_backend` for `zip` (`deflate-flate2`) without pulling in `zopfli`
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# TODO(security): Migrate `zip` 2.6.1 -> >=9.0.5 for RUSTSEC-2026-0545..0548 (no patched 2.x release).
+# Current exposure is mitigated: `default-features = false` omits `legacy-zip`/`aes-crypto`, and callers
+# use `ZipArchive::new` directly without `extract()`, `ZipStreamReader`, or `by_name_decrypt()`.
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [profile.release]
 # Hardened ThinLTO release profile: cross-crate inlining and dead-code elimination with 16 parallel
-# CGUs, stripped symbols, abort-on-panic, and runtime overflow checks. CPU-bound crypto,
-# compression, DSP, and adblock crates receive targeted opt-level = 3 below.
+# CGUs, stripped symbols, unwind-on-panic (so production `catch_unwind` guards stay active), and
+# runtime overflow checks. CPU-bound crypto, compression, DSP, and adblock crates receive targeted
+# opt-level = 3 below.
 opt-level = 2
 lto = "thin"
 codegen-units = 16
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
 debug = 0
 overflow-checks = true
@@ -122,7 +133,7 @@ inherits = "release"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
 debug = 0
 overflow-checks = true

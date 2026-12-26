@@ -550,6 +550,8 @@ pub struct CrdtDocument {
     elements: BTreeMap<String, LwwElementState>,
     #[serde(with = "op_log_serde")]
     op_log: BTreeMap<String, BTreeMap<u64, CrdtOperation>>,
+    #[serde(default)]
+    compacted_frontier: VectorClock,
 }
 
 impl fmt::Debug for CrdtDocument {
@@ -576,6 +578,21 @@ impl Drop for CrdtDocument {
 
 /// Upper wall-clock bound guarding against Byzantine/corrupted saturated `u64::MAX` HLC timestamps.
 const MAX_SAFE_HLC_WALL_MS: u64 = u64::MAX - 1_000_000_000;
+/// Strict ingress ceiling leaving room for a single logical-counter carry without hitting
+/// `MAX_SAFE_HLC_WALL_MS` and permanently stalling local mutations.
+const MAX_SAFE_INGRESS_HLC_WALL_MS: u64 = MAX_SAFE_HLC_WALL_MS - 1;
+
+#[inline]
+fn is_safe_hlc_timestamp(ts: &LwwTimestamp) -> bool {
+    ts.wall_time_ms < MAX_SAFE_INGRESS_HLC_WALL_MS
+        && !(ts.wall_time_ms == MAX_SAFE_INGRESS_HLC_WALL_MS - 1
+            && ts.logical_counter == u64::MAX)
+}
+
+#[inline]
+fn is_safe_op_seq(seq: u64) -> bool {
+    seq >= 1 && seq < u64::MAX
+}
 
 /// Maximum retained operations per [`CrdtDocument`] `op_log` to keep encrypted state snapshots
 /// well below the 16 MiB wire cap.
@@ -590,16 +607,24 @@ impl CrdtDocument {
             max_logical: 0,
             elements: BTreeMap::new(),
             op_log: BTreeMap::new(),
+            compacted_frontier: VectorClock::new(),
         }
     }
 
     fn next_hlc_timestamp(&mut self, device_id: &str, local_wall_ms: u64) -> LwwTimestamp {
-        if local_wall_ms > self.max_wall_ms {
-            self.max_wall_ms = local_wall_ms;
+        let clamped_wall = local_wall_ms.min(MAX_SAFE_INGRESS_HLC_WALL_MS - 1);
+        if clamped_wall > self.max_wall_ms {
+            self.max_wall_ms = clamped_wall;
             self.max_logical = 0;
         } else if let Some(next_logical) = self.max_logical.checked_add(1) {
-            self.max_logical = next_logical;
-        } else if let Some(next_wall) = self.max_wall_ms.checked_add(1) {
+            if self.max_wall_ms < MAX_SAFE_INGRESS_HLC_WALL_MS - 1 || next_logical < u64::MAX {
+                self.max_logical = next_logical;
+            }
+        } else if let Some(next_wall) = self
+            .max_wall_ms
+            .checked_add(1)
+            .filter(|&w| w < MAX_SAFE_INGRESS_HLC_WALL_MS)
+        {
             self.max_wall_ms = next_wall;
             self.max_logical = 0;
         }
@@ -611,7 +636,7 @@ impl CrdtDocument {
     }
 
     fn observe_hlc_timestamp(&mut self, ts: &LwwTimestamp) {
-        if ts.wall_time_ms >= MAX_SAFE_HLC_WALL_MS {
+        if !is_safe_hlc_timestamp(ts) {
             return;
         }
         if ts.wall_time_ms > self.max_wall_ms {
@@ -682,14 +707,57 @@ impl CrdtDocument {
         }
     }
 
-    /// Returns `true` if `op_log` contains at least one operation not yet observed by `peer_clock`.
+    /// Returns `true` if `op_log` or the compacted element-state frontier contains data not yet
+    /// observed by `peer_clock`.
     pub(crate) fn has_ops_since(&self, peer_clock: &VectorClock) -> bool {
+        let behind_frontier = self
+            .compacted_frontier
+            .entries
+            .iter()
+            .any(|(dev_id, &front_seq)| front_seq > peer_clock.get(dev_id.as_str()));
+        if behind_frontier && !self.elements.is_empty() {
+            return true;
+        }
         self.op_log.iter().any(|(dev_id, dev_ops)| {
             let peer_seq = peer_clock.get(dev_id.as_str());
             dev_ops
                 .last_key_value()
                 .is_some_and(|(&max_seq, _)| max_seq > peer_seq)
         })
+    }
+
+    /// Garbage-collects the oldest tombstoned elements beyond `keep_max` (and their `op_log`
+    /// entries) to keep persisted encrypted snapshots bounded under the wire size limit.
+    pub(crate) fn gc_oldest_tombstones(&mut self, keep_max: usize) -> usize {
+        let mut tombstones: Vec<(LwwTimestamp, String)> = self
+            .elements
+            .iter()
+            .filter_map(|(id, state)| {
+                if state.is_tombstoned() {
+                    state.remove.as_ref().map(|ts| (ts.clone(), id.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if tombstones.len() <= keep_max {
+            return 0;
+        }
+        tombstones.sort_by(|a, b| a.0.cmp(&b.0));
+        let drop_count = tombstones.len() - keep_max;
+        let dropped: BTreeSet<String> = tombstones
+            .into_iter()
+            .take(drop_count)
+            .map(|(_, id)| id)
+            .collect();
+        for id in &dropped {
+            self.elements.remove(id);
+        }
+        self.op_log.retain(|_, dev_ops| {
+            dev_ops.retain(|_, op| !dropped.contains(op.item_id()));
+            !dev_ops.is_empty()
+        });
+        drop_count
     }
 
     /// Purges and zeroizes the `add` payload (when tombstoned) and any historical `Upsert`
@@ -868,8 +936,12 @@ impl CrdtDocument {
         purge_op_log_immediately: bool,
     ) -> (bool, bool) {
         // Reject Byzantine/corrupted operations carrying saturated wall_time_ms timestamps
-        // so a malicious peer cannot permanently freeze HLC progression or item resurrection.
-        if op.timestamp().wall_time_ms >= MAX_SAFE_HLC_WALL_MS {
+        // (including MAX_SAFE_HLC_WALL_MS - 1 which would carry into MAX_SAFE_HLC_WALL_MS) or
+        // untrusted sequence numbers (0 / u64::MAX) that poison the vector clock guard.
+        if !is_safe_hlc_timestamp(op.timestamp())
+            || op.device_id.is_empty()
+            || !is_safe_op_seq(op.device_seq)
+        {
             return (false, false);
         }
 
@@ -968,7 +1040,8 @@ impl CrdtDocument {
             };
             let mut remove_dev = false;
             if let Some(dev_ops) = self.op_log.get_mut(&dev_id) {
-                if dev_ops.pop_first().is_some() {
+                if let Some((evicted_seq, _)) = dev_ops.pop_first() {
+                    self.compacted_frontier.observe(&dev_id, evicted_seq);
                     total = total.saturating_sub(1);
                 }
                 remove_dev = dev_ops.is_empty();
@@ -1057,11 +1130,8 @@ impl CrdtDocument {
             let add_safe = state
                 .add
                 .as_ref()
-                .filter(|a| a.timestamp.wall_time_ms < MAX_SAFE_HLC_WALL_MS);
-            let rem_safe = state
-                .remove
-                .as_ref()
-                .filter(|r| r.wall_time_ms < MAX_SAFE_HLC_WALL_MS);
+                .filter(|a| is_safe_hlc_timestamp(&a.timestamp));
+            let rem_safe = state.remove.as_ref().filter(|r| is_safe_hlc_timestamp(r));
             if add_safe.is_none() && rem_safe.is_none() {
                 continue;
             }
@@ -1094,8 +1164,11 @@ impl CrdtDocument {
             }
         }
         for (dev_id, other_dev_ops) in &other.op_log {
+            if dev_id.is_empty() {
+                continue;
+            }
             for (&seq, op) in other_dev_ops {
-                if op.timestamp().wall_time_ms >= MAX_SAFE_HLC_WALL_MS {
+                if !is_safe_op_seq(seq) || !is_safe_hlc_timestamp(op.timestamp()) {
                     continue;
                 }
                 self.vector_clock.observe(dev_id.as_str(), seq);
@@ -1109,11 +1182,24 @@ impl CrdtDocument {
                 }
             }
         }
+        for (dev_id, &front_seq) in &other.compacted_frontier.entries {
+            if !dev_id.is_empty() && is_safe_op_seq(front_seq) {
+                let capped = front_seq.min(self.vector_clock.get(dev_id.as_str()));
+                if capped > 0 {
+                    self.compacted_frontier.observe(dev_id.as_str(), capped);
+                }
+            }
+        }
         if self.collection == SyncCollectionKind::VaultCredentials {
             self.purge_all_dominated_vault_op_log_entries();
         }
         self.compact_if_over_cap();
-        if other.max_wall_ms < MAX_SAFE_HLC_WALL_MS {
+        let other_max = LwwTimestamp {
+            wall_time_ms: other.max_wall_ms,
+            logical_counter: other.max_logical,
+            device_id: String::new(),
+        };
+        if is_safe_hlc_timestamp(&other_max) {
             if other.max_wall_ms > self.max_wall_ms {
                 self.max_wall_ms = other.max_wall_ms;
                 self.max_logical = other.max_logical;
@@ -1125,12 +1211,14 @@ impl CrdtDocument {
     }
 
     /// Exports a `CrdtDeltaPacket` containing only operations not yet observed by `peer_clock`.
+    /// When `peer_clock` lags behind `compacted_frontier`, missing live element states and active
+    /// tombstones are synthesized from `self.elements` so lagging peers converge without data loss.
     pub fn export_delta_since(
         &self,
         origin_device_id: &str,
         peer_clock: &VectorClock,
     ) -> CrdtDeltaPacket {
-        let operations = if peer_clock.entries.is_empty() {
+        let mut operations = if peer_clock.entries.is_empty() {
             let mut ops = Vec::with_capacity(self.op_log_len());
             for dev_ops in self.op_log.values() {
                 ops.extend(dev_ops.range(1..=u64::MAX).map(|(_, op)| op.clone()));
@@ -1149,6 +1237,93 @@ impl CrdtDocument {
             }
             ops
         };
+
+        let behind_frontier = self
+            .compacted_frontier
+            .entries
+            .iter()
+            .any(|(dev_id, &front_seq)| front_seq > peer_clock.get(dev_id.as_str()));
+        if behind_frontier {
+            let mut covered_upserts: BTreeSet<(String, LwwTimestamp)> = BTreeSet::new();
+            let mut covered_deletes: BTreeSet<(String, LwwTimestamp)> = BTreeSet::new();
+            for op in &operations {
+                match &op.kind {
+                    CrdtOperationKind::Upsert {
+                        item_id, timestamp, ..
+                    } => {
+                        covered_upserts.insert((item_id.clone(), timestamp.clone()));
+                    }
+                    CrdtOperationKind::Delete { item_id, timestamp } => {
+                        covered_deletes.insert((item_id.clone(), timestamp.clone()));
+                    }
+                }
+            }
+
+            let mut next_synth_seq: BTreeMap<String, u64> = BTreeMap::new();
+            let alloc_synth_seq = |dev_id: &str,
+                                   next_map: &mut BTreeMap<String, u64>|
+             -> u64 {
+                let front = self
+                    .compacted_frontier
+                    .get(dev_id)
+                    .clamp(1, u64::MAX - 1);
+                let live_ops = self.op_log.get(dev_id);
+                let cursor = next_map.entry(dev_id.to_string()).or_insert(1);
+                while *cursor <= front && live_ops.is_some_and(|m| m.contains_key(cursor)) {
+                    *cursor = cursor.saturating_add(1);
+                }
+                if *cursor <= front {
+                    let chosen = *cursor;
+                    *cursor = cursor.saturating_add(1);
+                    chosen
+                } else {
+                    front
+                }
+            };
+
+            for (item_id, state) in &self.elements {
+                if state.is_alive() {
+                    if let Some(add_rec) = &state.add {
+                        let dev_id = add_rec.timestamp.device_id.as_str();
+                        if is_safe_hlc_timestamp(&add_rec.timestamp)
+                            && self.compacted_frontier.get(dev_id) > peer_clock.get(dev_id)
+                            && !covered_upserts
+                                .contains(&(item_id.clone(), add_rec.timestamp.clone()))
+                        {
+                            let seq = alloc_synth_seq(dev_id, &mut next_synth_seq);
+                            operations.push(CrdtOperation {
+                                device_id: dev_id.to_string(),
+                                device_seq: seq,
+                                kind: CrdtOperationKind::Upsert {
+                                    item_id: item_id.clone(),
+                                    value: add_rec.value.clone(),
+                                    timestamp: add_rec.timestamp.clone(),
+                                },
+                            });
+                        }
+                    }
+                } else if state.is_tombstoned() {
+                    if let Some(rem_ts) = &state.remove {
+                        let dev_id = rem_ts.device_id.as_str();
+                        if is_safe_hlc_timestamp(rem_ts)
+                            && self.compacted_frontier.get(dev_id) > peer_clock.get(dev_id)
+                            && !covered_deletes.contains(&(item_id.clone(), rem_ts.clone()))
+                        {
+                            let seq = alloc_synth_seq(dev_id, &mut next_synth_seq);
+                            operations.push(CrdtOperation {
+                                device_id: dev_id.to_string(),
+                                device_seq: seq,
+                                kind: CrdtOperationKind::Delete {
+                                    item_id: item_id.clone(),
+                                    timestamp: rem_ts.clone(),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         CrdtDeltaPacket {
             collection: self.collection,
             origin_device_id: origin_device_id.to_string(),
@@ -1338,10 +1513,24 @@ mod tests {
         for i in 0..10u64 {
             doc.upsert("dev-gamma", format!("g-{i}"), json!({"v": i}), 3_000 + i);
         }
-        // Extreme sequence number u64::MAX on a 4th device
-        doc.apply_operation(CrdtOperation {
+        // Untrusted u64::MAX sequence number must be rejected so vector clock cannot be poisoned;
+        // u64::MAX - 1 remains valid.
+        assert!(!doc.apply_operation(CrdtOperation {
             device_id: "dev-max".to_string(),
             device_seq: u64::MAX,
+            kind: CrdtOperationKind::Upsert {
+                item_id: "poison-item".to_string(),
+                value: json!({"max": true}),
+                timestamp: LwwTimestamp {
+                    wall_time_ms: 9_999,
+                    logical_counter: 0,
+                    device_id: "dev-max".to_string(),
+                },
+            },
+        }));
+        assert!(doc.apply_operation(CrdtOperation {
+            device_id: "dev-max".to_string(),
+            device_seq: u64::MAX - 1,
             kind: CrdtOperationKind::Upsert {
                 item_id: "max-item".to_string(),
                 value: json!({"max": true}),
@@ -1351,7 +1540,7 @@ mod tests {
                     device_id: "dev-max".to_string(),
                 },
             },
-        });
+        }));
 
         let reference_export = |d: &CrdtDocument, peer: &VectorClock| -> Vec<CrdtOperation> {
             d.op_log
@@ -1379,18 +1568,18 @@ mod tests {
         assert!(equal_delta.operations.is_empty());
         assert_eq!(equal_delta.operations, reference_export(&doc, &equal));
 
-        // 3. Partial multi-device clock: behind, caught up, ahead, unknown, and u64::MAX - 1
+        // 3. Partial multi-device clock: behind, caught up, ahead, unknown, and u64::MAX - 2
         let mut partial = VectorClock::new();
         partial.observe("dev-alpha", 10); // behind (local=25)
         partial.observe("dev-beta", 16); // equal (local=16)
         partial.observe("dev-gamma", 100); // ahead (local=10)
         partial.observe("dev-unknown", 5); // unknown to doc
-        partial.observe("dev-max", u64::MAX - 1); // 1 behind u64::MAX
+        partial.observe("dev-max", u64::MAX - 2); // 1 behind u64::MAX - 1
         let partial_delta = doc.export_delta_since("dev-alpha", &partial);
         assert_eq!(partial_delta.operations, reference_export(&doc, &partial));
-        // 15 ops from dev-alpha (11..=25) + 1 op from dev-max (u64::MAX)
+        // 15 ops from dev-alpha (11..=25) + 1 op from dev-max (u64::MAX - 1)
         assert_eq!(partial_delta.operations.len(), 16);
-        assert_eq!(partial_delta.operations.last().unwrap().device_seq, u64::MAX);
+        assert_eq!(partial_delta.operations.last().unwrap().device_seq, u64::MAX - 1);
 
         // 4. Peer clock at u64::MAX for multiple devices must not overflow
         let mut max_clock = VectorClock::new();

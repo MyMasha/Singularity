@@ -39,7 +39,15 @@ struct AdblockMirror {
 
 struct ThreatGuardMirror {
     exceptions: HashSet<String>,
-    exception_hosts: HashSet<String>,
+    host_exceptions: HashSet<String>,
+    url_exceptions: Vec<ParsedExceptionUrl>,
+}
+
+struct ParsedExceptionUrl {
+    is_https: bool,
+    host: String,
+    port: u16,
+    path: String,
 }
 
 static THREAT_GUARD_MIRROR: OnceLock<RwLock<Option<Arc<ThreatGuardMirror>>>> = OnceLock::new();
@@ -47,6 +55,36 @@ static THREAT_GUARD_MIRROR: OnceLock<RwLock<Option<Arc<ThreatGuardMirror>>>> = O
 #[inline]
 fn threat_guard_lock() -> &'static RwLock<Option<Arc<ThreatGuardMirror>>> {
     THREAT_GUARD_MIRROR.get_or_init(|| RwLock::new(None))
+}
+
+fn is_exact_or_subdomain(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    domain.contains('.')
+        && host.len() > domain.len()
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
+fn parse_exception_url(raw: &str) -> Option<ParsedExceptionUrl> {
+    let parsed = crate::winhttp_client::parse_http_url_parts(raw).ok()?;
+    let path_only = parsed
+        .path_and_query
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    Some(ParsedExceptionUrl {
+        is_https: parsed.is_https,
+        host: parsed.host.trim_end_matches('.').to_ascii_lowercase(),
+        port: parsed.port,
+        path: if path_only.is_empty() {
+            "/".to_string()
+        } else {
+            path_only
+        },
+    })
 }
 
 fn extract_exception_host_str(lower: &str) -> &str {
@@ -57,22 +95,25 @@ fn extract_exception_host_str(lower: &str) -> &str {
         .next()
         .unwrap_or("")
         .trim();
-    if let Some(after_open) = candidate.strip_prefix('[') {
+    let authority = candidate
+        .rsplit_once('@')
+        .map_or(candidate, |(_, host)| host);
+    if let Some(after_open) = authority.strip_prefix('[') {
         after_open
             .split(']')
             .next()
             .unwrap_or("")
             .trim()
             .trim_end_matches('.')
-    } else if candidate.bytes().filter(|&b| b == b':').count() == 1 {
-        candidate
+    } else if authority.bytes().filter(|&b| b == b':').count() == 1 {
+        authority
             .split(':')
             .next()
             .unwrap_or("")
             .trim()
             .trim_end_matches('.')
     } else {
-        candidate.trim_end_matches('.')
+        authority.trim_end_matches('.')
     }
 }
 
@@ -80,22 +121,48 @@ fn extract_exception_host_str(lower: &str) -> &str {
 /// session exceptions so IO-thread checks never contend on `shell_mutex`.
 pub fn sync_threat_guard_from_engine(guard: &singularity_core::ThreatGuard) {
     let mut exceptions = HashSet::new();
-    let mut exception_hosts = HashSet::new();
+    let mut host_exceptions = HashSet::new();
+    let mut url_exceptions = Vec::new();
     for raw in guard.session_exceptions() {
         let trimmed = raw.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("://") {
+            if let Some(parsed) = parse_exception_url(&trimmed) {
+                if !parsed.host.is_empty() {
+                    url_exceptions.push(parsed);
+                }
+            }
+        } else {
             let host = extract_exception_host_str(&trimmed);
             if !host.is_empty() {
-                exception_hosts.insert(host.to_string());
+                host_exceptions.insert(host.to_string());
             }
-            exceptions.insert(trimmed);
         }
+        exceptions.insert(trimmed);
     }
     let snapshot = Arc::new(ThreatGuardMirror {
         exceptions,
-        exception_hosts,
+        host_exceptions,
+        url_exceptions,
     });
     *write_rwlock_recover(threat_guard_lock()) = Some(snapshot);
+}
+
+fn exception_path_matches(req_path: &str, ex_path: &str) -> bool {
+    if ex_path == "/" {
+        return true;
+    }
+    if req_path == ex_path {
+        return true;
+    }
+    if ex_path.ends_with('/') {
+        return req_path.starts_with(ex_path);
+    }
+    req_path
+        .strip_prefix(ex_path)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Zero-`shell_mutex` check returning `true` when `host_or_url` matches the mirrored
@@ -117,13 +184,43 @@ pub fn is_http_exception_cached(host_or_url: &str) -> bool {
     if mirror.exceptions.contains(&lower) {
         return true;
     }
+    if lower.contains("://") {
+        let Some(req) = parse_exception_url(&lower) else {
+            // Reject malformed URLs or embedded userinfo (`http://good.com@evil.test`).
+            return false;
+        };
+        if mirror
+            .url_exceptions
+            .iter()
+            .any(|ex| {
+                ex.is_https == req.is_https
+                    && ex.port == req.port
+                    && ex.host == req.host
+                    && exception_path_matches(&req.path, &ex.path)
+            })
+        {
+            return true;
+        }
+        return mirror
+            .host_exceptions
+            .iter()
+            .any(|ex_host| is_exact_or_subdomain(&req.host, ex_host));
+    }
     let host_part = extract_exception_host_str(&lower);
-    if !host_part.is_empty()
-        && (mirror.exceptions.contains(host_part) || mirror.exception_hosts.contains(host_part))
+    if host_part.is_empty() || lower.contains('@') {
+        return false;
+    }
+    if mirror
+        .host_exceptions
+        .iter()
+        .any(|ex_host| is_exact_or_subdomain(host_part, ex_host))
     {
         return true;
     }
-    mirror.exceptions.iter().any(|ex| lower.starts_with(ex.as_str()))
+    mirror
+        .url_exceptions
+        .iter()
+        .any(|ex| ex.host == host_part)
 }
 
 static ADBLOCK_GENERATION: AtomicU64 = AtomicU64::new(1);

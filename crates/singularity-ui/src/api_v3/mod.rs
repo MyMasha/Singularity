@@ -119,6 +119,7 @@ static CEF_COOKIE_CONTROL_HOOK: OnceLock<std::sync::RwLock<Option<Arc<dyn CefCoo
 
 const MAX_SECURITY_EXCEPTIONS: usize = 512;
 const SECURITY_EXCEPTION_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+const HTTP_ALLOW_ONCE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Default)]
 struct BoundedSecurityExceptionSet {
@@ -126,10 +127,10 @@ struct BoundedSecurityExceptionSet {
 }
 
 impl BoundedSecurityExceptionSet {
-    fn insert(&mut self, key: String) {
+    fn insert(&mut self, key: String, ttl: std::time::Duration) {
         let now = std::time::Instant::now();
         self.entries
-            .retain(|_, ts| now.saturating_duration_since(*ts) < SECURITY_EXCEPTION_TTL);
+            .retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_SECURITY_EXCEPTIONS {
             if let Some(oldest_key) = self
                 .entries
@@ -143,10 +144,17 @@ impl BoundedSecurityExceptionSet {
         self.entries.insert(key, now);
     }
 
-    fn contains_fresh(&self, key: &str) -> bool {
+    fn contains_fresh(&self, key: &str, ttl: std::time::Duration) -> bool {
+        self.entries.get(key).is_some_and(|ts| ts.elapsed() < ttl)
+    }
+
+    fn take_fresh(&mut self, key: &str, ttl: std::time::Duration) -> bool {
+        let now = std::time::Instant::now();
         self.entries
-            .get(key)
-            .is_some_and(|ts| ts.elapsed() < SECURITY_EXCEPTION_TTL)
+            .retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+        self.entries
+            .remove(key)
+            .is_some_and(|ts| now.saturating_duration_since(ts) < ttl)
     }
 }
 
@@ -177,41 +185,99 @@ fn normalize_security_exception_token(raw: &str) -> String {
     }
 }
 
-pub(crate) fn record_cert_bypass_exception(indicator: &str) {
-    let norm = normalize_security_exception_token(indicator);
-    if norm.is_empty() {
-        return;
+fn normalize_scoped_url_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (scheme_raw, rest) = without_frag.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
+    let host_port = if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr, tail) = after_open.split_once(']')?;
+        let norm_addr = addr.trim().to_ascii_lowercase();
+        if let Some(port_str) = tail.strip_prefix(':') {
+            let port: u16 = port_str.parse().ok()?;
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                format!("[{}]", norm_addr)
+            } else {
+                format!("[{}]:{}", norm_addr, port)
+            }
+        } else if tail.is_empty() {
+            format!("[{}]", norm_addr)
+        } else {
+            return None;
+        }
+    } else {
+        let (host_raw, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let norm_host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm_host.is_empty() {
+            return None;
+        }
+        if let Some(p_str) = port_opt {
+            let port: u16 = p_str.parse().ok()?;
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                norm_host
+            } else {
+                format!("{}:{}", norm_host, port)
+            }
+        } else {
+            norm_host
+        }
+    };
+    let pq = if path_and_query.is_empty() {
+        "/"
+    } else if path_and_query.starts_with('?') {
+        // Normalize bare query URLs to include root slash.
+        return Some(format!("{}://{}/{}", scheme, host_port, path_and_query));
+    } else {
+        path_and_query
+    };
+    Some(format!("{}://{}{}", scheme, host_port, pq))
+}
+
+fn security_exception_scope_key(indicator: &str) -> Option<String> {
+    let trimmed = indicator.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        normalize_scoped_url_key(trimmed).map(|u| format!("url:{}", u))
+    } else {
+        let host = normalize_security_exception_token(trimmed);
+        (!host.is_empty()).then(|| format!("host:{}", host))
+    }
+}
+
+pub(crate) fn record_cert_bypass_exception(indicator: &str) {
+    let Some(key) = security_exception_scope_key(indicator) else {
+        return;
+    };
     let lock = CERT_BYPASS_EXCEPTIONS.get_or_init(|| std::sync::RwLock::new(Default::default()));
     let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-    guard.insert(norm);
-    let trimmed = indicator.trim().to_ascii_lowercase();
-    if !trimmed.is_empty() {
-        guard.insert(trimmed);
-    }
+    guard.insert(key, SECURITY_EXCEPTION_TTL);
 }
 
 pub(crate) fn record_allow_http_once_exception(indicator: &str) {
-    let norm = normalize_security_exception_token(indicator);
-    if norm.is_empty() {
+    let Some(key) = security_exception_scope_key(indicator) else {
         return;
-    }
+    };
     let lock = HTTP_ALLOW_EXCEPTIONS.get_or_init(|| std::sync::RwLock::new(Default::default()));
     let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
-    guard.insert(norm);
-    let trimmed = indicator.trim().to_ascii_lowercase();
-    if !trimmed.is_empty() {
-        guard.insert(trimmed);
-    }
-}
-
-fn matches_security_exception_set(
-    set: &BoundedSecurityExceptionSet,
-    host_norm: &str,
-    url_lower: &str,
-) -> bool {
-    (!host_norm.is_empty() && set.contains_fresh(host_norm))
-        || (!url_lower.is_empty() && set.contains_fresh(url_lower))
+    guard.insert(key, HTTP_ALLOW_ONCE_TTL);
 }
 
 static DOWNLOADS_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -261,7 +327,6 @@ struct OmniboxMirrorBookmarkItem {
 }
 
 struct OmniboxReadMirror {
-    #[allow(dead_code)]
     root_dir: PathBuf,
     generation: u64,
     is_private: bool,
@@ -279,47 +344,53 @@ fn omnibox_read_mirror() -> &'static Arc<RwLock<Option<OmniboxReadMirror>>> {
     MIRROR.get_or_init(|| Arc::new(RwLock::new(None)))
 }
 
-#[inline]
-fn is_cached_http_exception(host_norm: &str, url_lower: &str) -> bool {
-    (!host_norm.is_empty() && crate::adblock_cache::is_http_exception_cached(host_norm))
-        || (!url_lower.is_empty() && crate::adblock_cache::is_http_exception_cached(url_lower))
-}
-
 /// Checks whether a session certificate bypass exception was granted for `host` or `url`.
+/// Strictly isolated from `allow_http_once` and `threat_guard` session exceptions.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn is_cert_bypassed(
     _shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     host: &str,
     url: &str,
 ) -> bool {
+    let Some(lock) = CERT_BYPASS_EXCEPTIONS.get() else {
+        return false;
+    };
+    let url_key = normalize_scoped_url_key(url).map(|u| format!("url:{}", u));
     let host_norm = normalize_security_exception_token(host);
-    let url_lower = url.trim().to_ascii_lowercase();
-    if let Some(lock) = CERT_BYPASS_EXCEPTIONS.get() {
-        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
-        if matches_security_exception_set(&guard, &host_norm, &url_lower) {
-            return true;
-        }
-    }
-    is_cached_http_exception(&host_norm, &url_lower)
+    let host_key = (!host_norm.is_empty()).then(|| format!("host:{}", host_norm));
+    let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+    url_key
+        .as_deref()
+        .is_some_and(|k| guard.contains_fresh(k, SECURITY_EXCEPTION_TTL))
+        || host_key
+            .as_deref()
+            .is_some_and(|k| guard.contains_fresh(k, SECURITY_EXCEPTION_TTL))
 }
 
-/// Checks whether a session plaintext HTTP exception (`allow_http_once` / `threat_guard`)
-/// was granted for `host` or `url`.
+/// Checks and consumes a one-time plaintext HTTP exception (`allow_http_once`) for `host` or `url`.
+/// Strictly isolated from TLS certificate bypasses and `threat_guard` session exceptions.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn is_http_allowed_for_host_or_url(
     _shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
     host: &str,
     url: &str,
 ) -> bool {
+    let Some(lock) = HTTP_ALLOW_EXCEPTIONS.get() else {
+        return false;
+    };
+    let url_key = normalize_scoped_url_key(url).map(|u| format!("url:{}", u));
     let host_norm = normalize_security_exception_token(host);
-    let url_lower = url.trim().to_ascii_lowercase();
-    if let Some(lock) = HTTP_ALLOW_EXCEPTIONS.get() {
-        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
-        if matches_security_exception_set(&guard, &host_norm, &url_lower) {
-            return true;
-        }
+    let host_key = (!host_norm.is_empty()).then(|| format!("host:{}", host_norm));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    if url_key
+        .as_deref()
+        .is_some_and(|k| guard.take_fresh(k, HTTP_ALLOW_ONCE_TTL))
+    {
+        return true;
     }
-    is_cached_http_exception(&host_norm, &url_lower)
+    host_key
+        .as_deref()
+        .is_some_and(|k| guard.take_fresh(k, HTTP_ALLOW_ONCE_TTL))
 }
 
 /// Registers the live CEF cookie & cache control hook. Called by `windows_loop.rs` on Windows startup.
@@ -1492,6 +1563,43 @@ pub(super) fn build_pinned_https_curl_command(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim_end_matches('.');
+    let target_url: std::borrow::Cow<'_, str> = if let Some((scheme, rest)) = url.split_once("://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let suffix = &rest[auth_end..];
+        let (userinfo, host_port) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (Some(u), hp),
+            None => (None, authority),
+        };
+        let normalized_hp = if host_port.starts_with('[') {
+            std::borrow::Cow::Borrowed(host_port)
+        } else if let Some((h, p)) = host_port.split_once(':') {
+            let trimmed_h = h.trim_end_matches('.');
+            if trimmed_h.len() == h.len() {
+                std::borrow::Cow::Borrowed(host_port)
+            } else {
+                std::borrow::Cow::Owned(format!("{}:{}", trimmed_h, p))
+            }
+        } else {
+            let trimmed_h = host_port.trim_end_matches('.');
+            if trimmed_h.len() == host_port.len() {
+                std::borrow::Cow::Borrowed(host_port)
+            } else {
+                std::borrow::Cow::Owned(trimmed_h.to_string())
+            }
+        };
+        if matches!(normalized_hp, std::borrow::Cow::Borrowed(_)) {
+            std::borrow::Cow::Borrowed(url)
+        } else {
+            let auth = match userinfo {
+                Some(u) => format!("{}@{}", u, normalized_hp),
+                None => normalized_hp.into_owned(),
+            };
+            std::borrow::Cow::Owned(format!("{}://{}{}", scheme, auth, suffix))
+        }
+    } else {
+        std::borrow::Cow::Borrowed(url)
+    };
     if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
         if let Some(ip) = resolved_ips.first() {
             let ip_str = match ip {
@@ -1502,7 +1610,7 @@ pub(super) fn build_pinned_https_curl_command(
                 .arg(format!("{}:{}:{}", bare_host, parsed.port, ip_str));
         }
     }
-    cmd.arg("--").arg(url);
+    cmd.arg("--").arg(target_url.as_ref());
     cmd
 }
 
@@ -2019,29 +2127,42 @@ fn build_omnibox_response_and_recent_links(
         || active_scope == Some(crate::omnibox::OmniboxScope::Extensions);
 
     let (result, visit_count_by_canon) = if !needs_live_shell {
+        let (root_dir, is_private) = {
+            let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                shell.roaming.root_dir().to_path_buf(),
+                shell.private_browsing_active,
+            )
+        };
         let gen = OMNIBOX_MIRROR_GEN.load(Ordering::Acquire);
         let mirror_lock = omnibox_read_mirror();
         let fast_hit = {
             let guard = mirror_lock.read().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().filter(|m| m.generation == gen).map(|m| {
-                query_omnibox_from_mirror(
-                    m,
-                    q,
-                    effective_q,
-                    active_scope,
-                    subseq_filter.as_ref(),
-                    max_results,
-                    exclude_tabs,
-                    include_recent_links,
-                )
-            })
+            guard
+                .as_ref()
+                .filter(|m| {
+                    m.generation == gen && m.root_dir == root_dir && m.is_private == is_private
+                })
+                .map(|m| {
+                    query_omnibox_from_mirror(
+                        m,
+                        q,
+                        effective_q,
+                        active_scope,
+                        subseq_filter.as_ref(),
+                        max_results,
+                        exclude_tabs,
+                        include_recent_links,
+                    )
+                })
         };
         if let Some(hit) = fast_hit {
             hit
         } else {
             let snap = {
                 let shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                build_omnibox_mirror_snapshot(&shell, gen)
+                let cur_gen = OMNIBOX_MIRROR_GEN.load(Ordering::Acquire);
+                build_omnibox_mirror_snapshot(&shell, cur_gen)
             };
             let res = query_omnibox_from_mirror(
                 &snap,
@@ -2054,7 +2175,9 @@ fn build_omnibox_response_and_recent_links(
                 include_recent_links,
             );
             let mut guard = mirror_lock.write().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_none_or(|m| m.generation <= snap.generation) {
+            if OMNIBOX_MIRROR_GEN.load(Ordering::Acquire) == snap.generation
+                && guard.as_ref().is_none_or(|m| m.generation <= snap.generation)
+            {
                 *guard = Some(snap);
             }
             res
@@ -2586,15 +2709,17 @@ pub(crate) fn persist_unlocked_vault_off_lock(
     // Perform atomic disk write + fsync completely OFF `shell_mutex` (still serialized under caller's `vault_op_lock`).
     crate::roaming_store::write_vault_envelope_at_path(&vault_path, &sealed)?;
 
+    // Envelope is already durably committed on disk: never return Err if the vault was locked
+    // concurrently post-write, otherwise callers would roll back in-memory state out of sync
+    // with the persisted envelope.
     let mut shell = shell_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    if shell.vault.is_locked() {
-        return Err("Vault was locked before save completed.".to_string());
+    if !shell.vault.is_locked() {
+        if let Some(promoted) = promoted_vault {
+            shell.vault = promoted;
+            shell.sync_runtime_from_settings();
+        }
+        shell.touch_vault_activity();
     }
-    if let Some(promoted) = promoted_vault {
-        shell.vault = promoted;
-        shell.sync_runtime_from_settings();
-    }
-    shell.touch_vault_activity();
     Ok(())
 }
 

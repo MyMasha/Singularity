@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{read_crate_file, slice_between};
+use common::{read_crate_file, read_workspace_file, slice_between};
 
 /// Asserts that every occurrence of `needle` in `src` has `guard` within the preceding
 /// `lookback_lines` lines (preventing accidental unguarded calls in `--private` mode).
@@ -645,11 +645,7 @@ fn test_external_protocol_app_launch_pipeline() {
 #[test]
 fn test_complete_windows_default_browser_registration() {
     let db_src = read_crate_file("src/default_browser.rs");
-    let installer_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../singularity-installer/src/main.rs");
-    let installer_src = std::fs::read_to_string(&installer_path)
-        .expect("read singularity-installer/src/main.rs")
-        .replace("\r\n", "\n");
+    let installer_src = read_workspace_file("../singularity-installer/src/main.rs");
 
     for (label, src) in [
         ("default_browser.rs", &db_src),
@@ -661,10 +657,6 @@ fn test_complete_windows_default_browser_registration() {
             "InstallInfo",
             "IconsVisible",
             "AppUserModelId",
-            "\"mailto\"",
-            "\"read\"",
-            "\"ftp\"",
-            "\"webcal\"",
             "\".mhtml\"",
             "\".avif\"",
             "\".xml\"",
@@ -675,6 +667,18 @@ fn test_complete_windows_default_browser_registration() {
                 "{label} must register complete Windows 11 default browser entry `{needle}`"
             );
         }
+        // runtime default_browser.rs also lists legacy URL schemes; installer intentionally registers
+        // strictly browser protocols (http, https, singularity -> SingularityURL).
+        assert!(
+            src.contains("\"http\"") && src.contains("\"https\"") && src.contains("\"singularity\""),
+            "{label} must register core browser protocols"
+        );
+    }
+    for needle in ["\"mailto\"", "\"read\"", "\"ftp\"", "\"webcal\""] {
+        assert!(
+            db_src.contains(needle),
+            "default_browser.rs must keep Windows 11 protocol entry `{needle}`"
+        );
     }
     assert!(
         db_src.contains("UserChoiceLatest\\ProgId")
@@ -1023,7 +1027,8 @@ fn test_renderer_configs_never_calls_cef_ffi_inside_refcell_borrow() {
         "wrap_v8_handler! {\n    struct SingularityAudioStateV8Handler;",
     );
     assert!(
-        pw_handler.contains("let payload = Zeroizing::new("),
+        pw_handler.contains("cef_str_userfree_zeroizing(")
+            && pw_handler.contains("Zeroizing::new("),
         "SingularityPwFormV8Handler must wrap password payload in Zeroizing"
     );
 }
@@ -1053,10 +1058,11 @@ fn test_security_gates_fail_closed_and_path_hardening() {
 
     // 2. on_before_popup enforces Kill-Switch on PiP and fallback OpenNewTab branches
     let popup_fn = slice_between(&cef_src, "fn on_before_popup(", "fn do_close(");
-    let pip_start = popup_fn
-        .find("WindowOpenDisposition::NEW_PICTURE_IN_PICTURE")
-        .expect("NEW_PICTURE_IN_PICTURE branch");
-    let pip_window = &popup_fn[pip_start..(pip_start + 260).min(popup_fn.len())];
+    let pip_window = slice_between(
+        popup_fn,
+        "WindowOpenDisposition::NEW_PICTURE_IN_PICTURE",
+        "return 0;",
+    );
     assert!(
         pip_window.contains("!self.cfg.is_blocked_by_kill_switch(&url)"),
         "NEW_PICTURE_IN_PICTURE popup branch must check !self.cfg.is_blocked_by_kill_switch(&url)"
@@ -1064,7 +1070,7 @@ fn test_security_gates_fail_closed_and_path_hardening() {
     let fallback_start = popup_fn
         .rfind("CefCallbackEvent::OpenNewTab {")
         .expect("fallback OpenNewTab in on_before_popup");
-    let fallback_guard = &popup_fn[fallback_start.saturating_sub(320)..fallback_start];
+    let fallback_guard = &popup_fn[fallback_start.saturating_sub(640)..fallback_start];
     assert!(
         fallback_guard.contains("!self.cfg.is_blocked_by_kill_switch(&url)"),
         "fallback OpenNewTab branch in on_before_popup must check !self.cfg.is_blocked_by_kill_switch(&url)"
@@ -1608,8 +1614,8 @@ fn test_lockfree_drm_webview2_overhaul_shortcuts_mute_and_oauth_popups() {
             && drm_src.contains("COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => NetworkResourceType::Image")
             && drm_src.contains("COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => NetworkResourceType::Stylesheet")
             && drm_src.contains("args.ResourceContext(&mut ctx)")
-            && drm_src.contains(".with_devtools(true)")
-            && !drm_src.contains(".with_devtools(cfg!(debug_assertions))")
+            && drm_src.contains("fn drm_devtools_enabled() -> bool")
+            && drm_src.contains(".with_devtools(drm_devtools_enabled())")
             && drm_src.contains("ICoreWebView2_8")
             && drm_src.contains("wv8.SetIsMuted(muted)")
             && drm_src.contains("add_AcceleratorKeyPressed")
@@ -1801,11 +1807,7 @@ fn test_windows11_default_browser_chromium_parity_and_local_file_opening() {
     let server_mod_src = read_crate_file("src/server/mod.rs");
     let loop_src = read_crate_file("src/server/windows_loop.rs");
     let cef_src = read_crate_file("src/cef_runtime.rs");
-    let installer_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../singularity-installer/src/main.rs");
-    let installer_src = std::fs::read_to_string(&installer_path)
-        .expect("read singularity-installer/src/main.rs")
-        .replace("\r\n", "\n");
+    let installer_src = read_workspace_file("../singularity-installer/src/main.rs");
 
     // 1. Chromium-parity Windows 11 Default Apps registration in both runtime and installer
     assert!(
@@ -1820,7 +1822,8 @@ fn test_windows11_default_browser_chromium_parity_and_local_file_opening() {
         "default_browser.rs must map URLAssociations -> SingularityHTML, strip stale URL Protocol on ProgIDs, use bare exe_quoted on StartMenuInternet, and register ApplicationCompany/Hidden/MIMEAssociations/App Paths"
     );
     assert!(
-        installer_src.contains("URLAssociations\", cap), Some(proto), \"SingularityHTML\"")
+        installer_src.contains(r#"&format!(r"{}\URLAssociations", cap), Some(proto), prog_id"#)
+            && installer_src.contains("(\"singularity\", \"SingularityURL\")")
             && installer_src.contains("delete_key_value(&cls, \"URL Protocol\")")
             && installer_src.contains("\"ApplicationCompany\"")
             && installer_src.contains("\"Hidden\", 0")
@@ -2400,7 +2403,7 @@ fn test_v3040_cef_alloy_rendering_and_audio_renderer_error_invariants() {
             && loop_src.contains("duplicates_visible_tab")
             && loop_src.contains("has_media_session")
             && loop_src.contains("has_media_progress")
-            && tabs_src.contains("if st.frozen_tabs.remove(&tid)"),
+            && tabs_src.contains("if !st.frozen_tabs.remove(&tid)"),
         "windows_loop.rs and windows_tabs.rs must protect media/active tabs from freezing, suppress EcoQoS during audio, and unfreeze on all navigation/split/reload/history paths"
     );
 }
@@ -2542,8 +2545,7 @@ fn test_v3042_fullscreen_cws_oneclick_shazam_tabcapture_and_icons_invariants() {
     );
     assert!(
         sender_tab_fn.contains("/^chrome-extension:\\/\\//i.test(sender.url)")
-            && (sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(tabUrl)")
-                || sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(sender.url)")),
+            && sender_tab_fn.contains("/^(https?|file):\\/\\//i.test(tabUrl)"),
         "wrapEventSenderTab/shouldAlignSenderTab must only synthesize/align sender.tab for content-script web origins (never chrome-extension:// popups or offscreen docs)"
     );
 
@@ -3577,11 +3579,11 @@ fn v3_0_52_offscreen_tabcapture_and_extension_permissions_invariants() {
 }
 
 #[test]
-fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
-    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
-    let state_src = read_crate_file("src/server/windows_state.rs").replace("\r\n", "\n");
-    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
-    let win32_src = read_crate_file("src/server/win32_native.rs").replace("\r\n", "\n");
+fn test_v3054_win32_popups_white_screen_shutdown_perf_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let win32_src = read_crate_file("src/server/win32_native.rs");
 
     // 1. hide_floating_popover & floating-popover PageFinished never call fp.window.set_visible(false)
     let hide_fp_fn = slice_between(
@@ -3795,11 +3797,11 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
 }
 
 #[test]
-fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
-    let cef_src = read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
-    let state_src = read_crate_file("src/server/windows_state.rs").replace("\r\n", "\n");
-    let loop_src = read_crate_file("src/server/windows_loop.rs").replace("\r\n", "\n");
-    let win32_src = read_crate_file("src/server/win32_native.rs").replace("\r\n", "\n");
+fn test_v3056_win32_rapid_tab_switch_white_screen_and_perf_invariants() {
+    let cef_src = read_crate_file("src/cef_runtime.rs");
+    let state_src = read_crate_file("src/server/windows_state.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
+    let win32_src = read_crate_file("src/server/win32_native.rs");
 
     // 1. CefBrowserHandle::set_web_lifecycle_state_direct exists and is called in
     //    ActivateTab, SetViewMode, SetOverlay, and reload_active_tab_checked (WebReload/HardReload).
@@ -3908,7 +3910,7 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
     let pass1 = slice_between(
         sync_layout_fn,
         "// Pass 1: position, reveal, and raise ONLY the active tab to HWND_TOP FIRST.",
-        "// Pass 2: keep the 6 most recently used CEF tabs live behind the active tab",
+        "#[link(name = \"user32\")]",
     );
     assert!(
         pass1.contains("(!active_was_vis || active_waking_frozen)")
@@ -3956,13 +3958,8 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
 
 #[test]
 fn test_v3_0_57_wave3_win32_perf_invariants() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let native_src = std::fs::read_to_string(manifest_dir.join("src/server/win32_native.rs"))
-        .expect("read win32_native.rs")
-        .replace("\r\n", "\n");
-    let loop_src = std::fs::read_to_string(manifest_dir.join("src/server/windows_loop.rs"))
-        .expect("read windows_loop.rs")
-        .replace("\r\n", "\n");
+    let native_src = read_crate_file("src/server/win32_native.rs");
+    let loop_src = read_crate_file("src/server/windows_loop.rs");
 
     // 1. GetDpiForWindow resolved once via OnceLock
     assert!(

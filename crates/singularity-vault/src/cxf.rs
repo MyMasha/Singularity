@@ -360,11 +360,24 @@ fn passkey_to_cxf(pk: &StoredPasskeyCredential) -> CxfPasskeyCredential {
 }
 
 /// Exports an unlocked V2 vault payload into a FIDO Alliance CXF v1.0 document in O(N + P + F).
+/// For explicit warnings about non-native CXF item types or extended fields, prefer
+/// [`export_vault_to_cxf_with_warnings`].
 pub fn export_vault_to_cxf(
     payload: &VaultPlaintextPayloadV2,
     account_email: &str,
     now_unix: u64,
 ) -> CxfExportDocument {
+    export_vault_to_cxf_with_warnings(payload, account_email, now_unix).0
+}
+
+/// Exports an unlocked V2 vault payload into a FIDO Alliance CXF v1.0 document while returning
+/// explicit warnings whenever non-native item types or extended fields are serialized into notes.
+pub fn export_vault_to_cxf_with_warnings(
+    payload: &VaultPlaintextPayloadV2,
+    account_email: &str,
+    now_unix: u64,
+) -> (CxfExportDocument, Vec<String>) {
+    let mut warnings: Vec<String> = Vec::new();
     // Pre-index active passkeys by credential_id and linked_item_id -> O(P)
     let mut passkey_by_cred_id: HashMap<&str, usize> =
         HashMap::with_capacity(payload.passkeys.len());
@@ -438,6 +451,15 @@ pub fn export_vault_to_cxf(
                         content: l.notes.clone(),
                     }));
                 }
+                if l.otp_kind != OtpKind::Totp
+                    || !l.password_history.is_empty()
+                    || !item.custom_fields.is_empty()
+                {
+                    warnings.push(format!(
+                        "Login '{}' has extended Singularity fields (otp_kind/password_history/custom_fields) not representable in CXF v1.0",
+                        item.id
+                    ));
+                }
 
                 matched_pk_indices.clear();
                 for cred_id in &l.passkey_ids {
@@ -468,9 +490,29 @@ pub fn export_vault_to_cxf(
                     verification_number: c.cvv.clone(),
                     expiry_date,
                 }));
+                let mut note_lines: Vec<String> = Vec::new();
+                if let Some(ref pin) = c.pin {
+                    if !pin.is_empty() {
+                        note_lines.push(format!("pin={}", pin));
+                    }
+                }
+                if let Some(ref addr) = c.billing_address {
+                    if !addr.is_empty() {
+                        note_lines.push(format!("billing_address={}", addr));
+                    }
+                }
                 if !c.notes.trim().is_empty() {
+                    note_lines.push(c.notes.clone());
+                }
+                if !note_lines.is_empty() {
+                    if c.pin.is_some() || c.billing_address.is_some() {
+                        warnings.push(format!(
+                            "Card '{}' stores pin/billing_address inside a CXF note credential",
+                            item.id
+                        ));
+                    }
                     creds.push(CxfCredential::Note(CxfNoteCredential {
-                        content: c.notes.clone(),
+                        content: note_lines.join("\n"),
                     }));
                 }
             }
@@ -488,6 +530,43 @@ pub fn export_vault_to_cxf(
                     tel: id.phone.clone(),
                     email: id.email.clone(),
                 }));
+                let mut extra_lines: Vec<String> = Vec::new();
+                if !id.title.is_empty() {
+                    extra_lines.push(format!("title={}", id.title));
+                }
+                if !id.middle_name.is_empty() {
+                    extra_lines.push(format!("middle_name={}", id.middle_name));
+                }
+                if !id.company.is_empty() {
+                    extra_lines.push(format!("company={}", id.company));
+                }
+                if !id.address2.is_empty() {
+                    extra_lines.push(format!("address2={}", id.address2));
+                }
+                if let Some(ref v) = id.birth_date {
+                    extra_lines.push(format!("birth_date={}", v));
+                }
+                if let Some(ref v) = id.national_id {
+                    extra_lines.push(format!("national_id={}", v));
+                }
+                if let Some(ref v) = id.passport_number {
+                    extra_lines.push(format!("passport_number={}", v));
+                }
+                if let Some(ref v) = id.driver_license {
+                    extra_lines.push(format!("driver_license={}", v));
+                }
+                if !id.notes.trim().is_empty() {
+                    extra_lines.push(format!("notes={}", id.notes));
+                }
+                if !extra_lines.is_empty() {
+                    warnings.push(format!(
+                        "Identity '{}' stores extended PII fields inside a CXF note credential",
+                        item.id
+                    ));
+                    creds.push(CxfCredential::Note(CxfNoteCredential {
+                        content: extra_lines.join("\n"),
+                    }));
+                }
             }
             VaultItemKind::SecureNote(n) => {
                 creds.push(CxfCredential::Note(CxfNoteCredential {
@@ -495,29 +574,104 @@ pub fn export_vault_to_cxf(
                 }));
             }
             VaultItemKind::SshKey(s) => {
+                warnings.push(format!(
+                    "SshKey '{}' flattened into CXF note credential (type lossy on generic CXF import)",
+                    item.id
+                ));
+                let mut lines = vec![
+                    format!("[SSH KEY {}]", s.key_type),
+                    format!("fingerprint_sha256={}", s.fingerprint_sha256),
+                    s.public_key_openssh.clone(),
+                    s.private_key_pem.clone(),
+                ];
+                if let Some(ref pp) = s.passphrase {
+                    lines.push(format!("passphrase={}", pp));
+                }
+                if !s.notes.trim().is_empty() {
+                    lines.push(format!("notes={}", s.notes));
+                }
                 creds.push(CxfCredential::Note(CxfNoteCredential {
-                    content: format!(
-                        "[SSH KEY {}]\n{}\n{}",
-                        s.key_type, s.public_key_openssh, s.private_key_pem
-                    ),
+                    content: lines.join("\n"),
                 }));
             }
             VaultItemKind::ApiSecret(a) => {
+                warnings.push(format!(
+                    "ApiSecret '{}' flattened into CXF note credential (type lossy on generic CXF import)",
+                    item.id
+                ));
+                let mut lines = vec![
+                    format!("service={}", a.service_name),
+                    format!("api_key={}", a.api_key),
+                ];
+                if let Some(ref ep) = a.endpoint_url {
+                    lines.push(format!("endpoint_url={}", ep));
+                }
+                if let Some(ref sec) = a.api_secret {
+                    lines.push(format!("api_secret={}", sec));
+                }
+                if let Some(ref tok) = a.access_token {
+                    lines.push(format!("access_token={}", tok));
+                }
+                if !a.scopes.is_empty() {
+                    lines.push(format!("scopes={}", a.scopes.join(",")));
+                }
+                if let Some(exp) = a.expires_at_unix {
+                    lines.push(format!("expires_at_unix={}", exp));
+                }
+                if !a.notes.trim().is_empty() {
+                    lines.push(format!("notes={}", a.notes));
+                }
                 creds.push(CxfCredential::Note(CxfNoteCredential {
-                    content: format!("service={}\napi_key={}", a.service_name, a.api_key),
+                    content: lines.join("\n"),
                 }));
             }
             VaultItemKind::License(lic) => {
+                warnings.push(format!(
+                    "License '{}' flattened into CXF note credential (type lossy on generic CXF import)",
+                    item.id
+                ));
+                let mut lines = vec![
+                    format!("product={}", lic.product_name),
+                    format!("license={}", lic.license_key),
+                ];
+                if let Some(ref ver) = lic.version {
+                    lines.push(format!("version={}", ver));
+                }
+                if !lic.licensed_to.is_empty() {
+                    lines.push(format!("licensed_to={}", lic.licensed_to));
+                }
+                if let Some(ref email) = lic.registered_email {
+                    lines.push(format!("registered_email={}", email));
+                }
+                if let Some(ref pd) = lic.purchase_date {
+                    lines.push(format!("purchase_date={}", pd));
+                }
+                if let Some(exp) = lic.expires_at_unix {
+                    lines.push(format!("expires_at_unix={}", exp));
+                }
+                if !lic.notes.trim().is_empty() {
+                    lines.push(format!("notes={}", lic.notes));
+                }
                 creds.push(CxfCredential::Note(CxfNoteCredential {
-                    content: format!("product={}\nlicense={}", lic.product_name, lic.license_key),
+                    content: lines.join("\n"),
                 }));
             }
             VaultItemKind::Wifi(w) => {
+                warnings.push(format!(
+                    "Wifi '{}' flattened into CXF note credential (type lossy on generic CXF import)",
+                    item.id
+                ));
+                let mut lines = vec![
+                    format!("ssid={}", w.ssid),
+                    format!("security={}", w.security_protocol),
+                    format!("password={}", w.password),
+                    format!("hidden={}", w.hidden),
+                ];
+                if !w.notes.trim().is_empty() {
+                    lines.push(format!("notes={}", w.notes));
+                }
                 creds.push(CxfCredential::Note(CxfNoteCredential {
-                    content: format!(
-                        "ssid={}\nsecurity={}\npassword={}",
-                        w.ssid, w.security_protocol, w.password
-                    ),
+                    content: lines.join("\n"),
                 }));
             }
         }
@@ -579,7 +733,7 @@ pub fn export_vault_to_cxf(
         })
         .collect();
 
-    CxfExportDocument {
+    let doc = CxfExportDocument {
         version: CxfVersion::default(),
         exporter: "Singularity Vault".to_string(),
         timestamp: now_unix,
@@ -591,7 +745,8 @@ pub fn export_vault_to_cxf(
             collections,
             items: cxf_items,
         }],
-    }
+    };
+    (doc, warnings)
 }
 
 fn normalize_cxf_totp(t: &CxfTotpCredential) -> (Option<String>, TotpAlgorithm, u32, u64) {
@@ -618,13 +773,31 @@ fn normalize_cxf_totp(t: &CxfTotpCredential) -> (Option<String>, TotpAlgorithm, 
 }
 
 /// Converts a FIDO CXF document back into V2 `VaultItem`s, `VaultFolder`s, and `StoredPasskeyCredential`s.
+/// For explicit rejection warnings on malformed/unsupported passkeys, prefer [`import_cxf_to_vault_parts_checked`].
 pub fn import_cxf_to_vault_parts(
     doc: &CxfExportDocument,
     now_unix: u64,
 ) -> (Vec<VaultItem>, Vec<VaultFolder>, Vec<StoredPasskeyCredential>) {
+    let (items, folders, passkeys, _warnings) = import_cxf_to_vault_parts_checked(doc, now_unix);
+    (items, folders, passkeys)
+}
+
+/// Validates and converts a FIDO CXF document into V2 vault parts while collecting explicit
+/// warnings for rejected passkeys (unsupported algorithm, invalid hex, seed length, or key mismatch)
+/// and duplicate credential entries.
+pub fn import_cxf_to_vault_parts_checked(
+    doc: &CxfExportDocument,
+    now_unix: u64,
+) -> (
+    Vec<VaultItem>,
+    Vec<VaultFolder>,
+    Vec<StoredPasskeyCredential>,
+    Vec<String>,
+) {
     let mut items = Vec::new();
     let mut folders = Vec::new();
     let mut passkeys = Vec::new();
+    let mut warnings = Vec::new();
     let mut seen_folder_ids: HashSet<String> = HashSet::new();
 
     for account in &doc.accounts {
@@ -708,7 +881,7 @@ pub fn import_cxf_to_vault_parts(
 
             let mut basic_auth: Option<&CxfBasicAuthCredential> = None;
             let mut totp: Option<&CxfTotpCredential> = None;
-            let mut note: Option<&CxfNoteCredential> = None;
+            let mut note_parts: Vec<&str> = Vec::new();
             let mut card: Option<&CxfCreditCardCredential> = None;
             let mut addr: Option<&CxfAddressCredential> = None;
             let mut item_passkeys: Vec<String> = Vec::new();
@@ -716,32 +889,149 @@ pub fn import_cxf_to_vault_parts(
 
             for cred in &cxf_item.credentials {
                 match cred {
-                    CxfCredential::BasicAuth(b) => basic_auth = Some(b),
-                    CxfCredential::Totp(t) => totp = Some(t),
-                    CxfCredential::Note(n) => note = Some(n),
-                    CxfCredential::CreditCard(c) => card = Some(c),
-                    CxfCredential::Address(a) => addr = Some(a),
+                    CxfCredential::BasicAuth(b) => {
+                        if basic_auth.is_none() {
+                            basic_auth = Some(b);
+                        } else {
+                            warnings.push(format!(
+                                "Item '{}' contained duplicate basic-auth credential; kept first",
+                                resolved_id
+                            ));
+                        }
+                    }
+                    CxfCredential::Totp(t) => {
+                        if totp.is_none() {
+                            totp = Some(t);
+                        } else {
+                            warnings.push(format!(
+                                "Item '{}' contained duplicate totp credential; kept first",
+                                resolved_id
+                            ));
+                        }
+                    }
+                    CxfCredential::Note(n) => {
+                        if !n.content.is_empty() {
+                            note_parts.push(n.content.as_str());
+                        }
+                    }
+                    CxfCredential::CreditCard(c) => {
+                        if card.is_none() {
+                            card = Some(c);
+                        } else {
+                            warnings.push(format!(
+                                "Item '{}' contained duplicate credit-card credential; kept first",
+                                resolved_id
+                            ));
+                        }
+                    }
+                    CxfCredential::Address(a) => {
+                        if addr.is_none() {
+                            addr = Some(a);
+                        } else {
+                            warnings.push(format!(
+                                "Item '{}' contained duplicate address credential; kept first",
+                                resolved_id
+                            ));
+                        }
+                    }
                     CxfCredential::Passkey(pk) => {
                         let cred_id = pk.credential_id.trim();
                         if cred_id.is_empty() {
+                            warnings.push(format!(
+                                "Item '{}' passkey skipped: empty credential_id",
+                                resolved_id
+                            ));
                             continue;
                         }
                         let Ok(normalized_rp) = crate::passkey::validate_rp_id(&pk.rp_id) else {
+                            warnings.push(format!(
+                                "Passkey '{}' skipped: invalid rp_id '{}'",
+                                cred_id, pk.rp_id
+                            ));
                             continue;
                         };
+                        let algorithm = match PasskeyAlgorithm::from_cose_alg_id(pk.algorithm) {
+                            Some(alg @ (PasskeyAlgorithm::Ed25519 | PasskeyAlgorithm::Es256)) => alg,
+                            Some(other) => {
+                                warnings.push(format!(
+                                    "Passkey '{}' skipped: unsupported COSE algorithm {:?} ({})",
+                                    cred_id, other, pk.algorithm
+                                ));
+                                continue;
+                            }
+                            None => {
+                                warnings.push(format!(
+                                    "Passkey '{}' skipped: unknown COSE algorithm ID {}",
+                                    cred_id, pk.algorithm
+                                ));
+                                continue;
+                            }
+                        };
+                        let user_handle_trimmed = pk.user_handle.trim();
+                        if !user_handle_trimmed.is_empty()
+                            && hex::decode(user_handle_trimmed).is_err()
+                        {
+                            warnings.push(format!(
+                                "Passkey '{}' skipped: malformed user_handle hex",
+                                cred_id
+                            ));
+                            continue;
+                        }
+                        let mut seed_arr = Zeroizing::new([0u8; 32]);
+                        if hex::decode_to_slice(pk.key.trim(), seed_arr.as_mut()).is_err() {
+                            warnings.push(format!(
+                                "Passkey '{}' skipped: private key must be 32-byte hex",
+                                cred_id
+                            ));
+                            continue;
+                        }
+                        let derived_pub_hex = match algorithm {
+                            PasskeyAlgorithm::Ed25519 => {
+                                let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed_arr);
+                                hex::encode(signing_key.verifying_key().as_bytes())
+                            }
+                            PasskeyAlgorithm::Es256 => {
+                                match crate::passkey::derive_es256_public_key_uncompressed_hex(
+                                    &seed_arr,
+                                ) {
+                                    Ok(h) => h,
+                                    Err(e) => {
+                                        warnings.push(format!(
+                                            "Passkey '{}' skipped: invalid ES256 private scalar ({})",
+                                            cred_id, e
+                                        ));
+                                        continue;
+                                    }
+                                }
+                            }
+                            PasskeyAlgorithm::Rs256 => continue,
+                        };
+                        if let Some(ref claimed_pub) = pk.public_key {
+                            let claimed_trimmed = claimed_pub.trim();
+                            if !claimed_trimmed.is_empty() {
+                                if hex::decode(claimed_trimmed).is_err()
+                                    || !claimed_trimmed.eq_ignore_ascii_case(&derived_pub_hex)
+                                {
+                                    warnings.push(format!(
+                                        "Passkey '{}' skipped: public_key does not match private key",
+                                        cred_id
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
                         if !item_passkeys.iter().any(|existing| existing == cred_id) {
                             item_passkeys.push(cred_id.to_string());
                         }
                         passkeys.push(StoredPasskeyCredential {
                             credential_id_hex: cred_id.to_string(),
                             rp_id: normalized_rp,
-                            user_handle_hex: pk.user_handle.clone(),
+                            user_handle_hex: user_handle_trimmed.to_string(),
                             user_display_name: pk.user_display_name.clone(),
-                            public_key_hex: pk.public_key.clone().unwrap_or_default(),
-                            secret_seed_hex: pk.key.clone(),
+                            public_key_hex: derived_pub_hex,
+                            secret_seed_hex: hex::encode(*seed_arr),
                             sign_count: pk.sign_count,
-                            algorithm: PasskeyAlgorithm::from_cose_alg_id(pk.algorithm)
-                                .unwrap_or(PasskeyAlgorithm::Ed25519),
+                            algorithm,
                             rp_name: resolved_title.clone(),
                             user_name: pk.user_name.clone(),
                             created_at_unix: created,
@@ -753,6 +1043,7 @@ pub fn import_cxf_to_vault_parts(
                     }
                 }
             }
+            let merged_note = note_parts.join("\n\n");
 
             let kind = if let Some(b) = basic_auth {
                 let mut uris: Vec<VaultUriEntry> = b
@@ -792,7 +1083,7 @@ pub fn import_cxf_to_vault_parts(
                     password_history: Vec::new(),
                     passkey_ids: item_passkeys,
                     autofill_on_page_load: false,
-                    notes: note.map(|n| n.content.clone()).unwrap_or_default(),
+                    notes: merged_note.clone(),
                 }))
             } else if let Some(c) = card {
                 let (exp_year, exp_month) = parse_card_expiry(&c.expiry_date);
@@ -806,7 +1097,7 @@ pub fn import_cxf_to_vault_parts(
                     cvv: c.verification_number.clone(),
                     pin: None,
                     billing_address: None,
-                    notes: note.map(|n| n.content.clone()).unwrap_or_default(),
+                    notes: merged_note.clone(),
                 }))
             } else if let Some(a) = addr {
                 let (first, last) = match a.full_name.trim().split_once(' ') {
@@ -823,10 +1114,13 @@ pub fn import_cxf_to_vault_parts(
                 idp.state = a.state.clone();
                 idp.postal_code = a.zip.clone();
                 idp.country = a.country.clone();
+                if !merged_note.is_empty() {
+                    idp.notes = merged_note.clone();
+                }
                 Some(VaultItemKind::Identity(idp))
-            } else if let Some(n) = note {
+            } else if !merged_note.is_empty() {
                 Some(VaultItemKind::SecureNote(SecureNotePayload {
-                    body: n.content.clone(),
+                    body: merged_note,
                     markdown: false,
                 }))
             } else if let Some(t) = totp {
@@ -876,7 +1170,7 @@ pub fn import_cxf_to_vault_parts(
         }
     }
 
-    (items, folders, passkeys)
+    (items, folders, passkeys, warnings)
 }
 
 pub fn serialize_cxf_json(doc: &CxfExportDocument) -> Result<String, CxfError> {
@@ -1480,6 +1774,28 @@ mod tests {
                             }),
                             CxfCredential::Passkey(CxfPasskeyCredential {
                                 credential_id: "cred-ok".into(),
+                                rp_id: "example.com".into(),
+                                user_name: "alice".into(),
+                                user_display_name: "Alice".into(),
+                                user_handle: "01".into(),
+                                key: "01".repeat(32),
+                                public_key: None,
+                                algorithm: -8,
+                                sign_count: 0,
+                            }),
+                            CxfCredential::Passkey(CxfPasskeyCredential {
+                                credential_id: "cred-bad-alg".into(),
+                                rp_id: "example.com".into(),
+                                user_name: "alice".into(),
+                                user_display_name: "Alice".into(),
+                                user_handle: "01".into(),
+                                key: "02".repeat(32),
+                                public_key: None,
+                                algorithm: -999,
+                                sign_count: 0,
+                            }),
+                            CxfCredential::Passkey(CxfPasskeyCredential {
+                                credential_id: "cred-bad-seed".into(),
                                 rp_id: "example.com".into(),
                                 user_name: "alice".into(),
                                 user_display_name: "Alice".into(),

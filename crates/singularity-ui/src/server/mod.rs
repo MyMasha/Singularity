@@ -374,6 +374,18 @@ impl ServerConfig {
         self.private_browsing_hint.store(active, Ordering::Release);
     }
 
+    /// Centralized private-mode setter: updates `shell.private_browsing_active` and the lock-free
+    /// atomic hint while the caller holds exclusive `&mut SingularityBrowserShell` access so no
+    /// writer can leave the hint stale across lock release.
+    pub(super) fn set_private_browsing_active(
+        &self,
+        shell: &mut SingularityBrowserShell,
+        active: bool,
+    ) {
+        shell.private_browsing_active = active;
+        self.set_private_browsing_hint(active);
+    }
+
     pub(super) fn is_private_browsing_hint(&self) -> bool {
         self.private_browsing_hint.load(Ordering::Acquire)
     }
@@ -761,10 +773,14 @@ pub fn run_interactive_browser_app_with_smoke(
             if is_smoke {
                 return Err(err);
             }
-            launch_bootstrap_chromium_window(local_addr.port(), &cfg);
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
+            if let Some(mut child) = launch_bootstrap_chromium_window(local_addr.port(), &cfg) {
+                let _ = child.wait();
+                return Ok(());
             }
+            return Err(format!(
+                "{} (fallback browser could not be tracked; refusing to leave idle IPC server running)",
+                err
+            ));
         }
         Ok(())
     }
@@ -772,7 +788,7 @@ pub fn run_interactive_browser_app_with_smoke(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = smoke;
-        launch_bootstrap_chromium_window(local_addr.port(), &cfg);
+        let _ = launch_bootstrap_chromium_window(local_addr.port(), &cfg);
         for stream in listener.incoming().flatten() {
             pool.submit(stream, &active_conns);
         }
@@ -1277,27 +1293,42 @@ pub fn resolve_download_routing_target(
         if !candidate.as_os_str().is_empty()
             && singularity_core::is_safe_download_destination_path(&candidate.to_string_lossy())
         {
-            let mut has_symlink = false;
-            let mut cur = candidate.as_path();
-            while cur != base_dir {
-                if let Ok(meta) = std::fs::symlink_metadata(cur) {
-                    if meta.file_type().is_symlink() {
-                        has_symlink = true;
-                        break;
-                    }
-                }
-                let Some(parent) = cur.parent() else {
-                    break;
+            let cand_lossy = candidate.to_string_lossy();
+            let normalized_cand = cand_lossy
+                .strip_prefix(r"\\?\")
+                .filter(|rest| {
+                    let b = rest.as_bytes();
+                    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+                })
+                .unwrap_or(&cand_lossy);
+            let policy = LocalPathPolicy {
+                trim_whitespace: true,
+                strip_quotes: false,
+                reject_win_wildcards: true,
+                check_file_uri_host: false,
+                target: LocalPathTarget::DirCreateIfMissing,
+            };
+            if let Ok(canon) = validate_safe_local_path(normalized_cand, policy) {
+                let within_base_ok = if raw_target.is_relative() {
+                    std::fs::canonicalize(base_dir)
+                        .ok()
+                        .is_some_and(|canon_base| canon.starts_with(&canon_base))
+                } else {
+                    true
                 };
-                if parent == cur {
-                    break;
-                }
-                cur = parent;
-            }
-            if !has_symlink {
-                let _ = std::fs::create_dir_all(&candidate);
-                if candidate.is_dir() {
-                    routed_dir = candidate;
+                if within_base_ok && canon.is_dir() {
+                    let stripped = canon
+                        .to_string_lossy()
+                        .strip_prefix(r"\\?\")
+                        .filter(|rest| {
+                            let b = rest.as_bytes();
+                            b.len() >= 3
+                                && b[0].is_ascii_alphabetic()
+                                && b[1] == b':'
+                                && b[2] == b'\\'
+                        })
+                        .map(PathBuf::from);
+                    routed_dir = stripped.unwrap_or(canon);
                 }
             }
         }
@@ -1602,10 +1633,11 @@ fn create_ephemeral_bootstrap_file(
 
 /// Launches the external browser shell via a `0600` ephemeral HTML redirector file (never passing
 /// `?boot=<nonce>` on the command line) and deletes the file upon consumption or short timeout.
-fn launch_bootstrap_chromium_window(bind_port: u16, cfg: &ServerConfig) {
-    let Ok(html_path) = create_ephemeral_bootstrap_file(bind_port, &cfg.bootstrap_nonce) else {
-        return;
-    };
+fn launch_bootstrap_chromium_window(
+    bind_port: u16,
+    cfg: &ServerConfig,
+) -> Option<std::process::Child> {
+    let html_path = create_ephemeral_bootstrap_file(bind_port, &cfg.bootstrap_nonce).ok()?;
     cfg.set_bootstrap_file_path(html_path.clone());
 
     let cleanup_cfg = cfg.clone();
@@ -1620,10 +1652,13 @@ fn launch_bootstrap_chromium_window(bind_port: u16, cfg: &ServerConfig) {
         });
 
     let file_uri = path_to_file_uri(&html_path);
-    launch_external_chromium_target(&file_uri, Some(&html_path));
+    launch_external_chromium_target(&file_uri, Some(&html_path))
 }
 
-fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Path>) {
+fn launch_external_chromium_target(
+    app_target: &str,
+    local_html_path: Option<&Path>,
+) -> Option<std::process::Child> {
     let profile_dir = crate::roaming_store::resolve_roaming_singularity_dir().join("chromium-profile");
     let default_dir = profile_dir.join("Default");
     let _ = std::fs::create_dir_all(&default_dir);
@@ -1667,10 +1702,10 @@ fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Pa
             r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
         ];
         for exe in win_candidates {
-            if std::path::Path::new(exe).exists()
-                && Command::new(exe).args(chromium_flags).spawn().is_ok()
-            {
-                return;
+            if std::path::Path::new(exe).exists() {
+                if let Ok(child) = Command::new(exe).args(chromium_flags).spawn() {
+                    return Some(child);
+                }
             }
         }
         // Safe Win32 ShellExecuteW fallback — NEVER invoke `cmd.exe /C start` (prevents command injection).
@@ -1704,6 +1739,7 @@ fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Pa
                 1,
             );
         }
+        None
     }
 
     #[cfg(target_os = "macos")]
@@ -1712,8 +1748,9 @@ fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Pa
             .map(|p| p.as_os_str().to_os_string())
             .unwrap_or_else(|| std::ffi::OsString::from(app_target));
         if let Ok(opener) = crate::common::resolve_verified_os_opener() {
-            let _ = Command::new(opener).arg("--").arg(target_arg).spawn();
+            return Command::new(opener).arg("--").arg(target_arg).spawn().ok();
         }
+        None
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1724,20 +1761,23 @@ fn launch_external_chromium_target(app_target: &str, local_html_path: Option<&Pa
             "brave-browser",
             "google-chrome",
         ] {
-            if Command::new(bin).args(chromium_flags).spawn().is_ok() {
-                return;
+            if let Ok(child) = Command::new(bin).args(chromium_flags).spawn() {
+                return Some(child);
             }
         }
         let target_arg: std::ffi::OsString = local_html_path
             .map(|p| p.as_os_str().to_os_string())
             .unwrap_or_else(|| std::ffi::OsString::from(app_target));
         #[cfg(target_os = "linux")]
-        if let Ok(opener) = crate::common::resolve_verified_os_opener() {
-            let _ = Command::new(opener).arg(target_arg).spawn();
+        {
+            if let Ok(opener) = crate::common::resolve_verified_os_opener() {
+                return Command::new(opener).arg(target_arg).spawn().ok();
+            }
+            None
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = Command::new("xdg-open").arg(target_arg).spawn();
+            Command::new("xdg-open").arg(target_arg).spawn().ok()
         }
     }
 }
@@ -1747,6 +1787,6 @@ pub fn launch_native_chromium_window(app_url: &str) {
     if !is_safe_launch_url(app_url) {
         return;
     }
-    launch_external_chromium_target(app_url, None);
+    let _ = launch_external_chromium_target(app_url, None);
 }
 

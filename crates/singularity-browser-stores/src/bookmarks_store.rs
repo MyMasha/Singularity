@@ -20,9 +20,10 @@
 //!     and `WebBookmarkTypeLeaf`.
 
 use crate::common::{
+    atomic_write_json_purge_backup as common_atomic_write_json_purge_backup,
     atomic_write_with_backup as common_atomic_write_with_backup, backup_path_for,
-    domain_matches_ascii_ci, html_escape, html_unescape, is_tracking_param, starts_with_ascii_ci,
-    unix_now as now_unix_secs, AtomicJsonWriteError,
+    domain_matches_ascii_ci, html_escape, html_unescape, is_tracking_param, read_file_bounded,
+    starts_with_ascii_ci, unix_now as now_unix_secs, AtomicJsonWriteError, SyncFlag,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -40,6 +41,8 @@ pub const MAX_UNDO_HISTORY: usize = 100;
 pub const MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 const BOOKMARKS_SCHEMA_VERSION: u32 = 1;
 const MAX_BOOKMARK_TREE_DEPTH: usize = 64;
+const MAX_BOOKMARKS_STORE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BOOKMARK_NODES: usize = 200_000;
 
 #[inline]
 fn eq_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
@@ -94,6 +97,37 @@ fn is_safe_bookmark_icon(raw: &str) -> bool {
         || starts_with_ascii_ci(t, "data:image/webp;base64,")
         || starts_with_ascii_ci(t, "data:image/x-icon;base64,")
         || starts_with_ascii_ci(t, "data:image/jpeg;base64,")
+}
+
+fn validate_bookmark_node_fields(
+    kind: BookmarkNodeKind,
+    url: Option<&str>,
+    custom_icon: Option<&str>,
+) -> Result<(), BookmarkError> {
+    if let Some(icon) = custom_icon {
+        if !is_safe_bookmark_icon(icon) {
+            return Err(BookmarkError::InvalidImport(
+                "unsafe or invalid bookmark custom_icon".into(),
+            ));
+        }
+    }
+    match kind {
+        BookmarkNodeKind::Url => {
+            if !url.is_some_and(is_safe_bookmark_url) {
+                return Err(BookmarkError::InvalidImport(
+                    "URL bookmark requires a valid http/https URL".into(),
+                ));
+            }
+        }
+        BookmarkNodeKind::Folder | BookmarkNodeKind::Separator => {
+            if url.is_some() {
+                return Err(BookmarkError::InvalidImport(
+                    "folder or separator bookmark cannot have a URL".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -375,6 +409,7 @@ pub struct BookmarksStore {
     undo_stack: VecDeque<UndoTransaction>,
     undo_bytes: usize,
     redo_stack: Vec<UndoTransaction>,
+    needs_bak_purge: SyncFlag,
 }
 
 fn estimate_opt_string_bytes(s: &Option<String>) -> usize {
@@ -429,6 +464,7 @@ impl BookmarksStore {
             undo_stack: VecDeque::new(),
             undo_bytes: 0,
             redo_stack: Vec::new(),
+            needs_bak_purge: SyncFlag::default(),
         };
         store.ensure_system_roots(now_unix_secs());
         store
@@ -539,17 +575,23 @@ impl BookmarksStore {
     }
 
     fn read_file(path: &Path) -> Result<Self, BookmarkError> {
-        let raw = std::fs::read_to_string(path)?;
-        let disk: BookmarksDiskFormat = serde_json::from_str(&raw)?;
+        let raw = read_file_bounded(path, MAX_BOOKMARKS_STORE_BYTES)?;
+        let disk: BookmarksDiskFormat = serde_json::from_slice(&raw)?;
         if disk.next_id == u64::MAX {
             return Err(BookmarkError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "bookmark next_id overflow",
             )));
         }
+        if disk.nodes.len() > MAX_BOOKMARK_NODES {
+            return Err(BookmarkError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bookmark node count exceeds safety limit",
+            )));
+        }
         let mut nodes = HashMap::with_capacity(disk.nodes.len());
         let mut max_next_id = disk.next_id.max(1);
-        for node in disk.nodes {
+        for mut node in disk.nodes {
             if let Some(num) = node
                 .id
                 .strip_prefix("bm_")
@@ -563,6 +605,31 @@ impl BookmarksStore {
                 })?;
                 max_next_id = max_next_id.max(next_after);
             }
+            if !Self::is_system_root(&node.id) {
+                match node.kind {
+                    BookmarkNodeKind::Url => {
+                        if !node.url.as_deref().is_some_and(is_safe_bookmark_url) {
+                            continue;
+                        }
+                        if let Some(ref mut u) = node.url {
+                            let trimmed = u.trim();
+                            if trimmed.len() != u.len() {
+                                *u = trimmed.to_string();
+                            }
+                        }
+                    }
+                    BookmarkNodeKind::Folder | BookmarkNodeKind::Separator => {
+                        node.url = None;
+                    }
+                }
+                if node
+                    .custom_icon
+                    .as_deref()
+                    .is_some_and(|i| !is_safe_bookmark_icon(i))
+                {
+                    node.custom_icon = None;
+                }
+            }
             nodes.insert(node.id.clone(), node);
         }
         let mut store = Self {
@@ -575,6 +642,7 @@ impl BookmarksStore {
             undo_stack: VecDeque::new(),
             undo_bytes: 0,
             redo_stack: Vec::new(),
+            needs_bak_purge: SyncFlag::default(),
         };
         store.ensure_system_roots(now_unix_secs());
         store.sanitize_loaded_tree();
@@ -660,7 +728,12 @@ impl BookmarksStore {
             nodes: nodes_sorted,
             smart_folders: &self.smart_folders,
         };
-        atomic_write_json_with_backup(path, &disk)?;
+        if self.needs_bak_purge.is_set() {
+            atomic_write_json_purge_backup(path, &disk)?;
+            self.needs_bak_purge.clear();
+        } else {
+            atomic_write_json_with_backup(path, &disk)?;
+        }
         Ok(())
     }
 
@@ -683,14 +756,49 @@ impl BookmarksStore {
         }
     }
 
+    fn node_depth(&self, node_id: &str) -> usize {
+        let mut depth = 0usize;
+        let mut cursor = self.nodes.get(node_id).and_then(|n| n.parent_id.as_deref());
+        let limit = self.nodes.len().saturating_add(2);
+        while let Some(pid) = cursor {
+            depth += 1;
+            if Self::is_system_root(pid) || depth > limit {
+                break;
+            }
+            cursor = self.nodes.get(pid).and_then(|n| n.parent_id.as_deref());
+        }
+        depth
+    }
+
+    fn subtree_height(&self, node_id: &str) -> usize {
+        let mut max_height = 0usize;
+        let mut stack: Vec<(&str, usize)> = vec![(node_id, 0)];
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some((curr, h)) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            if h > max_height {
+                max_height = h;
+            }
+            if let Some(children) = self.children_by_parent.get(curr) {
+                for cid in children {
+                    stack.push((cid.as_str(), h.saturating_add(1)));
+                }
+            }
+        }
+        max_height
+    }
+
     fn is_in_trash_fast(&self, node: &BookmarkNode) -> bool {
         let mut cursor = node.parent_id.as_deref();
         let mut depth = 0usize;
+        let limit = self.nodes.len().saturating_add(2);
         while let Some(pid) = cursor {
             if pid == ROOT_TRASH {
                 return true;
             }
-            if Self::is_system_root(pid) || depth >= MAX_BOOKMARK_TREE_DEPTH {
+            if Self::is_system_root(pid) || depth > limit {
                 return false;
             }
             cursor = self.nodes.get(pid).and_then(|n| n.parent_id.as_deref());
@@ -756,7 +864,10 @@ impl BookmarksStore {
          -> Option<BookmarkNode> {
             let prev = match target {
                 Some(node) => store.nodes.insert(id.to_string(), node),
-                None => store.nodes.remove(id),
+                None => {
+                    store.needs_bak_purge.set();
+                    store.nodes.remove(id)
+                }
             };
 
             let idx_changed = match (&prev, store.nodes.get(id)) {
@@ -987,13 +1098,32 @@ impl BookmarksStore {
     // CRUD, Move (Anti-Cycle), Trash, Sort, Bookmark All Tabs
     // ------------------------------------------------------------------------
 
-    pub fn add_node(&mut self, input: NewBookmarkNode, now_unix: u64) -> Result<String, BookmarkError> {
+    pub fn add_node(&mut self, mut input: NewBookmarkNode, now_unix: u64) -> Result<String, BookmarkError> {
+        input.url = input
+            .url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        input.custom_icon = input
+            .custom_icon
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty());
+        validate_bookmark_node_fields(
+            input.kind,
+            input.url.as_deref(),
+            input.custom_icon.as_deref(),
+        )?;
+
         let parent = self
             .nodes
             .get(&input.parent_id)
             .ok_or_else(|| BookmarkError::NotFound(input.parent_id.clone()))?;
         if parent.kind != BookmarkNodeKind::Folder {
             return Err(BookmarkError::ParentNotFolder(input.parent_id));
+        }
+        if self.node_depth(&input.parent_id) >= MAX_BOOKMARK_TREE_DEPTH {
+            return Err(BookmarkError::InvalidImport(
+                "bookmark tree depth exceeds maximum limit".into(),
+            ));
         }
 
         let mut tx = UndoTransaction::default();
@@ -1097,8 +1227,26 @@ impl BookmarksStore {
             .ok_or_else(|| BookmarkError::NotFound(node_id.to_string()))?
             .clone();
 
+        let normalized_url_patch = patch.url.map(|opt| {
+            opt.map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+        });
+        let normalized_icon_patch = patch.custom_icon.map(|opt| {
+            opt.map(|i| i.trim().to_string())
+                .filter(|i| !i.is_empty())
+        });
+        let effective_url = match &normalized_url_patch {
+            Some(opt) => opt.as_deref(),
+            None => before.url.as_deref(),
+        };
+        let effective_icon = match &normalized_icon_patch {
+            Some(opt) => opt.as_deref(),
+            None => before.custom_icon.as_deref(),
+        };
+        validate_bookmark_node_fields(before.kind, effective_url, effective_icon)?;
+
         let reindex_url_nick = before.kind == BookmarkNodeKind::Url
-            && (patch.url.is_some() || patch.nickname.is_some());
+            && (normalized_url_patch.is_some() || patch.nickname.is_some());
         if reindex_url_nick {
             unindex_url_and_nick(&mut self.canon_url_index, &mut self.nickname_index, &before);
         }
@@ -1110,7 +1258,7 @@ impl BookmarksStore {
         if let Some(title) = patch.title {
             node.title = title;
         }
-        if let Some(url) = patch.url {
+        if let Some(url) = normalized_url_patch {
             node.url = url;
         }
         if let Some(nick) = patch.nickname {
@@ -1125,7 +1273,7 @@ impl BookmarksStore {
         if let Some(icon_only) = patch.icon_only {
             node.icon_only = icon_only;
         }
-        if let Some(custom_icon) = patch.custom_icon {
+        if let Some(custom_icon) = normalized_icon_patch {
             node.custom_icon = custom_icon;
         }
         node.updated_unix = now_unix;
@@ -1176,6 +1324,16 @@ impl BookmarksStore {
             return Err(BookmarkError::CycleDetected(
                 node_id.to_string(),
                 new_parent_id.to_string(),
+            ));
+        }
+
+        let new_depth = self
+            .node_depth(new_parent_id)
+            .saturating_add(1)
+            .saturating_add(self.subtree_height(node_id));
+        if new_depth > MAX_BOOKMARK_TREE_DEPTH {
+            return Err(BookmarkError::InvalidImport(
+                "bookmark tree depth exceeds maximum limit".into(),
             ));
         }
 
@@ -1304,6 +1462,7 @@ impl BookmarksStore {
             return Err(BookmarkError::NotInTrash(node_id.to_string()));
         }
 
+        let node_height = self.subtree_height(node_id);
         let target_parent = node
             .trashed_from
             .as_deref()
@@ -1313,6 +1472,11 @@ impl BookmarksStore {
                     .is_some_and(|p| p.kind == BookmarkNodeKind::Folder)
                     && !self.is_in_trash(pid)
                     && *pid != ROOT_TRASH
+                    && self
+                        .node_depth(pid)
+                        .saturating_add(1)
+                        .saturating_add(node_height)
+                        <= MAX_BOOKMARK_TREE_DEPTH
                     && (node.kind != BookmarkNodeKind::Folder
                         || !self.is_descendant_or_self(node_id, pid))
             })
@@ -1378,6 +1542,7 @@ impl BookmarksStore {
             }
         }
         let count = doomed.len();
+        self.needs_bak_purge.set();
         self.push_undo_transaction(tx);
         count
     }
@@ -1435,6 +1600,7 @@ impl BookmarksStore {
         }
         self.normalize_sibling_positions_tx(ROOT_TRASH, &mut tx);
         let count = doomed_list.len();
+        self.needs_bak_purge.set();
         self.push_undo_transaction(tx);
         count
     }
@@ -1544,6 +1710,13 @@ impl BookmarksStore {
         if parent.kind != BookmarkNodeKind::Folder {
             return Err(BookmarkError::ParentNotFolder(parent_id.to_string()));
         }
+        let has_safe_tab = tabs.iter().any(|(_, url)| is_safe_bookmark_url(url));
+        let extra_depth = if has_safe_tab { 2 } else { 1 };
+        if self.node_depth(parent_id).saturating_add(extra_depth) > MAX_BOOKMARK_TREE_DEPTH {
+            return Err(BookmarkError::InvalidImport(
+                "bookmark tree depth exceeds maximum limit".into(),
+            ));
+        }
 
         let mut tx = UndoTransaction {
             entries: Vec::with_capacity(tabs.len() + 1),
@@ -1567,20 +1740,21 @@ impl BookmarksStore {
         );
 
         for (title, url) in tabs {
-            if url.trim().is_empty() {
+            if !is_safe_bookmark_url(url) {
                 continue;
             }
+            let clean_url = url.trim().to_string();
             self.insert_node_unchecked(
                 NewBookmarkNode {
                     parent_id: folder_id.clone(),
                     position: None,
                     kind: BookmarkNodeKind::Url,
                     title: if title.trim().is_empty() {
-                        url.clone()
+                        clean_url.clone()
                     } else {
                         title.clone()
                     },
-                    url: Some(url.clone()),
+                    url: Some(clean_url),
                     nickname: None,
                     description: None,
                     tags: Vec::new(),
@@ -1809,6 +1983,7 @@ impl BookmarksStore {
     fn has_ancestor_matching_folder(&self, node_id: &str, filter_lower: &str) -> bool {
         let mut cursor = self.nodes.get(node_id).and_then(|n| n.parent_id.as_deref());
         let mut guard = 0usize;
+        let limit = self.nodes.len().saturating_add(2);
         while let Some(pid) = cursor {
             if let Some(folder) = self.nodes.get(pid) {
                 if folder.id.eq_ignore_ascii_case(filter_lower)
@@ -1821,7 +1996,7 @@ impl BookmarksStore {
                 break;
             }
             guard += 1;
-            if guard > 256 {
+            if guard > limit {
                 break;
             }
         }
@@ -1930,17 +2105,21 @@ impl BookmarksStore {
             let Some(url) = node.url.as_deref() else {
                 continue;
             };
+            if !is_safe_bookmark_url(url) {
+                continue;
+            }
+            let clean_url = url.trim();
             if let Some(arg_str) = arg {
                 let encoded = percent_encode_arg(arg_str);
-                if url.contains("%s") {
-                    return Some(url.replace("%s", &encoded));
-                } else if url.contains("{searchTerms}") {
-                    return Some(url.replace("{searchTerms}", &encoded));
+                if clean_url.contains("%s") {
+                    return Some(clean_url.replace("%s", &encoded));
+                } else if clean_url.contains("{searchTerms}") {
+                    return Some(clean_url.replace("{searchTerms}", &encoded));
                 }
                 // Bookmark has no placeholder; try other candidates sharing this nickname
                 continue;
             } else {
-                return Some(url.to_string());
+                return Some(clean_url.to_string());
             }
         }
         None
@@ -2083,6 +2262,9 @@ impl BookmarksStore {
             }
             self.normalize_sibling_positions_tx(&pid, &mut tx);
         }
+        if removed_count > 0 {
+            self.needs_bak_purge.set();
+        }
         self.push_undo_transaction(tx);
         removed_count
     }
@@ -2181,7 +2363,14 @@ impl BookmarksStore {
                     let _ = writeln!(out, "{}</DL><p>", indent);
                 }
                 BookmarkNodeKind::Url => {
-                    let href = child.url.as_deref().unwrap_or("");
+                    let Some(href) = child
+                        .url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| is_safe_bookmark_url(u))
+                    else {
+                        continue;
+                    };
                     let _ = write!(
                         out,
                         "{}<DT><A HREF=\"{}\" ADD_DATE=\"{}\" LAST_MODIFIED=\"{}\"",
@@ -2203,7 +2392,11 @@ impl BookmarksStore {
                     if let Some(ref nick) = child.nickname {
                         let _ = write!(out, " SHORTCUTURL=\"{}\"", html_escape(nick));
                     }
-                    if let Some(ref icon) = child.custom_icon {
+                    if let Some(icon) = child
+                        .custom_icon
+                        .as_deref()
+                        .filter(|i| is_safe_bookmark_icon(i))
+                    {
                         let _ = write!(out, " ICON=\"{}\"", html_escape(icon));
                     }
                     let _ = writeln!(out, ">{}</A>", html_escape(&child.title));
@@ -2276,6 +2469,11 @@ impl BookmarksStore {
         target_parent_id: &str,
         now_unix: u64,
     ) -> Result<usize, BookmarkError> {
+        if (json.len() as u64) > MAX_BOOKMARKS_STORE_BYTES {
+            return Err(BookmarkError::InvalidImport(
+                "JSON bookmark import exceeds 32 MiB limit".into(),
+            ));
+        }
         let trees: Vec<BookmarkTreeNode> = serde_json::from_str(json)?;
         self.import_tree_nodes(&trees, target_parent_id, now_unix)
     }
@@ -2356,19 +2554,24 @@ impl BookmarksStore {
         depth: usize,
         tx: &mut UndoTransaction,
     ) -> usize {
-        if depth > MAX_BOOKMARK_TREE_DEPTH {
+        if depth > MAX_BOOKMARK_TREE_DEPTH || self.nodes.len() >= MAX_BOOKMARK_NODES {
             return 0;
         }
-        if tree.kind == BookmarkNodeKind::Url
-            && !tree.url.as_deref().is_some_and(is_safe_bookmark_url)
-        {
+        if self.node_depth(parent_id) >= MAX_BOOKMARK_TREE_DEPTH {
             return 0;
         }
+        let safe_url = match tree.kind {
+            BookmarkNodeKind::Url => match tree.url.as_deref() {
+                Some(u) if is_safe_bookmark_url(u) => Some(u.trim().to_string()),
+                _ => return 0,
+            },
+            BookmarkNodeKind::Folder | BookmarkNodeKind::Separator => None,
+        };
         let safe_icon = tree
             .custom_icon
             .as_deref()
             .filter(|i| is_safe_bookmark_icon(i))
-            .map(String::from);
+            .map(|i| i.trim().to_string());
         let created = tree.created_unix.unwrap_or(now_unix);
         let updated = tree.updated_unix.unwrap_or(created);
         let id = self.insert_node_unchecked(
@@ -2377,7 +2580,7 @@ impl BookmarksStore {
                 position: None,
                 kind: tree.kind,
                 title: tree.title.clone(),
-                url: tree.url.clone(),
+                url: safe_url,
                 nickname: tree.nickname.clone(),
                 description: tree.description.clone(),
                 tags: tree.tags.clone(),
@@ -3320,6 +3523,16 @@ fn atomic_write_json_with_backup<T: Serialize>(
     value: &T,
 ) -> Result<(), BookmarkError> {
     common_atomic_write_with_backup(path, value, false).map_err(|e| match e {
+        AtomicJsonWriteError::Io(err) => BookmarkError::Io(err),
+        AtomicJsonWriteError::Json(err) => BookmarkError::Json(err),
+    })
+}
+
+fn atomic_write_json_purge_backup<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), BookmarkError> {
+    common_atomic_write_json_purge_backup(path, value, false).map_err(|e| match e {
         AtomicJsonWriteError::Io(err) => BookmarkError::Io(err),
         AtomicJsonWriteError::Json(err) => BookmarkError::Json(err),
     })

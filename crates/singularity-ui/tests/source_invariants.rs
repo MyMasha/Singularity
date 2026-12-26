@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{read_crate_file as read_repo_file, unique_temp_dir};
+use common::{read_crate_file as read_repo_file, read_workspace_file, unique_temp_dir};
 use singularity_ui::*;
 #[cfg(unix)]
 use std::path::Path;
@@ -91,27 +91,27 @@ fn build_rs_src() -> &'static str {
 
 fn installer_main_src() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| read_repo_file("../singularity-installer/src/main.rs"))
+    CACHE.get_or_init(|| read_workspace_file("../singularity-installer/src/main.rs"))
 }
 
 fn ps_updater_src() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| read_repo_file("../../dist/Update-Singularity.ps1"))
+    CACHE.get_or_init(|| read_workspace_file("../../dist/Update-Singularity.ps1"))
 }
 
 fn sh_updater_src() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| read_repo_file("../../dist/update-singularity.sh"))
+    CACHE.get_or_init(|| read_workspace_file("../../dist/update-singularity.sh"))
 }
 
 fn prepare_cef_py_src() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| read_repo_file("../../scripts/prepare-cef-win64.py"))
+    CACHE.get_or_init(|| read_workspace_file("../../scripts/prepare-cef-win64.py"))
 }
 
 fn release_yml_src() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| read_repo_file("../../.github/workflows/release.yml"))
+    CACHE.get_or_init(|| read_workspace_file("../../.github/workflows/release.yml"))
 }
 
 #[test]
@@ -637,11 +637,11 @@ fn test_v100_public_release_english_i18n_mandatory_onboarding_ed25519_and_zero_p
     assert!(roaming_store::is_valid_language("en"));
     assert!(roaming_store::is_valid_language("fr"));
     assert!(!roaming_store::is_valid_language("xx"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
+    let expected_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
 
     // 4. English HTML default, live EN/FR i18n, mandatory Step 1 language+theme gate, and zero bundled brand SVGs
     assert!(SINGULARITY_UI_HTML.contains("<html lang=\"en\">"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    assert!(SINGULARITY_UI_HTML.contains(&expected_ver));
     assert!(SINGULARITY_UI_HTML.contains("function applyLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function selectLanguage("));
     assert!(SINGULARITY_UI_HTML.contains("function pickOnboardLanguage("));
@@ -722,9 +722,27 @@ fn test_v101_exe_downloads_zero_terminal_winhttp_fast_boot_and_no_white_flash() 
     let cef = cef_src();
     assert!(cef.contains("on_before_download"));
     assert!(cef.contains("on_download_updated"));
-    assert!(!cef.contains("safebrowsing-disable-download-protection"));
-    assert!(!cef.contains("disable-client-side-phishing-detection"));
-    assert!(!cef.contains("disable-extensions-file-access-check"));
+    // Forbidden flags may ONLY appear in the flags.toml denylist (never emitted as switches).
+    assert_eq!(
+        cef.matches("safebrowsing-disable-download-protection").count(),
+        1,
+        "safebrowsing-disable-download-protection may only appear in flags.toml denylist"
+    );
+    let deny_pos = cef
+        .find("safebrowsing-disable-download-protection")
+        .expect("denylist entry");
+    assert!(
+        cef[deny_pos.saturating_sub(800)..deny_pos].contains("disable-web-security"),
+        "safebrowsing-disable-download-protection must sit inside flags.toml security denylist"
+    );
+    assert_eq!(
+        cef.matches("disable-client-side-phishing-detection").count(),
+        1
+    );
+    assert_eq!(
+        cef.matches("disable-extensions-file-access-check").count(),
+        1
+    );
     assert!(!cef.contains("no_sandbox: 1"));
     assert!(server.contains("SHGetKnownFolderPath"));
     assert!(server.contains("reveal_download_in_explorer"));
@@ -1042,7 +1060,7 @@ fn test_v105_separate_multi_window_restore_start_paused_and_auto_web_focus() {
     assert!(SINGULARITY_UI_HTML.contains("focus_active_web"));
     assert!(SINGULARITY_UI_HTML.contains("toggle_media_play"));
     assert!(SINGULARITY_UI_HTML.contains("restored_windows_count"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    assert!(SINGULARITY_UI_HTML.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }
@@ -1304,7 +1322,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     let txt = rep.format_copyable_text();
     assert!(txt.contains("=== SINGULARITY BROWSER CRASH REPORT ==="));
     assert!(txt.contains("simulated crash line"));
-    assert!(txt.contains("v3.0.57"));
+    assert!(txt.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
 
     // Clean shutdown clears running.lock sentinel
     crash_guard::mark_clean_shutdown(&tmp_dir);
@@ -1338,7 +1356,7 @@ fn test_v203_tab_close_auth_hydration_tiktok_and_crash_guard() {
     assert!(SINGULARITY_UI_HTML.contains("copyCrashReport"));
     assert!(SINGULARITY_UI_HTML.contains("closeCrashReportModal"));
     assert!(SINGULARITY_UI_HTML.contains("copy_text"));
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    assert!(SINGULARITY_UI_HTML.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]
@@ -1814,8 +1832,7 @@ fn test_v207_manifest_json_local_extension_loading_and_restart() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 7. Verify UI, IPC, Win32 picker, and clean --wait-pid restart invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    assert!(SINGULARITY_UI_HTML.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-file\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"btn-pick-ext-folder\""));
     assert!(SINGULARITY_UI_HTML.contains("id=\"ext-restart-banner\""));
@@ -1924,8 +1941,7 @@ fn test_v208_stable_tabs_update_progress_and_dynamic_extensions() {
     assert!(prog_json.get("speed_bps").is_some());
 
     // 6. Verify v3.0.1 UI, tab-stability, update progress bar, and zero-restart dynamic extension invariants
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    assert!(SINGULARITY_UI_HTML.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     assert!(SINGULARITY_UI_HTML.contains("if ((ev.buttons & 1) === 0)"));
     assert!(SINGULARITY_UI_HTML.contains("window.addEventListener(\"pointerup\""));
     assert!(SINGULARITY_UI_HTML.contains("lostpointercapture"));
@@ -2131,13 +2147,15 @@ fn test_two_bar_classic_layout_and_visual_bug_fixes() {
     assert!(!SINGULARITY_UI_HTML.contains("top: 50px;"));
 
     // Fluid full-width tab sizing: tabs always expand to fill 100% of available bar width
-    // (no artificial 48px/82px/132px max-width caps leaving dead space on wide monitors)
+    // (no artificial 48px/82px/132px max-width caps on .tab-pill leaving dead space on wide monitors)
     assert!(SINGULARITY_UI_HTML.contains(".tab-strip-row .tab-pill"));
     assert!(SINGULARITY_UI_HTML.contains("flex: 1 1 220px;"));
     assert!(SINGULARITY_UI_HTML.contains("function syncTabDensityClasses("));
-    assert!(!SINGULARITY_UI_HTML.contains("max-width: 48px;"));
-    assert!(!SINGULARITY_UI_HTML.contains("max-width: 82px;"));
-    assert!(!SINGULARITY_UI_HTML.contains("max-width: 132px;"));
+    for line in SINGULARITY_UI_HTML.lines().filter(|l| l.contains(".tab-pill")) {
+        assert!(!line.contains("max-width: 48px;"), "unexpected .tab-pill cap: {line}");
+        assert!(!line.contains("max-width: 82px;"), "unexpected .tab-pill cap: {line}");
+        assert!(!line.contains("max-width: 132px;"), "unexpected .tab-pill cap: {line}");
+    }
 }
 
 #[test]
@@ -2390,8 +2408,8 @@ fn test_v3016_default_browser_registration_and_relaunch_handoff() {
 
 #[test]
 fn test_bug10_soleil_light_selector_and_theme_tokens() {
-    let css = read_repo_file("assets/ui/styles.css").replace("\r\n", "\n");
-    let body = read_repo_file("assets/ui/body.html").replace("\r\n", "\n");
+    let css = read_repo_file("assets/ui/styles.css");
+    let body = read_repo_file("assets/ui/body.html");
 
     // 1. Dead selector `:root[data-surface="soleil_light"] html` must be gone and replaced with `:root[data-surface="soleil_light"],`
     assert!(
@@ -2475,7 +2493,7 @@ fn test_bug10_soleil_light_selector_and_theme_tokens() {
 
 #[test]
 fn test_bug_22_ergonomic_hitboxes_on_small_controls() {
-    let css = read_repo_file("assets/ui/styles.css").replace("\r\n", "\n");
+    let css = read_repo_file("assets/ui/styles.css");
 
     let extract_rule = |selector: &str| -> String {
         let marker = format!("{selector} {{");
@@ -2724,14 +2742,17 @@ if (cssProps["--v3-left-inset"] !== "0px" || cssProps["--v3-split-top-offset"] !
 }}
 "##
     );
-    if let Ok(output) = std::process::Command::new("node").arg("-e").arg(&probe).output() {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-08 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node must be installed to run BUG-08 behavioral regression test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-08 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -3445,11 +3466,11 @@ fn test_v3053_offline_debug_mode_and_local_tooling_invariants() {
         "../../scripts/offline-test-server.py",
         "../../.agent/LOCAL_OFFLINE_DEBUG.md",
     ] {
-        let content = read_repo_file(rel);
+        let content = read_workspace_file(rel);
         assert!(!content.trim().is_empty(), "expected non-empty {rel}");
     }
 
-    let lab_py = read_repo_file("../../scripts/offline-test-server.py");
+    let lab_py = read_workspace_file("../../scripts/offline-test-server.py");
     assert!(lab_py.contains("LOOPBACK_HOSTS"));
     assert!(lab_py.contains("Refusing non-loopback host"));
     assert!(lab_py.contains("/tone.wav"));
@@ -3458,21 +3479,30 @@ fn test_v3053_offline_debug_mode_and_local_tooling_invariants() {
     assert!(lab_py.contains("/forms"));
     assert!(lab_py.contains("/download"));
 
-    let ps_dbg = read_repo_file("../../scripts/debug-offline.ps1");
+    let ps_dbg = read_workspace_file("../../scripts/debug-offline.ps1");
     assert!(ps_dbg.contains("--offline"));
     assert!(ps_dbg.contains("no symlinks"));
     assert!(ps_dbg.contains("SINGULARITY_ALLOW_SMOKE_TEST_CEF"));
 
-    let gitignore = read_repo_file("../../.gitignore");
+    let gitignore = read_workspace_file("../../.gitignore");
     assert!(gitignore.contains("/.debug-offline/"));
     assert!(gitignore.contains("/dist/debug-offline/"));
 }
 
 #[test]
-fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
-    let http_src = read_repo_file("src/server/http.rs").replace("\r\n", "\n");
-    let adblock_src = read_repo_file("src/adblock_cache.rs").replace("\r\n", "\n");
-    let crash_src = read_repo_file("src/crash_guard.rs").replace("\r\n", "\n");
+fn test_package_version_matches_ui_and_crash_report() {
+    let expected_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        SINGULARITY_UI_HTML.contains(&expected_tag),
+        "SINGULARITY_UI_HTML must display crate version tag {expected_tag}"
+    );
+}
+
+#[test]
+fn test_v3054_server_popups_white_screen_shutdown_perf_invariants() {
+    let http_src = read_repo_file("src/server/http.rs");
+    let adblock_src = read_repo_file("src/adblock_cache.rs");
+    let crash_src = read_repo_file("src/crash_guard.rs");
 
     // 1. Loopback keep-alive idle read timeout (2500ms) >= advertised Keep-Alive: timeout=2,
     //    SlowIoThreadPool separation, and HttpThreadPool/SlowIoThreadPool panic log + 500 response.
@@ -3509,16 +3539,15 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
         "crash_guard.rs must provide record_runtime_diagnostic with <= 256 KiB rotating log"
     );
 
-    // 4. Version pinned at 3.0.57 / v3.0.57
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    // 4. Version stays synchronized with CARGO_PKG_VERSION
+    assert!(SINGULARITY_UI_HTML.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]
-fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
-    let adblock_src = read_repo_file("src/adblock_cache.rs").replace("\r\n", "\n");
-    let cef_src = read_repo_file("src/cef_runtime.rs").replace("\r\n", "\n");
-    let snap_src = read_repo_file("src/tab_snapshot.rs").replace("\r\n", "\n");
+fn test_v3056_core_rapid_tab_switch_white_screen_and_perf_invariants() {
+    let adblock_src = read_repo_file("src/adblock_cache.rs");
+    let cef_src = read_repo_file("src/cef_runtime.rs");
+    let snap_src = read_repo_file("src/tab_snapshot.rs");
 
     // 1. adblock_cache::is_cookie_blocking_allow_all() exists and is checked in cookie_access_filter()
     assert!(
@@ -3538,9 +3567,8 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
         "cookie_access_filter() must fast-return None via adblock_cache::is_cookie_blocking_allow_all()"
     );
 
-    // 2. Version pinned at 3.0.57 / v3.0.57
-    assert_eq!(env!("CARGO_PKG_VERSION"), "3.0.57");
-    assert!(SINGULARITY_UI_HTML.contains("v3.0.57"));
+    // 2. Version stays synchronized with CARGO_PKG_VERSION
+    assert!(SINGULARITY_UI_HTML.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
 
     // 3. Zero fetch_update in cef_runtime.rs / tab_snapshot.rs (portable compare_exchange_weak)
     assert!(
@@ -3552,24 +3580,25 @@ fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
         "tab_snapshot.rs must not use fetch_update; use portable compare_exchange_weak loops"
     );
     assert!(
-        cef_src.contains("compare_exchange_weak(") && snap_src.contains("compare_exchange_weak("),
-        "cef_runtime.rs and tab_snapshot.rs must use compare_exchange_weak for saturating/bounded atomic updates"
+        cef_src.contains("compare_exchange_weak("),
+        "cef_runtime.rs must use compare_exchange_weak for saturating/bounded atomic updates"
+    );
+    assert!(
+        !snap_src.contains("ESTIMATED_SNAPSHOT_COUNT"),
+        "tab_snapshot.rs removed ESTIMATED_SNAPSHOT_COUNT atomic counter cleanly"
     );
 }
 
 #[test]
 fn test_v3_0_57_wave3_phase2_phase3_invariants() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let cef = read_repo_file("src/cef_runtime.rs").replace("\r\n", "\n");
-    let routes = read_repo_file("src/server/routes.rs").replace("\r\n", "\n");
-    let http = read_repo_file("src/server/http.rs").replace("\r\n", "\n");
-    let proxy = read_repo_file("src/server/proxy.rs").replace("\r\n", "\n");
-    let favicon = read_repo_file("src/server/favicon.rs").replace("\r\n", "\n");
-    let local_media = read_repo_file("src/server/local_media.rs").replace("\r\n", "\n");
-    let exts = read_repo_file("src/extensions.rs").replace("\r\n", "\n");
-    let flags = std::fs::read_to_string(manifest_dir.join("../singularity-settings-registry/src/flags.rs"))
-        .expect("read flags.rs")
-        .replace("\r\n", "\n");
+    let cef = read_repo_file("src/cef_runtime.rs");
+    let routes = read_repo_file("src/server/routes.rs");
+    let http = read_repo_file("src/server/http.rs");
+    let proxy = read_repo_file("src/server/proxy.rs");
+    let favicon = read_repo_file("src/server/favicon.rs");
+    let local_media = read_repo_file("src/server/local_media.rs");
+    let exts = read_repo_file("src/extensions.rs");
+    let flags = read_workspace_file("../singularity-settings-registry/src/flags.rs");
 
     // 1. Chromium 150 switches, disabled prefix intact, no media-cache-size, guarded forbidden flags
     assert!(

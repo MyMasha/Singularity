@@ -28,7 +28,7 @@ const DOMAIN_X25519_P2P: &[u8] = b"singularity-sync/v1/x25519-p2p";
 pub enum MnemonicError {
     #[error("Invalid mnemonic word count: expected {expected}, got {actual}")]
     InvalidWordCount { expected: usize, actual: usize },
-    #[error("Unknown word at position {index}: '{word}' is not in the Singularity 2048-word dictionary")]
+    #[error("Unknown word at position {index}: word is not in the Singularity 2048-word dictionary")]
     UnknownWord { index: usize, word: String },
     #[error("Mnemonic SHA-256 checksum verification failed (typo or corrupted phrase)")]
     ChecksumMismatch,
@@ -230,7 +230,7 @@ impl SyncMnemonic {
         for (i, token) in tokens.iter().enumerate() {
             let idx = lookup_word_index(token).ok_or_else(|| MnemonicError::UnknownWord {
                 index: i,
-                word: token.clone(),
+                word: "[REDACTED]".to_string(),
             })?;
             write_11_bits(&mut bits_264, i * 11, idx as u16);
         }
@@ -301,7 +301,7 @@ impl SyncMnemonic {
         let provided_idx = lookup_word_index(provided_25th).ok_or_else(|| {
             MnemonicError::UnknownWord {
                 index: PERMANENT_WORD_COUNT,
-                word: provided_25th.clone(),
+                word: "[REDACTED]".to_string(),
             }
         })? as u16;
 

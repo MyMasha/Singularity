@@ -332,6 +332,10 @@ fn roaming_singularity_dir() -> Result<PathBuf, String> {
                     trimmed
                 ));
             }
+            #[cfg(target_os = "windows")]
+            {
+                validate_windows_install_dir_with_env(trimmed)?;
+            }
             return Ok(p);
         }
     }
@@ -680,9 +684,18 @@ impl InstallRollback {
                 RollbackOp::RestoreFile { dest, backup } => {
                     if reject_symlink_or_reparse(&backup).is_ok()
                         && reject_symlink_or_reparse(&dest).is_ok()
+                        && std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_file())
                         && std::fs::rename(&backup, &dest).is_err()
                     {
-                        remove_file_best_effort(&dest);
+                        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                            if meta.permissions().readonly() {
+                                let mut perms = meta.permissions();
+                                #[allow(clippy::permissions_set_readonly_false)]
+                                perms.set_readonly(false);
+                                let _ = std::fs::set_permissions(&dest, perms);
+                            }
+                        }
+                        // Never delete `dest` before `backup` successfully replaces it.
                         let _ = std::fs::rename(&backup, &dest);
                     }
                 }
@@ -866,9 +879,51 @@ fn allocate_unique_backup_path(parent_dir: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(target_os = "windows")]
+fn replace_file_atomic_with_backup(
+    dest_path: &Path,
+    tmp_path: &Path,
+    backup_path: &Path,
+) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    const REPLACEFILE_WRITE_THROUGH: u32 = 0x0000_0001;
+    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            lp_replaced_file_name: *const u16,
+            lp_replacement_file_name: *const u16,
+            lp_backup_file_name: *const u16,
+            dw_replace_flags: u32,
+            lp_exclude: *mut c_void,
+            lp_reserved: *mut c_void,
+        ) -> i32;
+    }
+    let dest_w: Vec<u16> = dest_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let tmp_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let backup_w: Vec<u16> = backup_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: All three paths are valid NUL-terminated UTF-16 buffers alive across the call.
+    let ok = unsafe {
+        ReplaceFileW(
+            dest_w.as_ptr(),
+            tmp_w.as_ptr(),
+            backup_w.as_ptr(),
+            REPLACEFILE_WRITE_THROUGH | REPLACEFILE_IGNORE_MERGE_ERRORS,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Creates a fresh temporary staging file in `parent_dir` using `create_new(true)` (never follows
-/// symlinks), runs `write_fn`, flushes, verifies `dest_path` is not a symlink/reparse point, and
-/// atomically replaces `dest_path`.
+/// symlinks), runs `write_fn`, flushes and fsyncs, verifies `dest_path` is not a symlink/reparse
+/// point, and atomically replaces `dest_path`.
 fn write_file_safely_no_symlink<W>(
     parent_dir: &Path,
     dest_path: &Path,
@@ -925,7 +980,8 @@ where
     if let Err(e) = write_fn(&mut tmp_file).and_then(|()| {
         tmp_file
             .flush()
-            .map_err(|fe| format!("Disk flush error for '{}': {fe}", dest_path.display()))
+            .and_then(|()| tmp_file.sync_all())
+            .map_err(|fe| format!("Disk flush/sync error for '{}': {fe}", dest_path.display()))
     }) {
         drop(tmp_file);
         let _ = std::fs::remove_file(&tmp_path);
@@ -966,20 +1022,39 @@ where
                     return Err(e);
                 }
             };
-            if let Err(e) = std::fs::rename(dest_path, &backup_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "Failed to stage existing '{}' for update (close Singularity if it is open): {e}",
-                    dest_path.display()
-                ));
+            #[cfg(target_os = "windows")]
+            {
+                if let Err(e) = replace_file_atomic_with_backup(dest_path, &tmp_path, &backup_path)
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "Failed to replace '{}' (close Singularity if it is open): {e}",
+                        dest_path.display()
+                    ));
+                }
             }
-            if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
-                let _ = std::fs::rename(&backup_path, dest_path);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "Failed to write '{}' (close Singularity if it is open): {e}",
-                    dest_path.display()
-                ));
+            #[cfg(not(target_os = "windows"))]
+            {
+                if let Err(e) = std::fs::hard_link(dest_path, &backup_path) {
+                    if let Err(ce) = std::fs::copy(dest_path, &backup_path).and_then(|_| {
+                        std::fs::File::open(&backup_path).and_then(|f| f.sync_all())
+                    }) {
+                        let _ = std::fs::remove_file(&backup_path);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(format!(
+                            "Failed to back up existing '{}' for update ({e}; fallback {ce})",
+                            dest_path.display()
+                        ));
+                    }
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
+                    let _ = std::fs::remove_file(&backup_path);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "Failed to write '{}' (close Singularity if it is open): {e}",
+                        dest_path.display()
+                    ));
+                }
             }
             rb.record_replaced_file(dest_path.to_path_buf(), backup_path);
             return Ok(());
@@ -1732,6 +1807,38 @@ fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Res
             ));
         }
     }
+    // Reject NTFS Alternate Data Streams (`:`), trailing dots/spaces, and reserved DOS device
+    // names on every path segment (stripping only the valid leading drive/UNC prefix).
+    let seg_tail = if slash_lower.starts_with(r"\\?\unc\") {
+        &slash_norm[8..]
+    } else if slash_lower.starts_with(r"\\?\") {
+        let after = &slash_norm[4..];
+        after.get(3..).unwrap_or("")
+    } else if slash_lower.starts_with(r"\\") {
+        &slash_norm[2..]
+    } else if slash_norm.len() >= 2
+        && slash_norm.as_bytes()[0].is_ascii_alphabetic()
+        && slash_norm.as_bytes()[1] == b':'
+    {
+        &slash_norm[2..]
+    } else {
+        slash_norm.as_str()
+    };
+    for seg in seg_tail.split('\\') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
+        }
+        if seg.contains(':')
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_windows_reserved_device_name(seg)
+        {
+            return Err(format!(
+                "Refusing unsafe Windows path segment '{}' in '{}'.",
+                seg, raw
+            ));
+        }
+    }
     let norm = lexically_normalize_win_str(raw);
     if norm.is_empty() {
         return Err("Installation path is empty.".into());
@@ -1842,6 +1949,33 @@ fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Res
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn validate_windows_install_dir_with_env(raw: &str) -> Result<(), String> {
+    const WIN_ENV_NAMES: &[&str] = &[
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+        "PUBLIC",
+        "TEMP",
+        "TMP",
+        "SystemRoot",
+        "WINDIR",
+    ];
+    let env_owned: Vec<(&str, String)> = WIN_ENV_NAMES
+        .iter()
+        .filter_map(|&name| std::env::var(name).ok().map(|val| (name, val)))
+        .collect();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    validate_windows_install_dir_str(raw, &env_refs)
+}
+
 /// Validates that `target_dir` is a safe, dedicated, absolute installation directory and NOT a
 /// drive/filesystem root, OS system directory, or shared user/program parent folder.
 fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
@@ -1875,31 +2009,9 @@ fn validate_install_dir(target_dir: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        const WIN_ENV_NAMES: &[&str] = &[
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "APPDATA",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramW6432",
-            "ProgramData",
-            "PUBLIC",
-            "TEMP",
-            "TMP",
-            "SystemRoot",
-            "WINDIR",
-        ];
-        let env_owned: Vec<(&str, String)> = WIN_ENV_NAMES
-            .iter()
-            .filter_map(|&name| std::env::var(name).ok().map(|val| (name, val)))
-            .collect();
-        let env_refs: Vec<(&str, &str)> = env_owned
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
         for cand in &candidates {
             let s = cand.to_string_lossy();
-            validate_windows_install_dir_str(&s, &env_refs)?;
+            validate_windows_install_dir_with_env(&s)?;
         }
     }
 
@@ -2205,16 +2317,14 @@ fn perform_installation_inner<F: Fn()>(
 
     #[cfg(target_os = "windows")]
     {
-        if opts.start_menu_shortcut {
-            set_step(
-                progress,
-                88.0,
-                "Registering in Windows Installed Apps...",
-                notify,
-            );
-            let est_kb = ((installed_bytes / 1024).max(1024)).min(u32::MAX as u64) as u32;
-            win32_ops::register_uninstall_registry(&target_dir, &exe_path, &ico_path, est_kb);
-        }
+        set_step(
+            progress,
+            88.0,
+            "Registering in Windows Installed Apps...",
+            notify,
+        );
+        let est_kb = ((installed_bytes / 1024).max(1024)).min(u32::MAX as u64) as u32;
+        win32_ops::register_uninstall_registry(&target_dir, &exe_path, &ico_path, est_kb)?;
 
         if opts.desktop_shortcut || opts.start_menu_shortcut {
             set_step(
@@ -2273,7 +2383,7 @@ mod win32_ops {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -2287,9 +2397,9 @@ mod win32_ops {
         HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        CreateProcessW, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
         WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE, CREATE_NEW_PROCESS_GROUP,
-        DETACHED_PROCESS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+        DETACHED_PROCESS, PROCESS_ACCESS_RIGHTS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
@@ -2317,12 +2427,63 @@ mod win32_ops {
         super::normalize_win_path_str(&s)
     }
 
-    fn find_matching_install_pids(expected_dir_prefix: &str, expected_exe: &str) -> Vec<u32> {
-        let mut pids = Vec::new();
+    struct VerifiedProcess {
+        pid: u32,
+        handle: windows::Win32::Foundation::HANDLE,
+        creation_time: (u32, u32),
+    }
+
+    impl Drop for VerifiedProcess {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    fn verify_handle_image_and_time(
+        proc_h: windows::Win32::Foundation::HANDLE,
+        expected_dir_prefix: &str,
+        expected_exe: &str,
+        path_buf: &mut [u16],
+    ) -> Option<(u32, u32)> {
+        unsafe {
+            let mut len = path_buf.len() as u32;
+            QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut len,
+            )
+            .ok()?;
+            let safe_len = (len as usize).min(path_buf.len());
+            let actual = String::from_utf16_lossy(&path_buf[..safe_len]);
+            let norm = normalize_win_path(Path::new(&actual));
+            if !super::is_matching_singularity_process_path(&norm, expected_dir_prefix, expected_exe)
+            {
+                return None;
+            }
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            GetProcessTimes(proc_h, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+            Some((creation.dwLowDateTime, creation.dwHighDateTime))
+        }
+    }
+
+    /// Opens and returns verified handles (keeping them open to prevent PID-reuse TOCTOU races
+    /// before `WaitForSingleObject` / `TerminateProcess`).
+    fn find_matching_install_processes(
+        expected_dir_prefix: &str,
+        expected_exe: &str,
+        access: PROCESS_ACCESS_RIGHTS,
+    ) -> Vec<VerifiedProcess> {
+        let mut procs = Vec::new();
         let mut path_buf = vec![0u16; 4096];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                return pids;
+                return procs;
             };
             let my_pid = std::process::id();
             let mut entry = PROCESSENTRY32W {
@@ -2333,32 +2494,21 @@ mod win32_ops {
             if Process32FirstW(snap, &mut entry).is_ok() {
                 loop {
                     if entry.th32ProcessID != my_pid {
-                        if let Ok(proc_h) = OpenProcess(
-                            PROCESS_QUERY_LIMITED_INFORMATION,
-                            false,
-                            entry.th32ProcessID,
-                        ) {
-                            let mut len = path_buf.len() as u32;
-                            if QueryFullProcessImageNameW(
+                        if let Ok(proc_h) = OpenProcess(access, false, entry.th32ProcessID) {
+                            if let Some(creation_time) = verify_handle_image_and_time(
                                 proc_h,
-                                PROCESS_NAME_FORMAT(0),
-                                PWSTR(path_buf.as_mut_ptr()),
-                                &mut len,
-                            )
-                            .is_ok()
-                            {
-                                let safe_len = (len as usize).min(path_buf.len());
-                                let actual = String::from_utf16_lossy(&path_buf[..safe_len]);
-                                let norm = normalize_win_path(Path::new(&actual));
-                                if super::is_matching_singularity_process_path(
-                                    &norm,
-                                    expected_dir_prefix,
-                                    expected_exe,
-                                ) {
-                                    pids.push(entry.th32ProcessID);
-                                }
+                                expected_dir_prefix,
+                                expected_exe,
+                                &mut path_buf,
+                            ) {
+                                procs.push(VerifiedProcess {
+                                    pid: entry.th32ProcessID,
+                                    handle: proc_h,
+                                    creation_time,
+                                });
+                            } else {
+                                let _ = CloseHandle(proc_h);
                             }
-                            let _ = CloseHandle(proc_h);
                         }
                     }
                     if Process32NextW(snap, &mut entry).is_err() {
@@ -2368,7 +2518,7 @@ mod win32_ops {
             }
             let _ = CloseHandle(snap);
         }
-        pids
+        procs
     }
 
     fn locked_binaries_released(target_dir: &Path, target_exe: &Path) -> bool {
@@ -2442,57 +2592,87 @@ mod win32_ops {
         };
 
         let mut terminated_any = false;
+        let mut known_birth_times: std::collections::HashMap<u32, (u32, u32)> =
+            std::collections::HashMap::new();
+        let mut verify_buf = vec![0u16; 4096];
 
         // Phase 1: Graceful shutdown via WM_CLOSE + up to 4s wait (100ms polling / WaitForSingleObject)
-        let initial_pids = find_matching_install_pids(&expected_dir_prefix, &expected_exe);
-        if !initial_pids.is_empty() {
+        let initial_procs = find_matching_install_processes(
+            &expected_dir_prefix,
+            &expected_exe,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        );
+        if !initial_procs.is_empty() {
             terminated_any = true;
+            let initial_pids: Vec<u32> = initial_procs
+                .iter()
+                .map(|p| {
+                    known_birth_times.insert(p.pid, p.creation_time);
+                    p.pid
+                })
+                .collect();
             let _ = post_wm_close_to_pids(&initial_pids);
+            drop(initial_procs);
             let graceful_deadline = Instant::now() + Duration::from_secs(4);
             loop {
-                let remaining = find_matching_install_pids(&expected_dir_prefix, &expected_exe);
+                let remaining = find_matching_install_processes(
+                    &expected_dir_prefix,
+                    &expected_exe,
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                );
                 if remaining.is_empty() && locked_binaries_released(target_dir, target_exe) {
                     return Ok(true);
                 }
                 if Instant::now() >= graceful_deadline {
                     break;
                 }
-                let mut waited = false;
-                if let Some(&pid) = remaining.first() {
+                if let Some(proc_item) = remaining.first() {
                     unsafe {
-                        if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                            let _ = WaitForSingleObject(proc_h, 100);
-                            let _ = CloseHandle(proc_h);
-                            waited = true;
-                        }
+                        let _ = WaitForSingleObject(proc_item.handle, 100);
                     }
-                }
-                if !waited {
+                } else {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
 
-        // Phase 2: Forced fallback via TerminateProcess for any remaining processes/subprocesses
+        // Phase 2: Forced fallback via TerminateProcess on the already-verified open handle
+        // (re-checking image path and creation time immediately before terminating to defeat PID reuse).
         let deadline = Instant::now() + Duration::from_secs(10);
 
         loop {
-            let pids = find_matching_install_pids(&expected_dir_prefix, &expected_exe);
-            if pids.is_empty() {
+            let procs = find_matching_install_processes(
+                &expected_dir_prefix,
+                &expected_exe,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            );
+            if procs.is_empty() {
                 if !terminated_any || locked_binaries_released(target_dir, target_exe) {
                     return Ok(terminated_any);
                 }
             } else {
                 terminated_any = true;
-                for pid in pids {
-                    unsafe {
-                        if let Ok(proc_h) =
-                            OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
-                        {
-                            let _ = TerminateProcess(proc_h, 0);
-                            let _ = WaitForSingleObject(proc_h, 1_000);
-                            let _ = CloseHandle(proc_h);
+                for proc_item in procs {
+                    let Some(live_birth) = verify_handle_image_and_time(
+                        proc_item.handle,
+                        &expected_dir_prefix,
+                        &expected_exe,
+                        &mut verify_buf,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(&prev_birth) = known_birth_times.get(&proc_item.pid) {
+                        if prev_birth != live_birth {
+                            // PID was recycled since Phase 1; skip unless it still matches image path,
+                            // updating birth time only after the fresh image check above passed.
+                            known_birth_times.insert(proc_item.pid, live_birth);
                         }
+                    } else {
+                        known_birth_times.insert(proc_item.pid, live_birth);
+                    }
+                    unsafe {
+                        let _ = TerminateProcess(proc_item.handle, 0);
+                        let _ = WaitForSingleObject(proc_item.handle, 1_000);
                     }
                 }
             }
@@ -2507,14 +2687,16 @@ mod win32_ops {
         }
     }
 
-    /// Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Singularity` via `advapi32.dll`.
+    /// Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Singularity` and
+    /// Default Apps / App Paths registrations via `advapi32.dll`, propagating registry failures.
     pub fn register_uninstall_registry(
         install_dir: &Path,
         exe_path: &Path,
         ico_path: &Path,
         est_kb: u32,
-    ) {
+    ) -> Result<(), String> {
         unsafe {
+            let mut errors: Vec<String> = Vec::new();
             let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Singularity");
             let mut hkey = HKEY::default();
             let err = RegCreateKeyExW(
@@ -2529,47 +2711,56 @@ mod win32_ops {
                 None,
             );
             if err.0 != 0 {
-                return;
+                return Err(format!(
+                    "Failed creating Uninstall registry key (Win32 error {})",
+                    err.0
+                ));
             }
 
-            let set_sz = |name: &str, val: &str| {
+            let set_sz = |errors: &mut Vec<String>, name: &str, val: &str| {
                 let n = to_wide(name);
                 let v = to_wide(val);
                 let bytes = core::slice::from_raw_parts(
                     v.as_ptr() as *const u8,
                     v.len().saturating_mul(2),
                 );
-                let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes));
+                let rc = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes));
+                if rc.0 != 0 {
+                    errors.push(format!("Uninstall\\{name}: Win32 error {}", rc.0));
+                }
             };
-            let set_dword = |name: &str, val: u32| {
+            let set_dword = |errors: &mut Vec<String>, name: &str, val: u32| {
                 let n = to_wide(name);
                 let bytes = val.to_le_bytes();
-                let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), None, REG_DWORD, Some(&bytes));
+                let rc = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), None, REG_DWORD, Some(&bytes));
+                if rc.0 != 0 {
+                    errors.push(format!("Uninstall\\{name}: Win32 error {}", rc.0));
+                }
             };
 
             let uninst_cmd = format!("\"{}\" --uninstall", exe_path.display());
             let quiet_uninst_cmd = format!("\"{}\" --uninstall --silent", exe_path.display());
             let icon_loc = format!("{},0", ico_path.display());
 
-            set_sz("DisplayName", "Singularity");
-            set_sz("DisplayVersion", APP_VERSION);
-            set_sz("Publisher", "Singularity");
-            set_sz("DisplayIcon", &icon_loc);
-            set_sz("InstallLocation", &install_dir.to_string_lossy());
-            set_sz("UninstallString", &uninst_cmd);
-            set_sz("QuietUninstallString", &quiet_uninst_cmd);
-            set_dword("EstimatedSize", est_kb);
-            set_dword("NoModify", 1);
-            set_dword("NoRepair", 1);
+            set_sz(&mut errors, "DisplayName", "Singularity");
+            set_sz(&mut errors, "DisplayVersion", APP_VERSION);
+            set_sz(&mut errors, "Publisher", "Singularity");
+            set_sz(&mut errors, "DisplayIcon", &icon_loc);
+            set_sz(&mut errors, "InstallLocation", &install_dir.to_string_lossy());
+            set_sz(&mut errors, "UninstallString", &uninst_cmd);
+            set_sz(&mut errors, "QuietUninstallString", &quiet_uninst_cmd);
+            set_dword(&mut errors, "EstimatedSize", est_kb);
+            set_dword(&mut errors, "NoModify", 1);
+            set_dword(&mut errors, "NoRepair", 1);
 
             let _ = RegCloseKey(hkey);
 
             // Also register Singularity Browser in HKCU Default Programs so Windows Settings →
             // Default apps lists Singularity immediately after installation (no UAC needed).
-            let write_key_sz = |path: &str, name: Option<&str>, val: &str| {
+            let write_key_sz = |errors: &mut Vec<String>, path: &str, name: Option<&str>, val: &str| {
                 let p_w = to_wide(path);
                 let mut kh = HKEY::default();
-                if RegCreateKeyExW(
+                let crc = RegCreateKeyExW(
                     HKEY_CURRENT_USER,
                     PCWSTR(p_w.as_ptr()),
                     None,
@@ -2579,29 +2770,37 @@ mod win32_ops {
                     None,
                     &mut kh,
                     None,
-                )
-                .0 == 0
-                {
-                    let n_w = name.map(to_wide);
-                    let v_w = to_wide(val);
-                    let bytes = core::slice::from_raw_parts(
-                        v_w.as_ptr() as *const u8,
-                        v_w.len().saturating_mul(2),
-                    );
-                    let _ = RegSetValueExW(
-                        kh,
-                        n_w.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
-                        None,
-                        REG_SZ,
-                        Some(bytes),
-                    );
-                    let _ = RegCloseKey(kh);
+                );
+                if crc.0 != 0 {
+                    errors.push(format!("{path}: Win32 error {}", crc.0));
+                    return;
                 }
+                let n_w = name.map(to_wide);
+                let v_w = to_wide(val);
+                let bytes = core::slice::from_raw_parts(
+                    v_w.as_ptr() as *const u8,
+                    v_w.len().saturating_mul(2),
+                );
+                let src = RegSetValueExW(
+                    kh,
+                    n_w.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+                    None,
+                    REG_SZ,
+                    Some(bytes),
+                );
+                if src.0 != 0 {
+                    errors.push(format!(
+                        "{path}\\{}: Win32 error {}",
+                        name.unwrap_or("(Default)"),
+                        src.0
+                    ));
+                }
+                let _ = RegCloseKey(kh);
             };
-            let write_key_dword = |path: &str, name: &str, val: u32| {
+            let write_key_dword = |errors: &mut Vec<String>, path: &str, name: &str, val: u32| {
                 let p_w = to_wide(path);
                 let mut kh = HKEY::default();
-                if RegCreateKeyExW(
+                let crc = RegCreateKeyExW(
                     HKEY_CURRENT_USER,
                     PCWSTR(p_w.as_ptr()),
                     None,
@@ -2611,14 +2810,18 @@ mod win32_ops {
                     None,
                     &mut kh,
                     None,
-                )
-                .0 == 0
-                {
-                    let n_w = to_wide(name);
-                    let bytes = val.to_le_bytes();
-                    let _ = RegSetValueExW(kh, PCWSTR(n_w.as_ptr()), None, REG_DWORD, Some(&bytes));
-                    let _ = RegCloseKey(kh);
+                );
+                if crc.0 != 0 {
+                    errors.push(format!("{path}: Win32 error {}", crc.0));
+                    return;
                 }
+                let n_w = to_wide(name);
+                let bytes = val.to_le_bytes();
+                let src = RegSetValueExW(kh, PCWSTR(n_w.as_ptr()), None, REG_DWORD, Some(&bytes));
+                if src.0 != 0 {
+                    errors.push(format!("{path}\\{name}: Win32 error {}", src.0));
+                }
+                let _ = RegCloseKey(kh);
             };
             let delete_key_value = |path: &str, name: &str| {
                 let p_w = to_wide(path);
@@ -2641,36 +2844,40 @@ mod win32_ops {
             let open_cmd = format!("\"{}\" -- \"%1\"", exe_path.display());
             let app_desc = "Privacy-hardened Pure Chromium browser with built-in uBlock Shield, encrypted Vault, and Mullvad VPN.";
             let cap = r"Software\Clients\StartMenuInternet\SingularityBrowser\Capabilities";
-            write_key_sz(r"Software\RegisteredApplications", Some("SingularityBrowser"), cap);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser", None, "Singularity Browser");
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\DefaultIcon", None, &icon_loc);
+            write_key_sz(&mut errors, r"Software\RegisteredApplications", Some("SingularityBrowser"), cap);
+            write_key_sz(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser", None, "Singularity Browser");
+            write_key_sz(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser\DefaultIcon", None, &icon_loc);
             // Bare quoted executable path (matching Chrome/Edge/Brave StartMenuInternet registration).
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\shell\open\command", None, &exe_quoted);
-            write_key_dword(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", "IconsVisible", 1);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ReinstallCommand"), &exe_quoted);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ShowIconsCommand"), &exe_quoted);
-            write_key_sz(r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("HideIconsCommand"), &exe_quoted);
-            write_key_sz(cap, Some("ApplicationCompany"), "Singularity Browser");
-            write_key_sz(cap, Some("ApplicationName"), "Singularity Browser");
-            write_key_sz(cap, Some("ApplicationDescription"), app_desc);
-            write_key_sz(cap, Some("ApplicationIcon"), &icon_loc);
-            write_key_dword(cap, "Hidden", 0);
-            write_key_sz(&format!(r"{}\Startmenu", cap), Some("StartMenuInternet"), "SingularityBrowser");
-            for proto in ["http", "https", "ftp", "mailto", "read", "webcal", "singularity"] {
-                write_key_sz(&format!(r"{}\URLAssociations", cap), Some(proto), "SingularityHTML");
+            write_key_sz(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser\shell\open\command", None, &exe_quoted);
+            write_key_dword(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", "IconsVisible", 1);
+            write_key_sz(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ReinstallCommand"), &exe_quoted);
+            write_key_sz(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("ShowIconsCommand"), &exe_quoted);
+            write_key_sz(&mut errors, r"Software\Clients\StartMenuInternet\SingularityBrowser\InstallInfo", Some("HideIconsCommand"), &exe_quoted);
+            write_key_sz(&mut errors, cap, Some("ApplicationCompany"), "Singularity Browser");
+            write_key_sz(&mut errors, cap, Some("ApplicationName"), "Singularity Browser");
+            write_key_sz(&mut errors, cap, Some("ApplicationDescription"), app_desc);
+            write_key_sz(&mut errors, cap, Some("ApplicationIcon"), &icon_loc);
+            write_key_dword(&mut errors, cap, "Hidden", 0);
+            write_key_sz(&mut errors, &format!(r"{}\Startmenu", cap), Some("StartMenuInternet"), "SingularityBrowser");
+            for (proto, prog_id) in [
+                ("http", "SingularityHTML"),
+                ("https", "SingularityHTML"),
+                ("singularity", "SingularityURL"),
+            ] {
+                write_key_sz(&mut errors, &format!(r"{}\URLAssociations", cap), Some(proto), prog_id);
             }
             for ext in [
                 ".htm", ".html", ".shtml", ".xht", ".xhtm", ".xhtml", ".mht", ".mhtm", ".mhtml",
                 ".svg", ".svgz", ".webp", ".avif", ".xml",
             ] {
-                write_key_sz(&format!(r"{}\FileAssociations", cap), Some(ext), "SingularityHTML");
-                write_key_sz(&format!(r"Software\Classes\{}\OpenWithProgids", ext), Some("SingularityHTML"), "");
-                write_key_sz(r"Software\Classes\Applications\singularity.exe\SupportedTypes", Some(ext), "");
+                write_key_sz(&mut errors, &format!(r"{}\FileAssociations", cap), Some(ext), "SingularityHTML");
+                write_key_sz(&mut errors, &format!(r"Software\Classes\{}\OpenWithProgids", ext), Some("SingularityHTML"), "");
+                write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\SupportedTypes", Some(ext), "");
             }
-            write_key_sz(&format!(r"{}\FileAssociations", cap), Some(".pdf"), "SingularityPDF");
-            write_key_sz(r"Software\Classes\.pdf\OpenWithProgids", Some("SingularityPDF"), "");
+            write_key_sz(&mut errors, &format!(r"{}\FileAssociations", cap), Some(".pdf"), "SingularityPDF");
+            write_key_sz(&mut errors, r"Software\Classes\.pdf\OpenWithProgids", Some("SingularityPDF"), "");
             delete_key_value(r"Software\Classes\.pdf\OpenWithProgids", "SingularityHTML");
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\SupportedTypes", Some(".pdf"), "");
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\SupportedTypes", Some(".pdf"), "");
             for (mime, prog_id) in [
                 ("text/html", "SingularityHTML"),
                 ("application/xhtml+xml", "SingularityHTML"),
@@ -2679,7 +2886,7 @@ mod win32_ops {
                 ("image/avif", "SingularityHTML"),
                 ("application/pdf", "SingularityPDF"),
             ] {
-                write_key_sz(&format!(r"{}\MIMEAssociations", cap), Some(mime), prog_id);
+                write_key_sz(&mut errors, &format!(r"{}\MIMEAssociations", cap), Some(mime), prog_id);
             }
 
             for (prog_id, friendly) in [
@@ -2688,33 +2895,40 @@ mod win32_ops {
                 ("SingularityURL", "Singularity URL"),
             ] {
                 let cls = format!(r"Software\Classes\{}", prog_id);
-                write_key_sz(&cls, None, friendly);
+                write_key_sz(&mut errors, &cls, None, friendly);
                 delete_key_value(&cls, "URL Protocol");
-                write_key_sz(&format!(r"{}\DefaultIcon", cls), None, &icon_loc);
-                write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationCompany"), "Singularity Browser");
-                write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationName"), "Singularity Browser");
-                write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationDescription"), app_desc);
-                write_key_sz(&format!(r"{}\Application", cls), Some("ApplicationIcon"), &icon_loc);
-                write_key_sz(&format!(r"{}\Application", cls), Some("AppUserModelId"), "Singularity.Browser");
-                write_key_sz(&format!(r"{}\shell\open\command", cls), None, &open_cmd);
+                write_key_sz(&mut errors, &format!(r"{}\DefaultIcon", cls), None, &icon_loc);
+                write_key_sz(&mut errors, &format!(r"{}\Application", cls), Some("ApplicationCompany"), "Singularity Browser");
+                write_key_sz(&mut errors, &format!(r"{}\Application", cls), Some("ApplicationName"), "Singularity Browser");
+                write_key_sz(&mut errors, &format!(r"{}\Application", cls), Some("ApplicationDescription"), app_desc);
+                write_key_sz(&mut errors, &format!(r"{}\Application", cls), Some("ApplicationIcon"), &icon_loc);
+                write_key_sz(&mut errors, &format!(r"{}\Application", cls), Some("AppUserModelId"), "Singularity.Browser");
+                write_key_sz(&mut errors, &format!(r"{}\shell\open\command", cls), None, &open_cmd);
             }
-            write_key_sz(r"Software\Classes\singularity", None, "URL:Singularity Protocol");
-            write_key_sz(r"Software\Classes\singularity", Some("URL Protocol"), "");
-            write_key_sz(r"Software\Classes\singularity\DefaultIcon", None, &icon_loc);
-            write_key_sz(r"Software\Classes\singularity\shell\open\command", None, &open_cmd);
-            write_key_sz(r"Software\Classes\Applications\singularity.exe", Some("FriendlyAppName"), "Singularity Browser");
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\DefaultIcon", None, &icon_loc);
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationCompany"), "Singularity Browser");
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationName"), "Singularity Browser");
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationDescription"), app_desc);
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationIcon"), &icon_loc);
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\Application", Some("AppUserModelId"), "Singularity.Browser");
-            write_key_sz(r"Software\Classes\Applications\singularity.exe\shell\open\command", None, &open_cmd);
+            write_key_sz(&mut errors, r"Software\Classes\singularity", None, "URL:Singularity Protocol");
+            write_key_sz(&mut errors, r"Software\Classes\singularity", Some("URL Protocol"), "");
+            write_key_sz(&mut errors, r"Software\Classes\singularity\DefaultIcon", None, &icon_loc);
+            write_key_sz(&mut errors, r"Software\Classes\singularity\shell\open\command", None, &open_cmd);
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe", Some("FriendlyAppName"), "Singularity Browser");
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\DefaultIcon", None, &icon_loc);
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationCompany"), "Singularity Browser");
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationName"), "Singularity Browser");
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationDescription"), app_desc);
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\Application", Some("ApplicationIcon"), &icon_loc);
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\Application", Some("AppUserModelId"), "Singularity.Browser");
+            write_key_sz(&mut errors, r"Software\Classes\Applications\singularity.exe\shell\open\command", None, &open_cmd);
             let app_paths = r"Software\Microsoft\Windows\CurrentVersion\App Paths\singularity.exe";
-            write_key_sz(app_paths, None, &exe_path.display().to_string());
+            write_key_sz(&mut errors, app_paths, None, &exe_path.display().to_string());
             if let Some(dir) = exe_path.parent() {
-                write_key_sz(app_paths, Some("Path"), &dir.display().to_string());
+                write_key_sz(&mut errors, app_paths, Some("Path"), &dir.display().to_string());
             }
+            if !errors.is_empty() {
+                return Err(format!(
+                    "Failed registering Singularity in Windows Registry ({})",
+                    errors.into_iter().take(4).collect::<Vec<_>>().join("; ")
+                ));
+            }
+            Ok(())
         }
     }
 

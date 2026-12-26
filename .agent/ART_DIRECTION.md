@@ -15,10 +15,11 @@ Singularity marie l'ergonomie immédiatement familière d'un **navigateur classi
 
 ---
 
-## 2. Les 6 Thèmes Cosmiques 3D (`:root[data-theme="..."]`)
+## 2. Les 10 Thèmes 3D (`:root[data-theme="..."]`) & 3 Modes de Surface
 
-Chaque thème redéfinit l'intégralité des tokens de surface (`--bar-tabstrip-bg`, `--bar-toolbar-bg`, `--bg-tabstrip`, `--bg-toolbar`, `--page-bg`, `--page-sidebar`, `--glass-panel`), la couleur d'accent (`--gold-core`, `--gold-bright`, `--border-warm`) et les uniformes du shader 3D :
+Définis dans `crates/singularity-ui/assets/ui/styles.css` (L50–L282) et `crates/singularity-ui/assets/ui/app.js` (`COSMIC_THEMES`, L6100–L6244). Chaque thème redéfinit l'intégralité des tokens de surface (`--bar-tabstrip-bg`, `--bar-toolbar-bg`, `--bg-tabstrip`, `--bg-toolbar`, `--page-bg`, `--page-sidebar`, `--glass-panel`), la couleur d'accent (`--gold-core`, `--gold-bright`, `--border-warm`) et les uniformes du shader 3D :
 
+### Thèmes cosmiques (6)
 | ID thème | Nom | Palette d'accent | Fond barre 1 / barre 2 (`bar-only`) |
 | :--- | :--- | :--- | :--- |
 | `singularity` *(défaut)* | Gargantua (Trou Noir 3D) | Or solaire `#f0b254` / `#ffdf9e` | `#07080c` / `#10121a` |
@@ -28,13 +29,28 @@ Chaque thème redéfinit l'intégralité des tokens de surface (`--bar-tabstrip-
 | `eclipse` | Éclipse Sanguine | Cramoisi `#ff4d5e` / `#ffadb6` | `#0f0508` / `#1c0b0f` |
 | `aurore` | Aurore Émeraude | Émeraude `#34d399` / `#a7f3d0` | `#040e0a` / `#0a1b14` |
 
-> **Règle d'or thèmes :** toute nouvelle surface UI doit utiliser les CSS custom properties (`var(--page-bg)`, `var(--gold-core)`, `var(--border-warm)`, `var(--bg-toolbar)`, etc.) et jamais de couleurs en dur incompatibles avec les 6 thèmes.
+### Thèmes nature (4)
+| ID thème | Nom | Palette d'accent | Fond barre 1 / barre 2 (`bar-only`) |
+| :--- | :--- | :--- | :--- |
+| `foret` | Forêt Émeraude (`Emerald Forest`) | Vert pin `#4ade80` / `#bbf7d0` | `#060e08` / `#0d1d12` |
+| `ocean` | Océan Profond (`Deep Ocean`) | Bleu océan `#38bdf8` / `#bae6fd` | `#050c17` / `#0c1b30` |
+| `riviere` | Rivière Cristalline (`Crystal River`) | Turquoise `#2dd4bf` / `#99f6e4` | `#051112` / `#0c2123` |
+| `montagnes` | Montagnes Alpines (`Alpine Mountains`) | Indigo alpin `#818cf8` / `#e0e7ff` | `#0c0e17` / `#181c2c` |
+
+### Modes de surface d'interface (`:root[data-surface="..."]`)
+| Mode | Sélecteur | Rendu |
+| :--- | :--- | :--- |
+| **OLED Pur** *(défaut)* | *(aucun attribut)* | Noir absolu `#000000` (`color-scheme: dark only`) |
+| **Sun Dark** | `:root[data-surface="soleil_dark"]` | Gris ardoise doux (`--void-0: #1b1c1f`, `--page-bg: #202124`) |
+| **Sun Light** | `:root[data-surface="soleil_light"]` | **Mode clair** (`color-scheme: light`, `--void-0: #eef0f4`, `--page-bg: #f3f4f6`, texte `#181a20`) |
+
+> **Règle d'or thèmes :** toute nouvelle surface UI doit utiliser les CSS custom properties (`var(--page-bg)`, `var(--gold-core)`, `var(--border-warm)`, `var(--bg-toolbar)`, etc.) et jamais de couleurs en dur incompatibles avec les **10 thèmes** ni avec le mode clair `soleil_light`.
 
 ---
 
 ## 3. Architecture Chrome Deux Barres (`80px` logiques)
 
-Constantes synchronisées entre Rust (`APPLE_BAR_LOGICAL_HEIGHT = 80.0` dans `server.rs`) et CSS (`--bar-height: 80px` dans `ui_app.rs`) :
+Constantes synchronisées entre Rust (`APPLE_BAR_LOGICAL_HEIGHT = 80.0` dans `crates/singularity-ui/src/server/mod.rs`) et CSS (`--bar-height: 80px` dans `crates/singularity-ui/assets/ui/styles.css`) :
 
 ### Rangée 1 — `.tab-strip-row` (`38px`, `app-region: drag`)
 * **Gauche** : `.traffic-lights` (3 boutons macOS) + `.brand-home-btn` (logo).

@@ -159,35 +159,52 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
     };
     let scheme = to_ascii_lowercase_cow(scheme_raw);
 
-    let (authority_raw, path_and_query) = match rest.find(['/', '?']) {
+    let (authority_raw, path_and_query) = match rest.find(['/', '\\', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
 
-    let authority_lower = to_ascii_lowercase_cow(authority_raw);
-    let (auth_host, auth_port_opt) = if let Some((h, p)) = authority_lower.rsplit_once(':') {
-        if !h.ends_with(']') && h.contains(':') {
-            // Unbracketed IPv6 or malformed multi-colon authority
-            (authority_lower.trim_end_matches('.'), None)
-        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
-            let trimmed_h = h.trim_end_matches('.');
-            match (scheme.as_ref(), p) {
-                ("http", "80") | ("https", "443") => (trimmed_h, None),
-                _ => (trimmed_h, Some(p)),
+    let host_port = authority_raw
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority_raw);
+    let norm_host = normalize_host_cow(authority_raw);
+    let auth_port_opt: Option<u16> = {
+        let port_str_opt = if let Some(after_open) = host_port.strip_prefix('[') {
+            after_open
+                .split_once(']')
+                .and_then(|(_, tail)| tail.strip_prefix(':'))
+        } else if let Some(first_colon) = host_port.find(':') {
+            if host_port.rfind(':') == Some(first_colon) {
+                Some(&host_port[first_colon + 1..])
+            } else {
+                None
             }
         } else {
-            (authority_lower.trim_end_matches('.'), None)
-        }
+            None
+        };
+        port_str_opt
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .filter(|&p| !matches!((scheme.as_ref(), p), ("http", 80) | ("https", 443)))
+    };
+
+    let fallback_authority = to_ascii_lowercase_cow(host_port.trim_end_matches('.'));
+    let host_display: std::borrow::Cow<'_, str> = if norm_host.is_empty() {
+        fallback_authority
+    } else if norm_host.contains(':') && norm_host.parse::<std::net::Ipv6Addr>().is_ok() {
+        std::borrow::Cow::Owned(format!("[{norm_host}]"))
     } else {
-        (authority_lower.trim_end_matches('.'), None)
+        norm_host
     };
     let authority_owned;
     let authority = match auth_port_opt {
         Some(port) => {
-            authority_owned = format!("{auth_host}:{port}");
+            authority_owned = format!("{host_display}:{port}");
             authority_owned.as_str()
         }
-        None => auth_host,
+        None => host_display.as_ref(),
     };
 
     let (path_raw, query_opt) = match path_and_query.split_once('?') {
@@ -195,7 +212,13 @@ pub fn normalize_url_for_dedup(raw_url: &str) -> String {
         None => (path_and_query, None),
     };
 
-    let trimmed_path = path_raw.trim_end_matches('/');
+    let path_sep_norm: std::borrow::Cow<'_, str> =
+        if matches!(scheme.as_ref(), "http" | "https") && path_raw.contains('\\') {
+            std::borrow::Cow::Owned(path_raw.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(path_raw)
+        };
+    let trimmed_path = path_sep_norm.trim_end_matches('/');
     let normalized_path = if trimmed_path.is_empty() {
         "/"
     } else {

@@ -196,10 +196,26 @@ impl DeviceRegistry {
     }
 
     /// Registers or updates a device entry. If the device or its public key was previously revoked,
-    /// revocation is strictly preserved.
-    pub fn register_device(&mut self, mut info: SyncDeviceInfo) {
+    /// revocation is strictly preserved. Refuses to overwrite the pinned Ed25519 public key of an
+    /// already-enrolled active device (prefer [`Self::try_register_device`] to observe errors).
+    pub fn register_device(&mut self, info: SyncDeviceInfo) {
+        let _ = self.try_register_device(info);
+    }
+
+    /// Registers or updates a device entry, returning [`TransportError::DeviceKeyMismatch`] if an
+    /// already-enrolled active `device_id` presents a different Ed25519 public key.
+    pub fn try_register_device(&mut self, mut info: SyncDeviceInfo) -> Result<(), TransportError> {
         let normalized_pk = info.ed25519_pubkey_hex.to_ascii_lowercase();
         if let Some(existing) = self.devices.get(&info.device_id) {
+            if !existing.revoked
+                && !existing.ed25519_pubkey_hex.is_empty()
+                && !bool::from(ct_eq_ascii_ignore_case(
+                    existing.ed25519_pubkey_hex.as_bytes(),
+                    info.ed25519_pubkey_hex.as_bytes(),
+                ))
+            {
+                return Err(TransportError::DeviceKeyMismatch(info.device_id));
+            }
             if existing.revoked {
                 info.revoked = true;
                 info.revoked_at_ms = existing.revoked_at_ms;
@@ -215,6 +231,7 @@ impl DeviceRegistry {
             self.revoked_pubkeys.insert(normalized_pk);
         }
         self.devices.insert(info.device_id.clone(), info);
+        Ok(())
     }
 
     /// Permanently marks `device_id` (and its Ed25519 public key) as revoked so future envelopes
@@ -331,11 +348,56 @@ mod replay_guard_entries_serde {
     }
 }
 
-/// Monotonic sequence tracker preventing replay attacks per `(device_id, stream)`.
+const REPLAY_WINDOW_BITS: u64 = 128;
+
+mod replay_guard_windows_serde {
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<String, BTreeMap<String, u128>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let total_len: usize = map.values().map(BTreeMap::len).sum();
+        let mut seq = serializer.serialize_seq(Some(total_len))?;
+        for (dev, streams) in map {
+            for (stream, &mask) in streams {
+                seq.serialize_element(&(dev.as_str(), stream.as_str(), format!("{mask:032x}")))?;
+            }
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, BTreeMap<String, u128>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<(String, String, String)>::deserialize(deserializer)?;
+        let mut map: BTreeMap<String, BTreeMap<String, u128>> = BTreeMap::new();
+        for (dev, stream, mask_hex) in entries {
+            let mask = u128::from_str_radix(&mask_hex, 16)
+                .map_err(|e| serde::de::Error::custom(format!("invalid replay window hex: {e}")))?;
+            let entry = map.entry(dev).or_default().entry(stream).or_insert(0);
+            *entry |= mask;
+        }
+        Ok(map)
+    }
+}
+
+/// Sliding-window anti-replay tracker preventing replay attacks per `(device_id, stream)` while
+/// tolerating out-of-order incremental delivery within the trailing 128-sequence window.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayGuard {
     #[serde(with = "replay_guard_entries_serde")]
     last_seen: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default, with = "replay_guard_windows_serde")]
+    seen_windows: BTreeMap<String, BTreeMap<String, u128>>,
 }
 
 impl ReplayGuard {
@@ -351,18 +413,50 @@ impl ReplayGuard {
             .unwrap_or(0)
     }
 
-    /// Checks whether `seq` is strictly greater than the last accepted sequence number.
+    fn window_for(&self, device_id: &str, stream: &str) -> u128 {
+        if let Some(&mask) = self
+            .seen_windows
+            .get(device_id)
+            .and_then(|streams| streams.get(stream))
+        {
+            return mask;
+        }
+        // Legacy snapshots without `seen_windows` treated all seqs <= last_seen as accepted.
+        if self.last_seen_seq(device_id, stream) > 0 {
+            u128::MAX
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` if `seq` has already been accepted or has fallen behind the sliding window.
+    pub fn is_seen(&self, device_id: &str, stream: &str, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let last = self.last_seen_seq(device_id, stream);
+        if last == 0 || seq > last {
+            return false;
+        }
+        let diff = last - seq;
+        if diff >= REPLAY_WINDOW_BITS {
+            return true;
+        }
+        (self.window_for(device_id, stream) & (1u128 << diff)) != 0
+    }
+
+    /// Checks whether `seq` is valid and unseen (either newer than `last_seen` or an unfilled slot
+    /// inside the trailing 128-sequence sliding window).
     pub fn check(&self, device_id: &str, stream: &str, seq: u64) -> Result<(), TransportError> {
         if seq == 0 {
             return Err(TransportError::ZeroSequenceNumber);
         }
-        let last = self.last_seen_seq(device_id, stream);
-        if seq <= last {
+        if self.is_seen(device_id, stream, seq) {
             return Err(TransportError::ReplayDetected {
                 device_id: device_id.to_string(),
                 stream: stream.to_string(),
                 received_seq: seq,
-                last_seen_seq: last,
+                last_seen_seq: self.last_seen_seq(device_id, stream),
             });
         }
         Ok(())
@@ -370,19 +464,37 @@ impl ReplayGuard {
 
     /// Records `seq` as accepted. Must only be called AFTER signature & AEAD verification succeed.
     pub fn commit(&mut self, device_id: &str, stream: &str, seq: u64) {
-        if let Some(streams) = self.last_seen.get_mut(device_id) {
-            if let Some(entry) = streams.get_mut(stream) {
-                if seq > *entry {
-                    *entry = seq;
-                }
-            } else {
-                streams.insert(stream.to_string(), seq);
-            }
-        } else {
-            let mut streams = BTreeMap::new();
-            streams.insert(stream.to_string(), seq);
-            self.last_seen.insert(device_id.to_string(), streams);
+        if seq == 0 {
+            return;
         }
+        let current_last = self.last_seen_seq(device_id, stream);
+        let current_window = self.window_for(device_id, stream);
+        let (new_last, new_window) = if current_last == 0 {
+            (seq, 1u128)
+        } else if seq > current_last {
+            let shift = seq - current_last;
+            let shifted = if shift >= REPLAY_WINDOW_BITS {
+                1u128
+            } else {
+                (current_window << shift) | 1u128
+            };
+            (seq, shifted)
+        } else {
+            let diff = current_last - seq;
+            if diff >= REPLAY_WINDOW_BITS {
+                return;
+            }
+            (current_last, current_window | (1u128 << diff))
+        };
+
+        self.last_seen
+            .entry(device_id.to_string())
+            .or_default()
+            .insert(stream.to_string(), new_last);
+        self.seen_windows
+            .entry(device_id.to_string())
+            .or_default()
+            .insert(stream.to_string(), new_window);
     }
 }
 
@@ -1296,8 +1408,10 @@ impl LanSyncTransport {
         envelope: &SealedSyncEnvelope,
         recipient_x25519_pub: &X25519PublicKey,
     ) -> Result<Vec<u8>, TransportError> {
-        let mut plaintext = serde_json::to_vec(envelope)
-            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        let mut plaintext = Zeroizing::new(
+            serde_json::to_vec(envelope)
+                .map_err(|e| TransportError::Serialization(e.to_string()))?,
+        );
         if plaintext.len() > MAX_ENVELOPE_WIRE_BYTES {
             return Err(TransportError::MalformedFrame(
                 "Envelope exceeds maximum TCP frame size".into(),
@@ -1324,7 +1438,7 @@ impl LanSyncTransport {
 
         let cipher = XChaCha20Poly1305::new(Key::from_slice(wire_key.as_ref()));
         let tag = cipher
-            .encrypt_in_place_detached(XNonce::from_slice(&xnonce_bytes), &aad, &mut plaintext)
+            .encrypt_in_place_detached(XNonce::from_slice(&xnonce_bytes), &aad, &mut plaintext[..])
             .map_err(|_| TransportError::EncryptionFailed)?;
 
         let body_len = 32usize
@@ -1336,7 +1450,7 @@ impl LanSyncTransport {
         frame.extend_from_slice(&(body_len as u32).to_be_bytes());
         frame.extend_from_slice(eph_pub.as_bytes());
         frame.extend_from_slice(&xnonce_bytes);
-        frame.extend_from_slice(&plaintext);
+        frame.extend_from_slice(&plaintext[..]);
         frame.extend_from_slice(tag.as_slice());
         Ok(frame)
     }
@@ -1359,7 +1473,7 @@ impl LanSyncTransport {
         xnonce_bytes.copy_from_slice(&body[32..56]);
         let ct_end = body.len() - 16;
         let tag = Tag::from_slice(&body[ct_end..]);
-        let mut buffer = body[56..ct_end].to_vec();
+        let mut buffer = Zeroizing::new(body[56..ct_end].to_vec());
 
         let eph_pub = X25519PublicKey::from(eph_pub_bytes);
         let local_pub = X25519PublicKey::from(local_x25519_secret);
@@ -1375,10 +1489,10 @@ impl LanSyncTransport {
 
         let cipher = XChaCha20Poly1305::new(Key::from_slice(wire_key.as_ref()));
         cipher
-            .decrypt_in_place_detached(XNonce::from_slice(&xnonce_bytes), &aad, &mut buffer, tag)
+            .decrypt_in_place_detached(XNonce::from_slice(&xnonce_bytes), &aad, &mut buffer[..], tag)
             .map_err(|_| TransportError::DecryptionFailed)?;
 
-        let envelope: SealedSyncEnvelope = serde_json::from_slice(&buffer)
+        let envelope: SealedSyncEnvelope = serde_json::from_slice(&buffer[..])
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
         Ok(envelope)
     }

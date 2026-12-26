@@ -1352,24 +1352,45 @@ fn schedule_preconnect_dns_warmup(
         map.insert(norm, now);
     }
 
-    static WARMUP_TX: OnceLock<std::sync::mpsc::SyncSender<DnsWarmupJob>> = OnceLock::new();
-    let tx = WARMUP_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<DnsWarmupJob>(64);
-        let _ = std::thread::Builder::new()
-            .name("singularity-preconnect-dns".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let _ = resolve_host(&job.kill_switch, &job.host, job.port);
+    static WARMUP_TX: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<DnsWarmupJob>>>> =
+        OnceLock::new();
+    let slot_mutex = WARMUP_TX.get_or_init(|| Mutex::new(None));
+    let tx = {
+        let mut slot = lock_recover(slot_mutex);
+        if let Some(ref existing) = *slot {
+            existing.clone()
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<DnsWarmupJob>(64);
+            match std::thread::Builder::new()
+                .name("singularity-preconnect-dns".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let _ = resolve_host(&job.kill_switch, &job.host, job.port);
+                    }
+                }) {
+                Ok(_) => {
+                    *slot = Some(tx.clone());
+                    tx
                 }
-            });
-        tx
-    });
-    let _ = tx.try_send(DnsWarmupJob {
+                Err(err) => {
+                    eprintln!(
+                        "[singularity] Failed spawning singularity-preconnect-dns worker: {}",
+                        err
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(DnsWarmupJob {
         kill_switch,
         host,
         port,
-    });
+    }) {
+        eprintln!("[singularity] singularity-preconnect-dns channel disconnected; resetting sender");
+        *lock_recover(slot_mutex) = None;
+    }
 }
 
 fn route_affects_state_snapshot(path: &str) -> bool {
@@ -2259,8 +2280,7 @@ fn dispatch_state_and_profile_routes(
                     }
                 }
                 if let Some(pb) = private_mode_update {
-                    shell.private_browsing_active = pb;
-                    cfg.set_private_browsing_hint(pb);
+                    cfg.set_private_browsing_active(&mut shell, pb);
                     if !pb {
                         shell.core.download_manager.purge_ephemeral_private();
                     }

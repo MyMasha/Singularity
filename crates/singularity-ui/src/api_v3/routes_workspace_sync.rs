@@ -21,6 +21,10 @@ const MAX_TRANSLATE_SEGMENTS: usize = 500;
 const MAX_SAVED_THEMES: usize = 64;
 const MAX_SITE_BOOSTS: usize = 256;
 const MAX_WEB_PANELS: usize = 64;
+const MAX_WORKSPACES: usize = 64;
+const MAX_WORKSPACE_TABS: usize = 512;
+const MAX_WORKSPACE_GROUPS: usize = 64;
+const MAX_WORKSPACE_ROUTING_DOMAINS: usize = 64;
 
 fn effective_bindings_map(shell: &SingularityBrowserShell) -> HashMap<String, String> {
     shell
@@ -38,16 +42,17 @@ fn store_sync_chain(
     device_name: &str,
     now: u64,
 ) -> Result<(), String> {
-    if !shell.private_browsing_active {
-        let record = PersistedSyncChainRecord {
-            permanent_phrase: permanent_words.as_str().to_string(),
-            device_name: device_name.to_string(),
-            platform: std::env::consts::OS.to_string(),
-            created_unix: now,
-            state: Some(engine.export_persisted_state()),
-        };
-        shell.roaming.save_sync_chain(&record)?;
+    if shell.private_browsing_active {
+        return Err("Sync chain cannot be modified in private browsing mode".to_string());
     }
+    let record = PersistedSyncChainRecord {
+        permanent_phrase: permanent_words.as_str().to_string(),
+        device_name: device_name.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        created_unix: now,
+        state: Some(engine.export_persisted_state()),
+    };
+    shell.roaming.save_sync_chain(&record)?;
     shell.sync_engine = Some(engine);
     Ok(())
 }
@@ -110,6 +115,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 32,
                 false,
             ));
+            if !singularity_browser_data::appearance::theme::is_valid_hex_color(color) {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid color: expected strict CSS hex color (#RGB, #RGBA, #RRGGBB, or #RRGGBBAA)",
+                ));
+            }
             let theme = jstr_opt(&body, "theme_id")
                 .filter(|t| is_valid_theme_id(t))
                 .unwrap_or("singularity");
@@ -122,6 +133,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             match res {
                 Ok((prof, save_fn)) => {
+                    super::invalidate_omnibox_mirror();
                     save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "profile": prof }))
                 }
@@ -145,6 +157,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             match res {
                 Ok((prof, save_fn)) => {
+                    super::invalidate_omnibox_mirror();
                     save_fn();
                     ok_json(&serde_json::json!({ "ok": true, "profile": prof }))
                 }
@@ -177,6 +190,23 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let body = try_resp!(ctx.post_json());
             let ws: WorkspaceRecord = try_resp!(deserialize_json(body, "Invalid WorkspaceRecord"));
             try_resp!(validate_nonempty_str(&ws.id, "id", 128));
+            try_resp!(validate_bounded_str(&ws.name, "name", 128, false));
+            try_resp!(validate_bounded_str(&ws.icon, "icon", 64, false));
+            if !singularity_browser_data::appearance::theme::is_valid_hex_color(&ws.accent_hex) {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Invalid workspace accent_hex: expected strict CSS hex color",
+                ));
+            }
+            if ws.tabs.len() > MAX_WORKSPACE_TABS
+                || ws.groups.len() > MAX_WORKSPACE_GROUPS
+                || ws.routing_domains.len() > MAX_WORKSPACE_ROUTING_DOMAINS
+            {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Workspace exceeds maximum tabs, groups, or routing_domains limit",
+                ));
+            }
             for tab in &ws.tabs {
                 let turl = tab.url.trim();
                 if turl.is_empty() || turl.eq_ignore_ascii_case("about:blank") {
@@ -198,13 +228,71 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 }
             }
             let mut shell = ctx.lock_shell();
+            let ws_id = ws.id.clone();
+            let prev = shell
+                .workspaces()
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_id)
+                .cloned();
+            if prev.is_none() && shell.workspaces().workspaces.len() >= MAX_WORKSPACES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Maximum number of workspaces reached",
+                ));
+            }
             match shell.workspaces().upsert_workspace(ws) {
                 Ok(()) => {
-                    let _ = shell.save_workspaces();
+                    if let Err(e) = shell.save_workspaces() {
+                        let store = shell.workspaces();
+                        if let Some(old) = prev {
+                            let _ = store.upsert_workspace(old);
+                        } else {
+                            store.workspaces.retain(|w| w.id != ws_id);
+                        }
+                        return Some(err_json(
+                            "500 Internal Server Error",
+                            format!("Failed to persist workspaces: {}", e),
+                        ));
+                    }
                     ok_true()
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
+        }
+        "/api/workspaces/delete" => {
+            let body = try_resp!(ctx.post_json());
+            let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128));
+            let mut shell = ctx.lock_shell();
+            let Some(pos) = shell
+                .workspaces()
+                .workspaces
+                .iter()
+                .position(|w| w.id == id)
+            else {
+                return Some(err_json("404 Not Found", "Workspace not found"));
+            };
+            let prev_active = shell.workspaces().active_workspace_id.clone();
+            let removed = shell.workspaces().workspaces.remove(pos);
+            if shell.workspaces().active_workspace_id == id {
+                let next_active = shell
+                    .workspaces()
+                    .workspaces
+                    .first()
+                    .map(|w| w.id.clone())
+                    .unwrap_or_default();
+                shell.workspaces().active_workspace_id = next_active;
+            }
+            if let Err(e) = shell.save_workspaces() {
+                let store = shell.workspaces();
+                store.workspaces.insert(pos, removed);
+                store.active_workspace_id = prev_active;
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist workspaces: {}", e),
+                ));
+            }
+            ok_true()
         }
         "/api/workspaces/closed_stack" => {
             let mut shell = ctx.lock_shell();
@@ -747,6 +835,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/sync/create_chain" => {
             let body = try_resp!(ctx.post_json());
+            if ctx.lock_shell().private_browsing_active {
+                return Some(err_json(
+                    "403 Forbidden",
+                    "Sync chain cannot be modified in private browsing mode",
+                ));
+            }
             let raw_name = jstr_or(&body, "device_name", "Singularity Desktop").trim();
             let device_name = if raw_name.is_empty() {
                 "Singularity Desktop"
@@ -790,6 +884,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/sync/join_chain" => {
             try_resp!(ctx.require_post());
+            if ctx.lock_shell().private_browsing_active {
+                return Some(err_json(
+                    "403 Forbidden",
+                    "Sync chain cannot be modified in private browsing mode",
+                ));
+            }
             #[derive(Default, serde::Deserialize)]
             struct JoinChainReq {
                 #[serde(default)]
@@ -886,7 +986,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 sync.set_collection_enabled(kind, enabled);
                 sync.is_collection_enabled(kind)
             };
-            let _ = persist_active_sync_chain(&shell);
+            if let Err(err) = persist_active_sync_chain(&shell) {
+                return Some(err_json("500 Internal Server Error", err));
+            }
             ok_json(&serde_json::json!({
                 "ok": true,
                 "enabled": effective_enabled
@@ -938,7 +1040,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             match envelope_res {
                 Ok(env) => {
-                    let _ = persist_active_sync_chain(&shell);
+                    if let Err(err) = persist_active_sync_chain(&shell) {
+                        return Some(err_json("500 Internal Server Error", err));
+                    }
                     ok_json(&serde_json::json!({ "ok": true, "envelope": env }))
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),

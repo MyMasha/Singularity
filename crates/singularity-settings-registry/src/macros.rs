@@ -45,6 +45,8 @@ macro_rules! define_settings {
                     constraint: $constraint,
                     chromium_switch: ($switch).map(str::to_string),
                     hot_reloadable: $hot,
+                    sensitive: $crate::schema::is_sensitive_setting_key($key),
+                    experimental: false,
                 });
             }
         )*
@@ -74,9 +76,11 @@ macro_rules! define_parameter_matrix {
                 bool,
             ) = $body;
             let id = $vec.len() + 1;
+            let key = format!("{}.{}", $prefix, suffix);
+            let sensitive = $crate::schema::is_sensitive_setting_key(&key);
             $vec.push($crate::schema::SettingEntry {
                 id,
-                key: format!("{}.{}", $prefix, suffix),
+                key,
                 category: $category,
                 subsystem: $subsystem,
                 title,
@@ -86,6 +90,8 @@ macro_rules! define_parameter_matrix {
                 constraint,
                 chromium_switch: switch,
                 hot_reloadable: hot,
+                sensitive,
+                experimental: false,
             });
         }
     };

@@ -16,17 +16,32 @@ use thiserror::Error;
 const PACK_SIGNING_DOMAIN: &[u8] = b"SINGULARITY-TRANSLATE-PACK-V1";
 const MAX_PACK_MANIFEST_BYTES: u64 = 1024 * 1024; // 1 MiB
 const MAX_PACK_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+const MAX_PACK_ENTRIES: usize = 250_000;
 
-/// Linux `aarch64` `O_NOFOLLOW` flag (`0100000` octal = `0x8000` per
-/// `arch/arm64/include/uapi/asm/fcntl.h`; `0x10000` is `O_DIRECT` on arm64).
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+/// Linux `aarch64`/`arm`/`powerpc`/`powerpc64` `O_NOFOLLOW` flag (`0100000` octal = `0x8000`;
+/// `0x10000` is `O_DIRECT` on arm64).
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    )
+))]
 const O_NOFOLLOW_LINUX_AARCH64: i32 = 0o100000;
 
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, TranslateError> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if meta.file_type().is_symlink()
+        || is_windows_reparse_point(&meta)
+        || !meta.file_type().is_file()
+    {
         return Err(TranslateError::InvalidPackJson(
-            "Refused symlink or non-regular translation pack file".to_string(),
+            "Refused symlink, reparse point, or non-regular translation pack file".to_string(),
         ));
     }
     if meta.len() > max_bytes {
@@ -36,6 +51,12 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Tra
         });
     }
     let file = fs::File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() || is_windows_reparse_point(&fmeta) {
+        return Err(TranslateError::InvalidPackJson(
+            "Refused non-regular or reparse-point translation pack file handle".to_string(),
+        ));
+    }
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
@@ -76,7 +97,7 @@ fn reject_symlink_or_reparse(path: &Path, expect_dir: bool) -> Result<(), Transl
     Ok(())
 }
 
-fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), TranslateError> {
+fn stage_temp_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<PathBuf, TranslateError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -99,21 +120,44 @@ fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), Transla
     opts.write(true).create_new(true);
     #[cfg(all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000); // O_NOFOLLOW
+        opts.custom_flags(0x20000); // O_NOFOLLOW (libc-verified)
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW_LINUX_AARCH64);
+        opts.custom_flags(O_NOFOLLOW_LINUX_AARCH64); // 0o100000 == 0x8000 (libc-verified)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW on macOS
+        opts.custom_flags(0x0100); // O_NOFOLLOW on Apple & BSD (libc-verified)
     }
 
     let write_res: Result<(), TranslateError> = (|| {
@@ -133,6 +177,14 @@ fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), Transla
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    Ok(tmp_path)
+}
+
+fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), TranslateError> {
+    let parent = path.parent().ok_or_else(|| {
+        TranslateError::InvalidPackJson("Target pack file path has no parent directory".to_string())
+    })?;
+    let tmp_path = stage_temp_regular_file_no_symlink(path, data)?;
 
     // Re-verify target & parent immediately before atomic rename
     if let Err(err) = reject_symlink_or_reparse(parent, true)
@@ -146,6 +198,77 @@ fn write_regular_file_no_symlink(path: &Path, data: &[u8]) -> Result<(), Transla
         let _ = fs::remove_file(&tmp_path);
         return Err(TranslateError::Io(err));
     }
+    Ok(())
+}
+
+/// Stages both payload and manifest temp files before replacing either destination, and rolls
+/// back the payload file if renaming the manifest fails so an existing pack is never bricked.
+fn write_pack_files_atomic(
+    payload_path: &Path,
+    payload_bytes: &[u8],
+    manifest_path: &Path,
+    manifest_bytes: &[u8],
+) -> Result<(), TranslateError> {
+    let parent = payload_path.parent().ok_or_else(|| {
+        TranslateError::InvalidPackJson("Target pack file path has no parent directory".to_string())
+    })?;
+    reject_symlink_or_reparse(parent, true)?;
+    reject_symlink_or_reparse(payload_path, false)?;
+    reject_symlink_or_reparse(manifest_path, false)?;
+
+    let payload_tmp = stage_temp_regular_file_no_symlink(payload_path, payload_bytes)?;
+    let manifest_tmp = match stage_temp_regular_file_no_symlink(manifest_path, manifest_bytes) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&payload_tmp);
+            return Err(err);
+        }
+    };
+
+    let prev_payload_exists = fs::symlink_metadata(payload_path).is_ok();
+    let prev_payload_backup = if prev_payload_exists {
+        read_regular_file_bounded(payload_path, MAX_PACK_PAYLOAD_BYTES).ok()
+    } else {
+        None
+    };
+
+    if let Err(err) = reject_symlink_or_reparse(parent, true)
+        .and_then(|()| reject_symlink_or_reparse(payload_path, false))
+        .and_then(|()| reject_symlink_or_reparse(manifest_path, false))
+    {
+        let _ = fs::remove_file(&payload_tmp);
+        let _ = fs::remove_file(&manifest_tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&payload_tmp, payload_path) {
+        let _ = fs::remove_file(&payload_tmp);
+        let _ = fs::remove_file(&manifest_tmp);
+        return Err(TranslateError::Io(err));
+    }
+
+    if let Err(err) = reject_symlink_or_reparse(parent, true)
+        .and_then(|()| reject_symlink_or_reparse(manifest_path, false))
+    {
+        let _ = fs::remove_file(&manifest_tmp);
+        if let Some(old) = prev_payload_backup {
+            let _ = write_regular_file_no_symlink(payload_path, &old);
+        } else if !prev_payload_exists {
+            let _ = fs::remove_file(payload_path);
+        }
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&manifest_tmp, manifest_path) {
+        let _ = fs::remove_file(&manifest_tmp);
+        if let Some(old) = prev_payload_backup {
+            let _ = write_regular_file_no_symlink(payload_path, &old);
+        } else if !prev_payload_exists {
+            let _ = fs::remove_file(payload_path);
+        }
+        return Err(TranslateError::Io(err));
+    }
+
     Ok(())
 }
 
@@ -181,6 +304,32 @@ pub enum PageTranslationAction {
     ManualOnly,
 }
 
+fn deserialize_normalized_sites<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeSet::<String>::deserialize(deserializer)?;
+    let mut normalized = BTreeSet::new();
+    for entry in raw {
+        let host = normalize_host(&entry);
+        if !host.is_empty() {
+            normalized.insert(host);
+        }
+    }
+    Ok(normalized)
+}
+
+#[inline]
+fn host_needs_normalization(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.len() != host.len()
+        || trimmed.ends_with('.')
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_uppercase()
+                || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@' | b'[' | b':')
+        })
+}
+
 /// Persistent local user preferences for offline page and selection translation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationPrefs {
@@ -189,6 +338,7 @@ pub struct TranslationPrefs {
     pub auto_prompt_on_foreign_page: bool,
     pub always_translate_langs: BTreeSet<String>,
     pub never_translate_langs: BTreeSet<String>,
+    #[serde(default, deserialize_with = "deserialize_normalized_sites")]
     pub never_translate_sites: BTreeSet<String>,
     pub selection_popup_enabled: bool,
 }
@@ -237,6 +387,29 @@ impl TranslationPrefs {
         self.never_translate_sites.remove(&normalize_host(host))
     }
 
+    /// Normalizes all stored language codes and site entries in-place.
+    pub fn normalize(&mut self) {
+        self.target_lang = normalize_lang(&self.target_lang);
+        self.always_translate_langs = self
+            .always_translate_langs
+            .iter()
+            .map(|l| normalize_lang(l))
+            .filter(|l| !l.is_empty())
+            .collect();
+        self.never_translate_langs = self
+            .never_translate_langs
+            .iter()
+            .map(|l| normalize_lang(l))
+            .filter(|l| !l.is_empty())
+            .collect();
+        self.never_translate_sites = self
+            .never_translate_sites
+            .iter()
+            .map(|s| normalize_host(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+
     /// Evaluates per-site and per-language rules to decide whether to auto-translate, prompt, or skip.
     pub fn evaluate_page_policy(
         &self,
@@ -253,17 +426,38 @@ impl TranslationPrefs {
         }
 
         let host = normalize_host_cow(site_host);
-        if !host.is_empty()
-            && self.never_translate_sites.iter().any(|raw_blocked| {
-                let blocked = normalize_host_cow(raw_blocked);
-                !blocked.is_empty()
-                    && (host.as_ref() == blocked.as_ref()
-                        || host
-                            .strip_suffix(blocked.as_ref())
-                            .is_some_and(|prefix| prefix.ends_with('.')))
-            })
-        {
-            return PageTranslationAction::NeverTranslateSite;
+        if !host.is_empty() {
+            // Fast path O(depth * log S) for normalized entries stored via setter or serde.
+            let mut matched_site = self.never_translate_sites.contains(host.as_ref());
+            if !matched_site {
+                let mut rest = host.as_ref();
+                while let Some((_, suffix)) = rest.split_once('.') {
+                    if self.never_translate_sites.contains(suffix) {
+                        matched_site = true;
+                        break;
+                    }
+                    rest = suffix;
+                }
+            }
+            // Compatibility fallback only for entries mutated directly through the public field.
+            if !matched_site
+                && self.never_translate_sites.iter().any(|raw_blocked| {
+                    if !host_needs_normalization(raw_blocked) {
+                        return false;
+                    }
+                    let blocked = normalize_host_cow(raw_blocked);
+                    !blocked.is_empty()
+                        && (host.as_ref() == blocked.as_ref()
+                            || host
+                                .strip_suffix(blocked.as_ref())
+                                .is_some_and(|prefix| prefix.ends_with('.')))
+                })
+            {
+                matched_site = true;
+            }
+            if matched_site {
+                return PageTranslationAction::NeverTranslateSite;
+            }
         }
 
         if self.never_translate_langs.contains(detected.as_ref()) {
@@ -456,10 +650,14 @@ impl OfflineLanguagePack {
                 "Payload language pair does not match signed manifest".to_string(),
             ));
         }
+        validate_table_entry_count(&table)?;
 
         let check_dir = |p: &Path, msg: &str| -> Result<(), TranslateError> {
             if let Ok(meta) = fs::symlink_metadata(p) {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
                     return Err(TranslateError::InvalidPackJson(msg.to_string()));
                 }
             }
@@ -468,25 +666,30 @@ impl OfflineLanguagePack {
 
         check_dir(
             &root.join("models"),
-            "Refused symlinked translation models parent directory",
+            "Refused symlinked or reparse-point translation models parent directory",
         )?;
         let dir = Self::models_translate_dir(root);
-        check_dir(&dir, "Refused symlinked translation models directory")?;
+        check_dir(
+            &dir,
+            "Refused symlinked or reparse-point translation models directory",
+        )?;
         fs::create_dir_all(&dir)?;
         let dir_meta = fs::symlink_metadata(&dir)?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        if dir_meta.file_type().is_symlink()
+            || is_windows_reparse_point(&dir_meta)
+            || !dir_meta.file_type().is_dir()
+        {
             return Err(TranslateError::InvalidPackJson(
-                "Refused symlinked translation models directory".to_string(),
+                "Refused symlinked or reparse-point translation models directory".to_string(),
             ));
         }
 
         let payload_path = self.payload_path(root)?;
         let manifest_path = self.manifest_path(root)?;
 
-        write_regular_file_no_symlink(&payload_path, payload_bytes)?;
         let manifest_json = serde_json::to_vec_pretty(self)
             .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
-        write_regular_file_no_symlink(&manifest_path, &manifest_json)?;
+        write_pack_files_atomic(&payload_path, payload_bytes, &manifest_path, &manifest_json)?;
 
         Ok((payload_path, table))
     }
@@ -555,6 +758,16 @@ pub struct LocalTranslationTable {
     pub phrases: BTreeMap<String, String>,
     #[serde(default)]
     pub words: BTreeMap<String, String>,
+}
+
+fn validate_table_entry_count(table: &LocalTranslationTable) -> Result<(), TranslateError> {
+    let total = table.phrases.len().saturating_add(table.words.len());
+    if total > MAX_PACK_ENTRIES {
+        return Err(TranslateError::InvalidPackJson(format!(
+            "Translation table contains {total} entries, exceeding cap of {MAX_PACK_ENTRIES}"
+        )));
+    }
+    Ok(())
 }
 
 const MAX_PHRASE_WINDOW: usize = 5;
@@ -757,6 +970,7 @@ impl OfflineTranslationEngine {
         let dst = normalize_lang(&table.target_lang);
         validate_lang_code(&src)?;
         validate_lang_code(&dst)?;
+        validate_table_entry_count(&table)?;
         let targets = self.lexicons.entry(src.clone()).or_default();
         let entry = targets.entry(dst.clone()).or_insert_with(|| {
             builtin_lexicon(&src, &dst)
@@ -769,6 +983,12 @@ impl OfflineTranslationEngine {
 
     /// Parses and loads a local JSON translation table payload directly into memory.
     pub fn load_table_json(&mut self, json_bytes: &[u8]) -> Result<(), TranslateError> {
+        if (json_bytes.len() as u64) > MAX_PACK_PAYLOAD_BYTES {
+            return Err(TranslateError::PackSizeMismatch {
+                expected: MAX_PACK_PAYLOAD_BYTES,
+                actual: json_bytes.len() as u64,
+            });
+        }
         let table: LocalTranslationTable = serde_json::from_slice(json_bytes)
             .map_err(|e| TranslateError::InvalidPackJson(e.to_string()))?;
         self.load_table(table)
@@ -806,11 +1026,14 @@ impl OfflineTranslationEngine {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(TranslateError::Io(e)),
         };
-        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        if dir_meta.file_type().is_symlink()
+            || is_windows_reparse_point(&dir_meta)
+            || !dir_meta.file_type().is_dir()
+        {
             return Ok(0);
         }
 
-        let mut loaded = 0usize;
+        let mut manifest_paths: Vec<PathBuf> = Vec::new();
         for entry_res in fs::read_dir(&dir)? {
             let Ok(entry) = entry_res else {
                 continue;
@@ -820,9 +1043,14 @@ impl OfflineTranslationEngine {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".pack.json"));
-            if !is_manifest {
-                continue;
+            if is_manifest {
+                manifest_paths.push(path);
             }
+        }
+        manifest_paths.sort();
+
+        let mut loaded = 0usize;
+        for path in manifest_paths {
             let Ok(manifest_bytes) = read_regular_file_bounded(&path, MAX_PACK_MANIFEST_BYTES)
             else {
                 continue;
@@ -1117,8 +1345,8 @@ impl TranslationProvider for TranslationProviderChain {
     fn supported_pairs(&self) -> Vec<(String, String)> {
         let mut set: BTreeSet<(String, String)> = BTreeSet::new();
         for provider in &self.providers {
-            for pair in provider.supported_pairs() {
-                set.insert(pair);
+            for (src, dst) in provider.supported_pairs() {
+                set.insert((normalize_lang(&src), normalize_lang(&dst)));
             }
         }
         set.into_iter().collect()
@@ -1215,6 +1443,98 @@ enum MarkupSegment<'a> {
     Text(&'a str),
 }
 
+struct InlineTagMeta<'a> {
+    name: &'a str,
+    is_closing: bool,
+    is_self_closing: bool,
+}
+
+fn parse_inline_tag_meta(candidate: &str) -> Option<InlineTagMeta<'_>> {
+    let inner = candidate.strip_prefix('<')?.strip_suffix('>')?;
+    if inner.contains('<') {
+        return None;
+    }
+    let (is_closing, after_slash) = if let Some(rest) = inner.strip_prefix('/') {
+        // Reject repeated slashes like `<//foo>`
+        if rest.starts_with('/') {
+            return None;
+        }
+        (true, rest)
+    } else {
+        (false, inner)
+    };
+
+    let bytes = after_slash.as_bytes();
+    if bytes.first().is_none_or(|b| !b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let name_end = bytes
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b':')))
+        .unwrap_or(bytes.len());
+    let name = &after_slash[..name_end];
+    let rest = &after_slash[name_end..];
+
+    if is_closing {
+        if rest.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty() {
+            return Some(InlineTagMeta {
+                name,
+                is_closing: true,
+                is_self_closing: false,
+            });
+        }
+        return None;
+    }
+
+    if let Some(first_ch) = rest.chars().next() {
+        if !(first_ch.is_ascii_whitespace() || first_ch == '/') {
+            return None;
+        }
+    }
+    let trimmed_rest = rest.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (attr_part, is_self_closing) = match trimmed_rest.strip_suffix('/') {
+        Some(before) => (before.trim_end_matches(|c: char| c.is_ascii_whitespace()), true),
+        None => (trimmed_rest, false),
+    };
+    // Avoid swallowing math/prose comparisons such as `x<y and y>z` that contain multiple
+    // whitespace-separated bare words with no `=` attribute assignment.
+    if !attr_part.is_empty()
+        && !attr_part.contains('=')
+        && attr_part.split_ascii_whitespace().nth(1).is_some()
+    {
+        return None;
+    }
+
+    Some(InlineTagMeta {
+        name,
+        is_closing: false,
+        is_self_closing,
+    })
+}
+
+fn find_closing_raw_text_tag(input: &str, start: usize, tag_name: &str) -> usize {
+    let bytes = input.as_bytes();
+    let name_bytes = tag_name.as_bytes();
+    let mut i = start;
+    while i + 2 + name_bytes.len() <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let name_start = i + 2;
+            let name_end = name_start + name_bytes.len();
+            if bytes[name_start..name_end].eq_ignore_ascii_case(name_bytes) {
+                let mut j = name_end;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'>' {
+                    return j + 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    input.len()
+}
+
 fn for_each_markup_segment<'a>(input: &'a str, mut emit: impl FnMut(MarkupSegment<'a>)) {
     let bytes = input.as_bytes();
     if !bytes.contains(&b'<') {
@@ -1229,23 +1549,36 @@ fn for_each_markup_segment<'a>(input: &'a str, mut emit: impl FnMut(MarkupSegmen
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            // Pre-check that the character after optional '/' is ASCII alphabetic before scanning
-            // for '>' so inputs like `"<<<<<...>"` stay strictly O(N).
-            let maybe_tag_start = input[i + 1..]
-                .trim_start_matches('/')
-                .bytes()
-                .next()
+            // Pre-check that the character after optional single '/' is ASCII alphabetic before
+            // scanning for '>' so inputs like `"<<<<<...>"` stay strictly O(N).
+            let after_opt_slash = bytes
+                .get(i + 1)
+                .map(|&b| if b == b'/' { i + 2 } else { i + 1 })
+                .unwrap_or(bytes.len());
+            let maybe_tag_start = bytes
+                .get(after_opt_slash)
                 .is_some_and(|b| b.is_ascii_alphabetic());
             if maybe_tag_start {
-                // Check if this looks like an inline HTML/XML tag: `<tag...>` or `</tag>`
                 if let Some(rel_end) = input[i + 1..].find('>') {
-                    let candidate = &input[i..=i + 1 + rel_end];
-                    if is_inline_html_tag(candidate) {
+                    let tag_end = i + 1 + rel_end + 1;
+                    let candidate = &input[i..tag_end];
+                    if let Some(meta) = parse_inline_tag_meta(candidate) {
                         if i > text_start {
                             emit(MarkupSegment::Text(&input[text_start..i]));
                         }
+                        if !meta.is_closing
+                            && !meta.is_self_closing
+                            && (meta.name.eq_ignore_ascii_case("script")
+                                || meta.name.eq_ignore_ascii_case("style"))
+                        {
+                            let raw_end = find_closing_raw_text_tag(input, tag_end, meta.name);
+                            emit(MarkupSegment::Tag(&input[i..raw_end]));
+                            i = raw_end;
+                            text_start = i;
+                            continue;
+                        }
                         emit(MarkupSegment::Tag(candidate));
-                        i = i + 1 + rel_end + 1;
+                        i = tag_end;
                         text_start = i;
                         continue;
                     }
@@ -1268,18 +1601,6 @@ fn split_inline_markup(input: &str) -> Vec<MarkupSegment<'_>> {
     let mut segments = Vec::new();
     for_each_markup_segment(input, |seg| segments.push(seg));
     segments
-}
-
-fn is_inline_html_tag(candidate: &str) -> bool {
-    let inner = candidate
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or("");
-    let trimmed = inner.trim_start_matches('/');
-    trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 #[derive(Debug, Clone, Copy)]

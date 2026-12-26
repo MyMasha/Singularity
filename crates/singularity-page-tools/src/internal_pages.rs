@@ -1407,10 +1407,13 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     if (!SG_API_BASE) return "";
     try {{
       const u = new URL(SG_API_BASE);
-      if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+      if ((u.protocol === "http:" || u.protocol === "https:") && u.origin !== "null") return u.origin;
     }} catch (_) {{}}
     return "";
   }})();
+  function hasValidRelayOrigin() {{
+    return Boolean(SG_API_ORIGIN && SG_API_ORIGIN !== "null");
+  }}
   const SG_SLUG = "{slug}";
   const SG_DATA = {export_payload_js};
 
@@ -1440,7 +1443,11 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     const clean = String(slug || "").replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
     if (!clean) return;
     if (window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
-      window.parent.postMessage({{ type: "sg-open-internal", slug: clean }}, SG_API_ORIGIN || "*");
+      if (!hasValidRelayOrigin()) {{
+        showErrorBanner("Refused postMessage relay: missing trusted parent origin");
+        return;
+      }}
+      window.parent.postMessage({{ type: "sg-open-internal", slug: clean }}, SG_API_ORIGIN);
     }} else {{
       window.location.href = "browser://" + clean;
     }}
@@ -1451,7 +1458,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
 
   window.addEventListener("message", (ev) => {{
     if (!ev || ev.source !== window.parent) return;
-    if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
+    if (!SG_API_ORIGIN || ev.origin !== SG_API_ORIGIN) return;
     const msg = ev.data;
     if (!msg || msg.type !== "sg-internal-api-reply" || !msg.reqId) return;
     const entry = __sgPendingReqs.get(msg.reqId);
@@ -1470,8 +1477,16 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")
     );
     if (useParentRelay) {{
+      if (!hasValidRelayOrigin()) {{
+        const errMsg = "Refused postMessage relay: missing trusted parent origin";
+        if (!quiet) {{
+          showToast(errMsg);
+          showErrorBanner(errMsg);
+        }}
+        return {{ ok: false, status: 403, text: errMsg, data: null }};
+      }}
       const reqId = "sg-" + (++__sgReqSeq) + "-" + Date.now();
-      const targetOrigin = SG_API_ORIGIN || "*";
+      const targetOrigin = SG_API_ORIGIN;
       return new Promise((resolve) => {{
         const timer = setTimeout(() => {{
           __sgPendingReqs.delete(reqId);
@@ -1578,7 +1593,7 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
     }} catch (_) {{}}
     window.addEventListener("message", (ev) => {{
       if (!ev || ev.source !== window.parent) return;
-      if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
+      if (!SG_API_ORIGIN || ev.origin !== SG_API_ORIGIN) return;
       const msg = ev.data;
       if (msg && msg.type === "sg-theme") {{
         applyThemeAttrs(
@@ -1665,7 +1680,11 @@ h1 {{ margin: 8px 0 4px; font-size: 24px; font-weight: 700; letter-spacing: -0.0
       }}
       if (act === "go-start") {{
         if (window.parent && window.parent !== window && (SG_SANDBOXED_RELAY || window.origin === "null" || window.location.origin === "null")) {{
-          window.parent.postMessage({{ type: "sg-open-internal", slug: "start" }}, SG_API_ORIGIN || "*");
+          if (hasValidRelayOrigin()) {{
+            window.parent.postMessage({{ type: "sg-open-internal", slug: "start" }}, SG_API_ORIGIN);
+          }} else {{
+            showErrorBanner("Refused postMessage relay: missing trusted parent origin");
+          }}
         }} else {{
           navigateInternalSlug("urls");
         }}
@@ -4826,7 +4845,7 @@ fn render_downloads_body(is_fr: bool) -> (String, String, String) {
 
   window.addEventListener("message", (ev) => {{
     if (!ev || ev.source !== window.parent) return;
-    if (SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN) return;
+    if (!SG_API_ORIGIN || ev.origin !== SG_API_ORIGIN) return;
     if (ev.data && ev.data.type === "sg-downloads-changed") {{
       loadDownloads(true);
     }}
@@ -5182,10 +5201,11 @@ mod tests {
         assert!(html.contains("\\u005F_CSP_NONCE__"));
         // Sandboxed iframe relay mode suppresses api_token from rendered HTML
         assert!(!html.contains("super_secret_token_xyz"));
-        // postMessage listener verifies ev.source === window.parent and restricts origin to SG_API_ORIGIN
+        // postMessage listener verifies ev.source === window.parent and strictly requires SG_API_ORIGIN
         assert!(html.contains("ev.source !== window.parent"));
-        assert!(html.contains("SG_API_ORIGIN && ev.origin !== SG_API_ORIGIN"));
-        assert!(html.contains("const targetOrigin = SG_API_ORIGIN || \"*\";"));
+        assert!(html.contains("!SG_API_ORIGIN || ev.origin !== SG_API_ORIGIN"));
+        assert!(html.contains("const targetOrigin = SG_API_ORIGIN;"));
+        assert!(!html.contains("SG_API_ORIGIN || \"*\""));
     }
 
     #[test]

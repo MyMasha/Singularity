@@ -335,37 +335,7 @@ impl ParsedOriginUrl {
     }
 
     fn is_loopback_or_local(&self) -> bool {
-        let bare = self
-            .host
-            .trim_end_matches('.')
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        if bare == "localhost"
-            || bare.ends_with(".localhost")
-            || bare == "::1"
-            || bare == "::"
-            || bare == "0.0.0.0"
-        {
-            return true;
-        }
-        if let Some(v4) = parse_flexible_ipv4(bare) {
-            return v4.is_loopback() || v4.is_unspecified() || v4.is_link_local();
-        }
-        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-            return match ip {
-                std::net::IpAddr::V4(v4) => {
-                    v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
-                }
-                std::net::IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || v6.to_ipv4_mapped().is_some_and(|v4| {
-                            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
-                        })
-                }
-            };
-        }
-        false
+        crate::is_non_global_host(&self.host, true)
     }
 
     fn is_secure_context(&self) -> bool {
@@ -434,11 +404,14 @@ fn normalize_dot_segments(raw_path: &str) -> String {
     out
 }
 
-fn has_valid_rfc3986_scheme_prefix(s: &str) -> bool {
-    let Some(sep) = s.find("://") else {
+fn has_rfc3986_scheme_colon(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
         return false;
     };
-    let scheme = &s[..sep];
+    let scheme = &s[..colon];
+    if scheme.contains(['/', '?', '#', '\\']) {
+        return false;
+    }
     let mut bytes = scheme.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -448,13 +421,21 @@ fn has_valid_rfc3986_scheme_prefix(s: &str) -> bool {
 }
 
 /// Resolves a relative or absolute manifest URL against `base_url`.
+/// Rejects opaque or non-http(s) schemes (`javascript:`, `data:`, `file:`, `vbscript:`, etc.)
+/// instead of treating them as relative paths.
 pub fn resolve_manifest_url(base_url: &str, candidate: &str) -> Result<String, PwaError> {
     let base = ParsedOriginUrl::parse(base_url)?;
     let trimmed = candidate.trim();
     if trimmed.is_empty() {
         return Ok(base.to_canonical_url());
     }
-    if has_valid_rfc3986_scheme_prefix(trimmed) {
+    if trimmed.chars().any(char::is_control) {
+        return Err(PwaError::InvalidUrl(
+            candidate.to_string(),
+            "URL contains control characters".into(),
+        ));
+    }
+    if has_rfc3986_scheme_colon(trimmed) {
         return Ok(ParsedOriginUrl::parse(trimmed)?.to_canonical_url());
     }
     let bytes = trimmed.as_bytes();
@@ -546,62 +527,132 @@ const WHATWG_SAFELISTED_SCHEMES: &[&str] = &[
     "xmpp",
 ];
 
-/// Explicitly dangerous/blocked extensions for PWA `file_handlers` (Windows, Linux, macOS).
+/// Explicitly dangerous/blocked extensions for PWA `file_handlers` (Windows, Linux, macOS),
+/// covering native binaries, installers, script interpreters, shortcuts, and active web/help containers.
 const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
     ".action",
     ".apk",
     ".app",
     ".appimage",
+    ".application",
+    ".appref-ms",
+    ".asp",
+    ".aspx",
     ".bat",
     ".bash",
     ".bin",
+    ".cer",
+    ".chm",
+    ".class",
     ".cmd",
     ".com",
     ".command",
     ".cpl",
+    ".crt",
     ".csh",
     ".deb",
+    ".der",
     ".desktop",
+    ".dex",
+    ".diagcab",
     ".dll",
     ".dmg",
+    ".docm",
+    ".dotm",
     ".drv",
     ".dylib",
+    ".ear",
     ".elf",
     ".exe",
+    ".flatpakref",
     ".gadget",
+    ".hlp",
     ".hta",
+    ".htm",
+    ".html",
     ".img",
     ".inf",
     ".iso",
     ".jar",
+    ".jnlp",
     ".jse",
     ".js",
+    ".jsm",
     ".ksh",
     ".lnk",
+    ".mht",
+    ".mhtml",
     ".mjs",
+    ".mpkg",
     ".msc",
+    ".msh",
+    ".msh1",
+    ".msh2",
+    ".mshxml",
     ".msi",
     ".msp",
+    ".msu",
     ".pif",
+    ".php",
     ".pkg",
+    ".pl",
+    ".plist",
+    ".potm",
+    ".ppam",
+    ".ppsm",
+    ".pptm",
     ".ps1",
+    ".ps1xml",
+    ".ps2",
+    ".ps2xml",
+    ".psc1",
+    ".psc2",
+    ".psd1",
     ".psm1",
+    ".pssc",
+    ".py",
+    ".pyc",
+    ".pyd",
+    ".pyo",
+    ".pyw",
+    ".pyz",
+    ".pyzw",
+    ".rb",
     ".reg",
     ".rpm",
     ".run",
     ".scf",
     ".scr",
+    ".sct",
+    ".service",
     ".sh",
+    ".shb",
+    ".shs",
+    ".shtml",
+    ".snap",
     ".so",
+    ".svg",
+    ".svgz",
     ".sys",
+    ".tcl",
+    ".theme",
     ".url",
+    ".vb",
     ".vbe",
     ".vbs",
+    ".vbscript",
     ".vhd",
     ".vhdx",
+    ".war",
     ".workflow",
+    ".ws",
+    ".wsc",
     ".wsf",
     ".wsh",
+    ".xbap",
+    ".xhtml",
+    ".xlsm",
+    ".xltm",
     ".zsh",
 ];
 
@@ -626,6 +677,27 @@ const BLOCKED_EXECUTABLE_MIMES: &[&str] = &[
     "application/x-desktop",
     "text/javascript",
     "application/javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/x-python",
+    "application/x-python-code",
+    "text/x-ruby",
+    "application/x-ruby",
+    "text/x-perl",
+    "application/x-perl",
+    "text/x-php",
+    "application/x-php",
+    "text/vbscript",
+    "application/x-vbscript",
+    "application/x-powershell",
+    "application/x-java-jnlp-file",
+    "application/x-ms-application",
+    "application/x-ms-xbap",
+    "application/vnd.ms-htmlhelp",
+    "application/x-chm",
 ];
 
 /// Strictly validates a PWA `protocol_handlers` entry per WHATWG rules:
@@ -816,7 +888,9 @@ struct RawLaunchHandler {
 }
 
 /// Parses and normalizes a W3C `manifest.json` against `base_url`, resolving relative URLs,
-/// enforcing same-origin & scope invariants, and strictly filtering invalid handlers.
+/// enforcing same-origin & scope invariants, rejecting non-global asset URLs on public origins,
+/// and strictly filtering invalid handlers. Host fetchers MUST also re-validate resolved DNS IPs
+/// and HTTP redirects against non-global IP ranges before fetching icons or screenshots.
 pub fn parse_web_app_manifest(json: &str, base_url: &str) -> Result<WebAppManifest, PwaError> {
     let base = ParsedOriginUrl::parse(base_url)?;
     let raw: RawManifestJson =
@@ -1186,38 +1260,6 @@ fn sanitize_xdg_value(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
         .collect()
-}
-
-fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
-    let mut vals = [0u32; 4];
-    let mut len = 0usize;
-    for p in host.split('.') {
-        if len >= 4 || p.is_empty() {
-            return None;
-        }
-        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()?
-        } else if p.starts_with('0') && p.len() > 1 {
-            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-                return None;
-            }
-            u32::from_str_radix(p, 8).ok()?
-        } else {
-            p.parse::<u32>().ok()?
-        };
-        vals[len] = v;
-        len += 1;
-    }
-    let addr = match &vals[..len] {
-        [a] => *a,
-        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
-        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
-        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
-            (a << 24) | (b << 16) | (c << 8) | d
-        }
-        _ => return None,
-    };
-    Some(std::net::Ipv4Addr::from(addr))
 }
 
 /// Validates a local OS icon path or icon theme name for `.desktop` / `.lnk` shortcut generation,

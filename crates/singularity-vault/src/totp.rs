@@ -130,8 +130,13 @@ pub fn encode_base32_secret(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes an RFC 4648 Base32 TOTP secret (ignoring spaces/hyphens and accepting trailing `=` padding).
-pub fn decode_base32_secret(secret_b32: &str) -> Result<Vec<u8>, TotpError> {
+/// Upper bounds protecting against untrusted `otpauth-migration://` DoS payloads.
+const MAX_MIGRATION_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_MIGRATION_ACCOUNTS: usize = 1_000;
+
+/// Decodes an RFC 4648 Base32 TOTP secret (ignoring spaces/hyphens, validating canonical
+/// zero trailing padding bits, and returning a `Zeroizing<Vec<u8>>` buffer).
+pub fn decode_base32_secret_zeroizing(secret_b32: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
     let mut bit_buffer: u32 = 0;
     let mut bit_count: u8 = 0;
     let mut output = Zeroizing::new(Vec::with_capacity((secret_b32.len().saturating_mul(5)) / 8));
@@ -168,13 +173,30 @@ pub fn decode_base32_secret(secret_b32: &str) -> Result<Vec<u8>, TotpError> {
         }
     }
 
+    let trailing_bits = if bit_count > 0 {
+        bit_buffer & ((1u32 << bit_count) - 1)
+    } else {
+        0
+    };
     bit_buffer.zeroize();
+    if trailing_bits != 0 {
+        return Err(TotpError::InvalidOtpAuthUri(
+            "Non-zero trailing padding bits in Base32 secret".into(),
+        ));
+    }
 
     if output.is_empty() {
         return Err(TotpError::EmptySecret);
     }
 
-    Ok(std::mem::take(&mut *output))
+    Ok(output)
+}
+
+/// Decodes an RFC 4648 Base32 TOTP secret (ignoring spaces/hyphens and accepting trailing `=` padding).
+/// Prefer [`decode_base32_secret_zeroizing`] for automatic memory zeroization on drop.
+pub fn decode_base32_secret(secret_b32: &str) -> Result<Vec<u8>, TotpError> {
+    let mut out = decode_base32_secret_zeroizing(secret_b32)?;
+    Ok(std::mem::take(&mut *out))
 }
 
 #[inline]
@@ -871,8 +893,14 @@ fn decode_migration_otp_parameters(buf: &[u8]) -> Result<OtpAuthConfig, TotpErro
     };
 
     let kind = match otp_type_enum {
+        0 | 2 => OtpKind::Totp, // 0 = UNSPECIFIED (default TOTP), 2 = TOTP
         1 => OtpKind::Hotp { counter },
-        _ => OtpKind::Totp,
+        other => {
+            return Err(TotpError::InvalidMigrationPayload(format!(
+                "Unsupported Google Authenticator OTP type enum {}",
+                other
+            )));
+        }
     };
 
     Ok(OtpAuthConfig {
@@ -901,7 +929,8 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
     let mut data_b64: Option<Zeroizing<String>> = None;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if k.eq_ignore_ascii_case("data") {
+        let key_decoded = percent_decode_preserve_plus(k)?;
+        if key_decoded.eq_ignore_ascii_case("data") {
             // In otpauth-migration, '+' may appear literally or as %2B; avoid turning '+' into space
             let decoded_pct = percent_decode_preserve_plus(v)?;
             data_b64 = Some(decoded_pct);
@@ -914,6 +943,12 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
     })?;
     let cleaned: Zeroizing<String> =
         Zeroizing::new(b64_str.chars().filter(|c| !c.is_whitespace()).collect());
+    let max_b64_len = MAX_MIGRATION_PAYLOAD_BYTES.div_ceil(3).saturating_mul(4);
+    if cleaned.len() > max_b64_len {
+        return Err(TotpError::InvalidMigrationPayload(
+            "Migration payload exceeds maximum allowed size".into(),
+        ));
+    }
 
     let proto_bytes = Zeroizing::new(
         BASE64_STD
@@ -925,6 +960,11 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
                 TotpError::InvalidMigrationPayload("Invalid Base64 data parameter".into())
             })?,
     );
+    if proto_bytes.len() > MAX_MIGRATION_PAYLOAD_BYTES {
+        return Err(TotpError::InvalidMigrationPayload(
+            "Decoded migration payload exceeds maximum allowed size".into(),
+        ));
+    }
 
     let mut pos = 0usize;
     let mut accounts = Vec::new();
@@ -939,6 +979,11 @@ pub fn parse_otpauth_migration_uri(uri: &str) -> Result<Vec<OtpAuthConfig>, Totp
         }
         match (field_number, wire_type) {
             (1, 2) => {
+                if accounts.len() >= MAX_MIGRATION_ACCOUNTS {
+                    return Err(TotpError::InvalidMigrationPayload(
+                        "Migration payload exceeds maximum allowed OTP account count".into(),
+                    ));
+                }
                 let entry_bytes =
                     read_protobuf_len_delimited(&proto_bytes, &mut pos, "OtpParameters entry")?;
                 let entry = decode_migration_otp_parameters(entry_bytes)?;

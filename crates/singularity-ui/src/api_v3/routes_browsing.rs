@@ -24,6 +24,25 @@ const MAX_NETSCAPE_IMPORT_HTML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_DELETE_IDS: usize = 10_000;
 const MAX_BOOKMARK_ALL_TABS: usize = 500;
 
+fn validate_bookmark_custom_icon(raw_icon: &str) -> Result<String, HttpResponse> {
+    let s = validate_bounded_str(raw_icon, "custom_icon", 256, false)?;
+    if s.contains(':') && crate::server::parse_http_url_authority(s).is_err() {
+        return Err(err_json(
+            "400 Bad Request",
+            "Invalid custom_icon: dangerous or unsupported URL scheme",
+        ));
+    }
+    Ok(s.to_string())
+}
+
+fn validate_bookmark_tags_slice(tags: &[String]) -> Result<Vec<String>, HttpResponse> {
+    let mut out = Vec::with_capacity(tags.len().min(64));
+    for tag in tags.iter().take(64) {
+        out.push(validate_bounded_str(tag.trim(), "tag", 64, false)?.to_string());
+    }
+    Ok(out)
+}
+
 pub(super) struct BrowsingRoutes;
 
 impl ApiRouteModule for BrowsingRoutes {
@@ -167,17 +186,15 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 if st.is_empty() {
                     entry.suggest_url_template = None;
                 } else {
-                    let valid_scheme = (st.len() > 8
-                        && st.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
-                        || (st.len() > 7 && st.as_bytes()[..7].eq_ignore_ascii_case(b"http://"));
-                    if !valid_scheme
-                        || st.len() > 2048
-                        || st.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
-                    {
+                    if st.len() > 2048 || st.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
                         return Some(err_json(
                             "400 Bad Request",
-                            "Suggest URL template must use https:// or http://.",
+                            "Suggest URL template must be a valid https:// URL.",
                         ));
+                    }
+                    let probe = st.replace("{searchTerms}", "test");
+                    if let Err(msg) = validate_remote_suggest_url(&probe) {
+                        return Some(err_json("400 Bad Request", msg));
                     }
                     entry.suggest_url_template = Some(st.to_string());
                 }
@@ -190,7 +207,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             match res {
                 Ok(()) => {
-                    let _ = shell.save_search_engines();
+                    if let Err(e) = shell.save_search_engines() {
+                        return Some(err_json(
+                            "500 Internal Server Error",
+                            format!("Failed to persist search engines: {}", e),
+                        ));
+                    }
+                    super::invalidate_omnibox_mirror();
                     ok_json(&serde_json::json!({
                         "ok": true,
                         "engines": shell.omnibox.search_engines.engines,
@@ -207,7 +230,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let mut shell = ctx.lock_shell();
             match shell.omnibox.search_engines.remove_engine(id) {
                 Ok(_) => {
-                    let _ = shell.save_search_engines();
+                    if let Err(e) = shell.save_search_engines() {
+                        return Some(err_json(
+                            "500 Internal Server Error",
+                            format!("Failed to persist search engines: {}", e),
+                        ));
+                    }
+                    super::invalidate_omnibox_mirror();
                     ok_true()
                 }
                 Err(e) => err_json("400 Bad Request", e.to_string()),
@@ -249,6 +278,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             };
             match res {
                 Ok(save_se) => {
+                    super::invalidate_omnibox_mirror();
                     save_se();
                     ok_true()
                 }
@@ -356,7 +386,10 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 res
             };
             match visit_opt {
-                Some(vid) => ok_json(&serde_json::json!({ "ok": true, "visit_id": vid })),
+                Some(vid) => {
+                    super::invalidate_omnibox_mirror();
+                    ok_json(&serde_json::json!({ "ok": true, "visit_id": vid }))
+                }
                 None => err_json("400 Bad Request", "Invalid URL or excluded domain"),
             }
         }
@@ -418,11 +451,22 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 ));
             };
             let save_hist = shell.take_history_store_saver();
-            if shell.roaming.profile.history.len() < prof_before {
-                let _ = shell.roaming.save_profile();
-            }
+            let profile_save_err = if shell.roaming.profile.history.len() < prof_before {
+                shell.roaming.save_profile().err()
+            } else {
+                None
+            };
             drop(shell);
+            if removed > 0 {
+                super::invalidate_omnibox_mirror();
+            }
             save_hist();
+            if let Some(err) = profile_save_err {
+                return Some(err_json(
+                    "500 Internal Server Error",
+                    format!("Failed to persist history deletion: {}", err),
+                ));
+            }
             ok_json(&serde_json::json!({ "ok": true, "removed": removed }))
         }
         "/api/history/delete_range" => {
@@ -455,6 +499,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 }
                 (removed, save_hist)
             };
+            if removed > 0 {
+                super::invalidate_omnibox_mirror();
+            }
             save_hist();
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -494,6 +541,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 }
                 (removed, save_hist)
             };
+            if removed > 0 {
+                super::invalidate_omnibox_mirror();
+            }
             save_hist();
             ok_json(&serde_json::json!({
                 "ok": true,
@@ -621,16 +671,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(raw_icon) => {
-                    let s = try_resp!(validate_bounded_str(raw_icon, "custom_icon", 256, false));
-                    if s.contains(':') && crate::server::parse_http_url_authority(s).is_err() {
-                        return Some(err_json(
-                            "400 Bad Request",
-                            "Invalid custom_icon: dangerous or unsupported URL scheme",
-                        ));
-                    }
-                    Some(s.to_string())
-                }
+                Some(raw_icon) => Some(try_resp!(validate_bookmark_custom_icon(raw_icon))),
                 None => None,
             };
             let input = NewBookmarkNode {
@@ -661,6 +702,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         "can_redo": shell.bookmarks_store.can_redo(),
                     }));
                     drop(shell);
+                    super::invalidate_omnibox_mirror();
                     save_bm();
                     resp
                 }
@@ -680,6 +722,10 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             let id = try_resp!(validate_nonempty_str(jstr(&body, "id"), "id", 128)).to_string();
             let mut update: BookmarkNodeUpdate =
                 try_resp!(deserialize_json(body, "Invalid bookmark update payload"));
+            if let Some(ref raw_title) = update.title {
+                let valid = try_resp!(validate_bounded_str(raw_title.trim(), "title", 512, false));
+                update.title = Some(valid.to_string());
+            }
             if let Some(Some(ref raw_url)) = update.url {
                 let trimmed_url = raw_url.trim();
                 if trimmed_url.len() > 4096
@@ -692,6 +738,26 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                     ));
                 }
                 update.url = Some(Some(trimmed_url.to_string()));
+            }
+            if let Some(Some(ref raw_nick)) = update.nickname {
+                let valid = try_resp!(validate_bounded_str(raw_nick, "nickname", 64, false));
+                update.nickname = Some(Some(valid.to_string()));
+            }
+            if let Some(Some(ref raw_desc)) = update.description {
+                let valid = try_resp!(validate_bounded_str(raw_desc, "description", 2048, true));
+                update.description = Some(Some(valid.to_string()));
+            }
+            if let Some(ref raw_tags) = update.tags {
+                update.tags = Some(try_resp!(validate_bookmark_tags_slice(raw_tags)));
+            }
+            if let Some(Some(ref raw_icon)) = update.custom_icon {
+                let trimmed_icon = raw_icon.trim();
+                if trimmed_icon.is_empty() {
+                    update.custom_icon = Some(None);
+                } else {
+                    update.custom_icon =
+                        Some(Some(try_resp!(validate_bookmark_custom_icon(trimmed_icon))));
+                }
             }
             let mut shell = ctx.lock_shell();
             let old_url = shell
@@ -725,6 +791,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         "can_redo": shell.bookmarks_store.can_redo(),
                     }));
                     drop(shell);
+                    super::invalidate_omnibox_mirror();
                     save_bm();
                     resp
                 }
@@ -755,6 +822,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         "can_redo": shell.bookmarks_store.can_redo(),
                     }));
                     drop(shell);
+                    super::invalidate_omnibox_mirror();
                     save_bm();
                     resp
                 }
@@ -784,6 +852,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }));
             drop(shell);
             if let Some(s) = save_bm {
+                super::invalidate_omnibox_mirror();
                 s();
             }
             resp
@@ -814,6 +883,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }));
             drop(shell);
             if let Some(s) = save_bm {
+                super::invalidate_omnibox_mirror();
                 s();
             }
             resp
@@ -917,6 +987,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         shell.roaming.schedule_save_profile();
                     }
                     drop(shell);
+                    super::invalidate_omnibox_mirror();
                     save_bm();
                     ok_json(&serde_json::json!({
                         "ok": true,
@@ -1027,6 +1098,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 "can_redo": shell.bookmarks_store.can_redo(),
             }));
             drop(shell);
+            super::invalidate_omnibox_mirror();
             save_bm();
             resp
         }
@@ -1159,6 +1231,9 @@ pub(super) fn validate_remote_suggest_url(
     let parsed = crate::winhttp_client::parse_http_url_parts(raw_url)?;
     if !parsed.is_https {
         return Err("Remote suggest URL must use https://".into());
+    }
+    if parsed.port != 443 {
+        return Err("Remote suggest URL must use standard HTTPS port 443".into());
     }
     let host_clean = parsed.host.trim().trim_end_matches('.');
     if host_clean.is_empty() || host_clean.bytes().any(|b| b <= 0x20 || b == 0x7f) {

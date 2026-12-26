@@ -465,35 +465,7 @@ fn perform_tab_history_step(
     };
 
     if st.web_visible {
-        if st.frozen_tabs.remove(&tid) {
-            st.stage15_tabs.remove(&tid);
-            if let Some(b) = st.tab_browsers.get(&tid) {
-                if !b.is_drm() {
-                    let _ = b.set_web_lifecycle_state_direct(true);
-                    let wake_url = read_live_http_url(b)
-                        .or_else(|| st.tab_last_urls.get(&tid).cloned())
-                        .unwrap_or_default();
-                    let wk = st.window_key;
-                    let done_proxy = proxy.clone();
-                    if !cef_runtime::try_direct_unfreeze_tab(&wk.to_string(), tid) {
-                        cef_runtime::unfreeze_tab_via_cdp(wk, tid, wake_url, bind_port, move |ok| {
-                            let _ = done_proxy.send_event(WinEvent::TabUnfreezeResult {
-                                wid: win_id,
-                                tab_id: tid,
-                                ok,
-                            });
-                        });
-                    }
-                } else {
-                    let _ = b.drm_resume();
-                    let _ = b.drm_set_memory_usage_target_low(false);
-                }
-            }
-            emit_ui_sync(
-                &st.ui_browser,
-                &serde_json::json!({ "tab_id": tid, "frozen": false }),
-            );
-        }
+        unfreeze_tab_for_nav(win_id, st, tid, None, bind_port, proxy);
         if let Some(b) = st.tab_browsers.get(&tid) {
             let stepped = if forward { b.go_forward() } else { b.go_back() };
             if stepped {
@@ -535,6 +507,8 @@ fn perform_tab_history_step(
                     advance_nav(nav);
                 }
                 st.frozen_tabs.remove(&tid);
+                st.stage15_tabs.remove(&tid);
+                st.waking_frozen_tabs.remove(&tid);
                 cef_runtime::forget_frozen_tab_target(st.window_key, tid);
                 cef_runtime::cef_cancel_tab_permission_prompts(tid);
                 // Smoothly step back to the New Tab page while preserving forward history!
@@ -601,6 +575,8 @@ fn perform_tab_history_step(
                 .unwrap_or(false);
             if needs_swap {
                 st.frozen_tabs.remove(&tid);
+                st.stage15_tabs.remove(&tid);
+                st.waking_frozen_tabs.remove(&tid);
                 cef_runtime::forget_frozen_tab_target(st.window_key, tid);
                 if let Some(old) = st.tab_browsers.remove(&tid) {
                     if old.is_drm() {
@@ -609,33 +585,8 @@ fn perform_tab_history_step(
                     drop(old);
                 }
                 st.layout_cache.invalidate_tab(Some(tid));
-            } else if st.frozen_tabs.remove(&tid) {
-                if let Some(existing) = st.tab_browsers.get(&tid) {
-                    if !existing.is_drm() {
-                        let wake_url = read_live_http_url(existing)
-                            .or_else(|| st.tab_last_urls.get(&tid).cloned())
-                            .unwrap_or_else(|| scrubbed_target.clone());
-                        let wk = st.window_key;
-                        let done_proxy = proxy.clone();
-                        cef_runtime::unfreeze_tab_via_cdp(
-                            wk,
-                            tid,
-                            wake_url,
-                            bind_port,
-                            move |ok| {
-                                let _ = done_proxy.send_event(WinEvent::TabUnfreezeResult {
-                                    wid: win_id,
-                                    tab_id: tid,
-                                    ok,
-                                });
-                            },
-                        );
-                    }
-                }
-                emit_ui_sync(
-                    &st.ui_browser,
-                    &serde_json::json!({ "tab_id": tid, "frozen": false }),
-                );
+            } else {
+                unfreeze_tab_for_nav(win_id, st, tid, Some(&scrubbed_target), bind_port, proxy);
             }
             if let Some(existing) = st.tab_browsers.get(&tid) {
                 existing.load_url(&scrubbed_target);
@@ -787,6 +738,49 @@ pub(super) fn apply_site_zoom_for_url(
     }
 }
 
+fn unfreeze_tab_for_nav(
+    win_id: WindowId,
+    st: &mut BrowserWindowState,
+    tid: u64,
+    fallback_wake_url: Option<&str>,
+    bind_port: u16,
+    proxy: &EventLoopProxy<WinEvent>,
+) {
+    if !st.frozen_tabs.remove(&tid) {
+        return;
+    }
+    st.stage15_tabs.remove(&tid);
+    st.waking_frozen_tabs.remove(&tid);
+    if let Some(b) = st.tab_browsers.get(&tid) {
+        if !b.is_drm() {
+            let _ = b.set_web_lifecycle_state_direct(true);
+            let wake_url = read_live_http_url(b)
+                .or_else(|| st.tab_last_urls.get(&tid).cloned())
+                .or_else(|| fallback_wake_url.map(str::to_string))
+                .unwrap_or_default();
+            let wk = st.window_key;
+            let done_proxy = proxy.clone();
+            if !cef_runtime::try_direct_unfreeze_tab(&wk.to_string(), tid) {
+                st.waking_frozen_tabs.insert(tid, std::time::Instant::now());
+                cef_runtime::unfreeze_tab_via_cdp(wk, tid, wake_url, bind_port, move |ok| {
+                    let _ = done_proxy.send_event(WinEvent::TabUnfreezeResult {
+                        wid: win_id,
+                        tab_id: tid,
+                        ok,
+                    });
+                });
+            }
+        } else {
+            let _ = b.drm_resume();
+            let _ = b.drm_set_memory_usage_target_low(false);
+        }
+    }
+    emit_ui_sync(
+        &st.ui_browser,
+        &serde_json::json!({ "tab_id": tid, "frozen": false }),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_private_mode_all_windows(
     enabled: bool,
@@ -799,6 +793,7 @@ pub(super) fn apply_private_mode_all_windows(
     drm_web_context: &mut Option<crate::drm_webview::DrmWebContext>,
     proxy: &EventLoopProxy<WinEvent>,
     shared_shell: &Arc<Mutex<SingularityBrowserShell>>,
+    cfg: &ServerConfig,
     download_resolver: &CefDownloadResolver,
 ) {
     if *cef_private_mode_applied == enabled {
@@ -810,7 +805,7 @@ pub(super) fn apply_private_mode_all_windows(
     }
     {
         let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
-        shell.private_browsing_active = enabled;
+        cfg.set_private_browsing_active(&mut shell, enabled);
         if !enabled {
             shell.core.download_manager.purge_ephemeral_private();
         }

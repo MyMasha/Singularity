@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,9 +37,79 @@ pub const MAX_SNAPSHOT_JPEG_BYTES: usize = 300 * 1024;
 static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_PRUNE_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
 static SAVES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
-static ESTIMATED_SNAPSHOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 const PRUNE_INTERVAL_SECS: u64 = 60;
 const PRUNE_EVERY_N_SAVES: u64 = 16;
+
+fn estimated_snapshot_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn estimated_count_get(root_dir: &Path) -> usize {
+    estimated_snapshot_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(root_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn estimated_count_inc(root_dir: &Path) -> usize {
+    let mut map = estimated_snapshot_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(root_dir.to_path_buf()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
+fn estimated_count_sub(root_dir: &Path, delta: usize) {
+    let mut map = estimated_snapshot_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(root_dir) {
+        *entry = entry.saturating_sub(delta);
+    }
+}
+
+fn estimated_count_set(root_dir: &Path, count: usize) {
+    let mut map = estimated_snapshot_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(root_dir.to_path_buf(), count);
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(&lmeta) || !lmeta.is_file() || lmeta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
 
 #[derive(Default)]
 struct SnapshotMetaLru {
@@ -354,12 +425,29 @@ fn write_file_atomic_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         seq
     );
     let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, data)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
+    if let Err(err) = file.write_all(data) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
     if let Err(err) = crate::common::rename_with_windows_retry(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -412,9 +500,9 @@ pub fn save_tab_snapshot(
         let _ = write_file_atomic_private(&jpg_path, jpg);
     }
     let est = if is_new {
-        ESTIMATED_SNAPSHOT_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+        estimated_count_inc(root_dir)
     } else {
-        ESTIMATED_SNAPSHOT_COUNT.load(Ordering::Relaxed)
+        estimated_count_get(root_dir)
     };
     let saves = SAVES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
     let now_s = now_unix_secs();
@@ -495,10 +583,7 @@ pub fn load_tab_snapshot_meta(root_dir: &Path, url: &str) -> Option<TabDiskSnaps
     }
 
     let path = snapshots_dir(root_dir).join(format!("{key}.json"));
-    let raw = fs::read(&path).ok()?;
-    if raw.len() > MAX_SNAPSHOT_JSON_BYTES {
-        return None;
-    }
+    let raw = read_regular_file_bounded(&path, MAX_SNAPSHOT_JSON_BYTES)?;
     let mut snap: TabDiskSnapshot = serde_json::from_slice(&raw).ok()?;
     if snap.version != SNAPSHOT_VERSION {
         return None;
@@ -526,7 +611,7 @@ pub fn load_tab_snapshot_image(root_dir: &Path, url: &str) -> Option<Vec<u8>> {
     // Verify TTL / canonical URL match via metadata file before serving image bytes.
     let _meta = load_tab_snapshot_meta(root_dir, url)?;
     let jpg_path = snapshots_dir(root_dir).join(format!("{key}.jpg"));
-    let bytes = fs::read(&jpg_path).ok()?;
+    let bytes = read_regular_file_bounded(&jpg_path, MAX_SNAPSHOT_JPEG_BYTES)?;
     if !validate_jpeg_bytes(&bytes) {
         return None;
     }
@@ -554,20 +639,7 @@ pub fn clear_all_tab_snapshots(root_dir: &Path) {
         }
     }
     if removed_json > 0 {
-        loop {
-            let cur = ESTIMATED_SNAPSHOT_COUNT.load(Ordering::Relaxed);
-            if ESTIMATED_SNAPSHOT_COUNT
-                .compare_exchange_weak(
-                    cur,
-                    cur.saturating_sub(removed_json),
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                break;
-            }
-        }
+        estimated_count_sub(root_dir, removed_json);
     }
 }
 
@@ -594,8 +666,7 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
         let Some(stem) = fname.strip_suffix(".json") else {
             continue;
         };
-        let should_delete = fs::read(&path)
-            .ok()
+        let should_delete = read_regular_file_bounded(&path, MAX_SNAPSHOT_JSON_BYTES)
             .and_then(|raw| serde_json::from_slice::<TabDiskSnapshot>(&raw).ok())
             .map(|snap| snap.saved_at_unix >= cutoff)
             .unwrap_or(true);
@@ -611,20 +682,7 @@ pub fn clear_tab_snapshots_since(root_dir: &Path, since_unix: Option<u64>) {
         }
     }
     if removed_json > 0 {
-        loop {
-            let cur = ESTIMATED_SNAPSHOT_COUNT.load(Ordering::Relaxed);
-            if ESTIMATED_SNAPSHOT_COUNT
-                .compare_exchange_weak(
-                    cur,
-                    cur.saturating_sub(removed_json),
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                break;
-            }
-        }
+        estimated_count_sub(root_dir, removed_json);
     }
 }
 
@@ -678,7 +736,7 @@ fn prune_old_snapshots(root_dir: &Path, dir: &Path) {
             cache.remove(root_dir, stem);
         }
     }
-    ESTIMATED_SNAPSHOT_COUNT.store(remaining_count, Ordering::Release);
+    estimated_count_set(root_dir, remaining_count);
 }
 
 #[cfg(test)]

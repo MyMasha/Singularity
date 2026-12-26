@@ -347,8 +347,29 @@ impl Default for HardeningContext {
 
 impl HardeningContext {
     /// Appends a Chromium CLI switch if not already present.
+    /// When `switch` is a `--js-flags=...` argument and one already exists, merges unique
+    /// whitespace-separated V8 flags into the existing switch so Chromium honors all of them.
     pub fn push_unique_switch(&mut self, switch: impl Into<String>) {
         let s = switch.into();
+        if let Some(new_js_flags) = s.strip_prefix("--js-flags=") {
+            if let Some(existing) = self
+                .cli_switches
+                .iter_mut()
+                .find(|entry| entry.starts_with("--js-flags="))
+            {
+                let mut merged: Vec<String> = existing["--js-flags=".len()..]
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                for flag in new_js_flags.split_whitespace() {
+                    if !merged.iter().any(|f| f == flag) {
+                        merged.push(flag.to_string());
+                    }
+                }
+                *existing = format!("--js-flags={}", merged.join(" "));
+                return;
+            }
+        }
         if !self.cli_switches.iter().any(|existing| existing == &s) {
             self.cli_switches.push(s);
         }
@@ -483,6 +504,11 @@ impl HardeningPipeline {
     }
 
     /// Creates a pipeline preloaded with Singularity's default Mullvad hardening rules.
+    ///
+    /// Note: [`HardeningFlags::LETTERBOXING`], [`HardeningFlags::CANVAS_NOISE`], and
+    /// [`HardeningFlags::AUDIO_CONTEXT_NOISE`] are data-plane runtime hooks enforced by
+    /// [`compute_letterboxed_viewport`], [`apply_deterministic_canvas_noise`], and
+    /// [`apply_audiocontext_frequency_noise`] respectively rather than CLI/profile rules.
     pub fn mullvad_default() -> Self {
         let mut p = Self::new();
         p.add_rule(WebRtcIpLeakRule)

@@ -7,7 +7,8 @@ use crate::blocker::{
 };
 use crate::net_util::{
     host_ends_in_ipv4_number, is_non_global_ip as is_disallowed_doh_ip, normalize_host_cow,
-    now_unix_sec, parse_non_canonical_ipv4, to_ascii_lowercase_cow, validate_url_authority,
+    now_unix_sec, parse_non_canonical_ipv4, strip_ascii_prefix_ci, to_ascii_lowercase_cow,
+    validate_url_authority,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -674,10 +675,10 @@ impl EncryptedDnsResolver {
             validate_url_authority(authority).map_err(|_| err.to_string())?;
             Ok(authority)
         }
-        let normalized = if let Some(rest) = ep.strip_prefix("https://") {
+        let normalized = if let Some(rest) = strip_ascii_prefix_ci(ep, "https://") {
             validate_authority(rest, "Invalid DoH HTTPS endpoint authority")?;
-            ep.to_string()
-        } else if let Some(rest) = ep.strip_prefix("quic://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = strip_ascii_prefix_ci(ep, "quic://") {
             let authority = validate_authority(rest, "Invalid DoQ endpoint authority")?;
             let host = if let Some(bracketed) = authority.strip_prefix('[') {
                 let (v6, _) = bracketed
@@ -2035,7 +2036,7 @@ impl PartitionedHstsStore {
 }
 
 fn extract_https_host_and_port(doh_url: &str) -> Option<(String, u16)> {
-    let rest = doh_url.trim().strip_prefix("https://")?;
+    let rest = strip_ascii_prefix_ci(doh_url.trim(), "https://")?;
     let authority = rest.split(['/', '\\', '?', '#']).next()?;
     validate_url_authority(authority).ok()?;
     if let Some(bracketed) = authority.strip_prefix('[') {
@@ -2072,12 +2073,21 @@ fn extract_https_host_and_port(doh_url: &str) -> Option<(String, u16)> {
     }
 }
 
-fn build_curl_resolve_args(doh_url: &str, bootstrap_ips: &[String]) -> Vec<String> {
+fn build_curl_resolve_args_checked(
+    doh_url: &str,
+    bootstrap_ips: &[String],
+) -> Result<Vec<String>, String> {
+    if bootstrap_ips.is_empty() {
+        return Ok(Vec::new());
+    }
     let Some((host, port)) = extract_https_host_and_port(doh_url) else {
-        return Vec::new();
+        return Err(format!(
+            "Cannot build DoH bootstrap --resolve pin for non-HTTPS or invalid URL '{}'",
+            doh_url
+        ));
     };
     if host.parse::<IpAddr>().is_ok() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let formatted_ips: Vec<String> = bootstrap_ips
         .iter()
@@ -2088,12 +2098,113 @@ fn build_curl_resolve_args(doh_url: &str, bootstrap_ips: &[String]) -> Vec<Strin
         })
         .collect();
     if formatted_ips.is_empty() {
-        return Vec::new();
+        return Err(format!(
+            "No valid bootstrap IP literals available to pin DoH host '{}'",
+            host
+        ));
     }
-    vec![
+    Ok(vec![
         "--resolve".to_string(),
         format!("{}:{}:{}", host, port, formatted_ips.join(",")),
-    ]
+    ])
+}
+
+#[cfg(test)]
+fn build_curl_resolve_args(doh_url: &str, bootstrap_ips: &[String]) -> Vec<String> {
+    build_curl_resolve_args_checked(doh_url, bootstrap_ips).unwrap_or_default()
+}
+
+fn read_child_pipes_with_timeout(
+    child: &mut std::process::Child,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_exceeded = AtomicBool::new(false);
+    let start = Instant::now();
+
+    std::thread::scope(|scope| {
+        let stdout_handle = scope.spawn(|| -> Result<Vec<u8>, std::io::Error> {
+            let mut buf = Vec::with_capacity(512.min(max_stdout_bytes));
+            if let Some(out) = stdout {
+                out.take((max_stdout_bytes + 1) as u64)
+                    .read_to_end(&mut buf)?;
+                if buf.len() > max_stdout_bytes {
+                    stdout_exceeded.store(true, Ordering::Release);
+                }
+            }
+            Ok(buf)
+        });
+        let stderr_handle = scope.spawn(|| -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr {
+                let _ = err.take(max_stderr_bytes as u64).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let status = loop {
+            if stdout_exceeded.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(format!(
+                            "{} timed out after {}s",
+                            label,
+                            timeout.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("{} wait error: {}", label, e));
+                }
+            }
+        };
+
+        let stdout_res = stdout_handle.join().unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "stdout reader thread panicked",
+            ))
+        });
+        let stderr_buf = stderr_handle.join().unwrap_or_default();
+
+        let body = stdout_res.map_err(|e| format!("{} I/O error: {}", label, e))?;
+        if body.len() > max_stdout_bytes {
+            return Err(format!(
+                "{} response exceeds maximum allowed {} bytes",
+                label, MAX_DOH_RESPONSE_BYTES
+            ));
+        }
+        let Some(exit_status) = status else {
+            return Err(format!(
+                "{} response exceeds maximum allowed {} bytes",
+                label, MAX_DOH_RESPONSE_BYTES
+            ));
+        };
+        Ok((exit_status, body, stderr_buf))
+    })
 }
 
 fn execute_curl_https_doh(
@@ -2102,9 +2213,8 @@ fn execute_curl_https_doh(
     wire_query: &[u8],
     bootstrap_ips: &[String],
 ) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-
     const CURL_BASE_ARGS: &[&str] = &[
+        "--disable",
         "--silent",
         "--show-error",
         "--fail",
@@ -2126,7 +2236,7 @@ fn execute_curl_https_doh(
         "--data-binary",
         "@-",
     ];
-    let resolve_args = build_curl_resolve_args(doh_url, bootstrap_ips);
+    let resolve_args = build_curl_resolve_args_checked(doh_url, bootstrap_ips)?;
 
     let mut cmd = Command::new(curl_bin);
     #[cfg(target_os = "windows")]
@@ -2156,34 +2266,13 @@ fn execute_curl_https_doh(
         }
     }
 
-    let mut body = Vec::with_capacity(512);
-    if let Some(stdout) = child.stdout.take() {
-        if let Err(e) = stdout
-            .take((MAX_DOH_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut body)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("HTTPS DoH transport I/O error: {}", e));
-        }
-    }
-    if body.len() > MAX_DOH_RESPONSE_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "HTTPS DoH response exceeds maximum allowed {} bytes",
-            MAX_DOH_RESPONSE_BYTES
-        ));
-    }
-
-    let mut err_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(4096).read_to_end(&mut err_buf);
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("HTTPS DoH transport I/O error: {}", e))?;
+    let (status, body, err_buf) = read_child_pipes_with_timeout(
+        &mut child,
+        MAX_DOH_RESPONSE_BYTES,
+        4096,
+        std::time::Duration::from_secs(7),
+        "HTTPS DoH",
+    )?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&err_buf);
         return Err(format!(
@@ -2294,14 +2383,12 @@ fn execute_system_https_doh(
     let ps_bin = cached_windows_powershell_bin()
         .ok_or_else(|| "Trusted System32 WindowsPowerShell binary not found".to_string())?;
 
-    use std::io::Read;
-
     let query_hex = encode_hex_lower(wire_query);
     let ps_script = r#"
 $ErrorActionPreference = 'Stop'
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
 $url = $env:SINGULARITY_DOH_URL
-if (-not $url.StartsWith('https://')) { throw 'Non-HTTPS DoH URL rejected' }
+if (-not $url.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Non-HTTPS DoH URL rejected' }
 $hex = $env:SINGULARITY_DOH_QUERY_HEX
 $bytes = New-Object byte[] ($hex.Length / 2)
 for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16) }
@@ -2356,34 +2443,13 @@ $resp.Close()
         .map_err(|e| format!("Failed to invoke Windows HTTPS DoH transport: {}", e))?;
 
     let max_stdout_bytes = MAX_DOH_RESPONSE_BYTES * 2 + 64;
-    let mut stdout_buf = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        if let Err(e) = stdout
-            .take((max_stdout_bytes + 1) as u64)
-            .read_to_end(&mut stdout_buf)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Windows HTTPS DoH stdout I/O error: {}", e));
-        }
-    }
-    if stdout_buf.len() > max_stdout_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "Windows HTTPS DoH response exceeds maximum allowed {} bytes",
-            MAX_DOH_RESPONSE_BYTES
-        ));
-    }
-
-    let mut stderr_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("Windows HTTPS DoH wait error: {}", e))?;
+    let (status, stdout_buf, stderr_buf) = read_child_pipes_with_timeout(
+        &mut child,
+        max_stdout_bytes,
+        4096,
+        std::time::Duration::from_secs(10),
+        "Windows HTTPS DoH",
+    )?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_buf);
         return Err(format!("Windows HTTPS DoH request failed: {}", stderr.trim()));

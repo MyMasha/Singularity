@@ -235,6 +235,7 @@ fn capture_windows_memory_status() -> Option<SystemMemorySnapshot> {
         ull_avail_virtual: u64,
         ull_avail_extended_virtual: u64,
     }
+    #[link(name = "kernel32")]
     extern "system" {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     }
@@ -250,6 +251,8 @@ fn capture_windows_memory_status() -> Option<SystemMemorySnapshot> {
         ull_avail_virtual: 0,
         ull_avail_extended_virtual: 0,
     };
+    // SAFETY: `&mut status` points to a valid, properly aligned, writable `MemoryStatusEx`
+    // struct with `dw_length` initialized to `size_of::<MemoryStatusEx>()`.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status as *mut MemoryStatusEx) };
     if ok == 0 || status.ull_total_phys == 0 {
         return None;

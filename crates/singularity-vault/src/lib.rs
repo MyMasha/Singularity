@@ -23,16 +23,18 @@ pub use breach::{
 };
 pub use crypto::{
     constant_time_eq, format_recovery_key_base32, hkdf_sha256, parse_recovery_key_base32,
-    seal_attachment_chunks, unseal_attachment_chunks, Argon2idConfig, DataEncryptionKey,
-    DekSlotKind, DerivedVaultKey, RecoveryKey256, SealedAttachment, SendPayloadType,
-    SendProtection, SendX25519Keypair, SingularitySendEnvelope, VaultCryptoError, WrappedDekSlot,
-    ATTACHMENT_CHUNK_SIZE, DEFAULT_PIN_MAX_ATTEMPTS, MIN_PIN_ARGON2_ITERATIONS,
-    MIN_PIN_ARGON2_MEMORY_KIB, MIN_PIN_LENGTH_BYTES,
+    seal_attachment_chunks, unseal_attachment_chunks, unseal_attachment_chunks_zeroizing,
+    Argon2idConfig, DataEncryptionKey, DekSlotKind, DerivedVaultKey, RecoveryKey256,
+    SealedAttachment, SendPayloadType, SendProtection, SendX25519Keypair, SingularitySendEnvelope,
+    VaultCryptoError, WrappedDekSlot, ATTACHMENT_CHUNK_SIZE, DEFAULT_PIN_MAX_ATTEMPTS,
+    MAX_ATTACHMENT_CHUNKS, MAX_ATTACHMENT_CHUNK_SIZE, MAX_ATTACHMENT_PLAINTEXT_SIZE,
+    MIN_PIN_ARGON2_ITERATIONS, MIN_PIN_ARGON2_MEMORY_KIB, MIN_PIN_LENGTH_BYTES,
 };
 pub use cxf::{
-    deserialize_cxf_json, export_vault_to_cxf, import_cxf_to_vault_parts, serialize_cxf_json,
-    CxfAccount, CxfCollection, CxfCredential, CxfError, CxfExportDocument, CxfItem,
-    CxpEncryptedEnvelope, CxpProtection,
+    deserialize_cxf_json, export_vault_to_cxf, export_vault_to_cxf_with_warnings,
+    import_cxf_to_vault_parts, import_cxf_to_vault_parts_checked, serialize_cxf_json, CxfAccount,
+    CxfCollection, CxfCredential, CxfError, CxfExportDocument, CxfItem, CxpEncryptedEnvelope,
+    CxpProtection,
 };
 pub use format::{
     detect_vault_schema_version, ApiSecretPayload, CardPayload, CustomField, CustomFieldKind,
@@ -49,10 +51,10 @@ pub use generator::{
     WordlistLanguage,
 };
 pub use importers::{
-    apply_import_atomic, detect_import_format, export_to_csv, export_to_encrypted_json,
-    export_to_plain_json, import_from_encrypted_json, parse_csv_rfc4180, preview_import,
-    ConflictResolution, ImportApplyResult, ImportConflict, ImportError, ImportFormat,
-    ImportPreview,
+    apply_import_atomic, detect_import_format, export_to_csv, export_to_csv_with_options,
+    export_to_encrypted_json, export_to_plain_json, import_from_encrypted_json, parse_csv_rfc4180,
+    preview_import, ConflictResolution, ImportApplyResult, ImportConflict, ImportError,
+    ImportFormat, ImportPreview,
 };
 pub use matcher::{
     assess_phishing_risk, decode_punycode_label, extract_etld_plus_one, fuzzy_search_items,
@@ -73,10 +75,10 @@ pub use payment::{
     ReauthTokenGuard, DEFAULT_REAUTH_TTL_SECS,
 };
 pub use totp::{
-    decode_base32_secret, encode_base32_secret, format_otpauth_uri, generate_hotp_code,
-    generate_otp_with_next, generate_steam_code, generate_totp_code, generate_totp_with_next,
-    parse_otpauth_migration_uri, parse_otpauth_uri, verify_totp_code_with_skew, OtpAuthConfig,
-    OtpKind, TotpAlgorithm, TotpError,
+    decode_base32_secret, decode_base32_secret_zeroizing, encode_base32_secret,
+    format_otpauth_uri, generate_hotp_code, generate_otp_with_next, generate_steam_code,
+    generate_totp_code, generate_totp_with_next, parse_otpauth_migration_uri, parse_otpauth_uri,
+    verify_totp_code_with_skew, OtpAuthConfig, OtpKind, TotpAlgorithm, TotpError,
 };
 
 use util::generate_random_hex_id;
@@ -605,6 +607,7 @@ impl SingularityVault {
     pub fn upsert_item(&mut self, mut item: VaultItem, now_unix: u64) -> Result<(), String> {
         let v2 = self.unlocked_v2_mut()?;
         let mut attachment_refs_changed = false;
+        let mut unlink_passkeys_for: Option<String> = None;
         if let Some(existing) = v2.items.iter_mut().find(|i| i.id == item.id) {
             attachment_refs_changed = existing.attachment_ids != item.attachment_ids;
             item.revision = existing.revision.saturating_add(1);
@@ -612,16 +615,25 @@ impl SingularityVault {
             if let (VaultItemKind::Login(ref mut ex_l), VaultItemKind::Login(ref mut new_l)) =
                 (&mut existing.kind, &mut item.kind)
             {
-                let password_changed = new_l.merge_from_existing_on_overwrite(ex_l, false, now_unix);
+                let password_changed = new_l.merge_from_existing_on_overwrite(ex_l, true, now_unix);
                 item.password_updated_at_unix = if password_changed {
                     Some(now_unix)
                 } else {
                     existing.password_updated_at_unix
                 };
+            } else if matches!(existing.kind, VaultItemKind::Login(_)) {
+                unlink_passkeys_for = Some(item.id.clone());
             }
             *existing = item;
         } else {
             v2.items.push(item);
+        }
+        if let Some(unlinked_id) = unlink_passkeys_for {
+            for pk in &mut v2.passkeys {
+                if pk.linked_item_id.as_deref() == Some(unlinked_id.as_str()) {
+                    pk.linked_item_id = None;
+                }
+            }
         }
         if attachment_refs_changed {
             v2.gc_orphaned_attachments();
@@ -878,7 +890,11 @@ impl SingularityVault {
         Ok(sealed)
     }
 
-    pub fn unseal_attachment(&self, attachment_id: &str) -> Result<Vec<u8>, VaultCryptoError> {
+    /// Unseals an attachment into a `Zeroizing<Vec<u8>>` buffer with hard size bounds.
+    pub fn unseal_attachment_zeroizing(
+        &self,
+        attachment_id: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, VaultCryptoError> {
         let dek = self
             .active_dek
             .as_ref()
@@ -897,7 +913,25 @@ impl SingularityVault {
                     attachment_id
                 ))
             })?;
-        unseal_attachment_chunks(dek, sealed)
+        unseal_attachment_chunks_zeroizing(dek, sealed)
+    }
+
+    /// Consuming step-up reauthenticated attachment unseal returning `Zeroizing<Vec<u8>>`.
+    pub fn unseal_attachment_reauthed(
+        &mut self,
+        attachment_id: &str,
+        token_hex: &str,
+        now_unix: u64,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, VaultCryptoError> {
+        if !self.verify_and_consume_reauth_token(token_hex, now_unix) {
+            return Err(VaultCryptoError::DecryptionFailed);
+        }
+        self.unseal_attachment_zeroizing(attachment_id)
+    }
+
+    pub fn unseal_attachment(&self, attachment_id: &str) -> Result<Vec<u8>, VaultCryptoError> {
+        let mut out = self.unseal_attachment_zeroizing(attachment_id)?;
+        Ok(std::mem::take(&mut *out))
     }
 
     // ========================================================================
@@ -922,10 +956,25 @@ impl SingularityVault {
         hex_tok
     }
 
+    /// Non-consuming constant-time check for step-up reauth token validity.
+    /// For sensitive actions (export, reveal, attachment unseal), use [`Self::verify_and_consume_reauth_token`].
     pub fn verify_reauth_token(&self, token_hex: &str, now_unix: u64) -> bool {
         self.reauth_guard
             .as_ref()
             .is_some_and(|g| g.verify(token_hex, now_unix))
+    }
+
+    /// One-shot consuming step-up reauthentication verification: revokes and zeroizes the guard
+    /// immediately upon match so tokens cannot be replayed during their TTL window.
+    pub fn verify_and_consume_reauth_token(&mut self, token_hex: &str, now_unix: u64) -> bool {
+        let ok = self
+            .reauth_guard
+            .as_mut()
+            .is_some_and(|g| g.verify_and_consume(token_hex, now_unix));
+        if ok {
+            self.reauth_guard = None;
+        }
+        ok
     }
 
     // ========================================================================
@@ -947,9 +996,9 @@ impl SingularityVault {
         linked_item_id: Option<String>,
         now_unix: u64,
     ) -> Result<StoredPasskeyCredential, String> {
-        if algorithm != PasskeyAlgorithm::Ed25519 {
+        if !matches!(algorithm, PasskeyAlgorithm::Ed25519 | PasskeyAlgorithm::Es256) {
             return Err(format!(
-                "Unsupported passkey algorithm {:?}: only Ed25519 (COSE -8) is currently supported",
+                "Unsupported passkey algorithm {:?}: only Ed25519 (COSE -8) and ES256 (COSE -7) are supported",
                 algorithm
             ));
         }
@@ -1065,6 +1114,39 @@ impl SingularityVault {
         let res = apply_import_atomic(v2, preview, resolution, now_unix);
         self.invalidate_v1_projection();
         Ok(res)
+    }
+
+    /// Consuming step-up reauthenticated CSV export (neutralizes formula injection by default).
+    pub fn export_csv_reauthed(&mut self, token_hex: &str, now_unix: u64) -> Result<String, String> {
+        if !self.verify_and_consume_reauth_token(token_hex, now_unix) {
+            return Err("Step-up reauthentication required for CSV export".into());
+        }
+        self.export_csv()
+    }
+
+    /// Consuming step-up reauthenticated plaintext JSON export.
+    pub fn export_plain_json_reauthed(
+        &mut self,
+        token_hex: &str,
+        now_unix: u64,
+    ) -> Result<String, String> {
+        if !self.verify_and_consume_reauth_token(token_hex, now_unix) {
+            return Err("Step-up reauthentication required for plaintext JSON export".into());
+        }
+        self.export_plain_json()
+    }
+
+    /// Consuming step-up reauthenticated FIDO CXF export.
+    pub fn export_cxf_reauthed(
+        &mut self,
+        account_email: &str,
+        token_hex: &str,
+        now_unix: u64,
+    ) -> Result<CxfExportDocument, String> {
+        if !self.verify_and_consume_reauth_token(token_hex, now_unix) {
+            return Err("Step-up reauthentication required for CXF export".into());
+        }
+        self.export_cxf(account_email, now_unix)
     }
 
     pub fn export_csv(&self) -> Result<String, String> {
@@ -1198,7 +1280,8 @@ mod tests {
     #[test]
     fn test_kdf_dos_bounds_and_ed25519_passkey_verification() {
         let mut pk = StoredPasskeyCredential::enroll_new("github.com", "alice").expect("enroll");
-        let client_data = br#"{"type":"webauthn.get","challenge":"abc"}"#;
+        let client_data =
+            br#"{"type":"webauthn.get","challenge":"abc","origin":"https://github.com"}"#;
         let assertion = pk
             .sign_webauthn_assertion("github.com", client_data)
             .expect("Ed25519 assertion");

@@ -1,5 +1,5 @@
 //! Resource Limiter (RAM Soft/Hard Cap, CPU % Cap, EcoQoS, CPU Affinity, Network Throttling),
-//! Lock-Free Atomic Token Bucket Bandwidth Shaper, Performance Profiles, and Per-Origin Policies.
+//! Mutex-Synchronized Linearizable Token Bucket Bandwidth Shaper, Performance Profiles, and Per-Origin Policies.
 
 use crate::net_util::{host_is_or_subdomain, normalize_host_cow, to_ascii_lowercase_cow};
 use crate::tabs::wildcard_match;
@@ -148,12 +148,12 @@ impl TokenBucketState {
     }
 }
 
-/// Thread-safe linearizable Token Bucket bandwidth shaper (testable with deterministic timestamps).
+/// Thread-safe, mutex-synchronized linearizable Token Bucket bandwidth shaper (testable with deterministic timestamps).
 ///
 /// Internally stores token balance scaled by `TOKEN_SCALE = 1_000` (milli-bytes) so small
 /// millisecond refill increments preserve exact throughput accuracy without floating-point drift,
-/// while updating `(tokens_scaled, last_refill_ms)` atomically so concurrent threads never
-/// over-allocate above burst capacity or spuriously observe stale pre-refill balances.
+/// updating `(tokens_scaled, last_refill_ms)` under a `std::sync::Mutex` so concurrent threads
+/// never over-allocate above burst capacity or spuriously observe stale pre-refill balances.
 pub struct BandwidthTokenBucket {
     state: std::sync::Mutex<TokenBucketState>,
 }
@@ -226,6 +226,7 @@ impl BandwidthTokenBucket {
 
     #[inline]
     fn lock_state(&self) -> std::sync::MutexGuard<'_, TokenBucketState> {
+        // Recover inner state on mutex poison to keep rate limiting operational instead of panicking.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -262,7 +263,7 @@ impl BandwidthTokenBucket {
         }
     }
 
-    /// Atomically refills up to `now_ms` and attempts to consume `bytes`.
+    /// Refills under the mutex lock up to `now_ms` and attempts to consume `bytes`.
     /// Returns `true` if allowed immediately, `false` if bandwidth quota is exhausted.
     pub fn try_consume(&self, bytes: u64, now_ms: u64) -> bool {
         if bytes == 0 {
@@ -527,7 +528,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_presets_validation_origin_policies_and_lockfree_token_bucket() {
+    fn test_presets_validation_origin_policies_and_synchronized_token_bucket() {
         let gaming = ResourceLimiterConfig::from_preset(PerformanceProfilePreset::GamingMode);
         assert!(gaming.validate().is_ok());
         assert!(gaming.eco_qos_enabled);
@@ -539,7 +540,7 @@ mod tests {
         invalid.ram_hard_cap_mb = Some(4096);
         assert!(invalid.validate().is_err());
 
-        // Lock-free token bucket: 1000 B/s, burst 1000 B, starting at t=1000ms
+        // Mutex-synchronized token bucket: 1000 B/s, burst 1000 B, starting at t=1000ms
         let bucket = BandwidthTokenBucket::from_bytes_per_sec(1_000, 1_000, 1_000);
         assert!(bucket.try_consume(600, 1_000));
         assert!(bucket.try_consume(400, 1_000));

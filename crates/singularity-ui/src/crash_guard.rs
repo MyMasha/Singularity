@@ -24,8 +24,6 @@ static CRASH_ROAMING_ROOT: OnceLock<PathBuf> = OnceLock::new();
 static SEH_CRASH_JSON_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static SEH_CRASH_TXT_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
-#[cfg(target_os = "windows")]
-static PANIC_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrashReport {
@@ -172,7 +170,18 @@ fn write_crash_file_no_symlink(path: &Path, bytes: &[u8]) -> bool {
             return false;
         }
     }
-    std::fs::write(path, bytes).is_ok()
+    crate::common::atomic_write_file_safe(path, bytes).is_ok()
+}
+
+fn write_sentinel_file_atomic(roaming_root: &Path, path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::symlink_metadata(roaming_root)
+        .map(|m| is_symlink_or_reparse(&m) || !m.file_type().is_dir())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(roaming_root);
+    write_crash_file_no_symlink(path, bytes)
 }
 
 fn prune_old_crash_reports(dir: &Path, max_keep: usize) {
@@ -485,9 +494,9 @@ fn build_report_with_log(
         version: env!("CARGO_PKG_VERSION").to_string(),
         os_arch: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         kind: kind.to_string(),
-        summary: summary.to_string(),
-        details: details.to_string(),
-        cef_log_tail,
+        summary: anonymize_crash_text(summary),
+        details: anonymize_crash_text(details),
+        cef_log_tail: anonymize_crash_text(&cef_log_tail),
         acknowledged: false,
     }
 }
@@ -588,11 +597,7 @@ fn record_runtime_diagnostic_at(roaming_root: &Path, kind: &str, detail: &str) {
             return;
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
+    if let Ok(mut f) = crate::common::open_no_follow_write(&log_path, true, true) {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -605,22 +610,6 @@ pub fn record_runtime_diagnostic(kind: &str, detail: &str) {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn should_show_native_panic_dialog(thread_name: &str) -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    if std::env::var_os("SINGULARITY_HEADLESS").is_some()
-        || std::env::var_os("SINGULARITY_NO_CRASH_DIALOG").is_some()
-        || std::env::var_os("CI").is_some()
-    {
-        return false;
-    }
-    // Only display a blocking Win32 modal dialog for fatal main-thread panics; non-fatal worker
-    // panics (including those caught via `catch_unwind`) persist to disk without deadlocking UI/tests.
-    thread_name == "main"
-}
-
 /// Installs global panic and (on Windows) native SEH unhandled-exception crash detectors.
 pub fn install_crash_handlers(roaming_root: &Path) {
     let _ = CRASH_ROAMING_ROOT.set(roaming_root.to_path_buf());
@@ -628,6 +617,29 @@ pub fn install_crash_handlers(roaming_root: &Path) {
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        thread_local! {
+            static IN_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        struct PanicReentrancyGuard;
+        impl Drop for PanicReentrancyGuard {
+            fn drop(&mut self) {
+                IN_PANIC_HOOK.with(|flag| flag.set(false));
+            }
+        }
+        let already_in_hook = IN_PANIC_HOOK.with(|flag| {
+            if flag.get() {
+                true
+            } else {
+                flag.set(true);
+                false
+            }
+        });
+        if already_in_hook {
+            // Avoid recursive stack overflow / deadlock on nested panic inside backtrace or I/O.
+            return;
+        }
+        let _reentrancy_guard = PanicReentrancyGuard;
+
         let thread = std::thread::current();
         let tname = thread.name().unwrap_or("<unnamed>");
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
@@ -642,28 +654,18 @@ pub fn install_crash_handlers(roaming_root: &Path) {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "<unknown location>".to_string());
         let bt = std::backtrace::Backtrace::force_capture();
-        let summary = anonymize_crash_text(&format!(
-            "Rust panic on thread '{}' at {}: {}",
-            tname, loc, payload
-        ));
-        let details = anonymize_crash_text(&format!(
+        let summary = format!("Rust panic on thread '{}' at {}: {}", tname, loc, payload);
+        let details = format!(
             "Location: {}\nThread: {}\nMessage: {}\n\nBacktrace:\n{}",
             loc, tname, payload, bt
-        ));
+        );
 
+        // Persist with `acknowledged: false` so the next launch presents the crash report UI
+        // safely without entering a nested Win32 modal GetMessageW loop on a panicking thread.
         if let Some(root) = CRASH_ROAMING_ROOT.get() {
-            let log_tail = anonymize_crash_text(&read_cef_log_tail(root, 35));
+            let log_tail = read_cef_log_tail(root, 35);
             let report = build_report_with_log("rust_panic", &summary, &details, log_tail);
             save_crash_report_to_disk(root, &report);
-            #[cfg(target_os = "windows")]
-            if should_show_native_panic_dialog(tname)
-                && !PANIC_DIALOG_SHOWN.swap(true, Ordering::SeqCst)
-            {
-                show_native_crash_dialog(
-                    "Singularity — Crash Report / Rapport d'erreur",
-                    &report.format_copyable_text(),
-                );
-            }
         }
         prev_hook(info);
     }));
@@ -753,8 +755,7 @@ pub fn detect_previous_crash_and_mark_running_with_cef_log(
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
     if let Ok(bytes) = serde_json::to_vec(&lock) {
-        let _ = std::fs::create_dir_all(roaming_root);
-        let _ = std::fs::write(&lock_path, bytes);
+        let _ = write_sentinel_file_atomic(roaming_root, &lock_path, &bytes);
     }
 
     detected
@@ -778,8 +779,11 @@ pub fn mark_clean_shutdown(roaming_root: &Path) {
 /// the process between the two file operations) so all live windows & timestamps are restored
 /// cleanly from `crash_checkpoint.json` on next launch.
 pub fn mark_planned_restart(roaming_root: &Path) {
-    let _ = std::fs::create_dir_all(roaming_root);
-    let _ = std::fs::write(planned_restart_flag_path(roaming_root), b"1");
+    let _ = write_sentinel_file_atomic(
+        roaming_root,
+        &planned_restart_flag_path(roaming_root),
+        b"1",
+    );
     mark_clean_shutdown(roaming_root);
 }
 
@@ -920,9 +924,24 @@ fn install_windows_seh_filter(roaming_root: &Path) {
         }
     }
 
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn SetUnhandledExceptionFilter(filter: ExceptionFilterFn) -> *mut core::ffi::c_void;
+        fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
         fn GetCurrentProcessId() -> u32;
         fn GetSystemTimeAsFileTime(lp_system_time_as_file_time: *mut FileTime);
@@ -935,6 +954,11 @@ fn install_windows_seh_filter(roaming_root: &Path) {
             dw_flags_and_attributes: u32,
             h_template_file: *mut core::ffi::c_void,
         ) -> *mut core::ffi::c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn SetEndOfFile(h_file: *mut core::ffi::c_void) -> i32;
         fn WriteFile(
             h_file: *mut core::ffi::c_void,
             lp_buffer: *const u8,
@@ -950,22 +974,57 @@ fn install_windows_seh_filter(roaming_root: &Path) {
     unsafe fn write_raw_file_w(path_w: *const u16, data: &[u8]) {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const FILE_SHARE_READ: u32 = 0x0000_0001;
-        const CREATE_ALWAYS: u32 = 2;
+        const OPEN_ALWAYS: u32 = 4;
         const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let invalid_handle = (-1isize) as *mut core::ffi::c_void;
 
+        // Open with OPEN_ALWAYS + FILE_FLAG_OPEN_REPARSE_POINT so we inspect the actual handle
+        // and refuse reparse points/symlinks/directories BEFORE truncating or writing any bytes.
         let handle = CreateFileW(
             path_w,
             GENERIC_WRITE,
             FILE_SHARE_READ,
             core::ptr::null_mut(),
-            CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             core::ptr::null_mut(),
         );
         if handle.is_null() || handle == invalid_handle {
             return;
         }
+        let mut info = ByHandleFileInformation {
+            dw_file_attributes: 0,
+            ft_creation_time: FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            ft_last_access_time: FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            ft_last_write_time: FileTime {
+                dw_low_date_time: 0,
+                dw_high_date_time: 0,
+            },
+            dw_volume_serial_number: 0,
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+            n_number_of_links: 0,
+            n_file_index_high: 0,
+            n_file_index_low: 0,
+        };
+        if GetFileInformationByHandle(handle, &mut info) == 0
+            || (info.dw_file_attributes
+                & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                != 0
+        {
+            let _ = CloseHandle(handle);
+            return;
+        }
+        let _ = SetEndOfFile(handle);
         let mut offset = 0usize;
         while offset < data.len() {
             let mut written: u32 = 0;
@@ -1002,7 +1061,7 @@ fn install_windows_seh_filter(roaming_root: &Path) {
         let exit_code = if code != 0 { code } else { 1 };
         if SEH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
             // Allow the first crashing thread to finish flushing `last_crash.json` before exit.
-            Sleep(3000);
+            Sleep(1000);
             let _ = TerminateProcess(GetCurrentProcess(), exit_code);
             return EXCEPTION_EXECUTE_HANDLER;
         }
@@ -1081,6 +1140,10 @@ fn install_windows_seh_filter(roaming_root: &Path) {
     }
 
     unsafe {
+        // Reserve 32 KiB on the installing thread so EXCEPTION_STACK_OVERFLOW can safely run
+        // StackBuf formatting and Win32 file APIs inside `seh_handler`.
+        let mut stack_guarantee: u32 = 32 * 1024;
+        let _ = SetThreadStackGuarantee(&mut stack_guarantee);
         let _ = SetUnhandledExceptionFilter(seh_handler);
     }
 }
@@ -1461,6 +1524,8 @@ static SHUTDOWN_SENTINEL_ROOT: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(target_os = "windows")]
 pub struct Win32ShutdownSentinel {
     hwnd: isize,
+    // Enforce thread affinity: Win32 `DestroyWindow` must run on the creating thread (`!Send + !Sync`).
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1549,7 +1614,11 @@ impl Win32ShutdownSentinel {
                                 version: env!("CARGO_PKG_VERSION").to_string(),
                             };
                             if let Ok(bytes) = serde_json::to_vec(&lock) {
-                                let _ = std::fs::write(running_lock_path(root), bytes);
+                                let _ = write_sentinel_file_atomic(
+                                    root,
+                                    &running_lock_path(root),
+                                    &bytes,
+                                );
                             }
                         }
                     }
@@ -1602,6 +1671,7 @@ impl Win32ShutdownSentinel {
         };
         Self {
             hwnd: hwnd as isize,
+            _not_send_sync: std::marker::PhantomData,
         }
     }
 }

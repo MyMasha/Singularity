@@ -771,17 +771,20 @@ pub(super) fn read_http_request(
         ));
     }
 
-    // Cap request body size strictly BEFORE full auth (64 KiB max unauthenticated; 512 KiB / 8 MiB authenticated).
-    let has_valid_auth = cfg.verify_token(headers.get("x-singularity-token").map(String::as_str))
+    // Cap request body size strictly BEFORE full auth (64 KiB max unauthenticated; 512 KiB authenticated;
+    // 8 MiB bookmark import unlocked only when `X-Singularity-Token` is verified, never on cookie alone).
+    let has_valid_token =
+        cfg.verify_token(headers.get("x-singularity-token").map(String::as_str));
+    let has_valid_auth = has_valid_token
         || cfg.verify_transfer_token(headers.get("x-singularity-transfer").map(String::as_str))
         || cfg.verify_session_cookie(headers.get("cookie").map(String::as_str));
-    let max_body_bytes = if !has_valid_auth {
-        MAX_UNAUTH_HTTP_BODY_BYTES
-    } else if full_target == "/api/bookmarks/import-file"
+    let is_bookmark_import_target = full_target == "/api/bookmarks/import-file"
         || full_target.starts_with("/api/bookmarks/import-file?")
         || full_target == "/api/bookmarks/import_netscape"
-        || full_target.starts_with("/api/bookmarks/import_netscape?")
-    {
+        || full_target.starts_with("/api/bookmarks/import_netscape?");
+    let max_body_bytes = if !has_valid_auth {
+        MAX_UNAUTH_HTTP_BODY_BYTES
+    } else if is_bookmark_import_target && has_valid_token {
         MAX_BOOKMARK_IMPORT_BODY_BYTES
     } else {
         MAX_HTTP_BODY_BYTES
@@ -938,7 +941,7 @@ pub(super) fn handle_ipc_connection(
                     && !cfg.is_private_browsing_hint()
                     && passes_inline_favicon_guards(&req, cfg)
                 {
-                    if let Some(resp) = favicon::try_serve_favicon_from_ram(&req) {
+                    if let Some(resp) = favicon::try_serve_favicon_from_ram(&req, cfg) {
                         if let Some(stream) = stream_slot.as_mut() {
                             write_http_response(stream, &resp, keep_alive)?;
                         }

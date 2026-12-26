@@ -294,10 +294,11 @@ impl TabMediaSession {
         if should_scrub {
             OsTransportMetadata {
                 tab_id: self.tab_id,
-                title: if self.is_private {
-                    "Private Media".into()
-                } else {
+                title: if force_scrub_all {
+                    // Use a uniform placeholder so global scrubbing never leaks private-tab status.
                     "Singularity Media".into()
+                } else {
+                    "Private Media".into()
                 },
                 artist: String::new(),
                 album: String::new(),
@@ -425,7 +426,9 @@ impl MediaSessionRegistry {
         let tab_id = session.tab_id;
 
         if let Some(existing) = self.sessions.get_mut(&tab_id) {
-            let bump_seq = session.is_playing;
+            // Bump focus recency only on paused -> playing transitions so routine metadata
+            // refreshes from a background playing tab do not hijack active OS media keys.
+            let bump_seq = !existing.session.is_playing && session.is_playing;
             existing.session = session;
             if bump_seq {
                 self.seq_counter = self.seq_counter.saturating_add(1);
@@ -474,8 +477,31 @@ impl MediaSessionRegistry {
         self.sessions.get(&tab_id).map(|t| &t.session)
     }
 
-    pub fn get_mut(&mut self, tab_id: u64) -> Option<&mut TabMediaSession> {
-        self.sessions.get_mut(&tab_id).map(|t| &mut t.session)
+    /// Applies a mutation to an existing tab session while enforcing `sanitize()` invariants
+    /// and updating focus recency only on paused -> playing transitions.
+    pub fn update_tab<F: FnOnce(&mut TabMediaSession)>(
+        &mut self,
+        tab_id: u64,
+        f: F,
+    ) -> Option<&TabMediaSession> {
+        let mut bump_seq = false;
+        {
+            let tracked = self.sessions.get_mut(&tab_id)?;
+            let was_playing = tracked.session.is_playing;
+            f(&mut tracked.session);
+            tracked.session.tab_id = tab_id;
+            tracked.session.sanitize();
+            if !was_playing && tracked.session.is_playing {
+                bump_seq = true;
+            }
+        }
+        if bump_seq {
+            let seq = self.next_seq();
+            if let Some(tracked) = self.sessions.get_mut(&tab_id) {
+                tracked.last_active_seq = seq;
+            }
+        }
+        self.sessions.get(&tab_id).map(|t| &t.session)
     }
 
     /// Pins a specific tab as preferred target for Global Media Controls & OS media keys.
@@ -898,8 +924,9 @@ mod tests {
             .unwrap();
         assert!(updated.position_sec.is_finite());
 
-        // SeekDelta after direct NaN mutation via get_mut must recover cleanly from 0.0
-        reg.get_mut(9).unwrap().position_sec = f64::NAN;
+        // Mutation via update_tab sanitizes NaN immediately, and SeekDelta recovers cleanly from 0.0
+        reg.update_tab(9, |s| s.position_sec = f64::NAN).unwrap();
+        assert_eq!(reg.get(9).unwrap().position_sec, 0.0);
         let recovered = reg
             .dispatch_action(Some(9), MediaControlAction::SeekDelta(15.0))
             .unwrap();

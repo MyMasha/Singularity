@@ -30,6 +30,31 @@ SFX_FLAG_ED25519_SIGNED = 0x01
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _STAGE_ROOT_SUFFIXES = frozenset({".dll", ".dat", ".bin", ".pak"})
 _STAGE_ROOT_EXACT = frozenset({"vk_swiftshader_icd.json"})
+# Synchronized with crates/singularity-ui/src/updater.rs::UNINSTALL_ALLOWED_EXACT_FILES
+# (including DXC WebGPU/Dawn runtime DLLs `dxcompiler.dll` and `dxil.dll` shipped by OBS CEF 150/7871).
+_KNOWN_CEF_ROOT_FILES = frozenset({
+    "libcef.dll",
+    "chrome_elf.dll",
+    "libEGL.dll",
+    "libGLESv2.dll",
+    "d3dcompiler_47.dll",
+    "vk_swiftshader.dll",
+    "vulkan-1.dll",
+    "vk_swiftshader_icd.json",
+    "icudtl.dat",
+    "v8_context_snapshot.bin",
+    "snapshot_blob.bin",
+    "resources.pak",
+    "chrome_100_percent.pak",
+    "chrome_200_percent.pak",
+    "cef.pak",
+    "cef_100_percent.pak",
+    "cef_200_percent.pak",
+    "cef_extensions.pak",
+    "devtools_resources.pak",
+    "dxcompiler.dll",
+    "dxil.dll",
+})
 
 # RFC 8032 Ed25519 curve constants (zero third-party dependencies)
 _ED_P = 2**255 - 19
@@ -453,6 +478,15 @@ def _stage_and_bundle(compress_level: int) -> int:
             skipped.append(name)
 
     print(f"[INFO] Staged CEF root files ({len(staged_names)}): {', '.join(sorted(staged_names))}")
+    unlisted_staged = sorted(
+        name for name in staged_names if name.lower() not in {f.lower() for f in _KNOWN_CEF_ROOT_FILES}
+    )
+    if unlisted_staged:
+        print(
+            "[WARN] Staged CEF root file(s) outside known uninstall allowlist sync table: "
+            f"{', '.join(unlisted_staged)}",
+            file=sys.stderr,
+        )
     if skipped:
         print(f"[INFO] Unstaged entries in CEF dir: {', '.join(skipped[:20])}")
 

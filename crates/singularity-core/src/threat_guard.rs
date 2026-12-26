@@ -559,7 +559,7 @@ impl ThreatGuard {
         //    so fullwidth ASCII lookalikes like `ａｐｐｌｅ.com` are not silently erased before IDN check)
         let raw_idn_host = extract_raw_host_for_idn(raw_url);
         let idn_target = if !raw_idn_host.is_empty() {
-            raw_idn_host
+            raw_idn_host.as_ref()
         } else {
             host.as_ref()
         };
@@ -897,10 +897,10 @@ fn canonicalize_threat_indicator(raw: &str) -> Cow<'_, str> {
 
 /// Extracts the raw host slice from a URL without folding fullwidth ASCII characters,
 /// preserving non-ASCII homoglyph codepoints for [`ThreatGuard::check_idn_homograph`].
-fn extract_raw_host_for_idn(raw: &str) -> &str {
+fn extract_raw_host_for_idn(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "";
+        return Cow::Borrowed("");
     }
     let after_scheme = strip_url_scheme(trimmed);
     let authority = match after_scheme.find(['/', '\\', '?', '#']) {
@@ -914,10 +914,10 @@ fn extract_raw_host_for_idn(raw: &str) -> &str {
     let host_only = if let Some(rest) = host_port.strip_prefix('[') {
         match rest.split_once(']') {
             Some((ipv6, after)) if after.is_empty() || after.starts_with(':') => ipv6,
-            _ => return "",
+            _ => return Cow::Borrowed(""),
         }
     } else if host_port.contains(['[', ']']) {
-        return "";
+        return Cow::Borrowed("");
     } else if let Some(first_colon) = host_port.find(':') {
         if host_port.rfind(':') == Some(first_colon) {
             &host_port[..first_colon]
@@ -931,9 +931,22 @@ fn extract_raw_host_for_idn(raw: &str) -> &str {
         .trim()
         .trim_end_matches(|c| c == '.' || is_idna_label_separator(c));
     if cleaned.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        ""
+        return Cow::Borrowed("");
+    }
+    if cleaned.chars().any(is_idna_label_separator) {
+        let mut normalized = String::with_capacity(cleaned.len());
+        for ch in cleaned.chars() {
+            if is_idna_label_separator(ch) {
+                normalized.push('.');
+            } else {
+                normalized.push(ch);
+            }
+        }
+        let trimmed_len = normalized.trim_end_matches('.').len();
+        normalized.truncate(trimmed_len);
+        Cow::Owned(normalized)
     } else {
-        cleaned
+        Cow::Borrowed(cleaned)
     }
 }
 
@@ -1330,6 +1343,7 @@ pub fn confusable_ascii_skeleton(input: &str) -> String {
             }
             'ý' | 'Ý' => 'y',
             'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => 'z',
+            c if is_idna_label_separator(c) => '.',
             other => other.to_ascii_lowercase(),
         };
         out.push(mapped);

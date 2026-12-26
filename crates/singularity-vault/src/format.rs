@@ -160,7 +160,8 @@ impl EncryptedSingularityVaultEnvelope {
         serde_json::to_string_pretty(&envelope).map_err(|_| VaultCryptoError::EncryptionFailed)
     }
 
-    /// Unseals and authenticates a V1 `.singularity-vault` document using `master_password`.
+    /// Unseals and authenticates a V1 `.singularity-vault` document using `master_password`
+    /// with strict full-header AAD (magic + kdf_config + salt + xnonce).
     pub fn unseal(
         encrypted_vault_str: &str,
         master_password: &[u8],
@@ -187,15 +188,33 @@ impl EncryptedSingularityVaultEnvelope {
             &salt,
             &xnonce,
         );
-        // Verify full-header AAD first; fall back to legacy magic-only AAD for existing vaults on disk
-        if key.decrypt_in_place(&mut buf, &xnonce, &aad).is_err() {
-            // Re-decode only on the rare legacy V1 magic-only AAD fallback path
-            buf.clear();
-            BASE64
-                .decode_vec(&envelope.ciphertext_base64, &mut buf)
-                .map_err(|_| VaultCryptoError::DecryptionFailed)?;
-            key.decrypt_in_place(&mut buf, &xnonce, envelope.magic.as_bytes())?;
+        key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
+
+        serde_json::from_slice::<VaultPlaintextPayload>(&buf)
+            .map_err(|_| VaultCryptoError::DecryptionFailed)
+    }
+
+    /// Explicit migration helper for legacy pre-header-AAD V1 `.singularity-vault` files
+    /// authenticated with magic-only AAD. Prefer [`Self::unseal`] for all normal loads.
+    pub fn unseal_legacy_magic_only_aad(
+        encrypted_vault_str: &str,
+        master_password: &[u8],
+    ) -> Result<VaultPlaintextPayload, VaultCryptoError> {
+        let cleaned = strip_utf8_bom(encrypted_vault_str).trim();
+        let envelope: Self = serde_json::from_str(cleaned)
+            .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+
+        if envelope.magic != SINGULARITY_VAULT_MAGIC_HEADER {
+            return Err(VaultCryptoError::DecryptionFailed);
         }
+        envelope.kdf_config.validate_bounds()?;
+
+        let salt = decode_32_b64(&envelope.salt_base64)?;
+        let xnonce = decode_24_b64(&envelope.xnonce_base64)?;
+        let mut buf = decode_b64_zeroizing(&envelope.ciphertext_base64)?;
+
+        let key = DerivedVaultKey::derive_argon2id(master_password, &salt, envelope.kdf_config)?;
+        key.decrypt_in_place(&mut buf, &xnonce, envelope.magic.as_bytes())?;
 
         serde_json::from_slice::<VaultPlaintextPayload>(&buf)
             .map_err(|_| VaultCryptoError::DecryptionFailed)
@@ -366,6 +385,7 @@ impl fmt::Debug for LoginPayload {
 
 impl Drop for LoginPayload {
     fn drop(&mut self) {
+        self.username.zeroize();
         self.password.zeroize();
         if let Some(ref mut t) = self.totp_secret_base32 {
             t.zeroize();
@@ -531,9 +551,18 @@ impl fmt::Debug for IdentityPayload {
 
 impl Drop for IdentityPayload {
     fn drop(&mut self) {
+        self.first_name.zeroize();
+        self.middle_name.zeroize();
+        self.last_name.zeroize();
+        self.email.zeroize();
         self.phone.zeroize();
+        self.company.zeroize();
         self.address1.zeroize();
         self.address2.zeroize();
+        self.city.zeroize();
+        self.state.zeroize();
+        self.postal_code.zeroize();
+        self.country.zeroize();
         if let Some(ref mut v) = self.birth_date {
             v.zeroize();
         }
@@ -1228,14 +1257,19 @@ pub struct EncryptedSingularityVaultEnvelopeV2 {
 
 fn build_v2_envelope_aad(
     magic: &str,
+    schema_version: VaultSchemaVersion,
     vault_id: &str,
     revision: u64,
     updated_at_unix: u64,
     payload_xnonce: &[u8; 24],
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(magic.len() + vault_id.len() + 44);
+    let version_byte = match schema_version {
+        VaultSchemaVersion::V1 => 1u8,
+        VaultSchemaVersion::V2 => 2u8,
+    };
+    let mut aad = Vec::with_capacity(magic.len() + vault_id.len() + 45);
     aad.extend_from_slice(magic.as_bytes());
-    aad.push(0);
+    aad.push(version_byte);
     aad.extend_from_slice(vault_id.as_bytes());
     aad.push(0);
     aad.extend_from_slice(&revision.to_le_bytes());
@@ -1320,6 +1354,7 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         serde_json::to_writer(&mut *buf, payload).map_err(|_| VaultCryptoError::EncryptionFailed)?;
         let aad = build_v2_envelope_aad(
             SINGULARITY_VAULT_V2_MAGIC_HEADER,
+            VaultSchemaVersion::V2,
             &vault_id,
             payload.revision,
             now_unix,
@@ -1372,6 +1407,12 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         if env.magic != SINGULARITY_VAULT_V2_MAGIC_HEADER {
             return Err(VaultCryptoError::UnsupportedVersion(env.magic));
         }
+        if env.schema_version != VaultSchemaVersion::V2 {
+            return Err(VaultCryptoError::UnsupportedVersion(format!(
+                "Expected schema_version V2, got {:?}",
+                env.schema_version
+            )));
+        }
         Ok(env)
     }
 
@@ -1383,11 +1424,18 @@ impl EncryptedSingularityVaultEnvelopeV2 {
         if self.magic != SINGULARITY_VAULT_V2_MAGIC_HEADER {
             return Err(VaultCryptoError::UnsupportedVersion(self.magic.clone()));
         }
+        if self.schema_version != VaultSchemaVersion::V2 {
+            return Err(VaultCryptoError::UnsupportedVersion(format!(
+                "Expected schema_version V2, got {:?}",
+                self.schema_version
+            )));
+        }
         let payload_xnonce = decode_24_b64(&self.payload_xnonce_base64)?;
         let mut buf = decode_b64_zeroizing(&self.ciphertext_base64)?;
 
         let aad = build_v2_envelope_aad(
             &self.magic,
+            self.schema_version,
             &self.vault_id,
             self.revision,
             self.updated_at_unix,

@@ -57,6 +57,12 @@ use zeroize::{Zeroize, Zeroizing};
 pub const PERSISTED_SYNC_STATE_VERSION: u8 = 1;
 /// Maximum number of queued `SendTabPayload` handoffs retained in memory.
 pub const MAX_RECEIVED_TABS: usize = 256;
+/// Maximum raw JSON payload size before XChaCha20-Poly1305 + base64 encoding (11 MiB raw ->
+/// ~14.7 MiB sealed wire JSON, safely below the 16 MiB `MAX_ENVELOPE_WIRE_BYTES` load cap).
+const MAX_STATE_SNAPSHOT_RAW_BYTES: usize = 11 * 1024 * 1024;
+/// Maximum consecutive poll passes allowed to skip an unverified canonical envelope filename.
+const MAX_UNVERIFIED_FILENAME_SKIPS: u8 = 3;
+const MAX_UNVERIFIED_SKIP_TRACKED_FILES: usize = 4_096;
 const STATE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 const STATE_SNAPSHOT_HKDF_DOMAIN: &[u8] = b"singularity-sync/v1/local-state-snapshot";
 
@@ -298,13 +304,17 @@ pub struct SingularitySyncEngine {
     state_snapshot_path: Option<PathBuf>,
     state_dirty: bool,
     last_crdt_persist: Option<Instant>,
+    last_persist_error: Option<String>,
     folder_pushed_clocks: BTreeMap<PathBuf, BTreeMap<SyncCollectionKind, VectorClock>>,
+    unverified_skip_streak: BTreeMap<PathBuf, u8>,
 }
 
 impl Drop for SingularitySyncEngine {
     fn drop(&mut self) {
         if self.state_dirty {
-            let _ = self.flush_state_snapshot();
+            if let Err(e) = self.flush_state_snapshot() {
+                eprintln!("singularity-sync: failed to flush state snapshot on drop: {e}");
+            }
         }
     }
 }
@@ -412,7 +422,9 @@ impl SingularitySyncEngine {
             state_snapshot_path: None,
             state_dirty: false,
             last_crdt_persist: None,
+            last_persist_error: None,
             folder_pushed_clocks: BTreeMap::new(),
+            unverified_skip_streak: BTreeMap::new(),
         }
     }
 
@@ -528,7 +540,9 @@ impl SingularitySyncEngine {
             state_snapshot_path: None,
             state_dirty: false,
             last_crdt_persist: None,
+            last_persist_error: None,
             folder_pushed_clocks: std::mem::take(&mut state.folder_pushed_clocks),
+            unverified_skip_streak: BTreeMap::new(),
         })
     }
 
@@ -573,6 +587,13 @@ impl SingularitySyncEngine {
         serde_json::to_writer(&mut *buf, &state_ref)
             .map_err(|e| TransportError::Serialization(e.to_string()))?;
         drop(seed_hex);
+        if buf.len() > MAX_STATE_SNAPSHOT_RAW_BYTES {
+            return Err(SyncError::Transport(TransportError::MalformedFrame(format!(
+                "state snapshot raw size {} exceeds safe budget {}",
+                buf.len(),
+                MAX_STATE_SNAPSHOT_RAW_BYTES
+            ))));
+        }
 
         let state_key = self
             .master_keys
@@ -631,9 +652,18 @@ impl SingularitySyncEngine {
     }
 
     /// Atomically persists an encrypted [`SealedSyncStateSnapshot`] to `path`
-    /// (write-to-temp + `sync_all()` + atomic rename).
+    /// (size-bounded pre-check + write-to-temp + `sync_all()` + atomic rename).
     pub fn save_state_snapshot_atomic(&self, path: &Path) -> Result<(), SyncError> {
         let snapshot = self.seal_state_snapshot()?;
+        let encoded = serde_json::to_vec(&snapshot)
+            .map_err(|e| TransportError::Serialization(e.to_string()))?;
+        if encoded.len() > MAX_ENVELOPE_WIRE_BYTES {
+            return Err(SyncError::Transport(TransportError::MalformedFrame(format!(
+                "state snapshot wire size {} exceeds maximum {}",
+                encoded.len(),
+                MAX_ENVELOPE_WIRE_BYTES
+            ))));
+        }
 
         let parent = path
             .parent()
@@ -659,11 +689,8 @@ impl SingularitySyncEngine {
             }
             let mut file = open_opts.open(&tmp_path).map_err(TransportError::Io)?;
             let write_res: Result<(), SyncError> = (|| {
-                let mut writer = std::io::BufWriter::new(&mut file);
-                serde_json::to_writer(&mut writer, &snapshot)
-                    .map_err(|e| TransportError::Serialization(e.to_string()))?;
-                writer.flush().map_err(TransportError::Io)?;
-                drop(writer);
+                file.write_all(&encoded).map_err(TransportError::Io)?;
+                file.flush().map_err(TransportError::Io)?;
                 file.sync_all().map_err(TransportError::Io)?;
                 Ok(())
             })();
@@ -740,12 +767,63 @@ impl SingularitySyncEngine {
     }
 
     fn persist_state_if_configured(&mut self) -> Result<(), SyncError> {
-        if let Some(ref path) = self.state_snapshot_path {
-            self.save_state_snapshot_atomic(path)?;
+        if let Some(path) = self.state_snapshot_path.clone() {
+            let mut save_res = self.save_state_snapshot_atomic(&path);
+            if matches!(
+                save_res,
+                Err(SyncError::Transport(TransportError::MalformedFrame(_)))
+            ) {
+                // Reclaim stale tombstones and compact op logs before failing snapshot persistence.
+                for keep_max in [1_024usize, 256, 0] {
+                    for kind in SyncCollectionKind::ALL {
+                        let doc = self.documents.get_mut(kind);
+                        doc.gc_oldest_tombstones(keep_max);
+                        doc.compact_op_log();
+                    }
+                    save_res = self.save_state_snapshot_atomic(&path);
+                    if !matches!(
+                        save_res,
+                        Err(SyncError::Transport(TransportError::MalformedFrame(_)))
+                    ) {
+                        break;
+                    }
+                }
+            }
+            if let Err(e) = save_res {
+                self.state_dirty = true;
+                self.last_persist_error = Some(e.to_string());
+                return Err(e);
+            }
             self.state_dirty = false;
+            self.last_persist_error = None;
             self.last_crdt_persist = Some(Instant::now());
         }
         Ok(())
+    }
+
+    fn record_persist_result(&mut self, res: Result<(), SyncError>) {
+        match res {
+            Ok(()) => self.last_persist_error = None,
+            Err(e) => {
+                self.state_dirty = true;
+                self.last_persist_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Returns the most recent state persistence error, if any mutator failed to flush to disk.
+    pub fn last_persist_error(&self) -> Option<&str> {
+        self.last_persist_error.as_deref()
+    }
+
+    /// Returns and clears the most recent state persistence error.
+    pub fn take_last_persist_error(&mut self) -> Option<String> {
+        self.last_persist_error.take()
+    }
+
+    /// Returns `true` if there are unflushed or failed state snapshot mutations in memory.
+    pub fn has_unsaved_state(&self) -> bool {
+        self.state_dirty
     }
 
     fn persist_state_debounced(&mut self) -> Result<(), SyncError> {
@@ -800,7 +878,16 @@ impl SingularitySyncEngine {
 
     pub fn set_transport_config(&mut self, config: SyncTransportConfig) {
         self.transport_config = config;
-        let _ = self.persist_state_if_configured();
+        let res = self.persist_state_if_configured();
+        self.record_persist_result(res);
+    }
+
+    pub fn set_transport_config_persisted(
+        &mut self,
+        config: SyncTransportConfig,
+    ) -> Result<(), SyncError> {
+        self.transport_config = config;
+        self.persist_state_if_configured()
     }
 
     pub fn set_mullvad_killswitch_active(&mut self, active: bool) {
@@ -813,7 +900,17 @@ impl SingularitySyncEngine {
 
     pub fn set_collection_enabled(&mut self, kind: SyncCollectionKind, enabled: bool) {
         self.collection_prefs.set_enabled(kind, enabled);
-        let _ = self.persist_state_if_configured();
+        let res = self.persist_state_if_configured();
+        self.record_persist_result(res);
+    }
+
+    pub fn set_collection_enabled_persisted(
+        &mut self,
+        kind: SyncCollectionKind,
+        enabled: bool,
+    ) -> Result<(), SyncError> {
+        self.collection_prefs.set_enabled(kind, enabled);
+        self.persist_state_if_configured()
     }
 
     pub fn is_collection_enabled(&self, kind: SyncCollectionKind) -> bool {
@@ -826,15 +923,26 @@ impl SingularitySyncEngine {
 
     pub fn register_peer_device(&mut self, info: SyncDeviceInfo) {
         self.device_registry.register_device(info);
-        let _ = self.persist_state_if_configured();
+        let res = self.persist_state_if_configured();
+        self.record_persist_result(res);
+    }
+
+    pub fn register_peer_device_persisted(
+        &mut self,
+        info: SyncDeviceInfo,
+    ) -> Result<(), SyncError> {
+        self.device_registry.try_register_device(info)?;
+        self.persist_state_if_configured()
     }
 
     /// Revokes a member device so any future envelopes signed by it are rejected immediately.
-    /// Automatically persists the updated encrypted state snapshot if configured.
+    /// Automatically persists the updated encrypted state snapshot if configured; inspect
+    /// [`Self::last_persist_error`] or prefer [`Self::revoke_device_persisted`] for durability.
     pub fn revoke_device(&mut self, device_id: &str, revoked_at_ms: u64) -> bool {
         let revoked = self.device_registry.revoke_device(device_id, revoked_at_ms);
         if revoked {
-            let _ = self.persist_state_if_configured();
+            let res = self.persist_state_if_configured();
+            self.record_persist_result(res);
         }
         revoked
     }
@@ -869,7 +977,8 @@ impl SingularitySyncEngine {
             .documents
             .get_mut(collection)
             .upsert(&self.local_device_id, item_id, value, now_ms);
-        let _ = self.persist_state_debounced();
+        let res = self.persist_state_debounced();
+        self.record_persist_result(res);
         op
     }
 
@@ -884,7 +993,8 @@ impl SingularitySyncEngine {
             .documents
             .get_mut(collection)
             .delete(&self.local_device_id, item_id, now_ms);
-        let _ = self.persist_state_debounced();
+        let res = self.persist_state_debounced();
+        self.record_persist_result(res);
         op
     }
 
@@ -1045,7 +1155,15 @@ impl SingularitySyncEngine {
         }
 
         let outcome = match payload {
-            SyncEnvelopePayload::CrdtDelta(delta) => {
+            SyncEnvelopePayload::CrdtDelta(mut delta) => {
+                // Reject poisoned op sequences and ops claiming this device's own ID or a revoked peer.
+                delta.operations.retain(|op| {
+                    op.device_seq >= 1
+                        && op.device_seq < u64::MAX
+                        && !op.device_id.is_empty()
+                        && op.device_id != self.local_device_id
+                        && !self.device_registry.is_revoked(&op.device_id)
+                });
                 let collection = delta.collection;
                 let doc = self.documents.get_mut(collection);
                 let newly_applied_ops = doc.merge_delta_owned(delta)?;
@@ -1182,6 +1300,7 @@ impl SingularitySyncEngine {
         let mut scratch = Vec::with_capacity(4096);
 
         for path in &paths {
+            let mut skip_unverified = false;
             if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
                 let chain_prefix = self
                     .master_keys
@@ -1193,13 +1312,34 @@ impl SingularitySyncEngine {
                 {
                     let is_self = device_id == self.local_device_id;
                     let is_replayed = seq > 0
-                        && seq <= self.replay_guard.last_seen_seq(device_id, replay_stream);
+                        && self.replay_guard.is_seen(device_id, replay_stream, seq);
                     if is_self || is_replayed {
-                        report.envelopes_scanned += 1;
-                        report.envelopes_skipped_duplicate_or_self += 1;
-                        continue;
+                        // Bound how often unauthenticated filenames can be skipped so a
+                        // colliding filename cannot permanently suppress an unseen valid envelope.
+                        let streak = self
+                            .unverified_skip_streak
+                            .get(path)
+                            .copied()
+                            .unwrap_or(0);
+                        if streak < MAX_UNVERIFIED_FILENAME_SKIPS {
+                            if self.unverified_skip_streak.len() >= MAX_UNVERIFIED_SKIP_TRACKED_FILES
+                                && !self.unverified_skip_streak.contains_key(path)
+                            {
+                                self.unverified_skip_streak.clear();
+                            }
+                            self.unverified_skip_streak
+                                .insert(path.clone(), streak.saturating_add(1));
+                            skip_unverified = true;
+                        } else {
+                            self.unverified_skip_streak.remove(path);
+                        }
                     }
                 }
+            }
+            if skip_unverified {
+                report.envelopes_scanned += 1;
+                report.envelopes_skipped_duplicate_or_self += 1;
+                continue;
             }
 
             let Some(env) = EncryptedFolderBackend::read_envelope_file(path, &mut scratch) else {
@@ -1294,6 +1434,45 @@ impl SingularitySyncEngine {
             self.mullvad_killswitch_active,
         )?;
         Ok(())
+    }
+
+    /// Sends a sealed envelope over LAN TCP using an explicit per-device recipient X25519 key.
+    pub fn send_envelope_over_lan_to_key(
+        &self,
+        peer_addr: SocketAddr,
+        recipient_x25519_pub: &x25519_dalek::PublicKey,
+        envelope: &SealedSyncEnvelope,
+        timeout: Duration,
+    ) -> Result<(), SyncError> {
+        LanSyncTransport::send_encrypted_envelope_tcp(
+            peer_addr,
+            envelope,
+            recipient_x25519_pub,
+            timeout,
+            self.transport_config.respect_mullvad_killswitch,
+            self.mullvad_killswitch_active,
+        )?;
+        Ok(())
+    }
+
+    /// Receives, decrypts, and ingests one sealed envelope over LAN TCP using an explicit
+    /// per-device local X25519 secret key.
+    pub fn receive_and_ingest_over_lan_with_key(
+        &mut self,
+        listener: &TcpListener,
+        local_x25519_secret: &x25519_dalek::StaticSecret,
+        timeout: Duration,
+        now_ms: u64,
+    ) -> Result<(IngestOutcome, SocketAddr), SyncError> {
+        let (envelope, peer) = LanSyncTransport::receive_encrypted_envelope_tcp(
+            listener,
+            local_x25519_secret,
+            timeout,
+            self.transport_config.respect_mullvad_killswitch,
+            self.mullvad_killswitch_active,
+        )?;
+        let outcome = self.ingest_envelope(&envelope, now_ms)?;
+        Ok((outcome, peer))
     }
 
     /// Receives, decrypts (X25519 + HKDF-SHA256 + XChaCha20-Poly1305), and ingests one sealed

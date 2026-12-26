@@ -377,10 +377,11 @@
     search_engine_aria: "Moteur de recherche",
     tuto_skip: "Passer la suite",
     tuto0_title: "Bienvenue sur Singularity",
-    tuto0_sub: "Choisissez votre langue d'affichage et votre thème couleur pour commencer. Ces deux choix sont obligatoires avant de continuer.",
+    tuto0_sub: "Choisissez votre langue d'affichage, le mode d'interface et votre thème couleur pour commencer. La langue et le thème couleur sont obligatoires avant de continuer.",
     tuto0_lang_label: "1. Langue d'affichage",
-    tuto0_theme_label: "2. Thème couleur & Arrière-plan 3D",
+    tuto0_theme_label: "3. Thème couleur & Arrière-plan 3D",
     tuto_required: "Obligatoire",
+    tuto_optional_default: "Défaut · Optionnel",
     tuto0_hint: "Sélectionnez une langue et un thème couleur pour déverrouiller Continuer.",
     tuto1_title: "Importer vos onglets ouverts & favoris ?",
     tuto1_sub: "Navigateurs détectés sur ce PC (lecture locale seule, aucun fichier modifié). Les onglets importés démarrent en veille RAM sans lancer les vidéos.",
@@ -954,6 +955,7 @@
       document.querySelectorAll("select.sg-select-native").forEach(s => window.__sgRefreshSelect(s));
     }
     if (typeof window.__sgSyncPowerSaverUI === "function") window.__sgSyncPowerSaverUI();
+    if (typeof refreshUpdateLocalization === "function") refreshUpdateLocalization();
   }
 
   async function selectLanguage(lang) {
@@ -1003,8 +1005,11 @@
   // Fallback titlebar double-click & drag handler (native WebView2 uses CSS `app-region: drag`
   // directly for Win11 Snap Bar, Aero Snap, drag-from-maximized, and double-click maximize).
   const appleBar = document.getElementById("apple-titlebar");
+  const __sgIsMacPlatform = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
+  document.documentElement.classList.toggle("platform-mac", __sgIsMacPlatform);
+  document.documentElement.classList.toggle("platform-win", !__sgIsMacPlatform);
   const TITLEBAR_INTERACTIVE_SELECTOR =
-    "button, input, select, a, .nav-toolbar-row, .tab-strip-right, .tab-pill, .tab-group-pill, #group-editor-bar, #tab-context-menu, .traffic-lights, .safari-nav-group, .safari-omnibar, .toolbar-right";
+    "button, input, select, a, .nav-toolbar-row, .tab-strip-right, .tab-pill, .tab-group-pill, #group-editor-bar, #tab-context-menu, .traffic-lights, .win-caption-controls, .safari-nav-group, .safari-omnibar, .toolbar-right";
   let lastTitlebarClick = { time: 0, x: 0, y: 0 };
   let lastTitlebarToggleAt = 0;
 
@@ -1987,6 +1992,7 @@
     if (remembered) return remembered;
     try {
       const u = new URL(url);
+      if (typeof window !== "undefined" && window.location && u.origin === window.location.origin) return "Singularity";
       const host = u.hostname.replace(/^www\./, "");
       if (host.includes("youtube.com") && u.pathname === "/watch") {
         return L("YouTube · Standby", "YouTube · En attente");
@@ -4238,7 +4244,7 @@
     // (`renderTabs`, omnibar badges, session persistence) so Win32 raises the live hot-pool HWND
     // on frame 0 in parallel with JS bar updates. Rust's `UiIpcCmd::ActivateTab` enforces
     // `check_navigation_policy` synchronously for unloaded tabs and CEF enforces kill-switch/adblock
-    // on loaded tabs, so no blocking loopback `/api/nav/check` HTTP round-trip is needed.
+    // on loaded tabs, so no blocking loopback `/api/navigate_check` HTTP round-trip is needed.
     const isInstantNativeActivate =
       actionMode === "activate" &&
       hasNativeIpc() &&
@@ -6253,6 +6259,24 @@
     return currentLang === "fr" ? t.descFr : t.descEn;
   }
 
+  function postThemeToInternalIframe(themeId, surfaceMode) {
+    try {
+      const modal = document.getElementById("v3-internal-frame-modal");
+      const iframe = document.getElementById("v3-internal-iframe");
+      if (!modal || !modal.classList.contains("open") || !iframe || !iframe.contentWindow) return;
+      if (iframe.hasAttribute("srcdoc")) return;
+      const sandboxTokens = String(iframe.getAttribute("sandbox") || "").split(/\s+/);
+      if (!sandboxTokens.includes("allow-scripts")) return;
+      const srcAttr = String(iframe.getAttribute("src") || "");
+      if (!/^\/browser\//.test(srcAttr)) return;
+      iframe.contentWindow.postMessage({
+        type: "sg-theme",
+        theme: themeId,
+        surface_mode: surfaceMode
+      }, "*");
+    } catch (_) {}
+  }
+
   let appliedSurfaceMode = null;
   function applySurfaceMode(mode) {
     const valid = (mode === "soleil_dark" || mode === "soleil_light" || mode === "trou_noir") ? mode : "trou_noir";
@@ -6268,16 +6292,7 @@
     document.querySelectorAll(".surface-choice-card[data-surface]").forEach(btn => {
       btn.classList.toggle("selected", btn.dataset.surface === valid);
     });
-    try {
-      const iframe = document.getElementById("v3-internal-iframe");
-      if (iframe && iframe.contentWindow) {
-        iframe.contentWindow.postMessage({
-          type: "sg-theme",
-          theme: activeThemeId,
-          surface_mode: valid
-        }, "*");
-      }
-    } catch (_) {}
+    postThemeToInternalIframe(activeThemeId, valid);
   }
 
   async function selectSurfaceMode(mode, silent) {
@@ -6302,16 +6317,7 @@
     } else {
       document.documentElement.setAttribute("data-theme", found.id);
     }
-    try {
-      const iframe = document.getElementById("v3-internal-iframe");
-      if (iframe && iframe.contentWindow) {
-        iframe.contentWindow.postMessage({
-          type: "sg-theme",
-          theme: activeThemeId,
-          surface_mode: activeSurfaceMode
-        }, "*");
-      }
-    } catch (_) {}
+    postThemeToInternalIframe(activeThemeId, activeSurfaceMode);
     renderThemeGalleries();
     if (typeof bhThemeChangeFn === "function") bhThemeChangeFn();
   }
@@ -6536,6 +6542,35 @@
 
   let onboardingMounted = false;
   let settingsModalMounted = false;
+  let lastHeaderStateMeta = {
+    version: "",
+    roaming_dir: "",
+    blocked_requests: 0,
+    default_search_engine: "",
+    private_search_engine: ""
+  };
+  function syncSettingsHeaderFields(scope) {
+    const root = scope || document;
+    const find = (id) => (root && typeof root.querySelector === "function" ? root.querySelector("#" + id) : document.getElementById(id));
+    const ver = lastHeaderStateMeta.version || "";
+    const genVer = find("gen-ver");
+    if (genVer) genVer.textContent = ver ? ("v" + ver) : "";
+    const sideVer = find("sidebar-ver-label");
+    if (sideVer && ver) sideVer.textContent = "v" + ver;
+    const genRoaming = find("gen-roaming-dir");
+    if (genRoaming) genRoaming.textContent = lastHeaderStateMeta.roaming_dir || "—";
+    const genBlocked = find("gen-blocked-count");
+    if (genBlocked) genBlocked.textContent = String(lastHeaderStateMeta.blocked_requests || 0);
+  }
+  (function observeOnboardingActiveState() {
+    const ob = document.getElementById("onboarding-overlay");
+    if (!ob) return;
+    const sync = () => document.body.classList.toggle("onboarding-active", ob.classList.contains("open"));
+    sync();
+    if (typeof MutationObserver === "function") {
+      new MutationObserver(sync).observe(ob, { attributes: true, attributeFilter: ["class"] });
+    }
+  })();
   const onboardingMountHooks = [];
   const settingsMountHooks = [];
   function registerOnboardingMountHook(fn) {
@@ -6587,7 +6622,20 @@
       try { settingsMountHooks.shift()(host); } catch (_) {}
     }
     applyLanguage(currentLang, { force: true });
+    const gePre = host.querySelector("#gen-engine-select");
+    const pePre = host.querySelector("#gen-private-engine-select");
+    const normEng = lastHeaderStateMeta.default_search_engine || document.getElementById("search-engine")?.value || "";
+    const privEng = lastHeaderStateMeta.private_search_engine || (typeof defaultPrivateSearchEngine !== "undefined" ? defaultPrivateSearchEngine : "");
+    if (typeof syncSearchEngineSelectOptions === "function" && typeof customSearchEngines !== "undefined" && customSearchEngines.length) {
+      if (gePre) syncSearchEngineSelectOptions(gePre, customSearchEngines, normEng || gePre.value);
+      if (pePre) syncSearchEngineSelectOptions(pePre, customSearchEngines, privEng || pePre.value);
+    } else {
+      if (gePre && normEng) gePre.value = normEng;
+      if (pePre && privEng) pePre.value = privEng;
+    }
     if (typeof upgradeAllNativeSelects === "function") upgradeAllNativeSelects(host);
+    if (typeof renderCustomSearchEnginesList === "function") renderCustomSearchEnginesList();
+    syncSettingsHeaderFields(host);
     host.querySelectorAll("[data-setting-key]").forEach((el) => {
       const k = el.dataset.settingKey;
       if (k && Object.prototype.hasOwnProperty.call(visualRegistryState, k)) {
@@ -8641,6 +8689,7 @@
 
   function closeSheet() {
     if (typeof window.__sgCancelKeybindCapture === "function") window.__sgCancelKeybindCapture();
+    stopVaultTotpTicker();
     const ob = document.getElementById("onboarding-overlay");
     if (ob && ob.classList.contains("open")) {
       return false;
@@ -9117,7 +9166,7 @@
     }
 
     if (sec === "general") {
-      await refreshHeaderState();
+      await refreshHeaderState(!lastHeaderStateMeta.version || !lastHeaderStateMeta.roaming_dir);
       syncStartupModeUI();
       syncUpdateProgressOnce();
       hydrateVisualRegistrySettings(false);
@@ -9149,6 +9198,146 @@
   let updateProgressTimer = null;
   let lastUpdateSnapActive = false;
   let updateFloatingBarDismissed = false;
+  let lastUpdateCheckInfo = null;
+  let lastUpdateProgressSnap = null;
+  let updateKnownUpToDate = false;
+
+  function normalizeUpdateVersion(v) {
+    return String(v || "").trim().replace(/^v+/i, "");
+  }
+
+  function extractUpdateVersionFromMessage(rawMsg) {
+    const m = String(rawMsg || "").match(/\(\s*v?([0-9]+(?:\.[0-9A-Za-z-]+)*)\s*\)/i);
+    return m ? normalizeUpdateVersion(m[1]) : "";
+  }
+
+  function syncTriggerUpdateButtonState(active) {
+    const btn = document.getElementById("btn-trigger-update");
+    if (!btn) return;
+    const isActive = typeof active === "boolean" ? active : !!lastUpdateSnapActive;
+    btn.disabled = isActive || updateKnownUpToDate;
+    btn.setAttribute("aria-disabled", String(btn.disabled));
+    if (updateKnownUpToDate && !isActive) {
+      btn.title = L("Singularity is already up to date.", "Singularity est déjà à jour.");
+    } else {
+      btn.removeAttribute("title");
+    }
+  }
+
+  function localizedUpdateMessage(rawMsg, latestVersion, phase) {
+    const msg = String(rawMsg || "").trim();
+    const verNorm = normalizeUpdateVersion(latestVersion);
+    const verSuffix = verNorm ? ` v${verNorm}` : "";
+    const upMatch = msg.match(/^Singularity is already up to date(?:\s*\(\s*v?([^)]+?)\s*\))?\.?$/i);
+    if (upMatch || phase === "up_to_date") {
+      const v = normalizeUpdateVersion((upMatch && upMatch[1]) || verNorm || lastHeaderStateMeta.version);
+      return v
+        ? L(`Singularity is already up to date (v${v}).`, `Singularity est déjà à jour (v${v}).`)
+        : L("Singularity is already up to date.", "Singularity est déjà à jour.");
+    }
+    if (!msg) return "";
+    if (/^Checking GitHub Releases/i.test(msg)) {
+      return L("Checking GitHub Releases...", "Vérification sur GitHub Releases...");
+    }
+    if (/^Connecting to GitHub Releases/i.test(msg)) {
+      return L("Connecting to GitHub Releases...", "Connexion à GitHub Releases...");
+    }
+    const dlMatch = msg.match(/^Downloading Singularity(?:\s+v?([0-9]+(?:\.[0-9A-Za-z-]+)*)|\s+update)?\.{0,3}$/i);
+    if (dlMatch) {
+      const v = normalizeUpdateVersion(dlMatch[1] || verNorm);
+      return v
+        ? L(`Downloading Singularity v${v}...`, `Téléchargement de Singularity v${v}...`)
+        : L("Downloading Singularity update...", "Téléchargement de la mise à jour Singularity...");
+    }
+    if (/^Verifying\b.*SHA-256/i.test(msg)) {
+      return L(
+        "Verifying Ed25519 signature and SHA-256 checksum...",
+        "Vérification de la signature Ed25519 et de l'empreinte SHA-256..."
+      );
+    }
+    if (/^Extracting\b/i.test(msg)) {
+      return L(`Extracting update${verSuffix}...`, `Extraction de la mise à jour${verSuffix}...`);
+    }
+    if (/^Installing update and relaunching Singularity/i.test(msg)) {
+      return L(
+        "Installing update and relaunching Singularity...",
+        "Installation de la mise à jour et redémarrage de Singularity..."
+      );
+    }
+    if (/^Singularity updater launched/i.test(msg)) {
+      return L("Singularity updater launched.", "Programme de mise à jour Singularity lancé.");
+    }
+    if (/^Self-update disabled in offline debug mode/i.test(msg)) {
+      return L(
+        "Self-update is disabled in offline debug mode.",
+        "La mise à jour automatique est désactivée en mode debug hors ligne."
+      );
+    }
+    return msg;
+  }
+
+  function renderUpdateCheckBanner(d) {
+    const box = document.getElementById("update-check-banner");
+    if (!box || !d) return;
+    lastUpdateCheckInfo = d;
+    box.style.display = "flex";
+    box.replaceChildren();
+    if (d.error) {
+      const sp = document.createElement("span");
+      sp.style.color = "#ff6b6b";
+      sp.textContent = localizedUpdateMessage(d.error, "", "error");
+      box.appendChild(sp);
+    } else if (d.update_available) {
+      const latestVer = normalizeUpdateVersion(d.latest_version);
+      const curVer = normalizeUpdateVersion(d.current_version || lastHeaderStateMeta.version);
+      const sp = document.createElement("span");
+      sp.style.color = "var(--gold-bright)";
+      sp.textContent = L(
+        `New version available: v${latestVer} (current: v${curVer})`,
+        `Nouvelle version disponible : v${latestVer} (actuelle : v${curVer})`
+      );
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn-gold";
+      dlBtn.style.cssText = "height:28px;padding:0 12px;white-space:nowrap;";
+      dlBtn.textContent = L(`Download & Install v${latestVer}`, `Télécharger et installer v${latestVer}`);
+      dlBtn.addEventListener("click", () => triggerUpdate());
+      box.appendChild(sp);
+      box.appendChild(dlBtn);
+    } else if (d.offline_debug_disabled) {
+      const sp = document.createElement("span");
+      sp.style.color = "var(--text-secondary)";
+      sp.textContent = localizedUpdateMessage(
+        d.message || "Self-update disabled in offline debug mode.",
+        "",
+        ""
+      );
+      box.appendChild(sp);
+    } else {
+      const curVer = normalizeUpdateVersion(d.current_version || d.latest_version || lastHeaderStateMeta.version);
+      const verSuffix = curVer ? ` (v${curVer})` : "";
+      const sp = document.createElement("span");
+      sp.style.color = "var(--status-ok)";
+      sp.textContent = L(
+        `Singularity is up to date${verSuffix}.`,
+        `Singularity est à jour${verSuffix}.`
+      );
+      box.appendChild(sp);
+    }
+  }
+
+  function refreshUpdateLocalization() {
+    if (lastUpdateCheckInfo) {
+      renderUpdateCheckBanner(lastUpdateCheckInfo);
+    }
+    if (lastUpdateProgressSnap && lastUpdateProgressSnap.phase && lastUpdateProgressSnap.phase !== "idle") {
+      if (!(lastUpdateProgressSnap.phase === "up_to_date" && lastUpdateCheckInfo && lastUpdateCheckInfo.update_available)) {
+        renderUpdateProgress(lastUpdateProgressSnap);
+        return;
+      }
+    }
+    syncTriggerUpdateButtonState();
+  }
 
   function syncUpdateFloatingBarVisibility() {
     const flBar = document.getElementById("update-floating-bar");
@@ -9178,27 +9367,35 @@
   }
 
   function localizedUpdatePhaseLabel(snap) {
-    const ver = snap.latest_version ? ` v${snap.latest_version}` : "";
-    switch (snap.phase) {
+    const verNorm = normalizeUpdateVersion(snap && snap.latest_version);
+    const ver = verNorm ? ` v${verNorm}` : "";
+    const verParen = verNorm ? ` (v${verNorm})` : "";
+    switch (snap && snap.phase) {
       case "checking":
         return L("Checking GitHub Releases...", "Vérification sur GitHub Releases...");
       case "downloading":
         return L(`Downloading Singularity${ver}...`, `Téléchargement de Singularity${ver}...`);
       case "verifying":
         return L(`Verifying SHA-256 checksum${ver}...`, `Vérification SHA-256${ver}...`);
+      case "extracting":
+        return L(`Extracting update${ver}...`, `Extraction de la mise à jour${ver}...`);
       case "installing":
         return L(`Installing Singularity${ver} & restarting...`, `Installation de Singularity${ver} et redémarrage...`);
+      case "up_to_date":
+        return L(`Singularity is up to date${verParen}`, `Singularity est à jour${verParen}`);
+      case "ready":
       case "done":
         return L(`Update${ver} ready`, `Mise à jour${ver} terminée`);
       case "error":
         return L("Update failed", "Échec de la mise à jour");
       default:
-        return "";
+        return L("Update status", "État de la mise à jour");
     }
   }
 
   function renderUpdateProgress(snap) {
     if (!snap || !snap.phase || snap.phase === "idle") return;
+    lastUpdateProgressSnap = snap;
 
     const wrap = document.getElementById("update-progress-wrap");
     const phaseEl = document.getElementById("update-progress-phase");
@@ -9206,7 +9403,6 @@
     const fillEl = document.getElementById("update-progress-bar-fill");
     const metaEl = document.getElementById("update-progress-meta");
     const speedEl = document.getElementById("update-progress-speed");
-    const btn = document.getElementById("btn-trigger-update");
 
     const flBar = document.getElementById("update-floating-bar");
     const flPhase = document.getElementById("update-floating-phase");
@@ -9219,7 +9415,7 @@
     const indeterminate = snap.phase === "checking" || (snap.phase === "downloading" && Number(snap.total_bytes || 0) === 0);
     const pctText = indeterminate ? "…" : `${pctNum}%`;
 
-    let metaText = snap.message || "";
+    let metaText = localizedUpdateMessage(snap.message, snap.latest_version, snap.phase);
     if (snap.phase === "downloading") {
       if (snap.total_bytes > 0) {
         metaText = `${formatUpdateBytes(snap.downloaded_bytes)} / ${formatUpdateBytes(snap.total_bytes)}`;
@@ -9227,16 +9423,15 @@
         metaText = `${formatUpdateBytes(snap.downloaded_bytes)} ${L("downloaded", "téléchargés")}`;
       }
     } else if (snap.phase === "error") {
-      metaText = snap.error || L("Update error", "Erreur de mise à jour");
+      metaText = snap.error ? localizedUpdateMessage(snap.error, snap.latest_version, "error") : L("Update error", "Erreur de mise à jour");
     }
     const speedText = snap.phase === "downloading" ? formatUpdateSpeed(snap.speed_bps) : "";
 
-    if (wrap) wrap.style.display = "flex";
     if (phaseEl) {
       phaseEl.textContent = phaseText;
       phaseEl.style.color = snap.phase === "error"
         ? "#ff6b6b"
-        : (snap.phase === "done" || snap.phase === "installing" ? "var(--status-ok)" : "var(--gold-bright)");
+        : (snap.phase === "done" || snap.phase === "ready" || snap.phase === "up_to_date" || snap.phase === "installing" ? "var(--status-ok)" : "var(--gold-bright)");
     }
     if (pctEl) pctEl.textContent = pctText;
     if (fillEl) {
@@ -9246,9 +9441,30 @@
     if (metaEl) metaEl.textContent = metaText || "—";
     if (speedEl) speedEl.textContent = speedText;
 
-    if (btn) {
-      btn.disabled = !!snap.active;
+    if (snap.phase === "up_to_date") {
+      updateKnownUpToDate = true;
+      lastUpdateSnapActive = false;
+      updateFloatingBarDismissed = false;
+      if (wrap) wrap.style.display = "none";
+      const curVer = extractUpdateVersionFromMessage(snap.message) || normalizeUpdateVersion(lastHeaderStateMeta.version || snap.latest_version);
+      renderUpdateCheckBanner({
+        update_available: false,
+        current_version: curVer,
+        latest_version: snap.latest_version || curVer
+      });
+      syncTriggerUpdateButtonState(false);
+      syncUpdateFloatingBarVisibility();
+      const topLine = document.getElementById("topbar-update-line");
+      if (topLine) topLine.classList.remove("visible");
+      return;
     }
+
+    if (snap.phase === "downloading" || snap.phase === "verifying" || snap.phase === "extracting" || snap.phase === "installing") {
+      updateKnownUpToDate = false;
+    }
+
+    if (wrap) wrap.style.display = "flex";
+    syncTriggerUpdateButtonState(!!snap.active);
 
     lastUpdateSnapActive = !!snap.active;
     if (!lastUpdateSnapActive) updateFloatingBarDismissed = false;
@@ -9286,13 +9502,17 @@
       const res = await apiFetch("/api/updater/progress");
       const snap = await res.json();
       if (snap && snap.phase && snap.phase !== "idle") {
+        if (!snap.active && snap.phase === "up_to_date" && lastUpdateCheckInfo && lastUpdateCheckInfo.update_available) {
+          syncTriggerUpdateButtonState(false);
+          return;
+        }
         renderUpdateProgress(snap);
         if (snap.active) {
           startUpdateProgressPolling();
         } else {
           stopUpdateProgressPolling();
           if (snap.phase === "error" && snap.error) {
-            showToast(snap.error, null, 5000);
+            showToast(localizedUpdateMessage(snap.error, snap.latest_version, "error"), null, 5000);
           }
         }
       }
@@ -9312,9 +9532,11 @@
         if (!snap.active) {
           stopUpdateProgressPolling();
           if (snap.phase === "error" && snap.error) {
-            showToast(snap.error, null, 5000);
-          } else if (snap.phase === "done" && snap.message) {
-            showToast(snap.message, null, 4500);
+            showToast(localizedUpdateMessage(snap.error, snap.latest_version, "error"), null, 5000);
+          } else if (snap.phase === "up_to_date") {
+            showToast(localizedUpdateMessage(snap.message, snap.latest_version, "up_to_date"), null, 4500);
+          } else if ((snap.phase === "done" || snap.phase === "ready") && snap.message) {
+            showToast(localizedUpdateMessage(snap.message, snap.latest_version, snap.phase), null, 4500);
           }
         }
       } catch (_) {
@@ -9326,45 +9548,46 @@
 
   async function checkUpdatesUI() {
     const box = document.getElementById("update-check-banner");
+    const wrap = document.getElementById("update-progress-wrap");
     if (!box) return;
     box.style.display = "flex";
     box.textContent = L("Checking GitHub Releases...", "Vérification auprès de GitHub Releases...");
     try {
       const res = await apiFetch("/api/updater/check");
       const d = await res.json();
-      box.replaceChildren();
       if (d.error) {
-        box.textContent = d.error;
+        updateKnownUpToDate = false;
       } else if (d.update_available) {
-        const sp = document.createElement("span");
-        sp.style.color = "var(--gold-bright)";
-        sp.textContent = L(
-          `New version available: v${d.latest_version} (current: v${d.current_version})`,
-          `Nouvelle version disponible : v${d.latest_version} (actuelle : v${d.current_version})`
-        );
-        const dlBtn = document.createElement("button");
-        dlBtn.type = "button";
-        dlBtn.className = "btn-gold";
-        dlBtn.style.cssText = "height:28px;padding:0 12px;white-space:nowrap;";
-        dlBtn.textContent = L(`Download & Install v${d.latest_version}`, `Télécharger et installer v${d.latest_version}`);
-        dlBtn.addEventListener("click", () => triggerUpdate());
-        box.appendChild(sp);
-        box.appendChild(dlBtn);
+        updateKnownUpToDate = false;
       } else {
-        const sp = document.createElement("span");
-        sp.style.color = "var(--status-ok)";
-        sp.textContent = L(
-          `Singularity is up to date (v${d.current_version}).`,
-          `Singularity est à jour (v${d.current_version}).`
-        );
-        box.appendChild(sp);
+        updateKnownUpToDate = true;
+        if (!lastUpdateSnapActive && wrap) wrap.style.display = "none";
       }
+      renderUpdateCheckBanner(d);
+      syncTriggerUpdateButtonState();
     } catch (_) {
+      updateKnownUpToDate = false;
+      lastUpdateCheckInfo = null;
       box.textContent = L("Unable to check for updates.", "Impossible de vérifier les mises à jour.");
+      syncTriggerUpdateButtonState();
     }
   }
 
   async function triggerUpdate() {
+    if (lastUpdateSnapActive) return;
+    if (updateKnownUpToDate) {
+      const curVer = normalizeUpdateVersion(
+        (lastUpdateCheckInfo && lastUpdateCheckInfo.current_version)
+        || (lastUpdateProgressSnap && lastUpdateProgressSnap.latest_version)
+        || lastHeaderStateMeta.version
+      );
+      const wrap = document.getElementById("update-progress-wrap");
+      if (wrap) wrap.style.display = "none";
+      renderUpdateCheckBanner({ update_available: false, current_version: curVer });
+      syncTriggerUpdateButtonState(false);
+      showToast(localizedUpdateMessage("", curVer, "up_to_date"), null, 4000);
+      return;
+    }
     updateFloatingBarDismissed = false;
     renderUpdateProgress({
       phase: "checking",
@@ -9378,10 +9601,27 @@
     try {
       const res = await apiPost("/api/updater/run", {});
       const data = await res.json();
+      if (data && data.status === "offline_debug_disabled") {
+        stopUpdateProgressPolling();
+        lastUpdateSnapActive = false;
+        lastUpdateProgressSnap = null;
+        const wrap = document.getElementById("update-progress-wrap");
+        if (wrap) wrap.style.display = "none";
+        const topLine = document.getElementById("topbar-update-line");
+        if (topLine) topLine.classList.remove("visible");
+        syncUpdateFloatingBarVisibility();
+        syncTriggerUpdateButtonState(false);
+        const msg = (data.progress && data.progress.message) || "Self-update disabled in offline debug mode.";
+        renderUpdateCheckBanner({ offline_debug_disabled: true, message: msg });
+        showToast(localizedUpdateMessage(msg, "", ""), null, 4500);
+        return;
+      }
       if (data && data.progress) {
         renderUpdateProgress(data.progress);
       }
-      startUpdateProgressPolling();
+      if (!data || !data.progress || data.progress.active !== false) {
+        startUpdateProgressPolling();
+      }
     } catch (_) {
       renderUpdateProgress({
         phase: "error",
@@ -10231,7 +10471,10 @@
       const info = document.createElement("div");
       info.style.cssText = "display:flex;align-items:center;gap:8px;min-width:0;";
       const dot = document.createElement("span");
-      dot.style.cssText = `width:8px;height:8px;border-radius:50%;flex-shrink:0;background:${b.accent || "#d4a853"};`;
+      dot.style.cssText = "width:8px;height:8px;border-radius:50%;flex-shrink:0;";
+      dot.style.background = (typeof b.accent === "string" && /^#[0-9a-f]{3,8}$/i.test(b.accent.trim()))
+        ? b.accent.trim()
+        : "#d4a853";
       const nameEl = document.createElement("span");
       nameEl.style.fontWeight = "500";
       nameEl.textContent = b.name;
@@ -10577,6 +10820,11 @@
 
   function tickVaultTotpCountdowns() {
     if (document.hidden) return;
+    const settingsModal = document.getElementById("settings-modal");
+    if (!settingsModal || !settingsModal.classList.contains("open")) {
+      stopVaultTotpTicker();
+      return;
+    }
     const vaultPane = document.getElementById("pane-vault");
     if (!vaultPane || vaultPane.style.display !== "flex") return;
     const badges = vaultPane.querySelectorAll("[data-totp-rem]");
@@ -10592,7 +10840,7 @@
         el.textContent = ` (${next}s)`;
       }
     });
-    if (needsRefresh) {
+    if (needsRefresh && !vaultRefreshInFlight) {
       refreshVaultEntries();
     }
   }
@@ -10696,28 +10944,36 @@
     }
   }
 
+  let vaultRefreshInFlight = false;
   async function refreshVaultEntries() {
-    const res = await apiFetch("/api/vault/list");
-    if (res && res.headers && typeof res.headers.get === "function" && res.headers.get("X-Vault-Locked") === "1") {
-      await lockVaultUI(true);
-      return;
+    if (vaultRefreshInFlight) return;
+    vaultRefreshInFlight = true;
+    try {
+      const res = await apiFetch("/api/vault/list");
+      if (res && res.headers && typeof res.headers.get === "function" && res.headers.get("X-Vault-Locked") === "1") {
+        await lockVaultUI(true);
+        return;
+      }
+      if (!res || !res.ok) return;
+      const items = await res.json();
+      const box = document.getElementById("vault-entries");
+      if (!box) return;
+      box.replaceChildren();
+      if (!items || items.length === 0) {
+        if (typeof vaultEntriesCache !== "undefined") vaultEntriesCache = [];
+        const cntEl = document.getElementById("vault-entries-count");
+        if (cntEl) cntEl.textContent = "";
+        const empty = document.createElement("div");
+        empty.style.cssText = "font-size:12px;color:var(--text-muted);";
+        empty.textContent = L("No credentials saved yet.", "Aucun identifiant enregistré.");
+        box.appendChild(empty);
+        return;
+      }
+      vaultEntriesCache = items.slice();
+      renderVaultEntriesList(vaultEntriesCache);
+    } finally {
+      vaultRefreshInFlight = false;
     }
-    const items = await res.json();
-    const box = document.getElementById("vault-entries");
-    if (!box) return;
-    box.replaceChildren();
-    if (!items || items.length === 0) {
-      if (typeof vaultEntriesCache !== "undefined") vaultEntriesCache = [];
-      const cntEl = document.getElementById("vault-entries-count");
-      if (cntEl) cntEl.textContent = "";
-      const empty = document.createElement("div");
-      empty.style.cssText = "font-size:12px;color:var(--text-muted);";
-      empty.textContent = L("No credentials saved yet.", "Aucun identifiant enregistré.");
-      box.appendChild(empty);
-      return;
-    }
-    vaultEntriesCache = items.slice();
-    renderVaultEntriesList(vaultEntriesCache);
   }
 
   async function copyVaultPassword(id) {
@@ -11512,24 +11768,38 @@
   }
 
   async function updateSetting(key, vtype, nextVal) {
-    const res = await apiPost("/api/settings/set", {
-      key: key,
-      type: vtype,
-      val: String(nextVal)
-    });
-    const d = await res.json();
-    if (d.error) showToast(d.error);
-    else {
-      if (key === "ui.sidebar.enabled" || key === "ui.sidebar.auto_hide_enabled") {
-        applyLiveVisualSettingEffect(key, String(nextVal));
+    try {
+      const res = await apiPost("/api/settings/set", {
+        key: key,
+        type: vtype,
+        val: String(nextVal)
+      });
+      if (!res || !res.ok) {
+        const errBody = res ? await res.json().catch(() => null) : null;
+        showToast((errBody && errBody.error) || L(`Failed to update setting (HTTP ${res ? res.status : 0})`, `Échec de la mise à jour (HTTP ${res ? res.status : 0})`));
+        return;
       }
-      await querySettings(false, true);
+      const d = await res.json().catch(() => null);
+      if (d && d.error) showToast(d.error);
+      else {
+        if (key === "ui.sidebar.enabled" || key === "ui.sidebar.auto_hide_enabled") {
+          applyLiveVisualSettingEffect(key, String(nextVal));
+        }
+        await querySettings(false, true);
+      }
+    } catch (err) {
+      showToast(String((err && err.message) || L("Error updating setting", "Erreur de mise à jour")));
     }
   }
 
   async function exportSettingsToml() {
     try {
       const res = await apiFetch("/api/settings/export_toml");
+      if (!res || !res.ok) {
+        const errTxt = res ? await res.text().catch(() => "") : "";
+        showToast(errTxt || L(`Error exporting TOML (HTTP ${res ? res.status : 0})`, `Erreur lors de l'export TOML (HTTP ${res ? res.status : 0})`));
+        return;
+      }
       const tomlTxt = await res.text();
       const blob = new Blob([tomlTxt], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -11585,21 +11855,26 @@
       const res = await apiFetch("/api/state" + qs);
       const st = await res.json();
       if (typeof st.rev === "number") lastStateRev = st.rev;
-      if (st.unchanged && bootInitialized) return;
+      if (st.unchanged && bootInitialized) {
+        syncSettingsHeaderFields();
+        return;
+      }
 
       if (!bootInitialized && typeof st.language === "string") {
         currentLang = st.language === "fr" ? "fr" : "en";
       }
 
       const ver = st.version || "";
-      const genVer = document.getElementById("gen-ver");
-      if (genVer) genVer.textContent = ver ? ("v" + ver) : "";
-      const sideVer = document.getElementById("sidebar-ver-label");
-      if (sideVer && ver) sideVer.textContent = "v" + ver;
-      const genRoaming = document.getElementById("gen-roaming-dir");
-      if (genRoaming) genRoaming.textContent = st.roaming_dir || "";
-      const genBlocked = document.getElementById("gen-blocked-count");
-      if (genBlocked) genBlocked.textContent = st.blocked_requests || 0;
+      lastHeaderStateMeta.version = ver;
+      lastHeaderStateMeta.roaming_dir = st.roaming_dir || "";
+      lastHeaderStateMeta.blocked_requests = Number(st.blocked_requests || 0);
+      if (typeof st.default_search_engine === "string" && st.default_search_engine) {
+        lastHeaderStateMeta.default_search_engine = st.default_search_engine;
+      }
+      if (typeof st.private_search_engine === "string" && st.private_search_engine) {
+        lastHeaderStateMeta.private_search_engine = st.private_search_engine;
+      }
+      syncSettingsHeaderFields();
 
       const dot = document.getElementById("vpn-dot");
       const kdot = document.getElementById("ntp-kicker-dot");
@@ -13007,7 +13282,7 @@
     document.querySelectorAll(".rz[data-resize]").forEach(el => {
       el.addEventListener("mousedown", (e) => startResize(el.dataset.resize, e));
     });
-    document.querySelectorAll(".tl-dot[data-win-action]").forEach(el => {
+    document.querySelectorAll("[data-win-action]").forEach(el => {
       el.addEventListener("click", () => winAction(el.dataset.winAction));
     });
 
@@ -13319,8 +13594,10 @@
       }
     }
 
+    let activeInternalIframeSlug = "";
     function openInternalPage(slug) {
       const clean = String(slug || "urls").replace(/^(browser|singularity|chrome):\/\//i, "").replace(/^\/+/, "");
+      activeInternalIframeSlug = clean.toLowerCase().split(/[/?#]/)[0] || "urls";
       openInternalFrameModal("browser://" + clean, {
         sandbox: "allow-scripts",
         src: "/browser/" + encodeURIComponent(clean)
@@ -13332,6 +13609,7 @@
       const wasOpen = !!(modal && modal.classList.contains("open"));
       const iframe = byId("v3-internal-iframe");
       const rBar = byId("v3-reader-typo-bar");
+      activeInternalIframeSlug = "";
       if (rBar) rBar.style.display = "none";
       if (modal) modal.classList.remove("open");
       if (iframe) {
@@ -13354,6 +13632,7 @@
       if (title) title.textContent = titleText;
       iframe.setAttribute("sandbox", (opts && opts.sandbox) ? String(opts.sandbox) : "");
       if (opts && typeof opts.srcdoc === "string") {
+        activeInternalIframeSlug = "";
         iframe.removeAttribute("src");
         iframe.srcdoc = opts.srcdoc;
       } else {
@@ -16035,7 +16314,19 @@
           castRow.appendChild(bStart);
           castRow.appendChild(bStop);
           pop.appendChild(castRow);
-          pop.appendChild(mk("div", "omni-item-sub", "HW Codecs: " + JSON.stringify(caps || {}).slice(0, 180)));
+          const codecWrap = mk("div", "");
+          codecWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;align-items:center;";
+          codecWrap.appendChild(mk("span", "omni-item-sub", L("HW Codecs:", "Codecs matériels :")));
+          const capEntries = (caps && typeof caps === "object") ? Object.entries(caps) : [];
+          if (!capEntries.length) {
+            codecWrap.appendChild(mk("span", "omni-item-sub", L("Unavailable", "Indisponible")));
+          } else {
+            capEntries.slice(0, 8).forEach(([k, v]) => {
+              const label = k.replace(/_/g, " ").toUpperCase() + ": " + (v === true ? L("On", "Actif") : v === false ? L("Off", "Inactif") : String(v));
+              codecWrap.appendChild(mk("span", "v3-kbd", label));
+            });
+          }
+          pop.appendChild(codecWrap);
         }
       } else if (kind === "qr") {
         const t = getActiveTab();
@@ -16301,7 +16592,47 @@
       await ensureWorkspacesLoaded(false);
       const target = workspacesCache.find((w) => w.id === wsId);
       if (!target) return false;
+      if (target.id === activeWorkspaceId) return true;
+      const outgoing = workspacesCache.find((w) => w.id === activeWorkspaceId);
+      if (outgoing && Array.isArray(tabs)) {
+        const snapshotTabs = tabs
+          .filter((t) => t && t.url && !isInternalSettingsUrl(t.url))
+          .map((t) => ({ title: t.title || "", url: t.url, pinned: !!t.pinned }));
+        const outgoingRec = buildWorkspaceRecordPayload(Object.assign({}, outgoing, {
+          tabs: snapshotTabs,
+          groups: Array.isArray(tabGroups) ? tabGroups.slice() : [],
+          active_tab_index: Math.max(0, tabs.findIndex((t) => t && t.id === activeTabId)),
+          split_layout: splitActive ? { leftTabId: splitLeftTabId, rightTabId: splitRightTabId } : null
+        }));
+        const saveRes = await apiJson("/api/workspaces/upsert", "POST", outgoingRec).catch(() => null);
+        if (saveRes && saveRes.ok === false && saveRes.error) {
+          showToast(String(saveRes.error));
+          return false;
+        }
+        const idx = workspacesCache.findIndex((w) => w.id === outgoing.id);
+        if (idx >= 0) workspacesCache[idx] = outgoingRec;
+      }
       activeWorkspaceId = target.id;
+      try { localStorage.setItem("sg_active_workspace_id", activeWorkspaceId); } catch (_) {}
+      if (Array.isArray(target.tabs) && target.tabs.length > 0 && typeof renderTabs === "function") {
+        tabs.length = 0;
+        target.tabs.forEach((t, i) => {
+          if (!t || !t.url) return;
+          tabs.push({
+            id: Date.now() + i,
+            url: String(t.url),
+            title: String(t.title || deriveTitleFromUrl(t.url)),
+            pinned: !!t.pinned,
+            unloaded: i !== Number(target.active_tab_index || 0)
+          });
+        });
+        if (tabs.length > 0) {
+          const actIdx = Math.max(0, Math.min(tabs.length - 1, Number(target.active_tab_index || 0)));
+          activeTabId = tabs[actIdx].id;
+          renderTabs();
+          if (typeof syncViewportToActiveTab === "function") syncViewportToActiveTab("view");
+        }
+      }
       if (target.theme_override && typeof applyCosmicTheme === "function") {
         applyCosmicTheme(target.theme_override);
       }
@@ -16361,10 +16692,15 @@
           del.style.cssText = "padding:0 6px;";
           del.addEventListener("click", async (ev) => {
             ev.stopPropagation();
-            await apiJson("/api/workspaces/delete", "POST", { id: w.id }).catch(() => null);
+            const res = await apiJson("/api/workspaces/delete", "POST", { id: w.id }).catch(() => null);
+            if (!res || res.ok === false) {
+              showToast((res && res.error) || L(`Failed to remove workspace: ${w.name}`, `Échec de la suppression : ${w.name}`));
+              return;
+            }
             workspacesCache = workspacesCache.filter((x) => x.id !== w.id);
             if (activeWorkspaceId === w.id) {
               activeWorkspaceId = (workspacesCache[0] && workspacesCache[0].id) || "ws-main";
+              try { localStorage.setItem("sg_active_workspace_id", activeWorkspaceId); } catch (_) {}
             }
             renderWorkspacesListUI();
             showToast(L(`Workspace removed: ${w.name}`, `Espace retiré : ${w.name}`));
@@ -16597,16 +16933,7 @@
     byId("btn-reader-mode")?.addEventListener("click", openReaderPreview);
     byId("btn-v3-internal-close")?.addEventListener("click", closeInternalPage);
     byId("v3-internal-iframe")?.addEventListener("load", () => {
-      try {
-        const iframe = byId("v3-internal-iframe");
-        if (iframe && iframe.contentWindow) {
-          iframe.contentWindow.postMessage({
-            type: "sg-theme",
-            theme: activeThemeId,
-            surface_mode: activeSurfaceMode
-          }, "*");
-        }
-      } catch (_) {}
+      postThemeToInternalIframe(activeThemeId, activeSurfaceMode);
     });
     byId("btn-find-case")?.addEventListener("click", toggleFindMatchCase);
     byId("btn-find-prev")?.addEventListener("click", () => stepFind(false, true));
@@ -16648,33 +16975,37 @@
     byId("tab-search-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeAllV3Popups(false); });
     byId("v3-internal-frame-modal")?.addEventListener("click", (e) => { if (e.target === e.currentTarget) closeInternalPage(); });
 
-    const INTERNAL_IFRAME_API_ALLOWLIST = new Map([
-      ["/api/flags/reset_all", new Set(["POST"])],
-      ["/api/flags/set", new Set(["POST"])],
-      ["/api/process/action", new Set(["POST"])],
-      ["/api/dns/clear_cache", new Set(["POST"])],
-      ["/api/crashes/purge", new Set(["POST"])],
-      ["/api/internal/components", new Set(["GET"])],
-      ["/api/tracing/toggle", new Set(["POST"])],
-      ["/api/tabs/discard", new Set(["POST"])],
-      ["/api/omnibox/suggest", new Set(["GET"])],
-      ["/api/devtools/inspect", new Set(["POST"])],
-      ["/api/shields/logger_toggle", new Set(["POST"])],
-      ["/api/settings/reset_key", new Set(["POST"])],
-      ["/api/pwa/launch", new Set(["POST"])],
-      ["/api/pwa/uninstall", new Set(["POST"])],
-      ["/api/userscripts/toggle", new Set(["POST"])],
-      ["/api/userscripts/delete", new Set(["POST"])],
-      ["/api/security/cert_bypass", new Set(["POST"])],
-      ["/api/security/allow_http_once", new Set(["POST"])],
-      ["/api/downloads/list", new Set(["GET"])],
-      ["/api/downloads/action", new Set(["POST"])],
-      ["/api/history/query", new Set(["GET"])],
-      ["/api/history/delete_batch", new Set(["POST"])],
-      ["/api/history/delete", new Set(["POST"])],
-      ["/api/history/delete_range", new Set(["POST"])],
-      ["/api/history/clear", new Set(["POST"])],
+    const INTERNAL_IFRAME_API_BY_SLUG = new Map([
+      ["flags", new Map([["/api/flags/reset_all", new Set(["POST"])], ["/api/flags/set", new Set(["POST"])]])],
+      ["process-manager", new Map([["/api/process/action", new Set(["POST"])], ["/api/tabs/discard", new Set(["POST"])]])],
+      ["task-manager", new Map([["/api/process/action", new Set(["POST"])], ["/api/tabs/discard", new Set(["POST"])]])],
+      ["net-internals", new Map([["/api/dns/clear_cache", new Set(["POST"])]])],
+      ["dns", new Map([["/api/dns/clear_cache", new Set(["POST"])]])],
+      ["crashes", new Map([["/api/crashes/purge", new Set(["POST"])]])],
+      ["components", new Map([["/api/internal/components", new Set(["GET"])]])],
+      ["tracing", new Map([["/api/tracing/toggle", new Set(["POST"])]])],
+      ["omnibox", new Map([["/api/omnibox/suggest", new Set(["GET"])]])],
+      ["devtools", new Map([["/api/devtools/inspect", new Set(["POST"])]])],
+      ["shields", new Map([["/api/shields/logger_toggle", new Set(["POST"])]])],
+      ["adblock", new Map([["/api/shields/logger_toggle", new Set(["POST"])]])],
+      ["settings", new Map([["/api/settings/reset_key", new Set(["POST"])]])],
+      ["apps", new Map([["/api/pwa/launch", new Set(["POST"])], ["/api/pwa/uninstall", new Set(["POST"])]])],
+      ["pwa", new Map([["/api/pwa/launch", new Set(["POST"])], ["/api/pwa/uninstall", new Set(["POST"])]])],
+      ["userscripts", new Map([["/api/userscripts/toggle", new Set(["POST"])], ["/api/userscripts/delete", new Set(["POST"])]])],
+      ["security", new Map([["/api/security/cert_bypass", new Set(["POST"])], ["/api/security/allow_http_once", new Set(["POST"])]])],
+      ["interstitial", new Map([["/api/security/cert_bypass", new Set(["POST"])], ["/api/security/allow_http_once", new Set(["POST"])]])],
+      ["cert-error", new Map([["/api/security/cert_bypass", new Set(["POST"])], ["/api/security/allow_http_once", new Set(["POST"])]])],
+      ["ssl", new Map([["/api/security/cert_bypass", new Set(["POST"])], ["/api/security/allow_http_once", new Set(["POST"])]])],
+      ["downloads", new Map([["/api/downloads/list", new Set(["GET"])], ["/api/downloads/action", new Set(["POST"])]])],
+      ["history", new Map([
+        ["/api/history/query", new Set(["GET"])],
+        ["/api/history/delete_batch", new Set(["POST"])],
+        ["/api/history/delete", new Set(["POST"])],
+        ["/api/history/delete_range", new Set(["POST"])],
+        ["/api/history/clear", new Set(["POST"])],
+      ])],
     ]);
+    const SECURITY_BYPASS_ROUTES = new Set(["/api/security/cert_bypass", "/api/security/allow_http_once"]);
 
     // Authenticated postMessage relay for sandboxed browser:// pages inside #v3-internal-iframe
     window.addEventListener("message", async (ev) => {
@@ -16759,10 +17090,21 @@
       const method = (typeof msg.method === "string" && msg.method.trim())
         ? msg.method.trim().toUpperCase()
         : "POST";
-      const allowedMethods = INTERNAL_IFRAME_API_ALLOWLIST.get(parsedUrl.pathname);
+      const slugAllowlist = INTERNAL_IFRAME_API_BY_SLUG.get(activeInternalIframeSlug);
+      const allowedMethods = slugAllowlist && slugAllowlist.get(parsedUrl.pathname);
       if (!allowedMethods || !allowedMethods.has(method)) {
-        reply({ ok: false, status: 403, data: null, error: "API route not permitted for internal iframe" });
+        reply({ ok: false, status: 403, data: null, error: "API route not permitted for internal page " + activeInternalIframeSlug });
         return;
+      }
+      if (SECURITY_BYPASS_ROUTES.has(parsedUrl.pathname)) {
+        const confirmed = window.confirm(L(
+          "Proceed with this temporary security exception?",
+          "Confirmer cette exception de sécurité temporaire ?"
+        ));
+        if (!confirmed) {
+          reply({ ok: false, status: 403, data: null, error: "Security exception cancelled by user" });
+          return;
+        }
       }
       const safePath = parsedUrl.pathname + parsedUrl.search;
       try {
@@ -16818,61 +17160,116 @@
         showToast(L("Performance profile: ", "Profil de performance : ") + b.dataset.perfPreset);
       }));
       smRoot.querySelectorAll("[data-kb-preset]").forEach((b) => b.addEventListener("click", async () => {
-        await apiJson("/api/keybinds/preset", "POST", { preset: b.dataset.kbPreset });
+        const r = await apiJson("/api/keybinds/preset", "POST", { preset: b.dataset.kbPreset }).catch(() => null);
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to apply keymap preset", "Échec du préréglage clavier"));
+          return;
+        }
+        const kb = (r && r.bindings) ? r : await apiJson("/api/keybinds/list").catch(() => null);
+        if (kb && typeof window.__sgRebuildUserKeybindMap === "function") window.__sgRebuildUserKeybindMap(kb);
         loadSettingsPane("internals");
-        showToast("Keymap preset: " + b.dataset.kbPreset);
+        showToast(L("Keymap preset: ", "Préréglage clavier : ") + b.dataset.kbPreset);
       }));
       byId("btn-v3-create-profile")?.addEventListener("click", async () => {
         const name = (byId("v3-new-profile-name")?.value || "").trim();
         if (!name) return;
-        await apiJson("/api/profiles/create", "POST", { name });
+        const r = await apiJson("/api/profiles/create", "POST", { name }).catch(() => null);
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to create profile", "Échec de la création du profil"));
+          return;
+        }
         loadSettingsPane("profiles");
+        showToast(L("Profile created: ", "Profil créé : ") + name);
       });
       byId("btn-v3-shred-site")?.addEventListener("click", async () => {
         const domain = (byId("v3-shred-domain")?.value || "").trim();
         if (!domain) return;
-        const r = await apiJson("/api/privacy/shred_site", "POST", { domain });
-        showToast("Shredded " + domain + " (" + (r.history_removed || 0) + " visits)");
+        const r = await apiJson("/api/privacy/shred_site", "POST", { domain }).catch(() => null);
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to shred site data", "Échec de la suppression des données du site"));
+          return;
+        }
+        showToast(L(`Shredded ${domain} (${r.history_removed || 0} visits)`, `${domain} effacé (${r.history_removed || 0} visites)`));
       });
       byId("btn-v3-dns-clear")?.addEventListener("click", async () => {
-        await apiJson("/api/dns/clear_cache", "POST", {});
-        showToast("DNS cache cleared");
+        const r = await apiJson("/api/dns/clear_cache", "POST", {}).catch(() => null);
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to clear DNS cache", "Échec du vidage du cache DNS"));
+          return;
+        }
+        showToast(L("DNS cache cleared", "Cache DNS vidé"));
       });
       byId("btn-v3-tab-organize")?.addEventListener("click", async () => {
-        const r = await apiJson("/api/tabs/organize_suggest");
+        const r = await apiJson("/api/tabs/organize_suggest").catch(() => null);
         const out = byId("v3-tab-org-out");
-        if (out) { out.style.display = "block"; out.textContent = JSON.stringify(r, null, 2); }
+        if (!out) return;
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Tab organization failed", "Échec de l'organisation des onglets"));
+          return;
+        }
+        out.style.display = "block";
+        out.textContent = "";
+        const groups = Array.isArray(r.groups) ? r.groups : [];
+        const dups = Array.isArray(r.duplicates) ? r.duplicates : [];
+        if (!groups.length && !dups.length) {
+          out.appendChild(mk("div", "omni-item-sub", L("No grouping suggestions or duplicate tabs found.", "Aucune suggestion de groupe ou doublon détecté.")));
+        } else {
+          if (groups.length) {
+            out.appendChild(mk("div", "omni-item-title", L(`Suggested Groups (${groups.length})`, `Groupes suggérés (${groups.length})`)));
+            groups.forEach((g) => {
+              const nm = String((g && (g.name || g.domain || g.label)) || L("Group", "Groupe"));
+              const cnt = Array.isArray(g && g.tab_ids) ? g.tab_ids.length : (Array.isArray(g && g.tabs) ? g.tabs.length : Number((g && g.count) || 0));
+              out.appendChild(mk("div", "omni-item-sub", `• ${nm} (${cnt})`));
+            });
+          }
+          if (dups.length) {
+            out.appendChild(mk("div", "omni-item-title", L(`Duplicate Tabs (${dups.length})`, `Onglets en doublon (${dups.length})`)));
+            dups.forEach((d) => {
+              const lbl = String((d && (d.url || d.title)) || d);
+              out.appendChild(mk("div", "omni-item-sub", `• ${lbl}`));
+            });
+          }
+        }
       });
       byId("btn-v3-install-us")?.addEventListener("click", async () => {
         const source = byId("v3-userscript-src")?.value || "";
-        const r = await apiJson("/api/userscripts/install", "POST", { source });
-        showToast(r.ok ? "Userscript installed" : (r.error || "Install failed"));
+        const r = await apiJson("/api/userscripts/install", "POST", { source }).catch(() => null);
+        showToast(r && r.ok ? "Userscript installed" : ((r && r.error) || "Install failed"));
         loadSettingsPane("ecosystem");
       });
       byId("btn-v3-install-pwa")?.addEventListener("click", async () => {
         const url = byId("v3-pwa-url")?.value || "";
         const title = byId("v3-pwa-title")?.value || "App";
-        const r = await apiJson("/api/pwa/install", "POST", { url, title });
-        showToast(r.ok ? "PWA installed" : (r.error || "Install failed"));
+        const r = await apiJson("/api/pwa/install", "POST", { url, title }).catch(() => null);
+        showToast(r && r.ok ? "PWA installed" : ((r && r.error) || "Install failed"));
         loadSettingsPane("ecosystem");
       });
       byId("btn-v3-tr-run")?.addEventListener("click", async () => {
         const text = byId("v3-tr-input")?.value || "";
         if (!text.trim()) return;
-        const det = await apiJson("/api/translate/detect", "POST", { text });
-        if (!det || !det.language) {
+        const det = await apiJson("/api/translate/detect", "POST", { text }).catch(() => null);
+        if (!det || det.ok === false || !det.language) {
           showToast((det && det.error) || L("Translation detection failed", "Échec de la détection de langue"));
           return;
         }
         const target = det.language === "fr" ? "en" : "fr";
-        const tr = await apiJson("/api/translate/batch", "POST", { source_lang: det.language, target_lang: target, segments: [text] });
+        const tr = await apiJson("/api/translate/batch", "POST", { source_lang: det.language, target_lang: target, segments: [text] }).catch(() => null);
+        const translated = (tr && tr.ok !== false && Array.isArray(tr.segments) && tr.segments[0]) ? String(tr.segments[0]) : "";
+        if (!translated) {
+          showToast((tr && tr.error) || L("Translation failed", "Échec de la traduction"));
+          return;
+        }
         const out = byId("v3-tr-out");
-        if (out) out.textContent = "[" + det.language + " -> " + target + "] " + ((tr.segments && tr.segments[0]) || "");
+        if (out) out.textContent = "[" + det.language + " -> " + target + "] " + translated;
       });
       byId("btn-v3-sync-create")?.addEventListener("click", async () => {
-        const r = await apiJson("/api/sync/create_chain", "POST", { device_name: "Singularity Desktop" });
+        const r = await apiJson("/api/sync/create_chain", "POST", { device_name: "Singularity Desktop" }).catch(() => null);
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to create sync chain", "Échec de la création de la chaîne de sync"));
+          return;
+        }
         const out = byId("v3-sync-words-out");
-        if (out && r.ok) {
+        if (out) {
           if (syncWordsAutoClearTimer) clearTimeout(syncWordsAutoClearTimer);
           out.style.display = "block";
           out.textContent = "24-Word Permanent Key:\n" + r.permanent_24_words + "\n\nToday's 25-Word Enrollment Phrase:\n" + r.daily_25_words;
@@ -16886,8 +17283,8 @@
         const inp = byId("v3-sync-phrase");
         const phrase = inp ? inp.value : "";
         try {
-          const r = await apiJson("/api/sync/join_chain", "POST", { phrase, device_name: "Singularity Desktop" });
-          showToast(r.ok ? "Joined sync chain!" : (r.error || "Invalid phrase"));
+          const r = await apiJson("/api/sync/join_chain", "POST", { phrase, device_name: "Singularity Desktop" }).catch(() => null);
+          showToast(r && r.ok ? "Joined sync chain!" : ((r && r.error) || "Invalid phrase"));
           loadSettingsPane("sync");
         } finally {
           if (inp) inp.value = "";
@@ -16895,14 +17292,23 @@
       });
       byId("btn-v3-sync-leave")?.addEventListener("click", async () => {
         clearSyncRecoveryDom();
-        await apiJson("/api/sync/leave_chain", "POST", {});
+        const r = await apiJson("/api/sync/leave_chain", "POST", {}).catch(() => null);
         clearSyncRecoveryDom();
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to leave sync chain", "Échec de la déconnexion de la chaîne"));
+          return;
+        }
         loadSettingsPane("sync");
+        showToast(L("Left sync chain", "Chaîne de sync quittée"));
       });
       byId("btn-v3-flags-reset")?.addEventListener("click", async () => {
-        await apiJson("/api/flags/reset_all", "POST", {});
+        const r = await apiJson("/api/flags/reset_all", "POST", {}).catch(() => null);
+        if (!r || r.ok === false) {
+          showToast((r && r.error) || L("Failed to reset flags", "Échec de la réinitialisation des flags"));
+          return;
+        }
         loadSettingsPane("internals");
-        showToast("All flags reset to default");
+        showToast(L("All flags reset to default", "Tous les flags ont été réinitialisés"));
       });
     };
     if (typeof window.__sgOnSettingsMount === "function") {
@@ -20187,7 +20593,14 @@
         });
 
         const faviconApiUrl = (pageUrl, iconUrl) => {
-          if (iconUrl && (/^data:/i.test(iconUrl) || iconUrl.startsWith("/"))) return iconUrl;
+          if (typeof iconUrl === "string" && iconUrl) {
+            if (/^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=\s]+$/i.test(iconUrl)) {
+              return iconUrl;
+            }
+            if (iconUrl.startsWith("/") && !iconUrl.startsWith("//") && !iconUrl.startsWith("/\\")) {
+              return iconUrl;
+            }
+          }
           if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) return "";
           let host = "";
           try { host = new URL(pageUrl).hostname.toLowerCase(); } catch (_) {}
@@ -23135,7 +23548,15 @@
       setTimeout(async () => {
         if (anyModalOpen()) return;
         const d = await apiJsonGet("/api/updater/check", null);
-        if (!d || !d.update_available) return;
+        if (!d || !d.update_available) {
+          if (d && !d.error) {
+            updateKnownUpToDate = true;
+            syncTriggerUpdateButtonState();
+          }
+          return;
+        }
+        updateKnownUpToDate = false;
+        syncTriggerUpdateButtonState();
         const tag = String(d.latest_tag || d.latest_version || "");
         if (tag && ignoredUpdateVersion && (tag === ignoredUpdateVersion || d.latest_version === ignoredUpdateVersion)) return;
         openFloatingPopover(null, "update_prompt", 360, 126, {

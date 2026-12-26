@@ -5,8 +5,10 @@
 //! 100% pure Rust, atomic JSON persistence, zero external network dependencies.
 
 use crate::common::{
+    atomic_write_json_purge_backup as common_atomic_write_json_purge_backup,
     atomic_write_with_backup as common_atomic_write_with_backup, backup_path_for,
-    domain_matches_ascii_ci as host_matches_domain_ascii_ci, unix_now, AtomicJsonWriteError,
+    domain_matches_ascii_ci as host_matches_domain_ascii_ci, starts_with_ascii_ci, unix_now,
+    AtomicJsonWriteError, SyncFlag,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,11 @@ pub const MAX_SITE_PERMISSION_ORIGINS: usize = 2_048;
 pub const MAX_ZOOM_ORIGINS: usize = 2_048;
 /// Maximum domains retained in [`CustomizationStore::per_domain_dark_mode`].
 pub const MAX_DARK_MODE_DOMAINS: usize = 2_048;
+/// Maximum named session snapshots retained in [`WorkspaceSessionStore::named_sessions`].
+pub const MAX_NAMED_SESSIONS: usize = 64;
+/// Maximum serialized byte length allowed for a single snapshot's `windows_json`.
+pub const MAX_SNAPSHOT_WINDOWS_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_NAMED_SESSIONS_BYTES: usize = 10 * 1024 * 1024;
 
 /// Errors returned by profile, container, workspace, permission, and customization stores.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -123,6 +130,13 @@ pub fn domain_pattern_matches(pattern: &str, host: &str) -> bool {
     domain_pattern_matches_clean_host(pattern, normalize_host_slice(host))
 }
 
+#[inline]
+fn domain_rule_specificity(pattern: &str) -> (bool, usize) {
+    let pat = pattern.trim();
+    let is_exact = !pat.starts_with("*.") && !pat.contains('*') && !pat.contains('?');
+    (is_exact, pat.len())
+}
+
 fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
     if pattern.is_ascii() && text.is_ascii() {
         let p = pattern.as_bytes();
@@ -194,6 +208,13 @@ fn wildcard_glob_match(pattern: &str, text: &str) -> bool {
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
     common_atomic_write_with_backup(path, value, false).map_err(|e| match e {
+        AtomicJsonWriteError::Io(err) => ProfileError::Io(err.to_string()),
+        AtomicJsonWriteError::Json(err) => ProfileError::Serialization(err.to_string()),
+    })
+}
+
+fn atomic_write_json_purge_backup<T: Serialize>(path: &Path, value: &T) -> Result<(), ProfileError> {
+    common_atomic_write_json_purge_backup(path, value, false).map_err(|e| match e {
         AtomicJsonWriteError::Io(err) => ProfileError::Io(err.to_string()),
         AtomicJsonWriteError::Json(err) => ProfileError::Serialization(err.to_string()),
     })
@@ -311,6 +332,8 @@ pub struct ProfileRegistry {
     pub show_picker_on_startup: bool,
     #[serde(default)]
     pub routing_rules: Vec<ProfileRoutingRule>,
+    #[serde(skip)]
+    needs_bak_purge: SyncFlag,
 }
 
 impl Default for ProfileRegistry {
@@ -336,6 +359,7 @@ impl ProfileRegistry {
             active_profile_id: "default".into(),
             show_picker_on_startup: false,
             routing_rules: Vec::new(),
+            needs_bak_purge: SyncFlag::default(),
         }
     }
 
@@ -427,6 +451,7 @@ impl ProfileRegistry {
                 self.active_profile_id = first.id.clone();
             }
         }
+        self.needs_bak_purge.set();
         Ok(true)
     }
 
@@ -450,6 +475,7 @@ impl ProfileRegistry {
                 self.active_profile_id = next.id.clone();
             }
         }
+        self.needs_bak_purge.set();
         Ok(removed)
     }
 
@@ -477,7 +503,7 @@ impl ProfileRegistry {
                 domain_pattern_matches_clean_host(&r.domain_pattern, clean_host)
                     && self.get(&r.target_profile_id).is_some()
             })
-            .max_by_key(|r| r.domain_pattern.len())
+            .max_by_key(|r| domain_rule_specificity(&r.domain_pattern))
     }
 
     /// Generates a Linux XDG `.desktop` launcher entry dedicated to a specific profile.
@@ -559,8 +585,17 @@ impl ProfileRegistry {
         // Persist non-guest profiles only so ephemeral guest profiles never survive restarts
         let has_guest = self.profiles.iter().any(|p| p.is_guest);
         let active_valid = self.profiles.iter().any(|p| p.id == self.active_profile_id);
+        let purge = has_guest || !active_valid || self.needs_bak_purge.is_set();
         if !has_guest && active_valid {
-            return atomic_write_json(path, self);
+            let res = if purge {
+                atomic_write_json_purge_backup(path, self)
+            } else {
+                atomic_write_json(path, self)
+            };
+            if res.is_ok() && purge {
+                self.needs_bak_purge.clear();
+            }
+            return res;
         }
         let mut to_save = self.clone();
         to_save.profiles.retain(|p| !p.is_guest);
@@ -573,7 +608,9 @@ impl ProfileRegistry {
                 to_save.active_profile_id = first.id.clone();
             }
         }
-        atomic_write_json(path, &to_save)
+        atomic_write_json_purge_backup(path, &to_save)?;
+        self.needs_bak_purge.clear();
+        Ok(())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
@@ -751,11 +788,7 @@ impl ContainerRegistry {
                 let container = self.get(&r.container_id)?;
                 Some((r, container))
             })
-            .max_by_key(|(r, _)| {
-                let pat = r.domain_pattern.trim();
-                let is_exact = !pat.starts_with("*.");
-                (is_exact, pat.len())
-            })?;
+            .max_by_key(|(r, _)| domain_rule_specificity(&r.domain_pattern))?;
         Some((container, rule.ask_before_switch))
     }
 
@@ -1039,11 +1072,31 @@ impl WorkspaceSessionStore {
                 ws.routing_domains
                     .iter()
                     .filter(|pat| domain_pattern_matches_clean_host(pat, clean_host))
-                    .map(|pat| (ws, pat.len()))
-                    .max_by_key(|(_, len)| *len)
+                    .map(|pat| (ws, domain_rule_specificity(pat)))
+                    .max_by_key(|(_, spec)| *spec)
             })
-            .max_by_key(|(_, len)| *len)
+            .max_by_key(|(_, spec)| *spec)
             .map(|(ws, _)| ws)
+    }
+
+    fn prune_named_sessions(&mut self) {
+        let total_bytes = |sessions: &[NamedSessionSnapshot]| -> usize {
+            sessions
+                .iter()
+                .map(|s| s.windows_json.len().saturating_add(s.name.len()))
+                .fold(0usize, usize::saturating_add)
+        };
+        while self.named_sessions.len() > MAX_NAMED_SESSIONS
+            || total_bytes(&self.named_sessions) > MAX_TOTAL_NAMED_SESSIONS_BYTES
+        {
+            if let Some(pos) = self.named_sessions.iter().position(|s| s.auto_generated) {
+                self.named_sessions.remove(pos);
+            } else if !self.named_sessions.is_empty() {
+                self.named_sessions.remove(0);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn add_named_snapshot(
@@ -1053,15 +1106,21 @@ impl WorkspaceSessionStore {
         auto_generated: bool,
         windows_json: String,
     ) -> NamedSessionSnapshot {
+        let bounded_json = if windows_json.len() > MAX_SNAPSHOT_WINDOWS_JSON_BYTES {
+            "[]".to_string()
+        } else {
+            windows_json
+        };
         let snap = NamedSessionSnapshot {
             id: random_hex_id("sess", 6),
             name: name.to_string(),
             tags,
             auto_generated,
             created_unix: unix_now(),
-            windows_json,
+            windows_json: bounded_json,
         };
         self.named_sessions.push(snap.clone());
+        self.prune_named_sessions();
         snap
     }
 
@@ -1110,14 +1169,15 @@ impl WorkspaceSessionStore {
                 .saturating_add(snap.name.len())
                 .saturating_add(64),
         );
-        let _ = write!(md, "# {}\n\n", snap.name);
+        let safe_name = sanitize_markdown_inline(&snap.name, false);
+        let _ = write!(md, "# {}\n\n", safe_name);
         if !snap.tags.is_empty() {
             md.push_str("Tags: `");
             for (i, tag) in snap.tags.iter().enumerate() {
                 if i > 0 {
                     md.push_str("`, `");
                 }
-                md.push_str(tag);
+                md.push_str(&sanitize_markdown_inline(tag, true));
             }
             md.push_str("`\n\n");
         }
@@ -1127,27 +1187,93 @@ impl WorkspaceSessionStore {
             } else {
                 title.as_str()
             };
-            md.push_str("- [");
-            for ch in safe_title.chars() {
-                match ch {
-                    '[' => md.push_str("\\["),
-                    ']' => md.push_str("\\]"),
-                    '\r' | '\n' => md.push(' '),
-                    _ => md.push(ch),
+            if let Some(encoded_url) = sanitize_markdown_link_url(&url) {
+                md.push_str("- [");
+                for ch in safe_title.chars() {
+                    match ch {
+                        '[' => md.push_str("\\["),
+                        ']' => md.push_str("\\]"),
+                        '\r' | '\n' => md.push(' '),
+                        c if c.is_control() => {}
+                        _ => md.push(ch),
+                    }
                 }
+                let _ = writeln!(md, "]({})", encoded_url);
+            } else {
+                md.push_str("- ");
+                md.push_str(&sanitize_markdown_inline(safe_title, false));
+                md.push('\n');
             }
-            let _ = writeln!(md, "]({})", url);
         }
         Ok(md)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), ProfileError> {
-        atomic_write_json(path, self)
+        let serialized_len = serde_json::to_vec(self)
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        if serialized_len <= MAX_PROFILE_STORE_BYTES {
+            return atomic_write_json(path, self);
+        }
+        let mut trimmed = self.clone();
+        trimmed.prune_named_sessions();
+        while serde_json::to_vec(&trimmed).map(|v| v.len() as u64).unwrap_or(0)
+            > MAX_PROFILE_STORE_BYTES
+            && !trimmed.named_sessions.is_empty()
+        {
+            if let Some(pos) = trimmed.named_sessions.iter().position(|s| s.auto_generated) {
+                trimmed.named_sessions.remove(pos);
+            } else {
+                trimmed.named_sessions.remove(0);
+            }
+        }
+        atomic_write_json(path, &trimmed)
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
         load_json_bounded_with_backup(path)
     }
+}
+
+fn sanitize_markdown_inline(raw: &str, in_code_span: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            '`' if in_code_span => out.push('\''),
+            '\\' | '<' | '>' | '[' | ']' | '`' if !in_code_span => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_markdown_link_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if !starts_with_ascii_ci(trimmed, "https://") && !starts_with_ascii_ci(trimmed, "http://") {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for b in trimmed.bytes() {
+        match b {
+            b'(' => out.push_str("%28"),
+            b')' => out.push_str("%29"),
+            b'<' => out.push_str("%3C"),
+            b'>' => out.push_str("%3E"),
+            b'"' => out.push_str("%22"),
+            b'\\' => out.push_str("%5C"),
+            b' ' | b'\t' => out.push_str("%20"),
+            _ => out.push(b as char),
+        }
+    }
+    Some(out)
 }
 
 fn extract_title_urls_from_windows_json(windows_json: &str) -> Vec<(String, String)> {
@@ -1302,6 +1428,8 @@ pub struct SitePermissionsStore {
     /// Origin (normalized lowercase, e.g. `"https://meet.example.com"`) -> (Kind -> Grant).
     #[serde(default)]
     pub grants: BTreeMap<String, BTreeMap<PermissionKind, SitePermissionGrant>>,
+    #[serde(skip)]
+    needs_bak_purge: SyncFlag,
 }
 
 impl Default for SitePermissionsStore {
@@ -1319,16 +1447,73 @@ impl SitePermissionsStore {
         Self {
             default_policies,
             grants: BTreeMap::new(),
+            needs_bak_purge: SyncFlag::default(),
         }
     }
 
     fn normalize_origin(origin: &str) -> std::borrow::Cow<'_, str> {
         let trimmed = origin.trim().trim_end_matches('/');
-        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        let (scheme, rest) = match trimmed.split_once("://") {
+            Some((s, r)) => (Some(s), r),
+            None => (None, trimmed),
+        };
+        let (authority, suffix) = match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+        let (host_raw, port_opt) = if host_port.starts_with('[') {
+            match host_port.find(']') {
+                Some(end) => (&host_port[..=end], host_port[end + 1..].strip_prefix(':')),
+                None => (host_port, None),
+            }
         } else {
-            std::borrow::Cow::Borrowed(trimmed)
+            match host_port.rsplit_once(':') {
+                Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => {
+                    (h, Some(p))
+                }
+                _ => (host_port, None),
+            }
+        };
+        let clean_host = host_raw.trim_end_matches('.');
+        let drop_port = matches!(
+            (scheme, port_opt),
+            (Some(s), Some("443")) if s.eq_ignore_ascii_case("https")
+        ) || matches!(
+            (scheme, port_opt),
+            (Some(s), Some("80")) if s.eq_ignore_ascii_case("http")
+        );
+        let effective_port = if drop_port { None } else { port_opt };
+
+        let unchanged = scheme.is_none_or(|s| !s.bytes().any(|b| b.is_ascii_uppercase()))
+            && host_port.len() == authority.len()
+            && clean_host.len() == host_raw.len()
+            && !clean_host.bytes().any(|b| b.is_ascii_uppercase())
+            && !drop_port
+            && suffix.is_empty();
+        if unchanged {
+            return std::borrow::Cow::Borrowed(trimmed);
         }
+
+        let mut out = String::with_capacity(trimmed.len());
+        if let Some(s) = scheme {
+            for b in s.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+            out.push_str("://");
+        }
+        for c in clean_host.chars() {
+            out.push(c.to_ascii_lowercase());
+        }
+        if let Some(p) = effective_port {
+            out.push(':');
+            out.push_str(p);
+        }
+        out.push_str(suffix);
+        std::borrow::Cow::Owned(out)
     }
 
     pub fn set_default_policy(&mut self, kind: PermissionKind, decision: PermissionDecision) {
@@ -1407,21 +1592,33 @@ impl SitePermissionsStore {
 
     /// Purges all expired `UntilUnix` permission entries strictly before/at `now_unix`.
     pub fn purge_expired(&mut self, now_unix: u64) -> usize {
-        self.retain_grants(|grant| match grant.scope {
+        let removed = self.retain_grants(|grant| match grant.scope {
             PermissionScope::UntilUnix(deadline) => now_unix < deadline,
             PermissionScope::Permanent | PermissionScope::Session => true,
-        })
+        });
+        if removed > 0 {
+            self.needs_bak_purge.set();
+        }
+        removed
     }
 
     /// Removes all session-scoped grants (called on browser shutdown).
     pub fn clear_session_permissions(&mut self) -> usize {
-        self.retain_grants(|g| g.scope != PermissionScope::Session)
+        let removed = self.retain_grants(|g| g.scope != PermissionScope::Session);
+        if removed > 0 {
+            self.needs_bak_purge.set();
+        }
+        removed
     }
 
     /// Resets all customized permissions for a single origin back to global defaults.
     pub fn reset_origin(&mut self, origin: &str) -> usize {
         let key = Self::normalize_origin(origin);
-        self.grants.remove(key.as_ref()).map(|m| m.len()).unwrap_or(0)
+        let removed = self.grants.remove(key.as_ref()).map(|m| m.len()).unwrap_or(0);
+        if removed > 0 {
+            self.needs_bak_purge.set();
+        }
+        removed
     }
 
     pub fn list_for_origin(&self, origin: &str) -> BTreeMap<PermissionKind, SitePermissionGrant> {
@@ -1429,18 +1626,30 @@ impl SitePermissionsStore {
         self.grants.get(key.as_ref()).cloned().unwrap_or_default()
     }
 
-    /// Persists grants atomically while stripping ephemeral `Session` grants.
+    /// Persists grants atomically while stripping ephemeral `Session` grants and purging `.bak`
+    /// whenever grants were deleted or session grants stripped.
     pub fn save_to_path(&self, path: &Path) -> Result<(), ProfileError> {
         let has_session = self
             .grants
             .values()
             .any(|m| m.values().any(|g| g.scope == PermissionScope::Session));
         if !has_session {
-            return atomic_write_json(path, self);
+            let purge = self.needs_bak_purge.is_set();
+            let res = if purge {
+                atomic_write_json_purge_backup(path, self)
+            } else {
+                atomic_write_json(path, self)
+            };
+            if res.is_ok() && purge {
+                self.needs_bak_purge.clear();
+            }
+            return res;
         }
         let mut persisted = self.clone();
         persisted.clear_session_permissions();
-        atomic_write_json(path, &persisted)
+        atomic_write_json_purge_backup(path, &persisted)?;
+        self.needs_bak_purge.clear();
+        Ok(())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ProfileError> {
@@ -2153,22 +2362,26 @@ impl CustomizationStore {
         self.per_domain_dark_mode
             .iter()
             .filter(|(pat, _)| domain_pattern_matches_clean_host(pat, clean_host))
-            .max_by_key(|(pat, _)| pat.len())
+            .max_by_key(|(pat, _)| domain_rule_specificity(pat))
             .map(|(_, policy)| policy)
             .unwrap_or(&self.global_dark_mode)
     }
 
     fn normalize_site_zoom_host(host: &str) -> Cow<'_, str> {
         let trimmed = host.trim();
-        let clean = if trimmed.starts_with('[') {
-            if let Some(end) = trimmed.find(']') {
-                &trimmed[..=end]
-            } else {
-                ""
-            }
-        } else {
-            normalize_host_slice(trimmed)
+        let after_scheme = match trimmed.split_once("://") {
+            Some((_, rest)) => rest,
+            None => trimmed,
         };
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+        let clean = normalize_host_slice(host_port);
         if clean.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(clean.to_ascii_lowercase())
         } else {

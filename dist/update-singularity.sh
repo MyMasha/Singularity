@@ -8,13 +8,17 @@ REPO="MyMasha/Singularity"
 INSTALL_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 TARGET_BIN="${INSTALL_DIR}/singularity-linux-x86_64"
 TOKEN="${SINGULARITY_GITHUB_TOKEN:-}"
-UA="Singularity-Updater/3.0.1"
+UA="Singularity-Updater/3.0.57"
 
-# Optional pinned 64-hex-character Ed25519 release signing public key (can be configured via
-# SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX). Required by default in production.
+# Pinned 64-hex-character Ed25519 release signing public key (required by default in production;
+# may be overridden via SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX).
 DEFAULT_RELEASE_SIGNING_PUBKEY_HEX="3af87c325effee5f8f23e1ba7d9b8c5e7cebda70388718e87cf308237e70c155"
 RELEASE_SIGNING_PUBKEY_HEX="${SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX:-$DEFAULT_RELEASE_SIGNING_PUBKEY_HEX}"
 ALLOW_UNSIGNED="${SINGULARITY_ALLOW_UNSIGNED:-0}"
+MAX_API_BYTES=$((4 * 1024 * 1024))
+MAX_BIN_BYTES=$((256 * 1024 * 1024))
+MAX_SUMS_BYTES=$((1 * 1024 * 1024))
+MAX_SIG_BYTES=$((16 * 1024))
 
 echo "================================================================="
 echo "  SINGULARITY BROWSER - VERIFIED AUTO-UPDATER (Ed25519 + SHA-256)"
@@ -237,24 +241,87 @@ sys.exit(0 if same else 1)
 PY
 }
 
+verify_downloaded_size() {
+  local file_path="$1"
+  local hdr_file="$2"
+  local max_bytes="$3"
+  local expected_size="$4"
+  local label="$5"
+
+  local actual_bytes
+  actual_bytes="$(wc -c < "${file_path}" | tr -d '[:space:]')"
+  if [[ ! "${actual_bytes}" =~ ^[0-9]+$ ]]; then
+    echo "[ERROR] Failed to measure downloaded size for ${label}." >&2
+    return 1
+  fi
+  if [ "${max_bytes}" -gt 0 ] && [ "${actual_bytes}" -gt "${max_bytes}" ]; then
+    echo "[ERROR] Downloaded ${label} exceeds cap (${actual_bytes} > ${max_bytes} bytes)." >&2
+    return 1
+  fi
+
+  local content_len
+  content_len="$(awk 'tolower($0) ~ /^content-length:[[:space:]]*/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); cl=$0} END{print cl}' "${hdr_file}")"
+  if [ -n "${content_len}" ]; then
+    if [[ ! "${content_len}" =~ ^[0-9]+$ ]]; then
+      echo "[ERROR] Malformed Content-Length header '${content_len}' for ${label}." >&2
+      return 1
+    fi
+    if [ "${max_bytes}" -gt 0 ] && [ "${content_len}" -gt "${max_bytes}" ]; then
+      echo "[ERROR] Content-Length for ${label} exceeds cap (${content_len} > ${max_bytes} bytes)." >&2
+      return 1
+    fi
+    if [ "${actual_bytes}" -ne "${content_len}" ]; then
+      echo "[ERROR] Size mismatch vs Content-Length for ${label}: received ${actual_bytes} bytes, expected ${content_len}." >&2
+      return 1
+    fi
+    if [ "${expected_size}" -ge 0 ] && [ "${content_len}" -ne "${expected_size}" ]; then
+      echo "[ERROR] Content-Length mismatch vs GitHub API size for ${label}: ${content_len} != ${expected_size}." >&2
+      return 1
+    fi
+  fi
+
+  if [ "${expected_size}" -ge 0 ] && [ "${actual_bytes}" -ne "${expected_size}" ]; then
+    echo "[ERROR] Downloaded size mismatch vs GitHub API size for ${label}: received ${actual_bytes} bytes, expected ${expected_size}." >&2
+    return 1
+  fi
+  return 0
+}
+
 download_allowed_https() {
   local start_url="$1"
   local out_file="$2"
   local max_time="$3"
   local label="$4"
+  local max_bytes="$5"
+  local expected_size="${6:--1}"
   local current_url="$start_url"
   local hop=0
+
+  if [ "${expected_size}" -ge 0 ] && [ "${max_bytes}" -gt 0 ] && [ "${expected_size}" -gt "${max_bytes}" ]; then
+    echo "[ERROR] Refused oversized GitHub release asset ${label}: ${expected_size} bytes exceeds cap of ${max_bytes}." >&2
+    return 1
+  fi
 
   validate_github_https_url "${current_url}" "${label}" || return 1
 
   while [ "${hop}" -le "${MAX_REDIRECTS}" ]; do
     local hdr_file="${WORK_DIR}/.hdr.$$.${hop}"
-    local http_code
+    local http_code=""
+    local curl_rc=0
     rm -f -- "${hdr_file}"
-    http_code="$(curl -sS --proto '=https' --tlsv1.2 --max-time "${max_time}" -A "${UA}" -D "${hdr_file}" -o "${out_file}" -w '%{http_code}' -- "${current_url}")"
+    http_code="$(curl -sS --proto '=https' --tlsv1.2 --max-time "${max_time}" --max-filesize "${max_bytes}" -A "${UA}" -D "${hdr_file}" -o "${out_file}" -w '%{http_code}' -- "${current_url}")" || curl_rc=$?
+    if [ "${curl_rc}" -ne 0 ]; then
+      rm -f -- "${hdr_file}" "${out_file}"
+      echo "[ERROR] Download failed (curl exit ${curl_rc}) for ${label} (possibly exceeded ${max_bytes} byte cap)." >&2
+      return 1
+    fi
 
     case "${http_code}" in
       200|201|202|203|204|206)
+        if ! verify_downloaded_size "${out_file}" "${hdr_file}" "${max_bytes}" "${expected_size}" "${label}"; then
+          rm -f -- "${hdr_file}" "${out_file}"
+          return 1
+        fi
         rm -f -- "${hdr_file}"
         return 0
         ;;
@@ -431,11 +498,21 @@ api_fetch() {
       cfg+="header = \"Authorization: Bearer ${clean_tok}\""$'\n'
     fi
     rm -f -- "${hdr_file}" "${body_file}"
-    local http_code
-    http_code="$(printf '%s' "$cfg" | curl -sS --proto '=https' --tlsv1.2 --max-time 15 -D "${hdr_file}" -o "${body_file}" -w '%{http_code}' -K - -- "${current_url}")"
+    local http_code=""
+    local curl_rc=0
+    http_code="$(printf '%s' "$cfg" | curl -sS --proto '=https' --tlsv1.2 --max-time 15 --max-filesize "${MAX_API_BYTES}" -D "${hdr_file}" -o "${body_file}" -w '%{http_code}' -K - -- "${current_url}")" || curl_rc=$?
+    if [ "${curl_rc}" -ne 0 ]; then
+      rm -f -- "${hdr_file}" "${body_file}"
+      echo "[ERROR] GitHub Releases API request failed (curl exit ${curl_rc})." >&2
+      return 1
+    fi
 
     case "${http_code}" in
       200|201|202|203|204|206)
+        if ! verify_downloaded_size "${body_file}" "${hdr_file}" "${MAX_API_BYTES}" -1 "GitHub Releases API"; then
+          rm -f -- "${hdr_file}" "${body_file}"
+          return 1
+        fi
         cat -- "${body_file}"
         rm -f -- "${hdr_file}" "${body_file}"
         return 0
@@ -555,18 +632,28 @@ fi
 ASSET_LINES="$(printf '%s' "$REL_JSON" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-assets = {a["name"]: a.get("browser_download_url", "") for a in d.get("assets", [])}
+assets = {a["name"]: a for a in d.get("assets", [])}
 for name in ("singularity-linux-x86_64", "SHA256SUMS.txt", "SHA256SUMS.txt.sig"):
-    val = assets.get(name, "")
+    a = assets.get(name) or {}
+    val = a.get("browser_download_url", "")
+    sz = a.get("size", -1)
     if not isinstance(val, str) or "\n" in val or "\r" in val:
         sys.exit(1)
+    if sz is None:
+        sz = -1
+    if not isinstance(sz, int) or isinstance(sz, bool) or sz < -1:
+        sys.exit(1)
     print(val)
+    print(sz)
 print("END")
 ')"
 {
   IFS= read -r BIN_URL
+  IFS= read -r BIN_SIZE
   IFS= read -r SUMS_URL
+  IFS= read -r SUMS_SIZE
   IFS= read -r SIG_URL
+  IFS= read -r SIG_SIZE
   IFS= read -r _ASSET_END
 } <<< "${ASSET_LINES}"
 
@@ -586,10 +673,10 @@ if [ -n "$SIG_URL" ]; then
 fi
 
 echo "[2/5] Downloading release artifacts into private staging directory..."
-download_allowed_https "$BIN_URL" "$NEW_BIN" 180 "singularity-linux-x86_64"
-download_allowed_https "$SUMS_URL" "$SUMS_FILE" 30 "SHA256SUMS.txt"
+download_allowed_https "$BIN_URL" "$NEW_BIN" 180 "singularity-linux-x86_64" "$MAX_BIN_BYTES" "$BIN_SIZE"
+download_allowed_https "$SUMS_URL" "$SUMS_FILE" 30 "SHA256SUMS.txt" "$MAX_SUMS_BYTES" "$SUMS_SIZE"
 if [ -n "${RELEASE_SIGNING_PUBKEY_HEX}" ]; then
-  download_allowed_https "$SIG_URL" "$SIG_FILE" 30 "SHA256SUMS.txt.sig"
+  download_allowed_https "$SIG_URL" "$SIG_FILE" 30 "SHA256SUMS.txt.sig" "$MAX_SIG_BYTES" "$SIG_SIZE"
 fi
 
 if [ -n "${RELEASE_SIGNING_PUBKEY_HEX}" ]; then

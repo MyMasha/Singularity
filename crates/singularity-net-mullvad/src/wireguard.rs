@@ -109,8 +109,11 @@ impl LocalWireGuardKeypair {
     }
 
     /// Derives separate 256-bit directional transport keys `(initiator_tx_key, responder_tx_key)`
-    /// via X25519 ECDH, an ephemeral handshake salt, and optional Post-Quantum PSK so TX and RX
-    /// never reuse the same `(key, nonce)` pair.
+    /// via X25519 ECDH, an ephemeral salt, and an optional simulated PSK so TX and RX never reuse
+    /// the same `(key, nonce)` pair.
+    ///
+    /// Note: This is a **local SHA-256 simulation KDF**, not WireGuard `Noise_IKpsk2`/HKDF/BLAKE2s
+    /// and not an ML-KEM-1024 post-quantum key exchange.
     ///
     /// Rejects low-order Curve25519 peer public keys (`!shared_secret.was_contributory()`).
     pub fn derive_directional_transport_keys(
@@ -131,12 +134,12 @@ impl LocalWireGuardKeypair {
 
         let derive_dir = |label: &[u8]| -> [u8; 32] {
             let mut hasher = Sha256::new();
-            hasher.update(b"WireGuard v1 -- Singularity Directional Transport KDF:");
+            hasher.update(b"Singularity Simulated Directional Transport KDF:");
             hasher.update(label);
             hasher.update(ephemeral_salt);
             hasher.update(*shared_secret);
             if let Some(psk) = pq_psk {
-                hasher.update(b":PQ-PSK-MLKEM1024:");
+                hasher.update(b":SIMULATED-PSK-NOT-MLKEM1024:");
                 hasher.update(psk);
             }
             hasher.finalize().into()

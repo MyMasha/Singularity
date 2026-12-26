@@ -97,24 +97,25 @@ pub(crate) mod ascii_util {
     }
 }
 
-pub use catalog::BuiltinCatalogProvider;
-pub use flags::{ExperimentFlag, FlagOrigin, FlagsStore};
+pub use catalog::{build_full_settings_catalog, is_wired_setting_key, BuiltinCatalogProvider};
+pub use flags::{ExperimentFlag, FlagOrigin, FlagsImportReport, FlagsStore};
 pub use policy::{ManagedPolicyEntry, PolicyEngine, PolicyEnforcement, PolicySource};
 pub use schema::{
-    is_valid_setting_key, FnCatalogProvider, HotReloadEvent, SettingCategory, SettingDescriptor,
-    SettingDiffRow, SettingEntry, SettingValidator, SettingValue, SettingsCatalogProvider,
-    TargetSubsystem, ValueConstraint,
+    is_sensitive_setting_key, is_valid_setting_key, EndpointKind, FnCatalogProvider,
+    HotReloadEvent, SettingCategory, SettingDescriptor, SettingDiffRow, SettingEntry,
+    SettingValidator, SettingValue, SettingsCatalogProvider, TargetSubsystem, ValueConstraint,
+    REDACTED_SECRET_PLACEHOLDER,
 };
 pub use search::{FuzzyMatch, SettingsQuery, VirtualizedViewport};
 
-use crate::catalog::build_full_settings_catalog;
-use crate::policy::{coerce_value_for_target, json_value_to_setting_value};
+use crate::policy::{coerce_value_for_target, is_fail_closed_security_key, json_value_to_setting_value};
 use crate::search::{
     compute_virtualized_query_indexed, compute_virtualized_viewport_indexed, SearchIndex,
 };
 use crate::storage::{
-    export_sqlite_transaction_sql, export_sqlite_transaction_sql_by_indices, export_toml_borrowed,
-    export_toml_by_indices, TomlSettingsSnapshot,
+    export_sqlite_transaction_sql, export_sqlite_transaction_sql_by_indices,
+    export_sqlite_transaction_sql_by_indices_checked, export_sqlite_transaction_sql_checked,
+    export_toml_borrowed, export_toml_by_indices, TomlSettingsSnapshot,
 };
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -783,6 +784,16 @@ impl SettingsRegistry {
             }
         }
 
+        // Fail-closed: if mandatory system policy loading failed, lock core security keys.
+        if policy.has_mandatory_load_failure() {
+            for idx in 0..self.entries.len() {
+                if is_fail_closed_security_key(&self.entries[idx].key) {
+                    self.mandatory_locked_keys
+                        .insert(self.entries[idx].key.clone());
+                }
+            }
+        }
+
         // Prune stale recommended baselines for policies no longer present in `policy`.
         self.recommended_applied_values
             .retain(|k, _| active_recommended_keys.contains(k.as_str()));
@@ -790,20 +801,27 @@ impl SettingsRegistry {
         applied
     }
 
-    /// Returns serializable diff rows for all settings whose current value differs from default.
+    /// Returns serializable diff rows for all settings whose current value differs from default,
+    /// redacting sensitive secret values.
     pub fn diff_modified_settings(&self) -> Vec<SettingDiffRow> {
         self.modified_indices
             .iter()
             .map(|&idx| {
                 let e = &self.entries[idx];
+                let (default_value, current_value) = if e.is_sensitive() {
+                    let redacted = SettingValue::Text(REDACTED_SECRET_PLACEHOLDER.to_string());
+                    (redacted.clone(), redacted)
+                } else {
+                    (e.default_value.clone(), e.current_value.clone())
+                };
                 SettingDiffRow {
                     id: e.id,
                     key: e.key.clone(),
                     category: e.category,
                     subsystem: e.subsystem,
                     title: e.title.clone(),
-                    default_value: e.default_value.clone(),
-                    current_value: e.current_value.clone(),
+                    default_value,
+                    current_value,
                     hot_reloadable: e.hot_reloadable,
                     locked_by_policy: self.mandatory_locked_keys.contains(&e.key),
                 }
@@ -1020,14 +1038,23 @@ impl SettingsRegistry {
             .map(|report| report.applied)
     }
 
-    /// Imports valid setting overrides from a pre-parsed [`TomlSettingsSnapshot`] with scalar
-    /// coercion, returning a detailed [`TomlImportReport`].
+    /// Imports valid setting overrides from a pre-parsed [`TomlSettingsSnapshot`] with version
+    /// validation, atomic staging, scalar coercion, and a detailed [`TomlImportReport`].
     pub fn import_snapshot_with_report(
         &mut self,
         snapshot: TomlSettingsSnapshot,
         allow_security_critical: bool,
     ) -> Result<TomlImportReport, RegistryError> {
-        let mut applied = 0usize;
+        const EXPECTED_SNAPSHOT_VERSION: &str = "1.0.0";
+        if snapshot.version != EXPECTED_SNAPSHOT_VERSION {
+            return Err(RegistryError::ConstraintViolation {
+                key: "<snapshot.version>".to_string(),
+                value: SettingValue::Text(snapshot.version),
+            });
+        }
+
+        // Phase 1: Validate and stage all accepted overrides before mutating registry or firing hooks.
+        let mut staged: Vec<(usize, SettingValue)> = Vec::new();
         let mut skipped_keys = Vec::new();
         for (k, v) in snapshot.overrides {
             if !allow_security_critical && is_security_critical_import_key(&k) {
@@ -1039,12 +1066,33 @@ impl SettingsRegistry {
                 continue;
             };
             let coerced = coerce_value_for_target(&self.entries[idx].default_value, &v);
-            if self.set(&k, coerced).is_ok() {
-                applied += 1;
+            if self.validate_value_for_key(&k, &coerced).is_ok() {
+                staged.push((idx, coerced));
             } else {
                 skipped_keys.push(k);
             }
         }
+
+        // Phase 2: Commit staged entries atomically before notifying hot-reload listeners.
+        let applied = staged.len();
+        let mut hot_events = Vec::new();
+        for (idx, value) in staged {
+            let (event, hot_reloadable) = self.commit_validated_index(idx, value);
+            self.recommended_applied_values.remove(&event.key);
+            if hot_reloadable {
+                hot_events.push(event);
+            }
+        }
+
+        // Phase 3: Fire hot-reload hooks now that all updates are committed.
+        if !self.hot_reload_hooks.is_empty() {
+            for evt in &hot_events {
+                for hook in &self.hot_reload_hooks {
+                    hook(evt);
+                }
+            }
+        }
+
         Ok(TomlImportReport {
             applied,
             corrupted_keys: Vec::new(),
@@ -1071,17 +1119,22 @@ impl SettingsRegistry {
         Ok(report)
     }
 
-    /// Exports modified or all settings to a pretty-printed JSON snapshot document.
+    /// Exports modified or all settings to a pretty-printed JSON snapshot document,
+    /// omitting sensitive/secret entries.
     pub fn export_json(&self, modified_only: bool) -> Result<String, String> {
         let mut overrides = BTreeMap::new();
         if modified_only {
             for &idx in &self.modified_indices {
                 let entry = &self.entries[idx];
-                overrides.insert(entry.key.as_str(), &entry.current_value);
+                if !entry.is_sensitive() {
+                    overrides.insert(entry.key.as_str(), &entry.current_value);
+                }
             }
         } else {
             for entry in &self.entries {
-                overrides.insert(entry.key.as_str(), &entry.current_value);
+                if !entry.is_sensitive() {
+                    overrides.insert(entry.key.as_str(), &entry.current_value);
+                }
             }
         }
         let snapshot = JsonSettingsSnapshotRef {
@@ -1123,13 +1176,25 @@ impl SettingsRegistry {
     }
 
     /// Imports and applies valid setting overrides from a JSON snapshot with explicit control
-    /// over whether security-critical keys (`security.*`, `devtools.cdp.*`, `mullvad.*`,
-    /// `network.proxy.*`, `vault.*`, etc.) may be mutated by the imported profile.
+    /// over whether security-critical keys may be mutated by the imported profile.
     pub fn import_json_with_policy(
         &mut self,
         json: &str,
         allow_security_critical: bool,
     ) -> Result<usize, String> {
+        self.import_json_with_report(json, allow_security_critical)
+            .map(|report| report.applied)
+    }
+
+    /// Imports valid setting overrides from a JSON snapshot with version and envelope validation,
+    /// atomic staging, and a unified [`TomlImportReport`] containing applied, skipped, and
+    /// corrupted keys.
+    pub fn import_json_with_report(
+        &mut self,
+        json: &str,
+        allow_security_critical: bool,
+    ) -> Result<TomlImportReport, String> {
+        const EXPECTED_SNAPSHOT_VERSION: &str = "1.0.0";
         if json.len() > MAX_IMPORT_SNAPSHOT_BYTES {
             return Err(format!(
                 "Settings JSON exceeds maximum allowed size ({} bytes)",
@@ -1143,6 +1208,22 @@ impl SettingsRegistry {
             return Err("Settings JSON root must be an object".to_string());
         };
 
+        let has_envelope_keys = obj.contains_key("version")
+            || obj.contains_key("modified_only")
+            || obj.contains_key("count");
+
+        if let Some(ver_val) = obj.get("version") {
+            let Some(ver_str) = ver_val.as_str() else {
+                return Err("Settings JSON field 'version' must be a string".to_string());
+            };
+            if ver_str != EXPECTED_SNAPSHOT_VERSION {
+                return Err(format!(
+                    "Unsupported settings JSON snapshot version '{}' (expected '{}')",
+                    ver_str, EXPECTED_SNAPSHOT_VERSION
+                ));
+            }
+        }
+
         let map_obj = match obj.get("overrides") {
             Some(overrides_val) => match overrides_val.as_object() {
                 Some(overrides_map) => overrides_map,
@@ -1152,30 +1233,67 @@ impl SettingsRegistry {
                     );
                 }
             },
+            None if has_envelope_keys => {
+                return Err(
+                    "Settings JSON envelope missing required 'overrides' object".to_string()
+                );
+            }
             None => obj,
         };
 
-        let mut applied = 0usize;
+        // Phase 1: Validate and stage all accepted overrides before mutating registry or firing hooks.
+        let mut staged: Vec<(usize, SettingValue)> = Vec::new();
+        let mut skipped_keys = Vec::new();
+        let mut corrupted_keys = Vec::new();
         for (key, raw_val) in map_obj {
             if !allow_security_critical && is_security_critical_import_key(key) {
+                skipped_keys.push(key.clone());
                 continue;
             }
             let Some(&idx) = self.key_to_index.get(key) else {
+                skipped_keys.push(key.clone());
                 continue;
             };
             let Ok(parsed_val) = json_value_to_setting_value(raw_val) else {
+                corrupted_keys.push(key.clone());
                 continue;
             };
             let coerced = coerce_value_for_target(&self.entries[idx].default_value, &parsed_val);
-            if self.set(key, coerced).is_ok() {
-                applied += 1;
+            if self.validate_value_for_key(key, &coerced).is_ok() {
+                staged.push((idx, coerced));
+            } else {
+                skipped_keys.push(key.clone());
             }
         }
 
-        Ok(applied)
+        // Phase 2: Commit staged entries atomically before notifying hot-reload listeners.
+        let applied = staged.len();
+        let mut hot_events = Vec::new();
+        for (idx, value) in staged {
+            let (event, hot_reloadable) = self.commit_validated_index(idx, value);
+            self.recommended_applied_values.remove(&event.key);
+            if hot_reloadable {
+                hot_events.push(event);
+            }
+        }
+
+        // Phase 3: Fire hot-reload hooks now that all updates are committed.
+        if !self.hot_reload_hooks.is_empty() {
+            for evt in &hot_events {
+                for hook in &self.hot_reload_hooks {
+                    hook(evt);
+                }
+            }
+        }
+
+        Ok(TomlImportReport {
+            applied,
+            corrupted_keys,
+            skipped_keys,
+        })
     }
 
-    /// Exports settings to a transactional SQLite SQL script.
+    /// Exports settings to a transactional SQLite SQL script (omitting sensitive entries).
     pub fn export_sqlite_sql(&self, only_modified: bool) -> String {
         if only_modified {
             export_sqlite_transaction_sql_by_indices(
@@ -1184,6 +1302,19 @@ impl SettingsRegistry {
             )
         } else {
             export_sqlite_transaction_sql(&self.entries, false)
+        }
+    }
+
+    /// Fallible SQLite transaction export propagating serialization errors instead of silently
+    /// substituting empty strings.
+    pub fn export_sqlite_sql_checked(&self, only_modified: bool) -> Result<String, String> {
+        if only_modified {
+            export_sqlite_transaction_sql_by_indices_checked(
+                &self.entries,
+                self.modified_indices.iter().copied(),
+            )
+        } else {
+            export_sqlite_transaction_sql_checked(&self.entries, false)
         }
     }
 }
@@ -2228,6 +2359,8 @@ value = "right"
                 constraint: ValueConstraint::Unconstrained,
                 chromium_switch: None,
                 hot_reloadable: true,
+                sensitive: false,
+                experimental: false,
             });
             out.push(SettingEntry {
                 id: 0,
@@ -2244,6 +2377,8 @@ value = "right"
                 },
                 chromium_switch: None,
                 hot_reloadable: true,
+                sensitive: false,
+                experimental: false,
             });
         });
 

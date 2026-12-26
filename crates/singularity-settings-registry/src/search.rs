@@ -965,12 +965,51 @@ pub(crate) fn compute_virtualized_query_indexed<'a>(
 
     let trimmed = query.search.trim();
     if trimmed.is_empty() {
-        let matching: Vec<&'a SettingEntry> = entries
-            .iter()
-            .filter(|e| passes_extra(e))
-            .collect();
-        return build_viewport(matching.len(), vp, |first, end, out| {
-            out.extend_from_slice(&matching[first..end]);
+        if query.modified_only {
+            if let Some(mod_idxs) = modified_indices {
+                let total_matching = mod_idxs
+                    .iter()
+                    .filter_map(|&idx| entries.get(idx))
+                    .filter(|e| passes_extra(e))
+                    .count();
+                return build_viewport(total_matching, vp, |first, end, out| {
+                    out.extend(
+                        mod_idxs
+                            .iter()
+                            .filter_map(|&idx| entries.get(idx))
+                            .filter(|e| passes_extra(e))
+                            .skip(first)
+                            .take(end.saturating_sub(first)),
+                    );
+                });
+            }
+        }
+        if let Some(cat_idxs) = category_indices {
+            let total_matching = cat_idxs
+                .iter()
+                .filter_map(|&idx| entries.get(idx))
+                .filter(|e| passes_extra(e))
+                .count();
+            return build_viewport(total_matching, vp, |first, end, out| {
+                out.extend(
+                    cat_idxs
+                        .iter()
+                        .filter_map(|&idx| entries.get(idx))
+                        .filter(|e| passes_extra(e))
+                        .skip(first)
+                        .take(end.saturating_sub(first)),
+                );
+            });
+        }
+        let total_matching = entries.iter().filter(|e| passes_extra(e)).count();
+        return build_viewport(total_matching, vp, |first, end, out| {
+            out.extend(
+                entries
+                    .iter()
+                    .filter(|e| passes_extra(e))
+                    .skip(first)
+                    .take(end.saturating_sub(first)),
+            );
         });
     }
 
@@ -982,14 +1021,40 @@ pub(crate) fn compute_virtualized_query_indexed<'a>(
     let query_all_mask = query_tokens.all_mask();
 
     let mut matched = Vec::with_capacity(64);
-    for (orig_idx, entry) in entries.iter().enumerate() {
-        if !passes_extra(entry) {
-            continue;
+    let mut push_if_match = |orig_idx: usize| {
+        if let Some(entry) = entries.get(orig_idx) {
+            if passes_extra(entry) {
+                if let Some(scored) = score_indexed_entry(
+                    entries,
+                    index,
+                    orig_idx,
+                    query_all_mask,
+                    tokens,
+                    token_masks,
+                ) {
+                    matched.push(scored);
+                }
+            }
         }
-        if let Some(scored) =
-            score_indexed_entry(entries, index, orig_idx, query_all_mask, tokens, token_masks)
-        {
-            matched.push(scored);
+    };
+
+    if query.modified_only {
+        if let Some(mod_idxs) = modified_indices {
+            for &orig_idx in mod_idxs {
+                push_if_match(orig_idx);
+            }
+        } else {
+            for orig_idx in 0..entries.len() {
+                push_if_match(orig_idx);
+            }
+        }
+    } else if let Some(cat_idxs) = category_indices {
+        for &orig_idx in cat_idxs {
+            push_if_match(orig_idx);
+        }
+    } else {
+        for orig_idx in 0..entries.len() {
+            push_if_match(orig_idx);
         }
     }
 
@@ -1015,6 +1080,8 @@ mod tests {
                 constraint: ValueConstraint::Unconstrained,
                 chromium_switch: None,
                 hot_reloadable: true,
+                sensitive: false,
+                experimental: false,
             })
             .collect()
     }

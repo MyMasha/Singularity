@@ -27,6 +27,7 @@ const MAX_CRX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB compressed package cap
 const MAX_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB total uncompressed cap
 const MAX_MANIFEST_JSON_BYTES: usize = 1024 * 1024; // 1 MiB manifest.json cap
 const MAX_META_JSON_BYTES: usize = 1024 * 1024; // 1 MiB extension meta cap
+const MAX_PREFERENCES_JSON_BYTES: usize = 8 * 1024 * 1024; // 8 MiB Chromium Preferences cap
 const MAX_NATIVE_MESSAGING_MANIFEST_BYTES: usize = 256 * 1024; // 256 KiB native messaging JSON cap
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_LOCAL_COPY_ENTRIES: usize = 8192;
@@ -3310,6 +3311,7 @@ pub fn find_runtime_extension_id(
     dir_id: &str,
     ext_name: &str,
 ) -> Option<String> {
+    let _ = ext_name;
     let cache_key = (roaming_root.to_path_buf(), dir_id.to_ascii_lowercase());
     let cache_lock = RUNTIME_EXT_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = cache_lock.read() {
@@ -3331,14 +3333,21 @@ pub fn find_runtime_extension_id(
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
-    let suffix_match = format!("\\extensions\\{}", dir_id.to_ascii_lowercase());
-    let mut name_fallback: Option<String> = None;
+    let suffix_match = if dir_id.is_empty() {
+        String::new()
+    } else {
+        format!("\\extensions\\{}", dir_id.to_ascii_lowercase())
+    };
     let mut resolved: Option<String> = None;
 
     'outer: for profile_dir in &profile_dirs {
         for fname in ["Preferences", "Secure Preferences"] {
             let p = profile_dir.join(fname);
-            let Ok(raw) = std::fs::read(&p) else {
+            let Ok(raw) = read_file_bounded(
+                &p,
+                MAX_PREFERENCES_JSON_BYTES,
+                "Chromium Preferences file exceeds 8 MiB limit.",
+            ) else {
                 continue;
             };
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
@@ -3360,26 +3369,17 @@ pub fn find_runtime_extension_id(
                         .replace('/', "\\")
                         .trim_end_matches('\\')
                         .to_ascii_lowercase();
-                    if norm == norm_target || norm.ends_with(&suffix_match) {
+                    if norm == norm_target
+                        || (!suffix_match.is_empty() && norm.ends_with(&suffix_match))
+                    {
                         resolved = Some(rt_id.to_ascii_lowercase());
                         break 'outer;
-                    }
-                }
-                if name_fallback.is_none() && !ext_name.is_empty() {
-                    if let Some(mname) = entry
-                        .get("manifest")
-                        .and_then(|m| m.get("name"))
-                        .and_then(|v| v.as_str())
-                    {
-                        if mname.eq_ignore_ascii_case(ext_name) {
-                            name_fallback = Some(rt_id.to_ascii_lowercase());
-                        }
                     }
                 }
             }
         }
     }
-    let result = resolved.or(name_fallback);
+    let result = resolved;
     if let Ok(mut guard) = cache_lock.write() {
         if guard.len() >= 128 {
             guard.clear();
@@ -3470,6 +3470,118 @@ fn chrome_web_store_crx_download_url(ext_id: &str) -> String {
     )
 }
 
+#[cfg(not(target_os = "windows"))]
+fn is_allowed_chrome_web_store_https_url(url: &str) -> bool {
+    let Ok(parsed) = crate::winhttp_client::parse_http_url_parts(url) else {
+        return false;
+    };
+    if !parsed.is_https || parsed.port != 443 {
+        return false;
+    }
+    let host = parsed.host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains("..") || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    matches!(
+        host.as_str(),
+        "clients2.google.com"
+            | "clients2.googleusercontent.com"
+            | "update.googleapis.com"
+            | "dl.google.com"
+    ) || host.ends_with(".googleusercontent.com")
+        || host.ends_with(".gvt1.com")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn curl_download_cws_hop_by_hop(start_url: &str, dest_path: &Path, max_bytes: usize) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    const MAX_CWS_REDIRECTS: usize = 5;
+    let max_crx_str = max_bytes.to_string();
+    let mut current = start_url.to_string();
+
+    for hop in 0..=MAX_CWS_REDIRECTS {
+        if !is_allowed_chrome_web_store_https_url(&current) {
+            return Err("Refused Chrome Web Store URL outside Google host allowlist.".into());
+        }
+        let parsed = crate::winhttp_client::parse_http_url_parts(&current)?;
+        let addrs: Vec<std::net::SocketAddr> = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|_| "Failed resolving Chrome Web Store host.".to_string())?
+            .collect();
+        if addrs.is_empty() {
+            return Err("Chrome Web Store host resolved to no addresses.".into());
+        }
+        for addr in &addrs {
+            if !crate::winhttp_client::is_public_routable_ip(addr.ip()) {
+                return Err("Refused non-public IP address for Chrome Web Store download.".into());
+            }
+        }
+        let pinned_ip = addrs[0].ip();
+        let resolve_arg = match pinned_ip {
+            std::net::IpAddr::V4(v4) => format!("{}:{}:{}", parsed.host, parsed.port, v4),
+            std::net::IpAddr::V6(v6) => format!("{}:{}:[{}]", parsed.host, parsed.port, v6),
+        };
+        let _ = std::fs::remove_file(dest_path);
+        let out = Command::new("curl")
+            .args([
+                "-sS",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--resolve",
+                &resolve_arg,
+                "--max-filesize",
+                &max_crx_str,
+                "--max-time",
+                "25",
+                "-A",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+                "-o",
+                &dest_path.to_string_lossy(),
+                "-w",
+                "%{http_code}\n%{redirect_url}",
+                "--",
+                &current,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed downloading extension: {}", e))?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(dest_path);
+            return Err("Failed downloading package from the Chrome Web Store.".into());
+        }
+        let meta_out = String::from_utf8_lossy(&out.stdout);
+        let mut lines = meta_out.lines();
+        let status_code = lines
+            .next()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .unwrap_or(0);
+        let redirect_url = lines.next().unwrap_or("").trim();
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let _ = std::fs::remove_file(dest_path);
+            if hop >= MAX_CWS_REDIRECTS || redirect_url.is_empty() {
+                return Err("Invalid or excessive redirects from Chrome Web Store.".into());
+            }
+            let next = crate::winhttp_client::resolve_http_redirect(&current, redirect_url)
+                .ok_or_else(|| "Invalid Chrome Web Store redirect Location.".to_string())?;
+            if !is_allowed_chrome_web_store_https_url(&next) {
+                return Err("Refused Chrome Web Store redirect outside Google host allowlist.".into());
+            }
+            current = next;
+            continue;
+        }
+        if !(200..300).contains(&status_code) || !dest_path.is_file() {
+            let _ = std::fs::remove_file(dest_path);
+            return Err("Failed downloading package from the Chrome Web Store.".into());
+        }
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(dest_path);
+    Err("Too many redirects from Chrome Web Store.".into())
+}
+
 /// Downloads, cryptographically verifies (CRX2/CRX3 signature + strict ID <-> public key binding),
 /// and installs a Chrome extension directly from the Chrome Web Store by ID or URL.
 pub fn install_from_chrome_web_store(
@@ -3507,36 +3619,9 @@ pub fn install_from_chrome_web_store(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let max_crx_str = MAX_CRX_BYTES.to_string();
-        let status = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--tlsv1.2",
-                "--max-redirs",
-                "5",
-                "--max-filesize",
-                &max_crx_str,
-                "--max-time",
-                "25",
-                "-A",
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-                "-o",
-                &tmp_crx.to_string_lossy(),
-                "--",
-                &crx_url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("Failed downloading extension: {}", e))?;
-        if !status.success() || !tmp_crx.is_file() {
+        if let Err(err) = curl_download_cws_hop_by_hop(&crx_url, &tmp_crx, MAX_CRX_BYTES) {
             let _ = std::fs::remove_file(&tmp_crx);
-            return Err("Failed downloading package from the Chrome Web Store.".into());
+            return Err(err);
         }
     }
 

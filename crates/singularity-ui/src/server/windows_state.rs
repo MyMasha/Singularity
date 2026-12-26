@@ -2187,9 +2187,9 @@ impl BrowserWindowState {
                     }
                 }
 
-                // Pass 2: keep the 6 most recently used CEF tabs live behind the active tab
-                // (`WS_CLIPSIBLINGS`) when `active_surface_ready` is true, and explicitly demote
-                // the previous top tab (`prev_top_tab_id`) to `HWND_BOTTOM`.
+                // Pass 2: keep up to `HOT_TAB_ZORDER_POOL_LIMIT` (2) most recently used CEF tabs
+                // live behind the active tab (`WS_CLIPSIBLINGS`) when `active_surface_ready` is
+                // true, and explicitly demote the previous top tab (`prev_top_tab_id`) to `HWND_BOTTOM`.
                 // Note: pool cap is tuned via `HOT_TAB_ZORDER_POOL_LIMIT` (2) and
                 // `HOT_TAB_POOL_COOLOFF_SECS` (3) to bound VRAM/commit during idle browsing.
                 #[link(name = "user32")]

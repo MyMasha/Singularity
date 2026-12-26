@@ -11,10 +11,10 @@ on:
         required: false
         default: ""
       publish:
-        description: "Whether to publish assets to GitHub Releases (set false for CI verification dry-runs)"
+        description: "Whether to publish assets to GitHub Releases (only allowed from main or v* tags; defaults to false)"
         type: boolean
         required: false
-        default: true
+        default: false
       allow_clobber:
         description: "Allow overwriting existing assets on an already-published release (default: false)"
         type: boolean
@@ -24,18 +24,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.workflow }}-${{ (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare-signing-key:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name != 'workflow_dispatch' || !inputs.publish || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       pubkey_hex: ${{ steps.derive.outputs.pubkey_hex }}
       ephemeral_dry_run: ${{ steps.derive.outputs.ephemeral_dry_run }}
     steps:
+      - name: Enforce protected ref for publishing dispatches
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "[ERROR] Publishing workflow_dispatch is restricted to refs/heads/main or refs/tags/v* (got ${GITHUB_REF})." >&2
+          exit 1
+
       - name: Derive Ed25519 release signing public key (hex)
         id: derive
         env:
-          SIGNING_KEY_PEM: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
-          REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+          SIGNING_KEY_PEM: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')) && secrets.SINGULARITY_RELEASE_SIGNING_KEY || '' }}
+          REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') }}
         run: |
           if [ -z "${SIGNING_KEY_PEM}" ]; then
             if [ "${REQUIRE_SIGNING_KEY}" = "true" ]; then
@@ -225,7 +236,7 @@ jobs:
           # Prevent silent fallback to Spotify's non-H.264 CDN if CEF_PATH validation ever fails.
           "CEF_DOWNLOAD_URL=http://127.0.0.1:1/forbidden-spotify-fallback" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "CEF_PATH=$cefPath"
-          python scripts/prepare-cef-win64.py $cefPath
+          python scripts/prepare-cef-win64.py "$cefPath"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             $vsRoots = @(
@@ -285,8 +296,37 @@ jobs:
           $smokeProf = Join-Path $env:RUNNER_TEMP "singularity-cef-profile"
           Remove-Item -Force $smokeLog, $smokeCefLog -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $smokeProf -ErrorAction SilentlyContinue
+          function ConvertTo-Win32QuotedArg {
+            param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append('"')
+            $bsCount = 0
+            for ($i = 0; $i -lt $Value.Length; $i++) {
+              $ch = $Value[$i]
+              if ($ch -eq '\') {
+                $bsCount++
+              } elseif ($ch -eq '"') {
+                [void]$sb.Append('\', $bsCount * 2 + 1)
+                [void]$sb.Append('"')
+                $bsCount = 0
+              } else {
+                if ($bsCount -gt 0) {
+                  [void]$sb.Append('\', $bsCount)
+                  $bsCount = 0
+                }
+                [void]$sb.Append($ch)
+              }
+            }
+            if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+            [void]$sb.Append('"')
+            return $sb.ToString()
+          }
+          $smokeArgs = (
+            @("--smoke-test-cef", "--smoke-log", $smokeLog, "--smoke-cef-log", $smokeCefLog, "--smoke-profile", $smokeProf) |
+              ForEach-Object { ConvertTo-Win32QuotedArg $_ }
+          ) -join " "
           $pLaunch = Start-Process -FilePath (Join-Path $smokeDir "singularity.exe") `
-            -ArgumentList "--smoke-test-cef", "--smoke-log", $smokeLog, "--smoke-cef-log", $smokeCefLog, "--smoke-profile", $smokeProf `
+            -ArgumentList $smokeArgs `
             -WorkingDirectory $env:RUNNER_TEMP -PassThru
           if (-not $pLaunch.WaitForExit(60000)) {
             Write-Host "=== CEF Smoke Test Timed Out After 60s — Killing Process ==="
@@ -342,6 +382,7 @@ jobs:
 
   sign-windows-sfx:
     needs: [prepare-signing-key, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name != 'workflow_dispatch' || !inputs.publish || github.ref == 'refs/heads/main'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -360,7 +401,7 @@ jobs:
           path: unsigned
 
       - name: Download ephemeral dry-run signing key (non-publishing dry-run only)
-        if: needs.prepare-signing-key.outputs.ephemeral_dry_run == 'true' && !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish))
+        if: needs.prepare-signing-key.outputs.ephemeral_dry_run == 'true' && !(startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'))
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dry-run-ephemeral-signing-key
@@ -369,10 +410,10 @@ jobs:
       - name: Seal and sign SGX1 SFX Windows installer overlay (isolated job)
         shell: pwsh
         env:
-          SINGULARITY_RELEASE_SIGNING_KEY: ${{ secrets.SINGULARITY_RELEASE_SIGNING_KEY }}
+          SINGULARITY_RELEASE_SIGNING_KEY: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')) && secrets.SINGULARITY_RELEASE_SIGNING_KEY || '' }}
           SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
           EPHEMERAL_DRY_RUN: ${{ needs.prepare-signing-key.outputs.ephemeral_dry_run }}
-          REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+          REQUIRE_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main') }}
         run: |
           if ($env:REQUIRE_SIGNING_KEY -eq "true" -and [string]::IsNullOrWhiteSpace($env:SINGULARITY_RELEASE_SIGNING_KEY)) {
             Write-Error "SINGULARITY_RELEASE_SIGNING_KEY secret is required to sign SGX1 SFX for release publication."
@@ -386,7 +427,7 @@ jobs:
                 Write-Error "Ephemeral dry-run signing key file not found at $ephemKeyFile"
                 exit 1
               }
-              python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe --signing-key-file $ephemKeyFile
+              python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe --signing-key-file "$ephemKeyFile"
             } else {
               python scripts/package-windows-cef.py --attach-sfx unsigned\Singularity-Setup.exe unsigned\singularity-bundle.zip release-artifacts\Singularity-setup.exe
             }
@@ -405,9 +446,35 @@ jobs:
             Write-Error "Singularity-setup.exe --verify-only failed with exit code $($pVerify.ExitCode)"
             exit 1
           }
+          function ConvertTo-Win32QuotedArg {
+            param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append('"')
+            $bsCount = 0
+            for ($i = 0; $i -lt $Value.Length; $i++) {
+              $ch = $Value[$i]
+              if ($ch -eq '\') {
+                $bsCount++
+              } elseif ($ch -eq '"') {
+                [void]$sb.Append('\', $bsCount * 2 + 1)
+                [void]$sb.Append('"')
+                $bsCount = 0
+              } else {
+                if ($bsCount -gt 0) {
+                  [void]$sb.Append('\', $bsCount)
+                  $bsCount = 0
+                }
+                [void]$sb.Append($ch)
+              }
+            }
+            if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+            [void]$sb.Append('"')
+            return $sb.ToString()
+          }
           $smokeDir = Join-Path $env:RUNNER_TEMP "singularity-sfx-verify"
           Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
-          $pInstall = Start-Process -FilePath "release-artifacts\Singularity-setup.exe" -ArgumentList "--silent", "--dir", $smokeDir -Wait -PassThru
+          $installArgs = "--silent --dir " + (ConvertTo-Win32QuotedArg $smokeDir)
+          $pInstall = Start-Process -FilePath "release-artifacts\Singularity-setup.exe" -ArgumentList $installArgs -Wait -PassThru
           if ($pInstall.ExitCode -ne 0) {
             Write-Error "Signed SFX silent install exited with code $($pInstall.ExitCode)"
             exit 1
@@ -430,7 +497,10 @@ jobs:
 
   publish-release:
     needs: [build-linux, sign-windows-sfx]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
+    # Configure required reviewers & deployment branch/tag policy on the "release" GitHub environment
+    # (and optionally scope SINGULARITY_RELEASE_SIGNING_KEY to this environment).
+    environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write

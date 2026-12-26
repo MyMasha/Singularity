@@ -188,7 +188,7 @@ impl TargetSubsystem {
 
 /// Strongly-typed configuration value supporting booleans, integers, floats, strings, and RGBA hex tokens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value")]
+#[serde(tag = "type", content = "value", deny_unknown_fields)]
 pub enum SettingValue {
     Bool(bool),
     Int(i64),
@@ -250,6 +250,15 @@ impl fmt::Display for SettingValue {
     }
 }
 
+/// Explicit endpoint URI class used by [`ValueConstraint::EndpointUri`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EndpointKind {
+    Https,
+    Dns,
+    Proxy,
+    MullvadApi,
+}
+
 /// Optional numeric or enum constraint validation rules for a setting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ValueConstraint {
@@ -258,6 +267,45 @@ pub enum ValueConstraint {
     FloatRange { min: f64, max: f64 },
     AllowedValues(Vec<String>),
     HexColorFormat,
+    MullvadAccountNumber,
+    RelayHostname,
+    PowerOfTwoInt { min: i64, max: i64 },
+    EndpointUri { kind: EndpointKind },
+}
+
+/// Placeholder string emitted when redacting sensitive settings in diff exports.
+pub const REDACTED_SECRET_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Returns `true` for known secret/credential setting keys that must be omitted or redacted
+/// from default TOML, JSON, diff JSON, and SQLite exports.
+pub fn is_sensitive_setting_key(key: &str) -> bool {
+    matches!(
+        key,
+        "mullvad.account.number_16_digit" | "privacy.canvas.session_master_seed"
+    )
+}
+
+fn is_valid_mullvad_account_number(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_relay_hostname(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' || s.contains("--") {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'.')
+    {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+    }) && s.contains('-')
 }
 
 const MAX_SETTING_TEXT_LEN: usize = 4096;
@@ -307,6 +355,27 @@ fn is_valid_chromium_switch_name(switch: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn is_safe_csp_value(value: &str) -> bool {
+    const ALLOWED_QUOTED: &[&str] = &[
+        "'none'",
+        "'self'",
+        "'unsafe-inline'",
+        "'unsafe-eval'",
+        "'wasm-unsafe-eval'",
+        "'strict-dynamic'",
+        "'report-sample'",
+        "'unsafe-hashes'",
+    ];
+    for directive in value.split(';') {
+        for tok in directive.split_whitespace() {
+            if tok.contains('\'') && !ALLOWED_QUOTED.contains(&tok) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_safe_cli_value(switch: &str, value: &str) -> bool {
     if contains_control_or_nul(value) || value.len() > MAX_SETTING_TEXT_LEN {
         return false;
@@ -336,12 +405,55 @@ fn is_safe_cli_value(switch: &str, value: &str) -> bool {
         if value.split(' ').any(|tok| tok.starts_with('-')) {
             return false;
         }
-        true
+        if switch.eq_ignore_ascii_case("singularity-global-csp") {
+            return is_safe_csp_value(value);
+        }
+        if switch.eq_ignore_ascii_case("user-agent") {
+            return !value.contains('\'');
+        }
+        !value.chars().any(|c| matches!(c, '\'' | ';'))
     } else {
         !value
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '\'' | ';'))
     }
+}
+
+fn is_reserved_windows_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn has_reserved_device_segment(path: &str) -> bool {
+    path.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .any(is_reserved_windows_device_name)
 }
 
 fn is_path_sensitive_key(key_lower: &str) -> bool {
@@ -384,27 +496,40 @@ fn has_unsafe_path(key_lower: &str, value: &str) -> bool {
             || lower.contains("%2f")
             || lower.contains("%5c")
             || lower.contains("%00")
+            || lower.contains("%252e")
+            || lower.contains("%252f")
+            || lower.contains("%255c")
+            || lower.contains("%2500")
         {
             return true;
         }
     }
 
     if is_single_component_path_key(key_lower) {
-        return value == "." || value.contains('/') || value.contains('\\') || value.contains(':');
+        return value == "."
+            || value.contains('/')
+            || value.contains('\\')
+            || value.contains(':')
+            || is_reserved_windows_device_name(value);
     }
 
     if starts_with_ignore_ascii_case(value, "builtin://") {
         let rest = &value[10..];
         let allow_builtin = key_lower.contains("cursor") || key_lower.contains("theme");
-        return !allow_builtin || rest.is_empty() || rest.contains('\\') || rest.starts_with('/');
+        return !allow_builtin
+            || rest.is_empty()
+            || rest.contains('\\')
+            || rest.contains(':')
+            || rest.starts_with('/')
+            || has_reserved_device_segment(rest);
     }
 
-    // Refuse raw absolute POSIX/Windows paths, drive-relative paths (`C:...`), and `~otheruser/`
-    if value.starts_with('/') || value.starts_with('\\') {
+    // Refuse raw absolute POSIX/Windows paths, drive-relative paths (`C:...`), Windows ADS (`foo:stream`),
+    // reserved DOS device names (`CON`, `NUL`, etc.), and `~otheruser/`
+    if value.starts_with('/') || value.starts_with('\\') || value.contains(':') {
         return true;
     }
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if has_reserved_device_segment(value) {
         return true;
     }
     if let Some(after_tilde) = value.strip_prefix('~') {
@@ -429,7 +554,28 @@ fn is_endpoint_like_key(key_lower: &str, constraint: &ValueConstraint) -> bool {
         || key_lower.contains("dns")
 }
 
+fn is_allowed_mullvad_tunnel_dns_ip(ip: std::net::IpAddr) -> bool {
+    matches!(
+        ip,
+        std::net::IpAddr::V4(v4)
+            if v4 == std::net::Ipv4Addr::new(100, 64, 0, 7)
+                || v4 == std::net::Ipv4Addr::new(10, 64, 0, 1)
+    )
+}
+
+#[cfg(test)]
 fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
+    is_forbidden_ip_for_context(ip, allow_private_proxy, false)
+}
+
+fn is_forbidden_ip_for_context(
+    ip: std::net::IpAddr,
+    allow_private_proxy: bool,
+    is_dns_endpoint: bool,
+) -> bool {
+    if is_dns_endpoint && is_allowed_mullvad_tunnel_dns_ip(ip) {
+        return false;
+    }
     match ip {
         std::net::IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
@@ -459,11 +605,17 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
             let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_local_nat64 = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
             let is_6to4 = seg[0] == 0x2002;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
             if v6.is_unspecified() || is_link_local || v6.is_multicast() {
                 return true;
             }
             if !allow_private_proxy
-                && (v6.is_loopback() || is_ula || is_site_local || is_local_nat64 || is_6to4)
+                && (v6.is_loopback()
+                    || is_ula
+                    || is_site_local
+                    || is_local_nat64
+                    || is_6to4
+                    || is_teredo)
             {
                 return true;
             }
@@ -475,7 +627,38 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
                     (seg[2] >> 8) as u8,
                     (seg[2] & 0xff) as u8,
                 );
-                return is_forbidden_ip(std::net::IpAddr::V4(mapped), allow_private_proxy);
+                return is_forbidden_ip_for_context(
+                    std::net::IpAddr::V4(mapped),
+                    allow_private_proxy,
+                    false,
+                );
+            }
+            // RFC 4380 Teredo (2001:0000::/32): server IPv4 in seg[2..=3],
+            // obfuscated client IPv4 (XOR 0xffff) in seg[6..=7].
+            if is_teredo {
+                let server = std::net::Ipv4Addr::new(
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                    (seg[3] >> 8) as u8,
+                    (seg[3] & 0xff) as u8,
+                );
+                let c6 = !seg[6];
+                let c7 = !seg[7];
+                let client = std::net::Ipv4Addr::new(
+                    (c6 >> 8) as u8,
+                    (c6 & 0xff) as u8,
+                    (c7 >> 8) as u8,
+                    (c7 & 0xff) as u8,
+                );
+                return is_forbidden_ip_for_context(
+                    std::net::IpAddr::V4(client),
+                    allow_private_proxy,
+                    false,
+                ) || is_forbidden_ip_for_context(
+                    std::net::IpAddr::V4(server),
+                    allow_private_proxy,
+                    false,
+                );
             }
             // Check IPv4-mapped (::ffff:a.b.c.d), deprecated IPv4-compatible (::a.b.c.d, excluding :: and ::1),
             // IPv4-translated (::ffff:0:a.b.c.d), NAT64 well-known (64:ff9b::a.b.c.d), and local-use NAT64 (64:ff9b:1::a.b.c.d)
@@ -491,7 +674,11 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_private_proxy: bool) -> bool {
                     (seg[7] >> 8) as u8,
                     (seg[7] & 0xff) as u8,
                 );
-                return is_forbidden_ip(std::net::IpAddr::V4(mapped), allow_private_proxy);
+                return is_forbidden_ip_for_context(
+                    std::net::IpAddr::V4(mapped),
+                    allow_private_proxy,
+                    false,
+                );
             }
             false
         }
@@ -544,7 +731,10 @@ fn is_ambiguous_numeric_host(host: &str) -> bool {
     false
 }
 
-fn is_valid_host_port(host_port: &str, key_lower: &str, is_proxy: bool) -> bool {
+fn is_valid_host_port(host_port: &str, kind: EndpointKind) -> bool {
+    let is_proxy = kind == EndpointKind::Proxy;
+    let is_dns = kind == EndpointKind::Dns;
+    let is_mullvad_api = kind == EndpointKind::MullvadApi;
     if host_port.is_empty() {
         return false;
     }
@@ -555,7 +745,7 @@ fn is_valid_host_port(host_port: &str, key_lower: &str, is_proxy: bool) -> bool 
         let Ok(addr) = ipv6.parse::<std::net::Ipv6Addr>() else {
             return false;
         };
-        if is_forbidden_ip(std::net::IpAddr::V6(addr), is_proxy) {
+        if is_forbidden_ip_for_context(std::net::IpAddr::V6(addr), is_proxy, is_dns) {
             return false;
         }
         let port = if after_bracket.is_empty() {
@@ -600,7 +790,7 @@ fn is_valid_host_port(host_port: &str, key_lower: &str, is_proxy: bool) -> bool 
             return false;
         }
         if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
-            if is_forbidden_ip(std::net::IpAddr::V4(v4), is_proxy) {
+            if is_forbidden_ip_for_context(std::net::IpAddr::V4(v4), is_proxy, is_dns) {
                 return false;
             }
         } else if !is_proxy
@@ -612,22 +802,34 @@ fn is_valid_host_port(host_port: &str, key_lower: &str, is_proxy: bool) -> bool 
         {
             return false;
         }
-        if key_lower == "mullvad.api.endpoint_url"
+        if is_mullvad_api
             && !host.eq_ignore_ascii_case("api.mullvad.net")
             && !ends_with_ignore_ascii_case(host, ".mullvad.net")
         {
             return false;
         }
-    } else if key_lower == "mullvad.api.endpoint_url" {
+    } else if is_mullvad_api {
         return false;
     }
 
     true
 }
 
-fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -> bool {
+fn infer_endpoint_kind(key_lower: &str) -> EndpointKind {
+    if key_lower == "mullvad.api.endpoint_url" {
+        EndpointKind::MullvadApi
+    } else if key_lower.contains("proxy") {
+        EndpointKind::Proxy
+    } else if key_lower.contains("dns") {
+        EndpointKind::Dns
+    } else {
+        EndpointKind::Https
+    }
+}
+
+fn is_valid_endpoint_uri_kind(kind: EndpointKind, value: &str, allow_empty: bool) -> bool {
     if value.is_empty() {
-        return default_is_empty || key_lower.contains("proxy") || key_lower.contains("fallback");
+        return allow_empty;
     }
     if contains_control_or_nul(value)
         || value.chars().any(char::is_whitespace)
@@ -642,13 +844,11 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
     let Some((scheme, rest)) = value.split_once("://") else {
         return false;
     };
-    let is_proxy = key_lower.contains("proxy");
-    let allowed_schemes: &[&str] = if is_proxy {
-        &["socks5h", "socks5", "https"]
-    } else if key_lower.contains("dns") {
-        &["https", "quic", "tls", "h3"]
-    } else {
-        &["https"]
+    let is_proxy = kind == EndpointKind::Proxy;
+    let allowed_schemes: &[&str] = match kind {
+        EndpointKind::Proxy => &["socks5h", "socks5", "https"],
+        EndpointKind::Dns => &["https", "quic", "tls", "h3"],
+        EndpointKind::Https | EndpointKind::MullvadApi => &["https"],
     };
     if !allowed_schemes
         .iter()
@@ -675,7 +875,28 @@ fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -
         authority
     };
 
-    is_valid_host_port(host_port, key_lower, is_proxy)
+    is_valid_host_port(host_port, kind)
+}
+
+fn is_valid_endpoint_uri(key_lower: &str, value: &str, default_is_empty: bool) -> bool {
+    let kind = infer_endpoint_kind(key_lower);
+    let allow_empty = default_is_empty || key_lower.contains("proxy") || key_lower.contains("fallback");
+    is_valid_endpoint_uri_kind(kind, value, allow_empty)
+}
+
+fn strip_uri_credentials(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_string();
+    };
+    let auth_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    if let Some((_, host_port)) = authority.rsplit_once('@') {
+        format!("{}://{}{}", scheme, host_port, suffix)
+    } else {
+        uri.to_string()
+    }
 }
 
 impl ValueConstraint {
@@ -702,6 +923,16 @@ impl ValueConstraint {
             }
             (Self::AllowedValues(allowed), SettingValue::Text(s)) => allowed.contains(s),
             (Self::HexColorFormat, SettingValue::ColorHex(c)) => is_valid_hex_color(c),
+            (Self::MullvadAccountNumber, SettingValue::Text(s)) => {
+                is_valid_mullvad_account_number(s)
+            }
+            (Self::RelayHostname, SettingValue::Text(s)) => is_valid_relay_hostname(s),
+            (Self::PowerOfTwoInt { min, max }, SettingValue::Int(v)) => {
+                min <= max && v >= min && v <= max && *v > 0 && (*v as u64).is_power_of_two()
+            }
+            (Self::EndpointUri { kind }, SettingValue::Text(s)) => {
+                is_valid_endpoint_uri_kind(*kind, s, true)
+            }
             _ => false,
         }
     }
@@ -721,11 +952,29 @@ pub struct SettingEntry {
     pub constraint: ValueConstraint,
     pub chromium_switch: Option<String>,
     pub hot_reloadable: bool,
+    /// When `true`, the setting holds secret/credential material and is omitted or redacted
+    /// from default TOML, JSON, diff JSON, and SQLite exports.
+    #[serde(default)]
+    pub sensitive: bool,
+    /// When `true`, the setting is not yet wired to a live runtime consumer and is surfaced
+    /// explicitly as experimental so users are not misled.
+    #[serde(default)]
+    pub experimental: bool,
 }
 
 impl SettingEntry {
     pub fn is_modified(&self) -> bool {
         self.current_value != self.default_value
+    }
+
+    /// Returns `true` if this entry contains secret material requiring export redaction/omission.
+    pub fn is_sensitive(&self) -> bool {
+        self.sensitive || is_sensitive_setting_key(&self.key)
+    }
+
+    /// Returns `true` if this entry is experimental / not yet wired to a runtime subsystem.
+    pub fn is_experimental(&self) -> bool {
+        self.experimental
     }
 
     /// Validates both type/constraint compliance and security invariants (control chars/NUL,
@@ -743,7 +992,15 @@ impl SettingEntry {
             }
 
             let key_lower = ascii_lower_cow(&self.key);
-            if is_endpoint_like_key(&key_lower, &self.constraint) {
+            if let ValueConstraint::EndpointUri { kind } = self.constraint {
+                let default_is_empty = self.default_value.as_str() == Some("");
+                let allow_empty = default_is_empty
+                    || kind == EndpointKind::Proxy
+                    || key_lower.contains("fallback");
+                if !is_valid_endpoint_uri_kind(kind, s, allow_empty) {
+                    return false;
+                }
+            } else if is_endpoint_like_key(&key_lower, &self.constraint) {
                 let default_is_empty = self.default_value.as_str() == Some("");
                 if !is_valid_endpoint_uri(&key_lower, s, default_is_empty) {
                     return false;
@@ -807,7 +1064,14 @@ impl SettingEntry {
                 if !is_safe_cli_value(switch, s) || !self.validate_value(&self.current_value) {
                     return None;
                 }
-                Some(format!("--{}={}", switch, s))
+                // Strip any proxy credentials so secrets never leak into `/proc/<pid>/cmdline` or OS process listings.
+                // Note: returned strings are argv elements only and must never be interpolated into a shell command.
+                if switch.eq_ignore_ascii_case("proxy-server") {
+                    let sanitized = strip_uri_credentials(s);
+                    Some(format!("--{}={}", switch, sanitized))
+                } else {
+                    Some(format!("--{}={}", switch, s))
+                }
             }
             SettingValue::ColorHex(c) => {
                 if c.trim().is_empty() || !is_valid_hex_color(c) || !is_safe_cli_value(switch, c) {
@@ -942,6 +1206,10 @@ pub(crate) enum StaticValueConstraint {
     FloatRange { min: f64, max: f64 },
     AllowedValues(&'static [&'static str]),
     HexColorFormat,
+    MullvadAccountNumber,
+    RelayHostname,
+    PowerOfTwoInt { min: i64, max: i64 },
+    EndpointUri { kind: EndpointKind },
 }
 
 impl StaticValueConstraint {
@@ -955,6 +1223,10 @@ impl StaticValueConstraint {
                 ValueConstraint::AllowedValues(vals.iter().map(|&s| s.to_string()).collect())
             }
             Self::HexColorFormat => ValueConstraint::HexColorFormat,
+            Self::MullvadAccountNumber => ValueConstraint::MullvadAccountNumber,
+            Self::RelayHostname => ValueConstraint::RelayHostname,
+            Self::PowerOfTwoInt { min, max } => ValueConstraint::PowerOfTwoInt { min, max },
+            Self::EndpointUri { kind } => ValueConstraint::EndpointUri { kind },
         }
     }
 }
@@ -1054,6 +1326,8 @@ fn hydrate_static_batch(entries: &mut Vec<SettingEntry>, batch: &StaticSettingBa
             constraint: spec.4.to_value_constraint(),
             chromium_switch: spec.5.map(str::to_string),
             hot_reloadable: spec.6,
+            sensitive: is_sensitive_setting_key(spec.0),
+            experimental: false,
         });
     }
 }
@@ -1092,6 +1366,7 @@ fn push_matrix_row(
             sw
         });
 
+        let is_sens = is_sensitive_setting_key(&key);
         entries.push(SettingEntry {
             id,
             key,
@@ -1104,6 +1379,8 @@ fn push_matrix_row(
             constraint: axis.constraint.to_value_constraint(),
             chromium_switch,
             hot_reloadable: axis.hot_reloadable,
+            sensitive: is_sens,
+            experimental: false,
         });
     }
 }
@@ -1177,6 +1454,8 @@ mod tests {
             constraint,
             chromium_switch: chromium_switch.map(str::to_string),
             hot_reloadable: true,
+            sensitive: is_sensitive_setting_key(key),
+            experimental: false,
         }
     }
 
@@ -1574,8 +1853,76 @@ mod tests {
         assert!(proxy.validate_value(&SettingValue::Text(
             "socks5h://user:pass@10.64.0.1:1080".into()
         )));
+        assert_eq!(proxy.to_chromium_cli_arg(), None);
+        let mut proxy_with_creds = proxy.clone();
+        proxy_with_creds.current_value =
+            SettingValue::Text("socks5h://user:pass@10.64.0.1:1080".into());
+        assert_eq!(
+            proxy_with_creds.to_chromium_cli_arg(),
+            Some("--proxy-server=socks5h://10.64.0.1:1080".into())
+        );
         assert!(!proxy.validate_value(&SettingValue::Text(
             "socks5h://user@evil@10.64.0.1:1080".into()
         )));
+
+        // Teredo (2001:0000::/32) SSRF decoding & Mullvad tunnel DNS allowlist
+        let dns_ep = sample_entry(
+            "network.dns.primary_doq_endpoint",
+            SettingValue::Text("quic://adblock.dns.mullvad.net:853".into()),
+            ValueConstraint::EndpointUri {
+                kind: EndpointKind::Dns,
+            },
+            Some("doh-server-uri"),
+        );
+        assert!(dns_ep.validate_value(&SettingValue::Text("https://100.64.0.7/dns-query".into())));
+        assert!(dns_ep.validate_value(&SettingValue::Text("tls://10.64.0.1:853".into())));
+        assert!(!dns_ep.validate_value(&SettingValue::Text("https://10.0.0.5/dns-query".into())));
+        assert!(!dns_ep.validate_value(&SettingValue::Text("https://100.64.0.8/dns-query".into())));
+        // Teredo embedding 127.0.0.1 (~0x7f00 = 0x80ff, ~0x0001 = 0xfffe) and 169.254.169.254 (~0xa9fe = 0x5601)
+        assert!(is_forbidden_ip(
+            "2001:0000:4136:e378:8000:63bf:80ff:fffe".parse().unwrap(),
+            false
+        ));
+        assert!(is_forbidden_ip(
+            "2001:0000:4136:e378:8000:63bf:5601:5601".parse().unwrap(),
+            true
+        ));
+        assert!(!vault_ep.validate_value(&SettingValue::Text(
+            "https://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest".into()
+        )));
+        // Windows ADS, DOS reserved device names, and double-encoded traversal
+        let path_entry = sample_entry(
+            "vault.storage.file_path",
+            SettingValue::Text("~/.config/singularity/vault.db".into()),
+            ValueConstraint::Unconstrained,
+            None,
+        );
+        for bad in [
+            "foo.toml:stream",
+            "CON",
+            "sub/nul.txt",
+            "dir\\COM1.json",
+            "a/%252e%252e/b",
+        ] {
+            assert!(
+                !path_entry.validate_value(&SettingValue::Text(bad.into())),
+                "Expected unsafe path to be rejected: {bad}"
+            );
+        }
+        // New strict constraints
+        assert!(ValueConstraint::MullvadAccountNumber
+            .validate(&SettingValue::Text("1234567890123456".into())));
+        assert!(!ValueConstraint::MullvadAccountNumber
+            .validate(&SettingValue::Text("not-16-digits".into())));
+        assert!(ValueConstraint::RelayHostname
+            .validate(&SettingValue::Text("se-got-wg-001".into())));
+        assert!(!ValueConstraint::RelayHostname
+            .validate(&SettingValue::Text("bad host!".into())));
+        assert!(ValueConstraint::PowerOfTwoInt { min: 1, max: 8 }
+            .validate(&SettingValue::Int(4)));
+        assert!(!ValueConstraint::PowerOfTwoInt { min: 1, max: 8 }
+            .validate(&SettingValue::Int(3)));
+        assert!(!ValueConstraint::PowerOfTwoInt { min: 1, max: 8 }
+            .validate(&SettingValue::Int(6)));
     }
 }

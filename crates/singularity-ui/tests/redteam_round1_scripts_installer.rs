@@ -1,8 +1,10 @@
+mod common;
+
+use common::temp_dir_guard;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -13,23 +15,44 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "singularity_rt18_{label}_{}_{nanos}_{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Skips a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) starting at `hash_or_quote`.
+/// Returns the byte index right after the closing delimiter if matched.
+fn skip_raw_string(bytes: &[u8], hash_or_quote: usize) -> Option<usize> {
+    let mut hashes = 0usize;
+    let mut j = hash_or_quote;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && j + 1 + matched < bytes.len()
+                && bytes[j + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Extracts a Rust `fn <name>(...)` item (including balanced braces) verbatim from `source`.
+/// Handles line comments, nested block comments, normal/byte/C strings, raw strings (`r`/`br`/`cr`),
+/// and char/byte-char literals while distinguishing lifetimes.
 fn extract_rust_fn(source: &str, fn_signature_prefix: &str) -> String {
     let start = source
         .find(fn_signature_prefix)
@@ -44,12 +67,27 @@ fn extract_rust_fn(source: &str, fn_signature_prefix: &str) -> String {
     let mut in_str = false;
     let mut in_char = false;
     let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
         if in_line_comment {
             if b == b'\n' {
                 in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+                continue;
             }
             i += 1;
             continue;
@@ -81,35 +119,48 @@ fn extract_rust_fn(source: &str, fn_signature_prefix: &str) -> String {
             i += 2;
             continue;
         }
-        // Handle raw strings like r"..." or r#"..."#
-        if b == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#') {
-            let mut hashes = 0usize;
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
-                while j < bytes.len() {
-                    if bytes[j] == b'"' {
-                        let mut matched = 0usize;
-                        while matched < hashes
-                            && j + 1 + matched < bytes.len()
-                            && bytes[j + 1 + matched] == b'#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            j += 1 + hashes;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        // Handle raw byte/C strings (`br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`)
+        if !prev_is_ident
+            && (b == b'b' || b == b'c')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'r'
+        {
+            if let Some(after) = skip_raw_string(bytes, i + 2) {
+                i = after;
                 continue;
             }
+        }
+        // Handle raw strings (`r"..."`, `r#"..."#`)
+        if !prev_is_ident && b == b'r' {
+            if let Some(after) = skip_raw_string(bytes, i + 1) {
+                i = after;
+                continue;
+            }
+        }
+        // Handle byte/C string and byte-char literals (`b"..."`, `c"..."`, `b'...'`)
+        if !prev_is_ident
+            && (b == b'b' || b == b'c')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'"'
+        {
+            in_str = true;
+            i += 2;
+            continue;
+        }
+        if !prev_is_ident
+            && b == b'b'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+        {
+            in_char = true;
+            i += 2;
+            continue;
         }
         if b == b'"' {
             in_str = true;
@@ -138,9 +189,9 @@ fn extract_rust_fn(source: &str, fn_signature_prefix: &str) -> String {
 }
 
 fn compile_and_run_rust_probe(label: &str, rust_code: &str, envs: &[(&str, &str)]) {
-    let dir = unique_temp_dir(label);
+    let dir = temp_dir_guard(&format!("singularity_rt18_{label}"));
     let src_path = dir.join("probe.rs");
-    let bin_path = dir.join("probe_bin");
+    let bin_path = dir.join(format!("probe_bin{}", std::env::consts::EXE_SUFFIX));
     fs::write(&src_path, rust_code).expect("write rust probe source");
 
     let compile = Command::new("rustc")
@@ -161,7 +212,6 @@ fn compile_and_run_rust_probe(label: &str, rust_code: &str, envs: &[(&str, &str)
         cmd.env(k, v);
     }
     let run = cmd.output().expect("run compiled rust probe");
-    let _ = fs::remove_dir_all(&dir);
     assert!(
         run.status.success(),
         "probe `{label}` failed:\nstdout:\n{}\nstderr:\n{}",
@@ -175,7 +225,7 @@ fn compile_and_run_rust_probe(label: &str, rust_code: &str, envs: &[(&str, &str)
 fn rt18_01_package_linux_sh_rpm_version_sanitization() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = unique_temp_dir("rt18_01_pkg_linux");
+    let tmp = temp_dir_guard("singularity_rt18_01_pkg_linux");
     let stub_bin_dir = tmp.join("stubs");
     let out_dir = tmp.join("out");
     let captured_spec = tmp.join("captured.spec");
@@ -280,7 +330,6 @@ printf 'rpm' > "${topdir}/RPMS/x86_64/singularity-browser.rpm"
         .find_map(|l| l.strip_prefix("Version:"))
         .map(str::trim)
         .unwrap_or("");
-    let _ = fs::remove_dir_all(&tmp);
     assert!(
         !ver_multi.contains('\\') && !ver_multi.contains('-') && ver_multi.matches('~').count() == 1,
         "RT18-01: RPM_VERSION for 1.2.3-beta-1 must contain exactly one '~' and no '-' or '\\\\', got {ver_multi:?}"
@@ -298,7 +347,7 @@ fn python_cmd() -> Command {
             return Command::new(bin);
         }
     }
-    Command::new("python3")
+    panic!("neither `python3` nor `python` is available in PATH to run installer security probes");
 }
 
 #[test]
@@ -314,7 +363,7 @@ spec.loader.exec_module(mod)
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
 
-    # RT18-12: Nested NTFS ADS colon in ZIP member path must be rejected
+    # RT18-12: Nested NTFS ADS colon in ZIP member path must be rejected (cross-platform)
     ads_zip = root / "ads.zip"
     with zipfile.ZipFile(ads_zip, "w") as zf:
         zf.writestr("subdir/libcef.dll:evil.exe", b"payload")
@@ -327,24 +376,35 @@ with tempfile.TemporaryDirectory() as td:
         sys.stderr.write("RT18-12 FAIL: safe_extract_zip accepted nested NTFS ADS entry 'subdir/libcef.dll:evil.exe'\n")
         sys.exit(10)
 
-    # RT18-13: Nested symlink inside src_dir copied by copy_tree_flattened must be rejected
+    # RT18-13: Nested symlink inside src_dir copied by copy_tree_flattened must be rejected.
+    # On non-elevated Windows without Developer Mode, os.symlink raises WinError 1314;
+    # skip ONLY the symlink subtest in that specific case while keeping RT18-12 active.
     secret = root / "outside_secret.txt"
     secret.write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
     src = root / "src"
     nested = src / "sub"
     nested.mkdir(parents=True)
-    os.symlink(secret, nested / "escape.txt")
-    dst = root / "dst"
-    dst.mkdir()
-
-    symlink_rejected = False
+    symlink_created = False
     try:
-        mod.copy_tree_flattened(src, dst)
-    except RuntimeError:
-        symlink_rejected = True
-    if not symlink_rejected:
-        sys.stderr.write("RT18-13 FAIL: copy_tree_flattened dereferenced nested symlink into destination\n")
-        sys.exit(11)
+        os.symlink(secret, nested / "escape.txt")
+        symlink_created = True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            sys.stderr.write("RT18-13 SKIP: skipping symlink subtest on Windows without symlink privilege (WinError 1314)\n")
+        else:
+            raise
+
+    if symlink_created:
+        dst = root / "dst"
+        dst.mkdir()
+        symlink_rejected = False
+        try:
+            mod.copy_tree_flattened(src, dst)
+        except RuntimeError:
+            symlink_rejected = True
+        if not symlink_rejected:
+            sys.stderr.write("RT18-13 FAIL: copy_tree_flattened dereferenced nested symlink into destination\n")
+            sys.exit(11)
 "#;
 
     let out = python_cmd()
@@ -445,20 +505,19 @@ with tempfile.TemporaryDirectory() as td:
 #[cfg(unix)]
 #[test]
 fn rt18_17_setup_fast_build_sh_handles_leading_dash_cargo_home() {
-    let tmp = unique_temp_dir("rt18_17_fast_build");
+    let tmp = temp_dir_guard("singularity_rt18_17_fast_build");
     let script = repo_root().join("scripts/setup-fast-build.sh");
     let dash_cargo_home = "-singularity-rt18-17-cargo";
 
     let out = Command::new("bash")
         .arg(&script)
-        .current_dir(&tmp)
+        .current_dir(tmp.path())
         .env("CARGO_HOME", dash_cargo_home)
         .output()
         .expect("run scripts/setup-fast-build.sh");
 
     let cfg_path = tmp.join(dash_cargo_home).join("config.toml");
     let cfg_exists = cfg_path.is_file();
-    let _ = fs::remove_dir_all(&tmp);
 
     assert!(
         out.status.success() && cfg_exists,
@@ -475,13 +534,13 @@ fn rt18_04_chromium_ffi_build_rs_handles_gn_plus_equals_and_hash_in_strings() {
     let fn_src = extract_rust_fn(&build_rs_src, "fn parse_gn_assignments");
 
     let probe = format!(
-        r#"use std::collections::HashMap;
+        r#"use std::collections::{{HashMap, HashSet}};
 {fn_src}
 
 fn main() {{
     // 1. '#' inside a quoted GN string literal must NOT truncate the value as a comment.
     let gn_with_hash = "custom_flag = \"foo#bar\"\nenable_rlz = false\n";
-    let parsed_hash = parse_gn_assignments(gn_with_hash);
+    let parsed_hash = parse_gn_assignments(gn_with_hash).expect("valid flat gn");
     assert_eq!(
         parsed_hash.get("custom_flag").copied(),
         Some("\"foo#bar\""),
@@ -491,12 +550,21 @@ fn main() {{
 
     // 2. GN `+=` / `-=` mutation must not leave the prior `=` value silently intact.
     let gn_plus_eq = "safe_browsing_mode = 0\nsafe_browsing_mode += 1\n";
-    let parsed_plus = parse_gn_assignments(gn_plus_eq);
+    let parsed_plus = parse_gn_assignments(gn_plus_eq).expect("valid gn with +=");
     assert_ne!(
         parsed_plus.get("safe_browsing_mode").copied(),
         Some("0"),
         "RT18-04: GN `+=` mutation on safe_browsing_mode bypassed `parse_gn_assignments` and left value as \"0\" (keys: {{:?}})",
         parsed_plus
+    );
+
+    // 3. Conditional `if (...) {{ ... }}` block must invalidate any key it touches.
+    let gn_if = "safe_browsing_mode = 0\nif (enable_widevine) {{\n  safe_browsing_mode = 1\n}}\n";
+    let parsed_if = parse_gn_assignments(gn_if).expect("single-level if block parses");
+    assert_eq!(
+        parsed_if.get("safe_browsing_mode"),
+        None,
+        "RT18-04: conditional override must invalidate safe_browsing_mode"
     );
 }}
 "#
@@ -515,6 +583,7 @@ fn inst_01_02_03_singularity_installer_security_invariants() {
     let fn_append = extract_rust_fn(&installer_src, "fn append_normalized_win_segments");
     let fn_lex = extract_rust_fn(&installer_src, "fn lexically_normalize_win_str");
     let fn_val_win = extract_rust_fn(&installer_src, "fn validate_windows_install_dir_str");
+    let fn_val_win_env = extract_rust_fn(&installer_src, "fn validate_windows_install_dir_with_env");
     let fn_reserved = extract_rust_fn(&installer_src, "fn is_windows_reserved_device_name");
     let fn_val_zip = extract_rust_fn(&installer_src, "fn validate_zip_entry_rel_path");
     let fn_roaming = extract_rust_fn(&installer_src, "fn roaming_singularity_dir");
@@ -526,6 +595,7 @@ fn inst_01_02_03_singularity_installer_security_invariants() {
 {fn_append}
 {fn_lex}
 {fn_val_win}
+{fn_val_win_env}
 {fn_reserved}
 {fn_val_zip}
 {fn_unix_home}
@@ -576,10 +646,262 @@ fn main() {{
         &[("SINGULARITY_ROAMING_DIR", "../../tmp/singularity-escape")],
     );
 
-    // Also verify extract_zip_archive_to_dir_tracked rejects duplicate/case-colliding ZIP entries (INST-02b).
+    // Execute extract_zip_archive_to_dir_tracked verbatim against real ZIP fixtures (INST-02b)
+    // to prove duplicate/case-colliding entries ("foo.txt" + "FOO.txt") are rejected before any
+    // disk writes, while distinct entries ("foo.txt" + "bar.txt") extract cleanly.
+    let fixture_dir = temp_dir_guard("singularity_inst02_zip");
+    let dup_zip_path = fixture_dir.join("dup_case.zip");
+    let ok_zip_path = fixture_dir.join("distinct.zip");
+    let dup_extract_dir = fixture_dir.join("out_dup");
+    let ok_extract_dir = fixture_dir.join("out_ok");
+    fs::create_dir_all(&dup_extract_dir).expect("mkdir out_dup");
+    fs::create_dir_all(&ok_extract_dir).expect("mkdir out_ok");
+
+    let write_stored_zip = |path: &std::path::Path, entries: &[(&str, &[u8])]| {
+        let file = fs::File::create(path).expect("create fixture zip");
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for &(name, data) in entries {
+            zw.start_file(name, opts).expect("start zip entry");
+            zw.write_all(data).expect("write zip entry");
+        }
+        zw.finish().expect("finish fixture zip");
+    };
+    write_stored_zip(&dup_zip_path, &[("foo.txt", b"first"), ("FOO.txt", b"second")]);
+    write_stored_zip(&ok_zip_path, &[("foo.txt", b"first"), ("bar.txt", b"second")]);
+
     let fn_extract = extract_rust_fn(&installer_src, "fn extract_zip_archive_to_dir_tracked");
+    let fn_val_mode = extract_rust_fn(&installer_src, "fn validate_zip_entry_mode");
+    let zip_probe = format!(
+        r#"use std::fs;
+use std::io::{{self, Cursor, Read, Seek, SeekFrom, Write}};
+use std::path::{{Component, Path, PathBuf}};
+use std::sync::{{Arc, Mutex}};
+
+mod zip {{
+    use std::io::{{self, Read, Seek, SeekFrom}};
+    use std::path::PathBuf;
+
+    struct RawEntry {{
+        name: String,
+        size: u64,
+        data: Vec<u8>,
+        unix_mode: Option<u32>,
+    }}
+
+    pub struct ZipArchive<R> {{
+        entries: Vec<RawEntry>,
+        _marker: std::marker::PhantomData<R>,
+    }}
+
+    pub struct ZipFile<'a> {{
+        entry: &'a RawEntry,
+        pos: usize,
+    }}
+
+    fn read_u16(buf: &[u8], off: usize) -> u16 {{
+        u16::from_le_bytes([buf[off], buf[off + 1]])
+    }}
+    fn read_u32(buf: &[u8], off: usize) -> u32 {{
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }}
+
+    impl<R: Read + Seek> ZipArchive<R> {{
+        pub fn new(mut reader: R) -> Result<Self, String> {{
+            let mut buf = Vec::new();
+            reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            reader.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            let eocd_pos = buf
+                .windows(4)
+                .rposition(|w| w == b"PK\x05\x06")
+                .ok_or_else(|| "missing EOCD".to_string())?;
+            let count = read_u16(&buf, eocd_pos + 10) as usize;
+            let cd_off = read_u32(&buf, eocd_pos + 16) as usize;
+            let mut off = cd_off;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {{
+                if &buf[off..off + 4] != b"PK\x01\x02" {{
+                    return Err("bad CD signature".to_string());
+                }}
+                let method = read_u16(&buf, off + 10);
+                if method != 0 {{
+                    return Err(format!("fixture expects Stored entries, got method {{method}}"));
+                }}
+                let comp_size = read_u32(&buf, off + 20) as usize;
+                let uncomp_size = read_u32(&buf, off + 24) as u64;
+                let name_len = read_u16(&buf, off + 28) as usize;
+                let extra_len = read_u16(&buf, off + 30) as usize;
+                let comment_len = read_u16(&buf, off + 32) as usize;
+                let ext_attrs = read_u32(&buf, off + 38);
+                let lfh_off = read_u32(&buf, off + 42) as usize;
+                let name = String::from_utf8(buf[off + 46..off + 46 + name_len].to_vec())
+                    .map_err(|e| e.to_string())?;
+                if &buf[lfh_off..lfh_off + 4] != b"PK\x03\x04" {{
+                    return Err("bad LFH signature".to_string());
+                }}
+                let lfh_name_len = read_u16(&buf, lfh_off + 26) as usize;
+                let lfh_extra_len = read_u16(&buf, lfh_off + 28) as usize;
+                let data_start = lfh_off + 30 + lfh_name_len + lfh_extra_len;
+                let data = buf[data_start..data_start + comp_size].to_vec();
+                let raw_mode = ext_attrs >> 16;
+                let unix_mode = if raw_mode != 0 {{ Some(raw_mode) }} else {{ None }};
+                entries.push(RawEntry {{
+                    name,
+                    size: uncomp_size,
+                    data,
+                    unix_mode,
+                }});
+                off += 46 + name_len + extra_len + comment_len;
+            }}
+            Ok(Self {{
+                entries,
+                _marker: std::marker::PhantomData,
+            }})
+        }}
+
+        pub fn len(&self) -> usize {{
+            self.entries.len()
+        }}
+
+        pub fn by_index(&mut self, i: usize) -> Result<ZipFile<'_>, String> {{
+            let entry = self.entries.get(i).ok_or_else(|| "index out of bounds".to_string())?;
+            Ok(ZipFile {{ entry, pos: 0 }})
+        }}
+    }}
+
+    impl<'a> ZipFile<'a> {{
+        pub fn name(&self) -> &str {{
+            &self.entry.name
+        }}
+        pub fn is_symlink(&self) -> bool {{
+            self.entry.unix_mode.is_some_and(|m| (m & 0o170000) == 0o120000)
+        }}
+        pub fn unix_mode(&self) -> Option<u32> {{
+            self.entry.unix_mode
+        }}
+        pub fn is_dir(&self) -> bool {{
+            self.entry.name.ends_with('/')
+        }}
+        pub fn size(&self) -> u64 {{
+            self.entry.size
+        }}
+        pub fn enclosed_name(&self) -> Option<PathBuf> {{
+            Some(PathBuf::from(&self.entry.name))
+        }}
+    }}
+
+    impl<'a> Read for ZipFile<'a> {{
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {{
+            let rem = &self.entry.data[self.pos..];
+            let n = rem.len().min(out.len());
+            out[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }}
+    }}
+}}
+
+struct SharedProgress;
+struct InstallRollback;
+
+fn set_step<F: Fn()>(_progress: &Arc<Mutex<SharedProgress>>, _pct: f32, _msg: &str, notify: &F) {{
+    notify();
+}}
+fn reject_symlink_or_reparse(_path: &Path) -> Result<(), String> {{
+    Ok(())
+}}
+fn ensure_real_root_dir_tracked(target_dir: &Path, _rb: Option<&mut InstallRollback>) -> Result<(), String> {{
+    fs::create_dir_all(target_dir).map_err(|e| e.to_string())
+}}
+fn ensure_subpath_dirs_no_symlink_tracked(
+    target_dir: &Path,
+    rel_dir: &Path,
+    _rb: Option<&mut InstallRollback>,
+) -> Result<PathBuf, String> {{
+    let joined = target_dir.join(rel_dir);
+    fs::create_dir_all(&joined).map_err(|e| e.to_string())?;
+    Ok(joined)
+}}
+fn write_file_safely_no_symlink_tracked<F>(
+    _parent: &Path,
+    out_path: &Path,
+    _rb: Option<&mut InstallRollback>,
+    write_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), String>,
+{{
+    let mut f = fs::File::create(out_path).map_err(|e| e.to_string())?;
+    write_fn(&mut f)
+}}
+
+{fn_reserved}
+{fn_val_mode}
+{fn_val_zip}
+{fn_extract}
+
+fn main() {{
+    let dup_bytes = fs::read(std::env::var("DUP_ZIP").unwrap()).expect("read dup zip");
+    let mut dup_arch = zip::ZipArchive::new(Cursor::new(dup_bytes)).expect("parse dup zip");
+    let dup_out = PathBuf::from(std::env::var("DUP_OUT").unwrap());
+    let prog = Arc::new(Mutex::new(SharedProgress));
+    let mut rb = InstallRollback;
+    let dup_res = extract_zip_archive_to_dir_tracked(
+        &mut dup_arch,
+        &dup_out,
+        &prog,
+        &|| {{}},
+        100,
+        1024 * 1024,
+        1024 * 1024,
+        &mut rb,
+    );
+    let err = dup_res.expect_err("INST-02: extract_zip_archive_to_dir_tracked must reject case-colliding foo.txt/FOO.txt");
+    let err_low = err.to_ascii_lowercase();
     assert!(
-        fn_extract.contains("HashSet") || fn_extract.contains("BTreeSet"),
-        "INST-02: extract_zip_archive_to_dir_tracked Pass 1 must track seen normalized/lowercase entry paths to reject duplicate or case-colliding ZIP entries"
+        err_low.contains("duplicate") || err_low.contains("case-colliding"),
+        "INST-02: expected duplicate/case-colliding rejection error, got: {{err}}"
+    );
+    assert_eq!(
+        fs::read_dir(&dup_out).expect("read dup out").count(),
+        0,
+        "INST-02: rejected duplicate ZIP must leave zero files written to disk"
+    );
+
+    // Control probe: distinct entries must succeed so the test cannot trivially pass by rejecting everything.
+    let ok_bytes = fs::read(std::env::var("OK_ZIP").unwrap()).expect("read ok zip");
+    let mut ok_arch = zip::ZipArchive::new(Cursor::new(ok_bytes)).expect("parse ok zip");
+    let ok_out = PathBuf::from(std::env::var("OK_OUT").unwrap());
+    let ok_written = extract_zip_archive_to_dir_tracked(
+        &mut ok_arch,
+        &ok_out,
+        &prog,
+        &|| {{}},
+        100,
+        1024 * 1024,
+        1024 * 1024,
+        &mut rb,
+    )
+    .expect("INST-02 control: distinct foo.txt + bar.txt ZIP must succeed");
+    assert_eq!(ok_written, 11);
+    assert!(ok_out.join("foo.txt").is_file() && ok_out.join("bar.txt").is_file());
+}}
+"#
+    );
+
+    let dup_zip_str = dup_zip_path.to_string_lossy().into_owned();
+    let ok_zip_str = ok_zip_path.to_string_lossy().into_owned();
+    let dup_out_str = dup_extract_dir.to_string_lossy().into_owned();
+    let ok_out_str = ok_extract_dir.to_string_lossy().into_owned();
+    compile_and_run_rust_probe(
+        "inst_02_dup_zip",
+        &zip_probe,
+        &[
+            ("DUP_ZIP", &dup_zip_str),
+            ("OK_ZIP", &ok_zip_str),
+            ("DUP_OUT", &dup_out_str),
+            ("OK_OUT", &ok_out_str),
+        ],
     );
 }

@@ -66,6 +66,11 @@ pub const MIN_PIN_LENGTH_BYTES: usize = 6;
 /// Standard STREAM AEAD chunk size for encrypted vault attachments (64 KiB).
 pub const ATTACHMENT_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Hard upper bounds enforced during STREAM attachment unsealing to prevent memory exhaustion.
+pub const MAX_ATTACHMENT_PLAINTEXT_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_ATTACHMENT_CHUNK_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_ATTACHMENT_CHUNKS: usize = 16_384;
+
 /// Constant-time byte slice comparison backed by `subtle::ConstantTimeEq`.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
@@ -1269,17 +1274,43 @@ pub fn seal_attachment_chunks_with_chunk_size(
     })
 }
 
-/// Unseals and authenticates a STREAM AEAD attachment, defeating chunk reordering, truncation,
-/// or cross-attachment splicing.
-pub fn unseal_attachment_chunks(
+/// Unseals and authenticates a STREAM AEAD attachment, enforcing hard chunk/total size bounds
+/// and returning a `Zeroizing<Vec<u8>>` buffer.
+pub fn unseal_attachment_chunks_zeroizing(
     dek: &DataEncryptionKey,
     sealed: &SealedAttachment,
-) -> Result<Vec<u8>, VaultCryptoError> {
+) -> Result<Zeroizing<Vec<u8>>, VaultCryptoError> {
     if sealed.chunks_base64.is_empty() {
         return Err(VaultCryptoError::StreamAttachmentError(
             "Sealed attachment has no chunks".into(),
         ));
     }
+    if sealed.chunk_size == 0 || sealed.chunk_size > MAX_ATTACHMENT_CHUNK_SIZE {
+        return Err(VaultCryptoError::StreamAttachmentError(
+            "Sealed attachment chunk_size exceeds allowed bounds".into(),
+        ));
+    }
+    if sealed.plaintext_size > MAX_ATTACHMENT_PLAINTEXT_SIZE {
+        return Err(VaultCryptoError::StreamAttachmentError(
+            "Sealed attachment plaintext_size exceeds allowed maximum".into(),
+        ));
+    }
+    if sealed.chunks_base64.len() > MAX_ATTACHMENT_CHUNKS {
+        return Err(VaultCryptoError::StreamAttachmentError(
+            "Sealed attachment chunk count exceeds allowed maximum".into(),
+        ));
+    }
+    let expected_chunks = if sealed.plaintext_size == 0 {
+        1usize
+    } else {
+        (sealed.plaintext_size as usize).div_ceil(sealed.chunk_size)
+    };
+    if sealed.chunks_base64.len() != expected_chunks {
+        return Err(VaultCryptoError::StreamAttachmentError(
+            "Sealed attachment chunk count does not match declared plaintext_size".into(),
+        ));
+    }
+
     let salt = decode_32_b64(&sealed.salt_base64)?;
     let nonce_prefix = decode_15_b64(&sealed.nonce_prefix_base64)?;
 
@@ -1292,25 +1323,41 @@ pub fn unseal_attachment_chunks(
         &sealed.mime_type,
     );
 
+    let max_ct_len = sealed.chunk_size.saturating_add(16);
+    let max_b64_len = max_ct_len.div_ceil(3).saturating_mul(4);
     let total_chunks = sealed.chunks_base64.len();
-    let mut output = Zeroizing::new(Vec::with_capacity(
-        sealed.plaintext_size.min(64 * 1024 * 1024) as usize,
-    ));
+    let mut output = Zeroizing::new(Vec::with_capacity(sealed.plaintext_size as usize));
     let mut chunk_buf = Zeroizing::new(Vec::with_capacity(
         sealed.chunk_size.min(ATTACHMENT_CHUNK_SIZE).saturating_add(16),
     ));
 
     for (idx, chunk_b64) in sealed.chunks_base64.iter().enumerate() {
+        if chunk_b64.len() > max_b64_len {
+            return Err(VaultCryptoError::StreamAttachmentError(
+                "Encoded attachment chunk exceeds maximum allowed size".into(),
+            ));
+        }
         let is_final = idx + 1 == total_chunks;
         chunk_buf.clear();
         BASE64
             .decode_vec(chunk_b64, &mut chunk_buf)
             .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        if chunk_buf.len() > max_ct_len {
+            return Err(VaultCryptoError::StreamAttachmentError(
+                "Decoded attachment chunk exceeds maximum allowed size".into(),
+            ));
+        }
         let nonce = build_stream_chunk_nonce(&nonce_prefix, idx as u64, is_final);
         set_stream_chunk_aad_trailer(&mut aad, idx as u64, is_final);
         cipher
             .decrypt_in_place(XNonce::from_slice(&nonce), &aad, &mut *chunk_buf)
             .map_err(|_| VaultCryptoError::DecryptionFailed)?;
+        let next_len = output.len().saturating_add(chunk_buf.len()) as u64;
+        if next_len > sealed.plaintext_size || next_len > MAX_ATTACHMENT_PLAINTEXT_SIZE {
+            return Err(VaultCryptoError::StreamAttachmentError(
+                "Authenticated plaintext exceeds declared attachment size".into(),
+            ));
+        }
         output.extend_from_slice(&chunk_buf);
     }
 
@@ -1320,7 +1367,17 @@ pub fn unseal_attachment_chunks(
         ));
     }
 
-    Ok(std::mem::take(&mut *output))
+    Ok(output)
+}
+
+/// Unseals and authenticates a STREAM AEAD attachment, defeating chunk reordering, truncation,
+/// or cross-attachment splicing. Prefer [`unseal_attachment_chunks_zeroizing`] for automatic wipe.
+pub fn unseal_attachment_chunks(
+    dek: &DataEncryptionKey,
+    sealed: &SealedAttachment,
+) -> Result<Vec<u8>, VaultCryptoError> {
+    let mut out = unseal_attachment_chunks_zeroizing(dek, sealed)?;
+    Ok(std::mem::take(&mut *out))
 }
 
 /// X25519 keypair used for asymmetric encrypted `Singularity Send` and CXP sharing.
@@ -1629,13 +1686,12 @@ impl SingularitySendEnvelope {
         })
     }
 
-    /// Opens a password-protected `Singularity Send`, enforcing TTL and max views.
-    /// Automatically wipes ciphertext when the final allowed view is consumed.
-    pub fn open_with_password(
+    /// Opens a password-protected `Singularity Send`, returning a `Zeroizing<Vec<u8>>` buffer.
+    pub fn open_with_password_zeroizing(
         &mut self,
         password: &[u8],
         now_unix: u64,
-    ) -> Result<Vec<u8>, VaultCryptoError> {
+    ) -> Result<Zeroizing<Vec<u8>>, VaultCryptoError> {
         self.check_openable(now_unix)?;
 
         let SendProtection::Password {
@@ -1664,15 +1720,26 @@ impl SingularitySendEnvelope {
         );
         key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
         self.consume_view();
-        Ok(std::mem::take(&mut *buf))
+        Ok(buf)
     }
 
-    /// Opens an X25519-protected `Singularity Send` using the recipient's 32-byte private key.
-    pub fn open_with_x25519(
+    /// Opens a password-protected `Singularity Send`, enforcing TTL and max views.
+    /// Prefer [`Self::open_with_password_zeroizing`] for automatic memory wiping on drop.
+    pub fn open_with_password(
+        &mut self,
+        password: &[u8],
+        now_unix: u64,
+    ) -> Result<Vec<u8>, VaultCryptoError> {
+        let mut out = self.open_with_password_zeroizing(password, now_unix)?;
+        Ok(std::mem::take(&mut *out))
+    }
+
+    /// Opens an X25519-protected `Singularity Send`, returning a `Zeroizing<Vec<u8>>` buffer.
+    pub fn open_with_x25519_zeroizing(
         &mut self,
         recipient_secret_bytes: &[u8; 32],
         now_unix: u64,
-    ) -> Result<Vec<u8>, VaultCryptoError> {
+    ) -> Result<Zeroizing<Vec<u8>>, VaultCryptoError> {
         self.check_openable(now_unix)?;
 
         let SendProtection::X25519 {
@@ -1713,7 +1780,18 @@ impl SingularitySendEnvelope {
         );
         key.decrypt_in_place(&mut buf, &xnonce, &aad)?;
         self.consume_view();
-        Ok(std::mem::take(&mut *buf))
+        Ok(buf)
+    }
+
+    /// Opens an X25519-protected `Singularity Send` using the recipient's 32-byte private key.
+    /// Prefer [`Self::open_with_x25519_zeroizing`] for automatic memory wiping on drop.
+    pub fn open_with_x25519(
+        &mut self,
+        recipient_secret_bytes: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<Vec<u8>, VaultCryptoError> {
+        let mut out = self.open_with_x25519_zeroizing(recipient_secret_bytes, now_unix)?;
+        Ok(std::mem::take(&mut *out))
     }
 }
 

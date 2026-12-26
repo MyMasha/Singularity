@@ -947,36 +947,66 @@ impl SingularityBrowserShell {
         self.workspaces.as_mut().expect("workspaces initialized")
     }
 
-    /// Returns a mutable handle to the lazily loaded userscripts manager (with corrupt-JSON quarantine).
-    pub fn userscripts(&mut self) -> &mut UserscriptManager {
+    /// Fallible accessor for the lazily loaded userscripts manager (with corrupt-JSON quarantine).
+    pub fn try_userscripts(&mut self) -> Result<&mut UserscriptManager, String> {
         if self.userscripts.is_none() {
             let root = self.roaming.root_dir().to_path_buf();
-            let loaded = UserscriptManager::open_at(&root)
-                .or_else(|_| {
-                    quarantine_corrupt_store_file(&root.join("userscripts").join("index.json"));
-                    UserscriptManager::open_at(&root)
-                        .or_else(|_| UserscriptManager::open_at(&root.join("recovery-userscripts")))
-                })
-                .expect("Failed to initialize userscripts manager");
+            let loaded = UserscriptManager::open_at(&root).or_else(|_| {
+                quarantine_corrupt_store_file(&root.join("userscripts").join("index.json"));
+                UserscriptManager::open_at(&root)
+                    .or_else(|_| UserscriptManager::open_at(&root.join("recovery-userscripts")))
+                    .or_else(|e| {
+                        let degraded = std::env::temp_dir()
+                            .join(format!("singularity-degraded-userscripts-{}", std::process::id()));
+                        UserscriptManager::open_at(&degraded).map_err(|e2| {
+                            format!("userscripts init failed ({e}; degraded fallback failed: {e2})")
+                        })
+                    })
+            })?;
             self.userscripts = Some(loaded);
         }
-        self.userscripts.as_mut().expect("userscripts initialized")
+        self.userscripts
+            .as_mut()
+            .ok_or_else(|| "userscripts store unavailable".to_string())
+    }
+
+    /// Returns a mutable handle to the lazily loaded userscripts manager (with corrupt-JSON quarantine).
+    /// Note: `UserscriptManager` currently has no in-memory constructor in `singularity-browser-extras`,
+    /// so prefer [`Self::try_userscripts`] on new call sites when storage may be completely read-only.
+    pub fn userscripts(&mut self) -> &mut UserscriptManager {
+        self.try_userscripts()
+            .expect("Failed to initialize userscripts manager")
+    }
+
+    /// Fallible accessor for the lazily loaded PWA registry (with corrupt-JSON quarantine).
+    pub fn try_pwas(&mut self) -> Result<&mut PwaRegistry, String> {
+        if self.pwas.is_none() {
+            let root = self.roaming.root_dir().to_path_buf();
+            let loaded = PwaRegistry::open_at(&root).or_else(|_| {
+                quarantine_corrupt_store_file(&root.join("apps").join("registry.json"));
+                PwaRegistry::open_at(&root)
+                    .or_else(|_| PwaRegistry::open_at(&root.join("recovery-pwas")))
+                    .or_else(|e| {
+                        let degraded = std::env::temp_dir()
+                            .join(format!("singularity-degraded-pwas-{}", std::process::id()));
+                        PwaRegistry::open_at(&degraded).map_err(|e2| {
+                            format!("pwas init failed ({e:?}; degraded fallback failed: {e2:?})")
+                        })
+                    })
+            })?;
+            self.pwas = Some(loaded);
+        }
+        self.pwas
+            .as_mut()
+            .ok_or_else(|| "pwas store unavailable".to_string())
     }
 
     /// Returns a mutable handle to the lazily loaded PWA registry (with corrupt-JSON quarantine).
+    /// Note: `PwaRegistry` currently has no in-memory constructor in `singularity-browser-extras`,
+    /// so prefer [`Self::try_pwas`] on new call sites when storage may be completely read-only.
     pub fn pwas(&mut self) -> &mut PwaRegistry {
-        if self.pwas.is_none() {
-            let root = self.roaming.root_dir().to_path_buf();
-            let loaded = PwaRegistry::open_at(&root)
-                .or_else(|_| {
-                    quarantine_corrupt_store_file(&root.join("apps").join("registry.json"));
-                    PwaRegistry::open_at(&root)
-                        .or_else(|_| PwaRegistry::open_at(&root.join("recovery-pwas")))
-                })
-                .expect("Failed to initialize PWA registry");
-            self.pwas = Some(loaded);
-        }
-        self.pwas.as_mut().expect("pwas initialized")
+        self.try_pwas()
+            .expect("Failed to initialize PWA registry")
     }
 
     /// Restores persisted filter-list subscription states, cached `.singularity/filter_lists/*.txt`

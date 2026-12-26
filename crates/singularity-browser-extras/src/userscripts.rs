@@ -281,14 +281,30 @@ fn extract_bracketed_or_plain_host(host_port: &str, allow_wildcard_port: bool) -
         if !after.is_empty()
             && !after.strip_prefix(':').is_some_and(|p| {
                 (allow_wildcard_port && p == "*")
-                    || (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    || (!p.is_empty()
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                        && p.parse::<u16>().is_ok_and(|n| n > 0))
             })
         {
             return None;
         }
         Some(&host_port[..=end])
     } else {
-        Some(host_port.split(':').next().unwrap_or(host_port))
+        let raw_host = match host_port.split_once(':') {
+            Some((h, p)) => {
+                let port_ok = (allow_wildcard_port && p == "*")
+                    || (!p.is_empty()
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                        && p.parse::<u16>().is_ok_and(|n| n > 0));
+                if !port_ok {
+                    return None;
+                }
+                h
+            }
+            None => host_port,
+        };
+        let trimmed = raw_host.trim_end_matches('.');
+        (!trimmed.is_empty()).then_some(trimmed)
     }
 }
 
@@ -441,6 +457,39 @@ fn push_ascii_lowercased(out: &mut String, s: &str) {
     }
 }
 
+fn split_host_and_numeric_port(raw_host_port: &str) -> (&str, Option<u16>, bool) {
+    if raw_host_port.starts_with('[') {
+        if let Some(end) = raw_host_port.find(']') {
+            let h = &raw_host_port[..=end];
+            let after = &raw_host_port[end + 1..];
+            if after.is_empty() {
+                return (h, None, false);
+            }
+            if let Some(p_s) = after.strip_prefix(':') {
+                if !p_s.is_empty() && p_s.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(p) = p_s.parse::<u16>() {
+                        if p > 0 {
+                            return (h, Some(p), true);
+                        }
+                    }
+                }
+            }
+        }
+        (raw_host_port, None, false)
+    } else if let Some((h, p_s)) = raw_host_port.rsplit_once(':') {
+        if !h.contains(':') && !p_s.is_empty() && p_s.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(p) = p_s.parse::<u16>() {
+                if p > 0 {
+                    return (h, Some(p), true);
+                }
+            }
+        }
+        (raw_host_port, None, false)
+    } else {
+        (raw_host_port, None, false)
+    }
+}
+
 fn normalize_url_scheme_host(input: &str, normalize_rest: bool) -> Cow<'_, str> {
     let Some(sep) = input.find("://") else {
         return Cow::Borrowed(input);
@@ -458,27 +507,40 @@ fn normalize_url_scheme_host(input: &str, normalize_rest: bool) -> Cow<'_, str> 
         None => ("", authority),
     };
 
-    // For live URLs (`normalize_rest == true`), strip userinfo and default scheme ports (`:443`
-    // for https, `:80` for http) so `@exclude https://bank.example/*` cannot be bypassed by
-    // `https://x@bank.example/...`, `https://bank.example:443/...`, `https://bank.example`, or
-    // `https://bank.example#frag`.
+    // For live URLs (`normalize_rest == true`), strip userinfo, trailing FQDN dots, and
+    // default scheme ports (`:443`/`:0443` for https, `:80`/`:080` for http) while normalizing
+    // non-default numeric ports so `@exclude https://bank.example/*` cannot be bypassed by
+    // `https://x@bank.example/...`, `https://bank.example.:0443/...`, `https://bank.example`,
+    // or `https://bank.example#frag`.
     let effective_userinfo = if normalize_rest { "" } else { userinfo_prefix };
-    let host_port = if normalize_rest {
-        if scheme.eq_ignore_ascii_case("https") {
-            raw_host_port.strip_suffix(":443").unwrap_or(raw_host_port)
-        } else if scheme.eq_ignore_ascii_case("http") {
-            raw_host_port.strip_suffix(":80").unwrap_or(raw_host_port)
-        } else {
-            raw_host_port
-        }
+    let (raw_host, parsed_port, had_numeric_port) = if normalize_rest {
+        split_host_and_numeric_port(raw_host_port)
     } else {
-        raw_host_port
+        (raw_host_port, None, false)
+    };
+    let norm_host = if normalize_rest && !raw_host.starts_with('[') {
+        raw_host.trim_end_matches('.')
+    } else {
+        raw_host
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else {
+        None
+    };
+    let emit_port = if normalize_rest && had_numeric_port && parsed_port != default_port {
+        parsed_port
+    } else {
+        None
     };
 
-    let stripped_authority_part =
-        effective_userinfo.len() != userinfo_prefix.len() || host_port.len() != raw_host_port.len();
+    let stripped_authority_part = effective_userinfo.len() != userinfo_prefix.len()
+        || norm_host.len() != raw_host_port.len()
+        || had_numeric_port;
     let needs_lower = scheme.bytes().any(|b| b.is_ascii_uppercase())
-        || host_port.bytes().any(|b| b.is_ascii_uppercase());
+        || norm_host.bytes().any(|b| b.is_ascii_uppercase());
     let needs_rest_norm = normalize_rest
         && (rest.is_empty()
             || rest.starts_with('?')
@@ -492,7 +554,11 @@ fn normalize_url_scheme_host(input: &str, normalize_rest: bool) -> Cow<'_, str> 
     push_ascii_lowercased(&mut out, scheme);
     out.push_str("://");
     out.push_str(effective_userinfo);
-    push_ascii_lowercased(&mut out, host_port);
+    push_ascii_lowercased(&mut out, norm_host);
+    if let Some(port) = emit_port {
+        use std::fmt::Write as _;
+        let _ = write!(out, ":{port}");
+    }
     if needs_rest_norm && rest.contains('\\') {
         if !rest.starts_with('/') && !rest.starts_with('\\') {
             out.push('/');
@@ -568,68 +634,11 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     true
 }
 
-fn parse_flexible_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
-    let mut vals = [0u32; 4];
-    let mut len = 0usize;
-    for p in host.split('.') {
-        if len >= 4 || p.is_empty() {
-            return None;
-        }
-        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()?
-        } else if p.starts_with('0') && p.len() > 1 {
-            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-                return None;
-            }
-            u32::from_str_radix(p, 8).ok()?
-        } else {
-            p.parse::<u32>().ok()?
-        };
-        vals[len] = v;
-        len += 1;
-    }
-    let addr = match &vals[..len] {
-        [a] => *a,
-        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
-        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
-        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
-            (a << 24) | (b << 16) | (c << 8) | d
-        }
-        _ => return None,
-    };
-    Some(std::net::Ipv4Addr::from(addr))
-}
-
 fn is_loopback_or_local_host(raw_host: &str) -> bool {
-    let trimmed = raw_host.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        return false;
-    }
-    let bare_with_zone = trimmed.trim_start_matches('[').trim_end_matches(']');
-    let bare = bare_with_zone.split('%').next().unwrap_or(bare_with_zone);
-    if bare.eq_ignore_ascii_case("localhost")
-        || ends_with_ascii_ci(bare, ".localhost")
-        || bare == "::1"
-        || bare == "::"
-    {
-        return true;
-    }
-    if let Some(v4) = parse_flexible_ipv4(bare) {
-        return v4.is_loopback() || v4.is_unspecified();
-    }
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-            }
-        };
-    }
-    false
+    // Keep documentation prefix `2001:db8::/32` allowed for existing `@match` IPv6 tests,
+    // while blocking all RFC1918, CGNAT, link-local/metadata, ULA, site-local, NAT64,
+    // IPv4-compatible, IPv4-mapped non-global, Teredo, 6to4 non-global, loopback, and unspecified IPs.
+    crate::is_non_global_host(raw_host, false)
 }
 
 /// Pre-validated and pre-split public `http://` or `https://` URL so
@@ -1034,8 +1043,85 @@ fn escape_json_for_js_embed(json: &str) -> Cow<'_, str> {
     }
 }
 
+/// Host-only bootstrap script that MUST execute in a fresh Chromium/VM isolated realm
+/// before any untrusted page script or userscript runs. Captures frozen JS intrinsics into
+/// a non-configurable, non-writable slot consumed by [`generate_isolated_wrapper_js`].
+///
+/// NOTE: True cross-script prototype isolation and `unsafeWindow` containment require the
+/// embedding browser host to execute each userscript in a dedicated isolated world / VM realm.
+pub fn generate_bootstrap_intrinsics_js() -> &'static str {
+    r#"/* Singularity Pre-Script Frozen Intrinsics Bootstrap (host-only) */
+(function() {
+  "use strict";
+  const g = typeof window !== "undefined" ? window : globalThis;
+  const SLOT = "__singularityFrozenIntrinsics";
+  if (!g || Object.getOwnPropertyDescriptor(g, SLOT)) return;
+  const freeze = Object.freeze;
+  const fnCall = Function.prototype.call;
+  const fnBind = Function.prototype.bind;
+  const uncurry = (fn) => fnBind.call(fnCall, fn);
+  const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  const URLCtor = typeof URL === "function" ? URL : null;
+  const urlGetter = (prop) => {
+    if (!URLCtor || !URLCtor.prototype) return null;
+    const d = getOwnPropDesc(URLCtor.prototype, prop);
+    return (d && typeof d.get === "function") ? uncurry(d.get) : null;
+  };
+  const intrinsics = freeze({
+    freeze,
+    defineProperty: Object.defineProperty,
+    objectAssign: Object.assign,
+    objectCreate: Object.create,
+    objectKeys: Object.keys,
+    getOwnPropDesc,
+    StringCtor: String,
+    NumberCtor: Number,
+    ErrorCtor: Error,
+    fnCall,
+    fnBind,
+    hasOwn: uncurry(Object.prototype.hasOwnProperty),
+    arrayIncludes: uncurry(Array.prototype.includes),
+    arraySome: uncurry(Array.prototype.some),
+    strToLowerCase: uncurry(String.prototype.toLowerCase),
+    strEndsWith: uncurry(String.prototype.endsWith),
+    strStartsWith: uncurry(String.prototype.startsWith),
+    strTrim: uncurry(String.prototype.trim),
+    strSlice: uncurry(String.prototype.slice),
+    strIndexOf: uncurry(String.prototype.indexOf),
+    strSplit: uncurry(String.prototype.split),
+    strCharCodeAt: uncurry(String.prototype.charCodeAt),
+    URLCtor,
+    urlProtocol: urlGetter("protocol"),
+    urlHostname: urlGetter("hostname"),
+    urlOrigin: urlGetter("origin"),
+    urlHref: urlGetter("href"),
+    jsonParse: JSON.parse,
+    jsonStringify: JSON.stringify,
+    PromiseCtor: Promise,
+    promiseResolveRaw: Promise.resolve,
+    promiseThen: uncurry(Promise.prototype.then),
+    promiseCatch: uncurry(Promise.prototype.catch),
+    reflectGet: typeof Reflect === "object" && Reflect ? Reflect.get : null,
+    reflectHas: typeof Reflect === "object" && Reflect ? Reflect.has : null,
+    ProxyCtor: typeof Proxy === "function" ? Proxy : null,
+  });
+  Object.defineProperty(g, SLOT, {
+    value: intrinsics,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+})();
+"#
+}
+
 /// Generates an isolated-world IIFE JavaScript wrapper that exposes the requested
 /// `GM_*` and Promise-based `GM.*` APIs strictly gated by `@grant` and `@connect`.
+///
+/// For full protection against cross-script prototype poisoning and `Function("return this")()`
+/// escapes, the embedding browser host MUST run each userscript inside a genuine isolated
+/// world / VM realm and evaluate [`generate_bootstrap_intrinsics_js`] prior to untrusted code.
+/// Host-side `GM_xmlhttpRequest` handlers MUST also re-validate resolved DNS IPs and redirects.
 pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
     let kv_raw = serde_json::to_string(&record.kv_storage).unwrap_or_else(|_| "{}".into());
     let kv_json = escape_json_for_js_embed(&kv_raw);
@@ -1085,28 +1171,40 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
   "use strict";
   const __run = (function() {{
     const __SCRIPT_ID__ = {script_id_json};
-    const __freeze = Object.freeze;
-    const __defineProperty = Object.defineProperty;
-    const __objectAssign = Object.assign;
-    const __objectCreate = Object.create;
-    const __objectKeys = Object.keys;
-    const __getOwnPropDesc = Object.getOwnPropertyDescriptor;
-    const __String__ = String;
-    const __Error__ = Error;
-    const __fnCall = Function.prototype.call;
-    const __fnBind = Function.prototype.bind;
-    const __uncurry = (fn) => __fnBind.call(__fnCall, fn);
-    const __hasOwn = __uncurry(Object.prototype.hasOwnProperty);
-    const __arrayIncludes = __uncurry(Array.prototype.includes);
-    const __arraySome = __uncurry(Array.prototype.some);
-    const __strToLowerCase = __uncurry(String.prototype.toLowerCase);
-    const __strEndsWith = __uncurry(String.prototype.endsWith);
-    const __strStartsWith = __uncurry(String.prototype.startsWith);
-    const __strTrim = __uncurry(String.prototype.trim);
-    const __strSlice = __uncurry(String.prototype.slice);
-    const __strIndexOf = __uncurry(String.prototype.indexOf);
+    const __RAW_WINDOW__ = typeof window !== "undefined" ? window : undefined;
+    const __PRE__ = (__RAW_WINDOW__ && __RAW_WINDOW__.__singularityFrozenIntrinsics) || null;
+    const __freeze = __PRE__ ? __PRE__.freeze : Object.freeze;
+    const __defineProperty = __PRE__ ? __PRE__.defineProperty : Object.defineProperty;
+    const __objectAssign = __PRE__ ? __PRE__.objectAssign : Object.assign;
+    const __objectCreate = __PRE__ ? __PRE__.objectCreate : Object.create;
+    const __objectKeys = __PRE__ ? __PRE__.objectKeys : Object.keys;
+    const __getOwnPropDesc = __PRE__ ? __PRE__.getOwnPropDesc : Object.getOwnPropertyDescriptor;
+    const __String__ = __PRE__ ? __PRE__.StringCtor : String;
+    const __Number__ = __PRE__ ? __PRE__.NumberCtor : Number;
+    const __Error__ = __PRE__ ? __PRE__.ErrorCtor : Error;
+    const __fnCall = __PRE__ ? __PRE__.fnCall : Function.prototype.call;
+    const __fnBind = __PRE__ ? __PRE__.fnBind : Function.prototype.bind;
+    const __uncurry = (fn) => __fnCall.call(__fnBind, __fnCall, fn);
+    const __hasOwn = __PRE__ ? __PRE__.hasOwn : __uncurry(Object.prototype.hasOwnProperty);
+    const __arrayIncludes = __PRE__ ? __PRE__.arrayIncludes : __uncurry(Array.prototype.includes);
+    const __arraySome = __PRE__ ? __PRE__.arraySome : __uncurry(Array.prototype.some);
+    const __strToLowerCase = __PRE__ ? __PRE__.strToLowerCase : __uncurry(String.prototype.toLowerCase);
+    const __strEndsWith = __PRE__ ? __PRE__.strEndsWith : __uncurry(String.prototype.endsWith);
+    const __strStartsWith = __PRE__ ? __PRE__.strStartsWith : __uncurry(String.prototype.startsWith);
+    const __strTrim = __PRE__ ? __PRE__.strTrim : __uncurry(String.prototype.trim);
+    const __strSlice = __PRE__ ? __PRE__.strSlice : __uncurry(String.prototype.slice);
+    const __strIndexOf = __PRE__ ? __PRE__.strIndexOf : __uncurry(String.prototype.indexOf);
+    const __strSplit = __PRE__ ? __PRE__.strSplit : __uncurry(String.prototype.split);
+    const __strCharCodeAt = __PRE__ ? __PRE__.strCharCodeAt : __uncurry(String.prototype.charCodeAt);
     const __URL__ = typeof URL === "function" ? URL : null;
+    const __effURL__ = __PRE__ ? __PRE__.URLCtor : __URL__;
     const __urlGetter = (prop) => {{
+      if (__PRE__) {{
+        if (prop === "protocol") return __PRE__.urlProtocol;
+        if (prop === "hostname") return __PRE__.urlHostname;
+        if (prop === "origin") return __PRE__.urlOrigin;
+        if (prop === "href") return __PRE__.urlHref;
+      }}
       if (!__URL__ || !__URL__.prototype) return null;
       const desc = __getOwnPropDesc(__URL__.prototype, prop);
       return (desc && typeof desc.get === "function") ? __uncurry(desc.get) : null;
@@ -1115,9 +1213,16 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
     const __urlHostname = __urlGetter("hostname");
     const __urlOrigin = __urlGetter("origin");
     const __urlHref = __urlGetter("href");
-    const __jsonParse = JSON.parse;
-    const __jsonStringify = JSON.stringify;
-    const __promiseResolve = Promise.resolve.bind(Promise);
+    const __jsonParse = __PRE__ ? __PRE__.jsonParse : JSON.parse;
+    const __jsonStringify = __PRE__ ? __PRE__.jsonStringify : JSON.stringify;
+    const __Promise__ = __PRE__ ? __PRE__.PromiseCtor : Promise;
+    const __promiseResolveRaw = __PRE__ ? __PRE__.promiseResolveRaw : Promise.resolve;
+    const __promiseResolve = (val) => __fnCall.call(__fnCall, __promiseResolveRaw, __Promise__, val);
+    const __promiseThen = __PRE__ ? __PRE__.promiseThen : __uncurry(Promise.prototype.then);
+    const __promiseCatch = __PRE__ ? __PRE__.promiseCatch : __uncurry(Promise.prototype.catch);
+    const __Proxy__ = __PRE__ ? __PRE__.ProxyCtor : (typeof Proxy === "function" ? Proxy : null);
+    const __parseInt__ = __Number__.parseInt;
+    const __isNaN__ = __Number__.isNaN;
 
     function __deepFreeze(obj) {{
       if (obj && typeof obj === "object") {{
@@ -1130,21 +1235,32 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       return obj;
     }}
 
-    const __GRANTS__ = __freeze({grants_json}.slice());
-    const __CONNECT_ALLOW__ = __freeze({connects_json}.slice());
+    const __GRANTS__ = __freeze({grants_json});
+    const __CONNECT_ALLOW__ = __freeze({connects_json});
     const __KV__ = __objectAssign(__objectCreate(null), {kv_json});
-    const __RAW_WINDOW__ = typeof window !== "undefined" ? window : undefined;
     const __BRIDGE_DESC__ = __RAW_WINDOW__
       ? __getOwnPropDesc(__RAW_WINDOW__, "__singularityUserscriptBridge")
       : null;
     const __BRIDGE__ = (__BRIDGE_DESC__ && !__BRIDGE_DESC__.get && !__BRIDGE_DESC__.set)
       ? (__BRIDGE_DESC__.value || null)
       : null;
-    const __BRIDGE_INVOKE__ = (__BRIDGE__ && typeof __BRIDGE__.invoke === "function")
-      ? __BRIDGE__.invoke.bind(__BRIDGE__)
+    const __BRIDGE_INVOKE_RAW__ = (() => {{
+      if (!__BRIDGE__) return null;
+      const d = __getOwnPropDesc(__BRIDGE__, "invoke");
+      const fn = (d && !d.get && !d.set) ? d.value : __BRIDGE__.invoke;
+      return typeof fn === "function" ? fn : null;
+    }})();
+    const __BRIDGE_INVOKE__ = __BRIDGE_INVOKE_RAW__
+      ? __fnCall.call(__fnBind, __BRIDGE_INVOKE_RAW__, __BRIDGE__)
       : null;
-    const __BRIDGE_BIND_MENU__ = (__BRIDGE__ && typeof __BRIDGE__.bindMenuCallback === "function")
-      ? __BRIDGE__.bindMenuCallback.bind(__BRIDGE__)
+    const __BRIDGE_MENU_RAW__ = (() => {{
+      if (!__BRIDGE__) return null;
+      const d = __getOwnPropDesc(__BRIDGE__, "bindMenuCallback");
+      const fn = (d && !d.get && !d.set) ? d.value : __BRIDGE__.bindMenuCallback;
+      return typeof fn === "function" ? fn : null;
+    }})();
+    const __BRIDGE_BIND_MENU__ = __BRIDGE_MENU_RAW__
+      ? __fnCall.call(__fnBind, __BRIDGE_MENU_RAW__, __BRIDGE__)
       : null;
 
     // Clear and permanently lock the privileged bridge slot as a non-configurable,
@@ -1188,6 +1304,102 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       return __promiseResolve(null);
     }}
 
+    function __isNonGlobalIpv4Octets(a, b, c, d) {{
+      return (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        a >= 224 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) ||
+        (a === 192 && b === 0 && c === 0) ||
+        (a === 198 && (b === 18 || b === 19)) ||
+        (a === 255 && b === 255 && c === 255 && d === 255)
+      );
+    }}
+
+    function __parseFlexibleIpv4ToOctets(s) {{
+      const parts = __strSplit(s, ".");
+      if (parts.length === 0 || parts.length > 4) return null;
+      const vals = [];
+      for (let i = 0; i < parts.length; i += 1) {{
+        const p = parts[i];
+        if (!p) return null;
+        let v = NaN;
+        if (__strStartsWith(p, "0x")) {{
+          if (p.length < 3) return null;
+          for (let j = 2; j < p.length; j += 1) {{
+            const ch = __strCharCodeAt(p, j);
+            if (!((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102))) return null;
+          }}
+          v = __parseInt__(p, 16);
+        }} else if (__strStartsWith(p, "0") && p.length > 1) {{
+          for (let j = 0; j < p.length; j += 1) {{
+            const ch = __strCharCodeAt(p, j);
+            if (ch < 48 || ch > 55) return null;
+          }}
+          v = __parseInt__(p, 8);
+        }} else {{
+          for (let j = 0; j < p.length; j += 1) {{
+            const ch = __strCharCodeAt(p, j);
+            if (ch < 48 || ch > 57) return null;
+          }}
+          v = __parseInt__(p, 10);
+        }}
+        if (__isNaN__(v) || v < 0) return null;
+        vals[i] = v;
+      }}
+      let addr = -1;
+      if (vals.length === 1 && vals[0] <= 0xffffffff) addr = vals[0] >>> 0;
+      else if (vals.length === 2 && vals[0] <= 0xff && vals[1] <= 0xffffff) addr = ((vals[0] << 24) | vals[1]) >>> 0;
+      else if (vals.length === 3 && vals[0] <= 0xff && vals[1] <= 0xff && vals[2] <= 0xffff) addr = ((vals[0] << 24) | (vals[1] << 16) | vals[2]) >>> 0;
+      else if (vals.length === 4 && vals[0] <= 0xff && vals[1] <= 0xff && vals[2] <= 0xff && vals[3] <= 0xff) addr = ((vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]) >>> 0;
+      else return null;
+      return [(addr >>> 24) & 0xff, (addr >>> 16) & 0xff, (addr >>> 8) & 0xff, addr & 0xff];
+    }}
+
+    function __parseIpv6Segments(s) {{
+      if (__strIndexOf(s, "::") !== -1) {{
+        const halves = __strSplit(s, "::");
+        if (halves.length !== 2) return null;
+        const left = halves[0] ? __strSplit(halves[0], ":") : [];
+        const right = halves[1] ? __strSplit(halves[1], ":") : [];
+        const lastIdx = right.length - 1;
+        let tail = [];
+        if (lastIdx >= 0 && __strIndexOf(right[lastIdx], ".") !== -1) {{
+          const oct = __parseFlexibleIpv4ToOctets(right[lastIdx]);
+          if (!oct) return null;
+          right.length = lastIdx;
+          tail = [((oct[0] << 8) | oct[1]), ((oct[2] << 8) | oct[3])];
+        }}
+        const fill = 8 - left.length - right.length - tail.length;
+        if (fill < 0) return null;
+        const segs = [];
+        let k = 0;
+        for (let i = 0; i < left.length; i += 1) segs[k++] = __parseInt__(left[i], 16);
+        for (let i = 0; i < fill; i += 1) segs[k++] = 0;
+        for (let i = 0; i < right.length; i += 1) segs[k++] = __parseInt__(right[i], 16);
+        for (let i = 0; i < tail.length; i += 1) segs[k++] = tail[i];
+        return segs;
+      }}
+      const parts = __strSplit(s, ":");
+      let tail = [];
+      if (parts.length === 7 && __strIndexOf(parts[6], ".") !== -1) {{
+        const oct = __parseFlexibleIpv4ToOctets(parts[6]);
+        if (!oct) return null;
+        parts.length = 6;
+        tail = [((oct[0] << 8) | oct[1]), ((oct[2] << 8) | oct[3])];
+      }}
+      if (parts.length + tail.length !== 8) return null;
+      const segs = [];
+      let k = 0;
+      for (let i = 0; i < parts.length; i += 1) segs[k++] = __parseInt__(parts[i], 16);
+      for (let i = 0; i < tail.length; i += 1) segs[k++] = tail[i];
+      return segs;
+    }}
+
     function __isLoopbackHost(host) {{
       let bare = __String__(host || "");
       if (__strStartsWith(bare, "[")) bare = __strSlice(bare, 1);
@@ -1198,28 +1410,49 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
         bare = __strSlice(bare, 0, bare.length - 1);
       }}
       bare = __strToLowerCase(bare);
-      return (
+      if (
         bare === "" ||
         bare === "localhost" ||
         __strEndsWith(bare, ".localhost") ||
-        bare === "0.0.0.0" ||
+        __strEndsWith(bare, ".local") ||
+        bare === "metadata.google.internal" ||
         bare === "::1" ||
-        bare === "::" ||
-        __strStartsWith(bare, "127.") ||
-        __strStartsWith(bare, "::ffff:127.") ||
-        __strStartsWith(bare, "::ffff:7f") ||
-        bare === "::ffff:0.0.0.0" ||
-        bare === "::ffff:0:0"
-      );
+        bare === "::"
+      ) {{
+        return true;
+      }}
+      const v4 = __parseFlexibleIpv4ToOctets(bare);
+      if (v4) {{
+        return __isNonGlobalIpv4Octets(v4[0], v4[1], v4[2], v4[3]);
+      }}
+      if (__strIndexOf(bare, ":") !== -1) {{
+        const s = __parseIpv6Segments(bare);
+        if (!s || s.length !== 8) return true;
+        for (let i = 0; i < 8; i += 1) {{
+          if (__isNaN__(s[i]) || s[i] < 0 || s[i] > 0xffff) return true;
+        }}
+        if (s[0] === 0 && s[1] === 0 && s[2] === 0 && s[3] === 0 && s[4] === 0 && s[5] === 0) return true;
+        if (s[0] === 0 && s[1] === 0 && s[2] === 0 && s[3] === 0 && s[4] === 0 && s[5] === 0xffff) {{
+          return __isNonGlobalIpv4Octets((s[6] >>> 8) & 0xff, s[6] & 0xff, (s[7] >>> 8) & 0xff, s[7] & 0xff);
+        }}
+        if ((s[0] & 0xfe00) === 0xfc00 || (s[0] & 0xffc0) === 0xfe80 || (s[0] & 0xffc0) === 0xfec0 || (s[0] & 0xff00) === 0xff00) return true;
+        if (s[0] === 0x0064 && s[1] === 0xff9b && ((s[2] === 0 && s[3] === 0 && s[4] === 0 && s[5] === 0) || s[2] === 0x0001)) return true;
+        if (s[0] === 0x0100 && s[1] === 0 && s[2] === 0 && s[3] === 0) return true;
+        if (s[0] === 0x2001 && s[1] === 0) return true;
+        if (s[0] === 0x2002) {{
+          return __isNonGlobalIpv4Octets((s[1] >>> 8) & 0xff, s[1] & 0xff, (s[2] >>> 8) & 0xff, s[2] & 0xff);
+        }}
+      }}
+      return false;
     }}
 
     function __resolveAllowedUrl(targetUrl) {{
       try {{
-        if (!__URL__ || !__urlProtocol || !__urlHostname || !__urlOrigin || !__urlHref) {{
+        if (!__effURL__ || !__urlProtocol || !__urlHostname || !__urlOrigin || !__urlHref) {{
           return null;
         }}
         const baseHref = (__RAW_WINDOW__ && __RAW_WINDOW__.location && __RAW_WINDOW__.location.href) || "about:blank";
-        const parsed = new __URL__(targetUrl, baseHref);
+        const parsed = new __effURL__(targetUrl, baseHref);
         const protocol = __urlProtocol(parsed);
         if (protocol !== "http:" && protocol !== "https:") {{
           return null;
@@ -1306,9 +1539,14 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
         return {{ abort() {{}} }};
       }}
       const reqPayload = __objectAssign(__objectCreate(null), details, {{ url: validatedUrl }});
-      __postBridge("xhr", reqPayload).then((resp) => {{
-        if (typeof details.onload === "function") details.onload(resp);
-      }}).catch((err) => {{
+      const __xhrP = __postBridge("xhr", reqPayload);
+      const __xhrHandled = __promiseThen(
+        __xhrP,
+        (resp) => {{
+          if (typeof details.onload === "function") details.onload(resp);
+        }}
+      );
+      __promiseCatch(__xhrHandled, (err) => {{
         if (typeof details.onerror === "function") details.onerror(err);
       }});
       return {{ abort() {{ __postBridge("xhr_abort", {{ url: validatedUrl }}); }} }};
@@ -1329,7 +1567,7 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
       const opts = typeof textOrOpts === "object" && textOrOpts !== null
         ? textOrOpts
         : {{ text: __String__(textOrOpts || ""), title: title || GM_info.script.name, image: image || null }};
-      __postBridge("notification", opts).then(() => {{
+      __promiseThen(__postBridge("notification", opts), () => {{
         if (typeof onclick === "function") onclick();
         else if (typeof opts.onclick === "function") opts.onclick();
       }});
@@ -1373,10 +1611,64 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
 
     const __hasUnsafeWindow = __hasGrant("unsafeWindow");
     const __sandboxGlobals = __objectCreate(null);
-    const __sandboxWindow = (__RAW_WINDOW__ && typeof Proxy === "function")
-      ? new Proxy(__sandboxGlobals, {{
+    // Strict allowlist when `@grant unsafeWindow` is absent so privileged host globals
+    // (document, fetch, XMLHttpRequest, storage, bridge) are not forwarded via Proxy.
+    // Note: genuine isolation from `Function("return this")()` requires a separate
+    // Chromium isolated world / VM realm in the browser host.
+    const __SAFE_SANDBOX_PROPS__ = __objectAssign(__objectCreate(null), {{
+      console: true,
+      setTimeout: true,
+      clearTimeout: true,
+      setInterval: true,
+      clearInterval: true,
+      requestAnimationFrame: true,
+      cancelAnimationFrame: true,
+      URL: true,
+      URLSearchParams: true,
+      Math: true,
+      Date: true,
+      JSON: true,
+      RegExp: true,
+      Map: true,
+      Set: true,
+      WeakMap: true,
+      WeakSet: true,
+      Promise: true,
+      Error: true,
+      TypeError: true,
+      RangeError: true,
+      Array: true,
+      Object: true,
+      String: true,
+      Number: true,
+      Boolean: true,
+      Symbol: true,
+      Uint8Array: true,
+      TextEncoder: true,
+      TextDecoder: true,
+      atob: true,
+      btoa: true,
+      encodeURIComponent: true,
+      decodeURIComponent: true,
+    }});
+    const __sandboxLocation__ = (() => {{
+      const loc = __RAW_WINDOW__ && __RAW_WINDOW__.location;
+      if (!loc) return undefined;
+      return __freeze({{
+        href: __String__(loc.href || ""),
+        origin: __String__(loc.origin || ""),
+        protocol: __String__(loc.protocol || ""),
+        host: __String__(loc.host || ""),
+        hostname: __String__(loc.hostname || ""),
+        pathname: __String__(loc.pathname || ""),
+        search: __String__(loc.search || ""),
+        hash: __String__(loc.hash || ""),
+      }});
+    }})();
+    const __sandboxWindow = (__RAW_WINDOW__ && __Proxy__)
+      ? new __Proxy__(__sandboxGlobals, {{
           get(target, prop) {{
-            if (prop === "__singularityUserscriptBridge") return undefined;
+            if (prop === "__singularityUserscriptBridge" || prop === "__singularityFrozenIntrinsics") return undefined;
             if (
               prop === "window"
               || prop === "self"
@@ -1388,18 +1680,25 @@ pub fn generate_isolated_wrapper_js(record: &UserScriptRecord) -> String {
               return __sandboxWindow;
             }}
             if (prop === "opener") return undefined;
+            if (prop === "location") return __sandboxLocation__;
             if (__hasOwn(target, prop)) return target[prop];
-            const val = Reflect.get(__RAW_WINDOW__, prop, __RAW_WINDOW__);
-            return (typeof val === "function" && !("prototype" in val)) ? val.bind(__RAW_WINDOW__) : val;
+            if (typeof prop === "string" && __hasOwn(__SAFE_SANDBOX_PROPS__, prop)) {{
+              const val = __RAW_WINDOW__[prop];
+              return (typeof val === "function" && !("prototype" in val))
+                ? __fnCall.call(__fnBind, val, __RAW_WINDOW__)
+                : val;
+            }}
+            return undefined;
           }},
           set(target, prop, value) {{
-            if (prop === "__singularityUserscriptBridge") return false;
+            if (prop === "__singularityUserscriptBridge" || prop === "__singularityFrozenIntrinsics") return false;
             target[prop] = value;
             return true;
           }},
           has(target, prop) {{
-            if (prop === "__singularityUserscriptBridge") return false;
-            return __hasOwn(target, prop) || Reflect.has(__RAW_WINDOW__, prop);
+            if (prop === "__singularityUserscriptBridge" || prop === "__singularityFrozenIntrinsics") return false;
+            if (prop === "location") return __sandboxLocation__ !== undefined;
+            return __hasOwn(target, prop) || (typeof prop === "string" && __hasOwn(__SAFE_SANDBOX_PROPS__, prop));
           }},
         }})
       : undefined;
@@ -1886,10 +2185,7 @@ impl UserscriptManager {
     }
 
     pub fn grant_connect_host(&mut self, id: &str, host: &str) -> Result<(), String> {
-        let clean = host.trim().to_ascii_lowercase();
-        if clean.is_empty() {
-            return Err("Connect host cannot be empty".into());
-        }
+        let clean = validate_connect_host(host)?;
         let rec = self
             .scripts
             .get_mut(id)
@@ -2008,73 +2304,120 @@ impl UserscriptManager {
     }
 
     /// Imports scripts from Singularity JSON or Tampermonkey/Violentmonkey JSON export.
+    /// Validates and parses all incoming entries before mutating state or writing files on disk.
     pub fn import_json(&mut self, raw_json: &str) -> Result<usize, String> {
-        if let Ok(bundle) = serde_json::from_str::<UserscriptExportBundle>(raw_json) {
+        let staged: Vec<StagedUserscriptImport> = if let Ok(bundle) =
+            serde_json::from_str::<UserscriptExportBundle>(raw_json)
+        {
             if !bundle.format.is_empty() {
-                let mut imported = 0usize;
+                let mut items = Vec::with_capacity(bundle.scripts.len());
                 for rec in bundle.scripts {
-                    let id = self.upsert_script_in_memory(&rec.source)?;
-                    if let Some(entry) = self.scripts.get_mut(&id) {
-                        entry.enabled = rec.enabled;
-                        for (k, v) in rec.kv_storage {
-                            if insert_kv_bounded(&mut entry.kv_storage, &k, v).is_err() {
-                                break;
-                            }
-                        }
-                        // Never trust `granted_connect_hosts` from an imported JSON export;
-                        // `upsert_script_in_memory` already preserves only hosts granted locally
-                        // on this device.
+                    let meta = parse_userscript_metadata(&rec.source)?;
+                    let id = meta.compute_id();
+                    if !is_valid_userscript_id(&id) {
+                        return Err(format!("Invalid userscript id '{}'", id));
                     }
-                    if let Some(entry) = self.scripts.get(&id) {
-                        self.write_script_source(&entry.id, &entry.source)?;
-                    }
-                    imported += 1;
+                    items.push(StagedUserscriptImport {
+                        id,
+                        meta,
+                        source: rec.source,
+                        enabled: Some(rec.enabled),
+                        kv: rec.kv_storage.into_iter().collect(),
+                    });
                 }
-                self.save_index()?;
-                return Ok(imported);
+                items
+            } else {
+                stage_generic_json_scripts(raw_json)?
+            }
+        } else {
+            stage_generic_json_scripts(raw_json)?
+        };
+        self.commit_staged_imports(staged)
+    }
+
+    fn commit_staged_imports(
+        &mut self,
+        staged: Vec<StagedUserscriptImport>,
+    ) -> Result<usize, String> {
+        let count = staged.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let prev_scripts = self.scripts.clone();
+        let mut created_files: Vec<PathBuf> = Vec::new();
+        for item in &staged {
+            let existed = prev_scripts.contains_key(&item.id);
+            let src_path = self.root_dir.join(format!("{}.user.js", item.id));
+            let file_existed = src_path.is_file();
+            if let Err(err) = self.write_script_source(&item.id, &item.source) {
+                for path in created_files {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(err);
+            }
+            if !existed && !file_existed {
+                created_files.push(src_path);
             }
         }
 
-        // Tampermonkey/Violentmonkey generic JSON fallback (`{ "scripts": [{ "source": "...", ... }] }`)
-        let val: serde_json::Value =
-            serde_json::from_str(raw_json).map_err(|e| format!("Invalid JSON backup: {}", e))?;
-        let arr = val
-            .get("scripts")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "Unrecognized userscript JSON backup format".to_string())?;
-        let mut count = 0usize;
-        for item in arr {
-            let src = item
-                .get("source")
-                .or_else(|| item.get("code"))
-                .and_then(|v| v.as_str());
-            if let Some(code) = src {
-                let id = self.upsert_script_in_memory(code)?;
-                if let Some(storage) = item
-                    .get("storage")
-                    .and_then(|s| s.get("data"))
-                    .and_then(|d| d.as_object())
-                {
-                    if let Some(entry) = self.scripts.get_mut(&id) {
-                        for (k, v) in storage {
-                            if insert_kv_bounded(&mut entry.kv_storage, k, v.to_string()).is_err() {
-                                break;
-                            }
-                        }
+        let now = unix_now();
+        let mut cache_updates: Vec<(String, String)> = Vec::with_capacity(count);
+        for item in staged {
+            let id = item.id;
+            if let Some(prev) = self.scripts.get_mut(&id) {
+                prev.meta = item.meta;
+                prev.source = item.source.clone();
+                prev.updated_unix = now;
+            } else {
+                self.scripts.insert(
+                    id.clone(),
+                    UserScriptRecord {
+                        id: id.clone(),
+                        meta: item.meta,
+                        source: item.source.clone(),
+                        enabled: true,
+                        kv_storage: BTreeMap::new(),
+                        granted_connect_hosts: Vec::new(),
+                        installed_unix: now,
+                        updated_unix: now,
+                    },
+                );
+            }
+            // Never trust `granted_connect_hosts` from an imported archive; only hosts
+            // granted locally on this device are preserved.
+            if let Some(entry) = self.scripts.get_mut(&id) {
+                if let Some(en) = item.enabled {
+                    entry.enabled = en;
+                }
+                for (k, v) in item.kv {
+                    if insert_kv_bounded(&mut entry.kv_storage, &k, v).is_err() {
+                        break;
                     }
                 }
-                if let Some(entry) = self.scripts.get(&id) {
-                    self.write_script_source(&entry.id, &entry.source)?;
-                }
-                count += 1;
+            }
+            cache_updates.push((id, item.source));
+        }
+
+        if let Err(err) = self.save_index() {
+            self.scripts = prev_scripts;
+            self.rebuild_host_index();
+            for path in created_files {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+
+        if let Ok(mut cache) = self.source_cache.lock() {
+            for (id, src) in cache_updates {
+                cache.insert(&id, Arc::from(src));
             }
         }
-        self.save_index()?;
+        self.rebuild_host_index();
         Ok(count)
     }
 
-    /// Exports a Tampermonkey/Violentmonkey-compatible ZIP archive containing `<slug>.user.js`,
-    /// `<slug>.storage.json`, `<slug>.options.json`, plus `singularity-userscripts.json`.
+    /// Exports a Tampermonkey/Violentmonkey-compatible ZIP archive containing `<slug>-<id12>.user.js`,
+    /// `<slug>-<id12>.storage.json`, `<slug>-<id12>.options.json`, plus `singularity-userscripts.json`.
     pub fn export_zip(&self) -> Result<Vec<u8>, String> {
         let mut buf = Vec::new();
         {
@@ -2095,7 +2438,15 @@ impl UserscriptManager {
                     .as_bytes();
                 write_entry(format!("{}.user.js", stem), src_bytes)?;
 
-                let storage_payload = serde_json::json!({ "data": rec.kv_storage }).to_string();
+                // Encode stored JSON values natively so `import_zip` (`v.to_string()`) preserves
+                // exact types (e.g. string "true" vs boolean true, number 42 vs string "42").
+                let mut typed_storage = serde_json::Map::with_capacity(rec.kv_storage.len());
+                for (k, raw_v) in &rec.kv_storage {
+                    let json_v = serde_json::from_str::<serde_json::Value>(raw_v)
+                        .unwrap_or_else(|_| serde_json::Value::String(raw_v.clone()));
+                    typed_storage.insert(k.clone(), json_v);
+                }
+                let storage_payload = serde_json::json!({ "data": typed_storage }).to_string();
                 write_entry(format!("{}.storage.json", stem), storage_payload.as_bytes())?;
 
                 let options_payload = serde_json::json!({
@@ -2126,7 +2477,7 @@ impl UserscriptManager {
         }
 
         let mut user_js_files: BTreeMap<String, String> = BTreeMap::new();
-        let mut storage_files: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut storage_files: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let mut options_enabled: BTreeMap<String, bool> = BTreeMap::new();
         let mut native_manifest: Option<String> = None;
         let mut total_decompressed: usize = 0;
@@ -2173,11 +2524,10 @@ impl UserscriptManager {
             } else if let Some(stem) = name.strip_suffix(".storage.json") {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                     if let Some(obj) = val.get("data").and_then(|d| d.as_object()) {
-                        let mut kv = BTreeMap::new();
-                        for (k, v) in obj {
-                            let s = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
-                            kv.insert(k.clone(), s);
-                        }
+                        let kv: Vec<(String, String)> = obj
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.to_string()))
+                            .collect();
                         storage_files.insert(stem.to_string(), kv);
                     }
                 }
@@ -2194,28 +2544,22 @@ impl UserscriptManager {
             return self.import_json(&manifest);
         }
 
-        let mut imported = 0usize;
+        let mut staged = Vec::with_capacity(user_js_files.len());
         for (stem, src) in user_js_files {
-            let id = self.upsert_script_in_memory(&src)?;
-            if let Some(entry) = self.scripts.get_mut(&id) {
-                if let Some(kv) = storage_files.remove(&stem) {
-                    for (k, v) in kv {
-                        if insert_kv_bounded(&mut entry.kv_storage, &k, v).is_err() {
-                            break;
-                        }
-                    }
-                }
-                if let Some(en) = options_enabled.remove(&stem) {
-                    entry.enabled = en;
-                }
+            let meta = parse_userscript_metadata(&src)?;
+            let id = meta.compute_id();
+            if !is_valid_userscript_id(&id) {
+                return Err(format!("Invalid userscript id '{}'", id));
             }
-            if let Some(entry) = self.scripts.get(&id) {
-                self.write_script_source(&entry.id, &entry.source)?;
-            }
-            imported += 1;
+            staged.push(StagedUserscriptImport {
+                id,
+                meta,
+                source: src,
+                enabled: options_enabled.remove(&stem),
+                kv: storage_files.remove(&stem).unwrap_or_default(),
+            });
         }
-        self.save_index()?;
-        Ok(imported)
+        self.commit_staged_imports(staged)
     }
 
     fn write_script_source(&self, id: &str, source: &str) -> Result<(), String> {
@@ -2262,7 +2606,97 @@ impl UserscriptManager {
     }
 }
 
-fn sanitize_filename_stem(name: &str, fallback_id: &str) -> String {
+struct StagedUserscriptImport {
+    id: String,
+    meta: UserScriptMeta,
+    source: String,
+    enabled: Option<bool>,
+    kv: Vec<(String, String)>,
+}
+
+fn stage_generic_json_scripts(raw_json: &str) -> Result<Vec<StagedUserscriptImport>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("Invalid JSON backup: {}", e))?;
+    let arr = val
+        .get("scripts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Unrecognized userscript JSON backup format".to_string())?;
+    let mut staged = Vec::with_capacity(arr.len());
+    for item in arr {
+        let src = item
+            .get("source")
+            .or_else(|| item.get("code"))
+            .and_then(|v| v.as_str());
+        if let Some(code) = src {
+            let meta = parse_userscript_metadata(code)?;
+            let id = meta.compute_id();
+            if !is_valid_userscript_id(&id) {
+                return Err(format!("Invalid userscript id '{}'", id));
+            }
+            let kv = item
+                .get("storage")
+                .and_then(|s| s.get("data"))
+                .and_then(|d| d.as_object())
+                .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.to_string())).collect())
+                .unwrap_or_default();
+            staged.push(StagedUserscriptImport {
+                id,
+                meta,
+                source: code.to_string(),
+                enabled: None,
+                kv,
+            });
+        }
+    }
+    Ok(staged)
+}
+
+fn validate_connect_host(host: &str) -> Result<String, String> {
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Err("Connect host cannot be empty".into());
+    }
+    if clean.len() > 253 {
+        return Err("Connect host exceeds maximum DNS length".into());
+    }
+    if clean
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '*' | '?' | '@' | '/' | '\\' | ':' | '#' | '[' | ']' | '%'))
+    {
+        return Err(format!(
+            "Connect host '{}' must be a bare DNS hostname (no wildcards, schemes, paths, ports, or whitespace)",
+            host
+        ));
+    }
+    if clean.starts_with('.') || clean.ends_with('.') || !clean.contains('.') {
+        return Err(format!(
+            "Connect host '{}' must be a valid fully qualified domain name",
+            host
+        ));
+    }
+    if is_loopback_or_local_host(&clean) || crate::parse_flexible_ipv4(&clean).is_some() {
+        return Err(format!(
+            "Connect host '{}' cannot be a loopback, local, private, or IP literal address",
+            host
+        ));
+    }
+    for label in clean.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!(
+                "Connect host '{}' contains an invalid DNS label",
+                host
+            ));
+        }
+    }
+    Ok(clean)
+}
+
+fn sanitize_filename_stem(name: &str, id: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -2272,12 +2706,16 @@ fn sanitize_filename_stem(name: &str, fallback_id: &str) -> String {
                 '_'
             }
         })
-        .take(48)
+        .take(40)
         .collect();
-    if cleaned.trim_matches('_').is_empty() {
-        fallback_id.to_string()
+    let trimmed = cleaned.trim_matches('_');
+    let id_suffix = &id[..id.len().min(12)];
+    if trimmed.is_empty() {
+        id.to_string()
+    } else if id_suffix.is_empty() {
+        trimmed.to_string()
     } else {
-        cleaned
+        format!("{trimmed}-{id_suffix}")
     }
 }
 

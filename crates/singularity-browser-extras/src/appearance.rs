@@ -255,13 +255,110 @@ pub mod theme {
                     && k.len() <= 64
                     && k.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    && v.len() <= 256
-                    && !v.chars().any(|c| {
-                        c.is_control() || matches!(c, '{' | '}' | ';' | '<' | '>' | '\\')
-                    })
-                    && !has_unsafe_css_token(v)
+                    && is_safe_css_token_value(v)
             });
         }
+    }
+
+    fn is_safe_css_number_or_dimension(token: &str) -> bool {
+        let s = token.strip_prefix(['-', '+']).unwrap_or(token);
+        if s.is_empty() {
+            return false;
+        }
+        let split_at = s
+            .bytes()
+            .position(|b| !(b.is_ascii_digit() || b == b'.'))
+            .unwrap_or(s.len());
+        let (num, unit) = s.split_at(split_at);
+        if num.is_empty() || num == "." || num.bytes().filter(|&b| b == b'.').count() > 1 {
+            return false;
+        }
+        let unit_low = unit.to_ascii_lowercase();
+        matches!(
+            unit_low.as_str(),
+            "" | "px"
+                | "rem"
+                | "em"
+                | "ch"
+                | "ex"
+                | "vw"
+                | "vh"
+                | "vmin"
+                | "vmax"
+                | "%"
+                | "deg"
+                | "rad"
+                | "turn"
+                | "s"
+                | "ms"
+                | "fr"
+        )
+    }
+
+    fn is_safe_css_color_fn(raw: &str) -> bool {
+        let lower = raw.to_ascii_lowercase();
+        let Some(rest) = lower
+            .strip_prefix("rgba(")
+            .or_else(|| lower.strip_prefix("rgb("))
+            .or_else(|| lower.strip_prefix("hsla("))
+            .or_else(|| lower.strip_prefix("hsl("))
+        else {
+            return false;
+        };
+        let Some(args) = rest.strip_suffix(')') else {
+            return false;
+        };
+        if args.trim().is_empty() {
+            return false;
+        }
+        args.split([',', '/']).all(|part| {
+            let trimmed = part.trim();
+            !trimmed.is_empty()
+                && trimmed
+                    .split_ascii_whitespace()
+                    .all(is_safe_css_number_or_dimension)
+        })
+    }
+
+    fn is_safe_css_keyword(token: &str) -> bool {
+        if token.is_empty() || token.len() > 40 {
+            return false;
+        }
+        let bytes = token.as_bytes();
+        (bytes[0].is_ascii_alphabetic() || bytes[0] == b'-')
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    }
+
+    /// Strict allowlist for `custom_tokens` CSS values (hex colors, numeric/dimension tokens,
+    /// numeric-only `rgb`/`rgba`/`hsl`/`hsla` functions, and simple CSS identifier keywords).
+    /// Blocks `url(...)`, `image-set(...)`, `image(...)`, `cross-fade(...)`, quotes, and escapes.
+    fn is_safe_css_token_value(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.chars().any(char::is_control)
+        {
+            return false;
+        }
+        if is_valid_hex_color(trimmed) || is_safe_css_color_fn(trimmed) {
+            return true;
+        }
+        let mut count = 0usize;
+        for part in trimmed.split_ascii_whitespace() {
+            count += 1;
+            if count > 8 {
+                return false;
+            }
+            if !(is_valid_hex_color(part)
+                || is_safe_css_number_or_dimension(part)
+                || is_safe_css_keyword(part))
+            {
+                return false;
+            }
+        }
+        count > 0
     }
 
     /// Returns `true` when `raw` is a strict CSS hex color (`#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`).

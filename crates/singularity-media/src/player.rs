@@ -34,12 +34,42 @@ impl Default for SubtitleStyleConfig {
     }
 }
 
-impl SubtitleStyleConfig {
-    /// Returns a copy with font size and sync offset clamped to safe UI bounds.
-    pub fn sanitized(mut self) -> Self {
-        if self.font_family.trim().is_empty() {
-            self.font_family = "Inter Variable".into();
+fn sanitize_css_rgba_hex(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_string();
         }
+    }
+    fallback.into()
+}
+
+fn sanitize_css_font_family(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(128));
+    for ch in raw.chars() {
+        if !(ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | ',')) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > 128 {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Inter Variable".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl SubtitleStyleConfig {
+    /// Returns a copy with font family, colors, font size, and sync offset validated to safe UI bounds.
+    pub fn sanitized(mut self) -> Self {
+        self.font_family = sanitize_css_font_family(&self.font_family);
+        self.text_rgba_hex = sanitize_css_rgba_hex(&self.text_rgba_hex, "#FFFFFFFF");
+        self.pill_backdrop_rgba_hex =
+            sanitize_css_rgba_hex(&self.pill_backdrop_rgba_hex, "#000000D9");
         self.font_size_px = self.font_size_px.clamp(10, 96);
         self.sync_offset_ms = self.sync_offset_ms.clamp(-3_600_000, 3_600_000);
         self
@@ -884,6 +914,13 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     None
 }
 
+fn starts_with_vtt_keyword(trimmed: &str, keyword: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix(keyword) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r'])
+}
+
 /// Parses WebVTT (`.vtt`) subtitle content into [`SubtitleCue`] entries, skipping `NOTE`, `STYLE`,
 /// and `REGION` blocks as well as optional cue settings.
 pub fn parse_vtt(input: &str) -> Vec<SubtitleCue> {
@@ -893,10 +930,10 @@ pub fn parse_vtt(input: &str) -> Vec<SubtitleCue> {
     for block in normalized.split("\n\n") {
         let trimmed = block.trim();
         if trimmed.is_empty()
-            || trimmed.starts_with("WEBVTT")
-            || trimmed.starts_with("NOTE")
-            || trimmed.starts_with("STYLE")
-            || trimmed.starts_with("REGION")
+            || starts_with_vtt_keyword(trimmed, "WEBVTT")
+            || starts_with_vtt_keyword(trimmed, "NOTE")
+            || starts_with_vtt_keyword(trimmed, "STYLE")
+            || starts_with_vtt_keyword(trimmed, "REGION")
         {
             continue;
         }

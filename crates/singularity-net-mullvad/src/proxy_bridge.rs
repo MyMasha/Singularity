@@ -6,6 +6,7 @@ use crate::killswitch::{parse_any_ip_representation, AtomicSocketKillSwitch};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io::{self, Read, Write};
@@ -21,8 +22,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECT_ADDRS: usize = 4;
 const RELAY_POLL_TIMEOUT: Duration = Duration::from_millis(250);
-const RELAY_IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(1000);
-const RELAY_IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(2);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -437,7 +436,9 @@ impl TorOnionProxyConfig {
         }
     }
 
-    /// Computes a deterministic stream-isolation credential for Tor `IsolateSOCKSAuth`.
+    /// Computes a deterministic, collision-resistant stream-isolation credential for Tor
+    /// `IsolateSOCKSAuth` bounded within RFC 1929's 255-byte username limit.
+    /// Rejects separator/control characters (`:`, `=`, whitespace, controls) by hashing them.
     pub fn stream_isolation_key(&self, tab_id: Option<u64>, container_id: Option<&str>) -> String {
         if !self.isolate_by_container_and_tab {
             return "singularity-onion:shared".to_string();
@@ -446,10 +447,34 @@ impl TorOnionProxyConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("default");
-        match tab_id {
-            Some(tid) => format!("singularity-onion:c={}:t={}", c, tid),
-            None => format!("singularity-onion:c={}", c),
+        let has_unsafe_chars = c
+            .chars()
+            .any(|ch| ch == ':' || ch == '=' || ch.is_control() || ch.is_whitespace());
+        let plain = if !has_unsafe_chars {
+            let candidate = match tab_id {
+                Some(tid) => format!("singularity-onion:c={}:t={}", c, tid),
+                None => format!("singularity-onion:c={}", c),
+            };
+            (candidate.len() <= 255).then_some(candidate)
+        } else {
+            None
+        };
+        if let Some(key) = plain {
+            return key;
         }
+        let mut hasher = Sha256::new();
+        hasher.update((c.len() as u64).to_le_bytes());
+        hasher.update(c.as_bytes());
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(112);
+        out.push_str("singularity-onion:h=");
+        for b in digest {
+            let _ = write!(out, "{:02x}", b);
+        }
+        if let Some(tid) = tab_id {
+            let _ = write!(out, ":t={}", tid);
+        }
+        out
     }
 
     /// Exports this Tor config as a strict `ProxyProfileConfig` (`socks5h`, `remote_dns: true`, empty bypass list).
@@ -791,6 +816,7 @@ impl fmt::Debug for SessionToken {
 struct WorkerPool {
     queue: VecDeque<(TcpStream, ActiveConnGuard)>,
     idle_workers: usize,
+    workers: Vec<JoinHandle<()>>,
 }
 
 struct WorkerBuffers {
@@ -897,10 +923,17 @@ enum CidrSpec {
 impl CidrSpec {
     #[inline]
     fn matches_ip(self, ip: IpAddr) -> bool {
-        match (self, normalize_ip(ip)) {
-            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
-            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
-            _ => false,
+        match self {
+            Self::V4 { net, mask } => match normalize_ip(ip) {
+                IpAddr::V4(v4) => (u32::from(v4) & mask) == net,
+                IpAddr::V6(_) => false,
+            },
+            // Compare unmapped IPv6 bytes so mapped CIDRs with prefix < 96 (e.g. ::ffff:0.0.0.0/64)
+            // still match IPv4-mapped IPv6 targets (e.g. ::ffff:192.168.1.1).
+            Self::V6 { net, mask } => match ip {
+                IpAddr::V6(v6) => (u128::from(v6) & mask) == net,
+                IpAddr::V4(_) => false,
+            },
         }
     }
 }
@@ -1339,6 +1372,7 @@ impl LoopbackProxyBridge {
             worker_pool: Mutex::new(WorkerPool {
                 queue: VecDeque::new(),
                 idle_workers: 0,
+                workers: Vec::new(),
             }),
             worker_cv: Condvar::new(),
             session_username: session_username.into(),
@@ -1374,6 +1408,7 @@ impl LoopbackProxyBridge {
         if !local_addr.ip().is_loopback() {
             return Err(ProxyBridgeError::NonLoopbackBindForbidden);
         }
+        listener.set_nonblocking(true)?;
         let port = local_addr.port();
 
         self.state.bound_port.store(port, Ordering::SeqCst);
@@ -1396,7 +1431,8 @@ impl LoopbackProxyBridge {
         Ok(port)
     }
 
-    /// Cleanly stops the TCP listener and joins the accept thread. Idempotent.
+    /// Cleanly stops the TCP listener, joins the accept thread, and joins all active workers.
+    /// Idempotent.
     pub fn stop(&mut self) {
         self.state.cancelled.store(true, Ordering::SeqCst);
         let was_running = self.state.running.swap(false, Ordering::SeqCst);
@@ -1412,10 +1448,21 @@ impl LoopbackProxyBridge {
         self.state.worker_cv.notify_all();
         if was_running && port != 0 {
             let wake_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(50));
         }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
+        }
+        let workers: Vec<JoinHandle<()>> = {
+            let mut pool = self
+                .state
+                .worker_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut pool.workers)
+        };
+        for worker in workers {
+            let _ = worker.join();
         }
     }
 
@@ -1584,16 +1631,22 @@ impl Drop for ActiveConnGuard {
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<BridgeSharedState>) {
-    while state.running.load(Ordering::SeqCst) {
+    while state.running.load(Ordering::SeqCst) && !state.cancelled.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, peer_addr)) => {
-                if !state.running.load(Ordering::SeqCst) {
+                if !state.running.load(Ordering::SeqCst)
+                    || state.cancelled.load(Ordering::Acquire)
+                {
                     drop(stream);
                     break;
                 }
                 // Defense-in-depth: strictly enforce loopback-only clients
                 if !peer_addr.ip().is_loopback() {
                     state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                    drop(stream);
+                    continue;
+                }
+                if stream.set_nonblocking(false).is_err() {
                     drop(stream);
                     continue;
                 }
@@ -1614,6 +1667,7 @@ fn accept_loop(listener: TcpListener, state: Arc<BridgeSharedState>) {
                 let mut direct_job: Option<(TcpStream, ActiveConnGuard)> = None;
                 {
                     let mut pool = state.worker_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.workers.retain(|h| !h.is_finished());
                     if pool.idle_workers > pool.queue.len() {
                         pool.queue.push_back((stream, guard));
                         state.worker_cv.notify_one();
@@ -1623,20 +1677,36 @@ fn accept_loop(listener: TcpListener, state: Arc<BridgeSharedState>) {
                 }
                 if let Some((first_stream, first_guard)) = direct_job {
                     let worker_state = Arc::clone(&state);
-                    if thread::Builder::new()
+                    match thread::Builder::new()
                         .name("singularity-proxy-worker".into())
                         .stack_size(WORKER_STACK_SIZE)
                         .spawn(move || {
                             proxy_worker_loop(first_stream, first_guard, worker_state);
-                        })
-                        .is_err()
-                    {
-                        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                        }) {
+                        Ok(handle) => {
+                            let mut pool =
+                                state.worker_pool.lock().unwrap_or_else(|e| e.into_inner());
+                            pool.workers.push(handle);
+                        }
+                        Err(_) => {
+                            state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if !state.running.load(Ordering::SeqCst)
+                    || state.cancelled.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                if !state.running.load(Ordering::SeqCst) {
+                if !state.running.load(Ordering::SeqCst)
+                    || state.cancelled.load(Ordering::Acquire)
+                {
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -1765,7 +1835,9 @@ fn verify_session_credentials(
             let cid = segment.strip_prefix("c=")?;
             if ctx.container_id.is_some()
                 || cid.is_empty()
-                || cid.chars().any(|c| c.is_control())
+                || cid.len() > 512
+                || cid.contains('=')
+                || cid.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 return None;
             }
@@ -2011,7 +2083,7 @@ fn send_socks5_error_and_close(stream: &mut TcpStream, reply_code: u8) -> io::Re
                 Err(_) => break,
             }
         }
-        let _ = stream.set_nonblocking(false);
+        stream.set_nonblocking(false)?;
     }
     send_socks5_reply(stream, reply_code, None)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -2185,6 +2257,8 @@ fn handle_http_connect(
 
         let mut proxy_auth_header: Option<&str> = None;
         let mut duplicate_proxy_auth = false;
+        let mut seen_tab_header = false;
+        let mut seen_container_header = false;
         let mut header_tab_id: Option<u64> = None;
         let mut header_container_id: Option<&str> = None;
 
@@ -2252,8 +2326,31 @@ fn handle_http_connect(
                 }
                 proxy_auth_header = Some(val);
             } else if name.eq_ignore_ascii_case("x-singularity-tab-id") {
-                header_tab_id = val.parse::<u64>().ok();
-            } else if name.eq_ignore_ascii_case("x-singularity-container-id") && !val.is_empty() {
+                if seen_tab_header {
+                    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                    return Ok(());
+                }
+                seen_tab_header = true;
+                match val.parse::<u64>() {
+                    Ok(tid) => header_tab_id = Some(tid),
+                    Err(_) => {
+                        stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                        return Ok(());
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("x-singularity-container-id") {
+                if seen_container_header
+                    || val.is_empty()
+                    || val.len() > 512
+                    || val.contains(':')
+                    || val.contains('=')
+                    || val.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?;
+                    return Ok(());
+                }
+                seen_container_header = true;
                 header_container_id = Some(val);
             }
         }
@@ -2278,8 +2375,16 @@ fn handle_http_connect(
             }
         }
 
-        let effective_tab_id = ctx.tab_id.or(header_tab_id);
-        let effective_container_id = ctx.container_id.as_deref().or(header_container_id);
+        // Under authentication, never allow X-Singularity-* headers to supply or spoof
+        // missing `:t=` / `:c=` routing context.
+        let (effective_tab_id, effective_container_id) = if state.require_auth {
+            (ctx.tab_id, ctx.container_id.as_deref())
+        } else {
+            (
+                ctx.tab_id.or(header_tab_id),
+                ctx.container_id.as_deref().or(header_container_id),
+            )
+        };
 
         // Strictly enforce Split-Tunnel Policy + AtomicSocketKillSwitch
         let decision = match authorize_and_route(
@@ -2383,9 +2488,23 @@ fn authorize_and_route(
     Ok(decision)
 }
 
+fn is_self_loop_ip(ip: IpAddr) -> bool {
+    let norm = normalize_ip(ip);
+    norm.is_loopback() || norm.is_unspecified()
+}
+
+fn is_local_loopback_hostname(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    h.eq_ignore_ascii_case("localhost")
+        || h.eq_ignore_ascii_case("ip6-localhost")
+        || h.eq_ignore_ascii_case("ip6-loopback")
+        || (h.len() > ".localhost".len()
+            && h[h.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+}
+
 fn is_self_bridge_addr(state: &BridgeSharedState, addr: SocketAddr) -> bool {
     let bound = state.bound_port.load(Ordering::Acquire);
-    bound != 0 && addr.port() == bound && normalize_ip(addr.ip()).is_loopback()
+    bound != 0 && addr.port() == bound && is_self_loop_ip(addr.ip())
 }
 
 fn ensure_not_self_proxy_host(
@@ -2403,8 +2522,8 @@ fn ensure_not_self_proxy_host(
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed)
         .trim_end_matches('.');
-    let is_loopback_target = unbracketed.eq_ignore_ascii_case("localhost")
-        || parse_host_ip(unbracketed).is_some_and(|ip| normalize_ip(ip).is_loopback());
+    let is_loopback_target = is_local_loopback_hostname(unbracketed)
+        || parse_host_ip(unbracketed).is_some_and(is_self_loop_ip);
     if is_loopback_target {
         state.blocked_requests.fetch_add(1, Ordering::Relaxed);
         return Err(io::Error::new(
@@ -2415,12 +2534,26 @@ fn ensure_not_self_proxy_host(
     Ok(())
 }
 
+fn check_relay_permitted(state: Option<&BridgeSharedState>) -> io::Result<()> {
+    if let Some(s) = state {
+        if !is_relay_permitted(s) {
+            s.blocked_requests.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Kill-switch or bridge shutdown engaged during upstream dial",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn dial_upstream(
     state: &BridgeSharedState,
     decision: &RouteDecision,
     dest_host: &str,
     dest_port: u16,
 ) -> io::Result<TcpStream> {
+    check_relay_permitted(Some(state))?;
     match decision {
         RouteDecision::Blocked { reason } => {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, reason.clone()))
@@ -2439,7 +2572,14 @@ fn dial_upstream(
             }
             ensure_not_self_proxy_host(state, socks5h_host, *socks5h_port)?;
             let auth = Some((stream_isolation_key.as_str(), stream_isolation_key.as_str()));
-            dial_via_upstream_socks5h(socks5h_host, *socks5h_port, auth, dest_host, dest_port)
+            dial_via_upstream_socks5h_inner(
+                Some(state),
+                socks5h_host,
+                *socks5h_port,
+                auth,
+                dest_host,
+                dest_port,
+            )
         }
         RouteDecision::ProxyProfile { profile_name, .. } => {
             let profile = state
@@ -2473,6 +2613,7 @@ fn dial_upstream(
                     host,
                     port,
                     username,
+                    encrypted_password_ref,
                     ..
                 } => {
                     if !is_valid_proxy_host(host) || *port == 0 {
@@ -2483,12 +2624,27 @@ fn dial_upstream(
                         ));
                     }
                     ensure_not_self_proxy_host(state, host, *port)?;
+                    if encrypted_password_ref.is_some() {
+                        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Upstream proxy encrypted_password_ref cannot be resolved without a vault secret resolver (fail-closed)",
+                        ));
+                    }
                     match scheme {
                         ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
                             let auth = username.as_deref().map(|u| (u, ""));
-                            dial_via_upstream_socks5h(host, *port, auth, dest_host, dest_port)
+                            dial_via_upstream_socks5h_inner(
+                                Some(state),
+                                host,
+                                *port,
+                                auth,
+                                dest_host,
+                                dest_port,
+                            )
                         }
-                        ProxyScheme::Socks4 => dial_via_upstream_socks4a(
+                        ProxyScheme::Socks4 => dial_via_upstream_socks4a_inner(
+                            Some(state),
                             host,
                             *port,
                             username.as_deref().unwrap_or(""),
@@ -2496,7 +2652,20 @@ fn dial_upstream(
                             dest_port,
                         ),
                         ProxyScheme::Http => {
-                            dial_via_upstream_http_connect(host, *port, dest_host, dest_port)
+                            if username.is_some() {
+                                state.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "Upstream HTTP CONNECT authentication requires a vault secret resolver (fail-closed)",
+                                ));
+                            }
+                            dial_via_upstream_http_connect_inner(
+                                Some(state),
+                                host,
+                                *port,
+                                dest_host,
+                                dest_port,
+                            )
                         }
                         ProxyScheme::Https => Err(io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -2523,7 +2692,13 @@ fn dial_upstream(
                         "Refusing self-loop dial to local LoopbackProxyBridge listener",
                     ));
                 }
-                dial_via_upstream_socks5h_addr(socks_addr, None, dest_host, dest_port)
+                dial_via_upstream_socks5h_addr_inner(
+                    Some(state),
+                    socks_addr,
+                    None,
+                    dest_host,
+                    dest_port,
+                )
             } else {
                 state.blocked_requests.fetch_add(1, Ordering::Relaxed);
                 Err(io::Error::new(
@@ -2539,7 +2714,8 @@ fn dial_upstream(
     }
 }
 
-fn connect_first_addr(
+fn connect_first_addr_checked(
+    state: Option<&BridgeSharedState>,
     addrs: impl IntoIterator<Item = SocketAddr>,
     empty_msg: &'static str,
     nodelay: bool,
@@ -2547,6 +2723,7 @@ fn connect_first_addr(
     let deadline = Instant::now() + UPSTREAM_CONNECT_TIMEOUT;
     let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, empty_msg);
     for addr in addrs.into_iter().take(MAX_CONNECT_ADDRS) {
+        check_relay_permitted(state)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             last_err = io::Error::new(io::ErrorKind::TimedOut, "upstream dial budget exhausted");
@@ -2570,13 +2747,7 @@ fn dial_direct_checked(
     dest_host: &str,
     dest_port: u16,
 ) -> io::Result<TcpStream> {
-    if !is_relay_permitted(state) {
-        state.blocked_requests.fetch_add(1, Ordering::Relaxed);
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Kill-switch or bridge shutdown engaged before direct dial",
-        ));
-    }
+    check_relay_permitted(Some(state))?;
     let kill_switch = &state.kill_switch;
     let resolved_addrs: Vec<SocketAddr> = if kill_switch.is_block_lan_rfc1918() {
         let verified_ips = kill_switch
@@ -2593,6 +2764,8 @@ fn dial_direct_checked(
         (dest_host, dest_port).to_socket_addrs()?.collect()
     };
 
+    check_relay_permitted(Some(state))?;
+
     if resolved_addrs
         .iter()
         .any(|&addr| is_self_bridge_addr(state, addr))
@@ -2604,7 +2777,7 @@ fn dial_direct_checked(
         ));
     }
 
-    connect_first_addr(resolved_addrs, "No resolved addresses", true)
+    connect_first_addr_checked(Some(state), resolved_addrs, "No resolved addresses", true)
 }
 
 /// Validates that a destination hostname/IP contains no ASCII control characters
@@ -2627,20 +2800,48 @@ fn is_relay_permitted(state: &BridgeSharedState) -> bool {
         && (!state.kill_switch.is_strict_enabled() || state.kill_switch.is_tunnel_established())
 }
 
-fn connect_proxy_tcp(proxy_host: &str, proxy_port: u16) -> io::Result<TcpStream> {
+fn connect_proxy_tcp_inner(
+    state: Option<&BridgeSharedState>,
+    proxy_host: &str,
+    proxy_port: u16,
+) -> io::Result<TcpStream> {
+    check_relay_permitted(state)?;
     let trimmed = proxy_host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return TcpStream::connect_timeout(&SocketAddr::new(ip, proxy_port), UPSTREAM_CONNECT_TIMEOUT);
+        let addr = SocketAddr::new(ip, proxy_port);
+        if let Some(s) = state {
+            if is_self_bridge_addr(s, addr) {
+                s.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing self-loop dial to local LoopbackProxyBridge listener",
+                ));
+            }
+        }
+        check_relay_permitted(state)?;
+        return TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT);
     }
-    connect_first_addr(
-        (unbracketed, proxy_port).to_socket_addrs()?,
-        "Upstream proxy unresolvable",
-        false,
-    )
+    let resolved: Vec<SocketAddr> = (unbracketed, proxy_port).to_socket_addrs()?.collect();
+    check_relay_permitted(state)?;
+    if let Some(s) = state {
+        if resolved.iter().any(|&addr| is_self_bridge_addr(s, addr)) {
+            s.blocked_requests.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing self-loop dial to local LoopbackProxyBridge listener",
+            ));
+        }
+    }
+    connect_first_addr_checked(state, resolved, "Upstream proxy unresolvable", false)
+}
+
+#[cfg(test)]
+fn connect_proxy_tcp(proxy_host: &str, proxy_port: u16) -> io::Result<TcpStream> {
+    connect_proxy_tcp_inner(None, proxy_host, proxy_port)
 }
 
 fn configure_handshake_stream(stream: &TcpStream) {
@@ -2651,7 +2852,8 @@ fn configure_handshake_stream(stream: &TcpStream) {
 
 /// Outbound SOCKS5h client handshake (RFC 1928 + optional RFC 1929) always transmitting hostnames
 /// as `ATYP = 0x03` so `.onion` and proxied DNS names NEVER resolve locally.
-fn dial_via_upstream_socks5h(
+fn dial_via_upstream_socks5h_inner(
+    state: Option<&BridgeSharedState>,
     proxy_host: &str,
     proxy_port: u16,
     credentials: Option<(&str, &str)>,
@@ -2664,11 +2866,23 @@ fn dial_via_upstream_socks5h(
             "Invalid destination host or port for upstream SOCKS5h",
         ));
     }
-    let stream = connect_proxy_tcp(proxy_host, proxy_port)?;
-    handshake_upstream_socks5h_stream(stream, credentials, dest_host, dest_port)
+    let stream = connect_proxy_tcp_inner(state, proxy_host, proxy_port)?;
+    handshake_upstream_socks5h_stream(state, stream, credentials, dest_host, dest_port)
 }
 
-fn dial_via_upstream_socks5h_addr(
+#[cfg(test)]
+fn dial_via_upstream_socks5h(
+    proxy_host: &str,
+    proxy_port: u16,
+    credentials: Option<(&str, &str)>,
+    dest_host: &str,
+    dest_port: u16,
+) -> io::Result<TcpStream> {
+    dial_via_upstream_socks5h_inner(None, proxy_host, proxy_port, credentials, dest_host, dest_port)
+}
+
+fn dial_via_upstream_socks5h_addr_inner(
+    state: Option<&BridgeSharedState>,
     addr: SocketAddr,
     credentials: Option<(&str, &str)>,
     dest_host: &str,
@@ -2680,17 +2894,20 @@ fn dial_via_upstream_socks5h_addr(
             "Invalid destination host or port for upstream SOCKS5h",
         ));
     }
+    check_relay_permitted(state)?;
     let stream = TcpStream::connect_timeout(&addr, UPSTREAM_CONNECT_TIMEOUT)?;
-    handshake_upstream_socks5h_stream(stream, credentials, dest_host, dest_port)
+    handshake_upstream_socks5h_stream(state, stream, credentials, dest_host, dest_port)
 }
 
 fn handshake_upstream_socks5h_stream(
+    state: Option<&BridgeSharedState>,
     mut stream: TcpStream,
     credentials: Option<(&str, &str)>,
     dest_host: &str,
     dest_port: u16,
 ) -> io::Result<TcpStream> {
     configure_handshake_stream(&stream);
+    check_relay_permitted(state)?;
 
     // Greeting: when credentials are provided (e.g. Tor IsolateSOCKSAuth), ONLY offer
     // RFC 1929 Username/Password (0x02) so the upstream cannot downgrade to 0x00 NO AUTH.
@@ -2710,6 +2927,7 @@ fn handshake_upstream_socks5h_stream(
     match method_resp[1] {
         0x00 if credentials.is_none() => {}
         0x02 => {
+            check_relay_permitted(state)?;
             let (user, pass) = credentials.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "Upstream SOCKS5 requires auth")
             })?;
@@ -2747,6 +2965,8 @@ fn handshake_upstream_socks5h_stream(
             ));
         }
     }
+
+    check_relay_permitted(state)?;
 
     // CONNECT request using ATYP=0x03 (remote DNS) for hostnames, or IPv4/IPv6 if literal IP
     let mut req = [0u8; 7 + 255];
@@ -2818,7 +3038,8 @@ fn handshake_upstream_socks5h_stream(
     Ok(stream)
 }
 
-fn dial_via_upstream_http_connect(
+fn dial_via_upstream_http_connect_inner(
+    state: Option<&BridgeSharedState>,
     proxy_host: &str,
     proxy_port: u16,
     dest_host: &str,
@@ -2830,8 +3051,9 @@ fn dial_via_upstream_http_connect(
             "Invalid destination host or port for upstream HTTP CONNECT",
         ));
     }
-    let mut stream = connect_proxy_tcp(proxy_host, proxy_port)?;
+    let mut stream = connect_proxy_tcp_inner(state, proxy_host, proxy_port)?;
     configure_handshake_stream(&stream);
+    check_relay_permitted(state)?;
 
     let trimmed = dest_host.trim();
     let needs_brackets = trimmed.contains(':') && !trimmed.starts_with('[') && !trimmed.ends_with(']');
@@ -2878,7 +3100,7 @@ fn dial_via_upstream_http_connect(
         let mut parts = status_line.split_whitespace();
         let version = parts.next().unwrap_or("");
         let code = parts.next();
-        version.starts_with("HTTP/1.") && code == Some("200")
+        matches!(version, "HTTP/1.0" | "HTTP/1.1") && code == Some("200")
     };
     if !is_http_200 {
         return Err(io::Error::new(
@@ -2887,6 +3109,16 @@ fn dial_via_upstream_http_connect(
         ));
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+fn dial_via_upstream_http_connect(
+    proxy_host: &str,
+    proxy_port: u16,
+    dest_host: &str,
+    dest_port: u16,
+) -> io::Result<TcpStream> {
+    dial_via_upstream_http_connect_inner(None, proxy_host, proxy_port, dest_host, dest_port)
 }
 
 fn write_socks4a_packet(
@@ -2912,7 +3144,8 @@ fn write_socks4a_packet(
 }
 
 /// Outbound SOCKS4 / SOCKS4a client handshake (uses `0.0.0.1` sentinel for remote DNS on hostnames).
-fn dial_via_upstream_socks4a(
+fn dial_via_upstream_socks4a_inner(
+    state: Option<&BridgeSharedState>,
     proxy_host: &str,
     proxy_port: u16,
     user_id: &str,
@@ -2931,8 +3164,9 @@ fn dial_via_upstream_socks4a(
             "Invalid control or NUL byte in upstream SOCKS4a user_id",
         ));
     }
-    let mut stream = connect_proxy_tcp(proxy_host, proxy_port)?;
+    let mut stream = connect_proxy_tcp_inner(state, proxy_host, proxy_port)?;
     configure_handshake_stream(&stream);
+    check_relay_permitted(state)?;
 
     let max_len = 10 + user_id.len() + dest_host.len();
     if max_len <= 512 {
@@ -2957,6 +3191,17 @@ fn dial_via_upstream_socks4a(
         ));
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+fn dial_via_upstream_socks4a(
+    proxy_host: &str,
+    proxy_port: u16,
+    user_id: &str,
+    dest_host: &str,
+    dest_port: u16,
+) -> io::Result<TcpStream> {
+    dial_via_upstream_socks4a_inner(None, proxy_host, proxy_port, user_id, dest_host, dest_port)
 }
 
 #[cfg(windows)]
@@ -3225,7 +3470,6 @@ fn relay_bidirectional(
     let mut last_activity = Instant::now();
 
     let active_poll_ms = RELAY_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
-    let idle_poll_ms = RELAY_IDLE_POLL_TIMEOUT.as_millis().min(i32::MAX as u128) as i32;
     let flush_counters = |c2u: &mut RelayHalf<'_>, u2c: &mut RelayHalf<'_>| {
         if c2u.batch_bytes > 0 {
             state.bytes_sent.0.fetch_add(c2u.batch_bytes, Ordering::Relaxed);
@@ -3283,18 +3527,9 @@ fn relay_bidirectional(
             break;
         }
 
-        // Keep kill-switch polling fast (250ms) during active traffic and back off to 1000ms
-        // once a tunnel has been idle to avoid excessive wakeup overhead per idle connection.
-        let has_pending_io = c2u.has_pending() || u2c.has_pending();
-        let poll_timeout_ms = if !has_pending_io
-            && Instant::now().saturating_duration_since(last_activity) >= RELAY_IDLE_BACKOFF_AFTER
-        {
-            idle_poll_ms
-        } else {
-            active_poll_ms
-        };
-
-        match sys_poll::poll_fds(&mut fds[..nfds], poll_timeout_ms) {
+        // Cap polling strictly at RELAY_POLL_TIMEOUT (250ms) so kill-switch lockdown and
+        // bridge shutdown always interrupt active and idle tunnels within the documented bound.
+        match sys_poll::poll_fds(&mut fds[..nfds], active_poll_ms) {
             Ok(ready) => {
                 let now = Instant::now();
                 if (c2u.blocked_since.is_some() || u2c.blocked_since.is_some())

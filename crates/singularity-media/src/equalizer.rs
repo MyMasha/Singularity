@@ -791,8 +791,11 @@ impl LoudnessNormalizer {
             // 2. Fixed 64-bucket inline 400 ms mean-square energy ring buffer with exact resummation
             for i in 0..n {
                 let raw_energy = kw_l[i] * kw_l[i] + kw_r[i] * kw_r[i];
+                // Cap stereo K-weighted energy symmetrically at 32.0 (4.0^2 + 4.0^2, matching
+                // DynamicRangeCompressor's +12 dBFS per-channel peak ceiling) so extreme finite
+                // transients (e.g. f32::MAX) cannot wind up the 400 ms window and mute audio.
                 let frame_energy = if raw_energy.is_finite() {
-                    raw_energy.min(1e12)
+                    raw_energy.min(32.0)
                 } else {
                     0.0
                 };

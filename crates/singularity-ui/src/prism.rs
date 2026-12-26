@@ -48,6 +48,8 @@ const MAX_RELEASE_JSON_BYTES: usize = 512 * 1024;
 #[cfg(target_os = "windows")]
 const MAX_SHA256SUMS_BYTES: usize = 128 * 1024;
 #[cfg(target_os = "windows")]
+const MAX_SIG_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "windows")]
 const MAX_PORTABLE_ZIP_BYTES: usize = 96 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 512;
 const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 96 * 1024 * 1024;
@@ -133,6 +135,64 @@ pub struct PrismReleaseAssets {
     pub portable_asset_name: String,
     pub portable_download_url: String,
     pub sha256sums_url: String,
+    pub sha256sums_sig_url: Option<String>,
+}
+
+/// Resolves the pinned Ed25519 signing public key for Prism release verification from
+/// `option_env!("SINGULARITY_PRISM_RELEASE_SIGNING_PUBKEY_HEX")`.
+pub fn resolve_prism_signing_pubkey_hex() -> Option<&'static str> {
+    let candidate = option_env!("SINGULARITY_PRISM_RELEASE_SIGNING_PUBKEY_HEX")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if crate::updater::is_valid_ed25519_pubkey_hex(candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Enforces fail-closed Ed25519 release signature verification for Prism downloads:
+/// - Release builds (`#[cfg(not(debug_assertions))]`) ALWAYS refuse unsigned Prism downloads
+///   unless `SINGULARITY_PRISM_RELEASE_SIGNING_PUBKEY_HEX` is configured at build time.
+/// - Debug/test builds also fail closed unless `allow_unsigned_debug_opt_out` is explicitly enabled
+///   via `SINGULARITY_ALLOW_UNSIGNED_PRISM_DEV=1`.
+pub fn resolve_mandatory_prism_signing_pubkey(
+    configured_pubkey: Option<&str>,
+    allow_unsigned_debug_opt_out: bool,
+) -> Result<Option<String>, String> {
+    if let Some(pk) = configured_pubkey {
+        let trimmed = pk.trim();
+        if !trimmed.is_empty() {
+            if crate::updater::is_valid_ed25519_pubkey_hex(trimmed) {
+                return Ok(Some(trimmed.to_string()));
+            }
+            return Err(
+                "Invalid Prism Ed25519 release signing public key (expected 64 valid hex chars)."
+                    .into(),
+            );
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = allow_unsigned_debug_opt_out;
+        Err(
+            "Unsigned Prism binary downloads are forbidden in release builds: no pinned Ed25519 release signing public key (SINGULARITY_PRISM_RELEASE_SIGNING_PUBKEY_HEX) is configured."
+                .into(),
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        if allow_unsigned_debug_opt_out {
+            Ok(None)
+        } else {
+            Err(
+                "Prism download refused: no pinned Ed25519 release signing public key is configured (set SINGULARITY_PRISM_RELEASE_SIGNING_PUBKEY_HEX at build time, or opt out in debug builds with SINGULARITY_ALLOW_UNSIGNED_PRISM_DEV=1)."
+                    .into(),
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -428,6 +488,7 @@ pub fn parse_prism_release_assets(release_json: &serde_json::Value) -> Result<Pr
 
     let mut portable: Option<(String, String)> = None;
     let mut sums_url: Option<String> = None;
+    let mut sums_sig_url: Option<String> = None;
 
     for asset in assets {
         let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
@@ -442,6 +503,8 @@ pub fn parse_prism_release_assets(release_json: &serde_json::Value) -> Result<Pr
         let lower = name.to_ascii_lowercase();
         if lower == "sha256sums.txt" {
             sums_url = Some(url.to_string());
+        } else if lower == "sha256sums.txt.sig" {
+            sums_sig_url = Some(url.to_string());
         } else if lower.ends_with("-windows-x64-portable.zip")
             || (lower.starts_with("prism-")
                 && lower.contains("windows")
@@ -463,6 +526,7 @@ pub fn parse_prism_release_assets(release_json: &serde_json::Value) -> Result<Pr
         portable_asset_name,
         portable_download_url,
         sha256sums_url,
+        sha256sums_sig_url: sums_sig_url,
     })
 }
 
@@ -670,6 +734,20 @@ fn extract_prism_portable_zip_from_reader<R: Read + Seek>(
     Ok(dest_dir.join("prism.exe"))
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 fn copy_tree_excluding_data(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
     let entries = std::fs::read_dir(src)
@@ -682,26 +760,64 @@ fn copy_tree_excluding_data(src: &Path, dst: &Path) -> Result<(), String> {
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        let meta = entry
-            .metadata()
+        let meta = std::fs::symlink_metadata(&src_path)
             .map_err(|e| format!("Metadata error for {}: {e}", src_path.display()))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Refused symlink or reparse point during Prism copy: {}",
+                src_path.display()
+            ));
+        }
         if meta.is_dir() {
             copy_tree_excluding_data(&src_path, &dst_path)?;
         } else if meta.is_file() {
-            let tmp_dst = dst_path.with_extension("sg_tmp");
-            std::fs::copy(&src_path, &tmp_dst)
-                .map_err(|e| format!("Failed copying {}: {e}", src_path.display()))?;
-            if let Err(rename_err) = std::fs::rename(&tmp_dst, &dst_path) {
-                // On Windows, replacing an existing file via rename can fail if target exists;
-                // remove old target (best-effort) and retry rename.
-                let _ = std::fs::remove_file(&dst_path);
-                if let Err(err2) = std::fs::rename(&tmp_dst, &dst_path) {
-                    let _ = std::fs::remove_file(&tmp_dst);
+            if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_path) {
+                if is_symlink_or_reparse(&dst_meta) {
                     return Err(format!(
-                        "Failed replacing {} ({rename_err}; {err2})",
+                        "Refused replacing symlink or reparse point at {}",
                         dst_path.display()
                     ));
                 }
+            }
+            let mut rnd = [0u8; 16];
+            OsRng.fill_bytes(&mut rnd);
+            let tmp_name = format!(
+                ".{}.{}.{}.sg_tmp",
+                dst_path.file_name().and_then(|n| n.to_str()).unwrap_or("prism"),
+                std::process::id(),
+                hex::encode(rnd)
+            );
+            let tmp_dst = dst.join(tmp_name);
+            let mut src_file = std::fs::File::open(&src_path)
+                .map_err(|e| format!("Failed opening {}: {e}", src_path.display()))?;
+            let open_meta = src_file
+                .metadata()
+                .map_err(|e| format!("Metadata error for {}: {e}", src_path.display()))?;
+            if !open_meta.is_file() {
+                return Err(format!("Refused non-regular file {}", src_path.display()));
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut tmp_file = opts
+                .open(&tmp_dst)
+                .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_dst.display()))?;
+            if let Err(e) = std::io::copy(&mut src_file, &mut tmp_file).and_then(|_| tmp_file.sync_all()) {
+                drop(tmp_file);
+                let _ = std::fs::remove_file(&tmp_dst);
+                return Err(format!("Failed copying {}: {e}", src_path.display()));
+            }
+            drop(tmp_file);
+            if let Err(rename_err) = crate::common::rename_with_windows_retry(&tmp_dst, &dst_path) {
+                let _ = std::fs::remove_file(&tmp_dst);
+                return Err(format!(
+                    "Failed replacing {} ({rename_err})",
+                    dst_path.display()
+                ));
             }
         }
     }
@@ -1201,9 +1317,9 @@ pub fn verify_prism_health(info: &PrismIpcInfo) -> Result<bool, String> {
     Ok(verify_health_proof(&info.token, &challenge, proof))
 }
 
-/// Sends an authenticated message to Prism over `POST /v1/message`, ALWAYS verifying
-/// `GET /v1/health` challenge proof first on the same HTTP/1.1 keep-alive socket (falling
-/// back to a fresh socket if the server closes after `/v1/health`).
+/// Sends an authenticated message to Prism over `POST /v1/message`, strictly verifying
+/// `GET /v1/health` HMAC challenge proof AND sending `POST /v1/message` on the SAME verified
+/// HTTP/1.1 keep-alive socket for every attempt (never retrying on an unverified socket).
 pub fn send_prism_ipc_message(
     info: &PrismIpcInfo,
     payload: &serde_json::Value,
@@ -1212,34 +1328,6 @@ pub fn send_prism_ipc_message(
     if !info.challenge || (info.pid != 0 && !is_prism_ipc_pid_alive(info.pid)) {
         return Err("Prism IPC health challenge verification failed".into());
     }
-    let mut challenge_bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut challenge_bytes);
-    let challenge = hex::encode(challenge_bytes);
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .map_err(|e| format!("Prism IPC connect failed: {e}"))?;
-    let (h_status, h_body, can_reuse) = loopback_http_json_on_stream(
-        &mut stream,
-        info.port,
-        "GET",
-        "/v1/health",
-        &[("X-Prism-Challenge", challenge.as_str())],
-        None,
-        true,
-        Duration::from_millis(1200),
-    )?;
-    let health_ok = h_status == 200
-        && h_body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
-        && h_body.get("app").and_then(|v| v.as_str()).unwrap_or("") == "prism"
-        && h_body
-            .get("proof")
-            .and_then(|v| v.as_str())
-            .is_some_and(|proof| verify_health_proof(&info.token, &challenge, proof));
-    if !health_ok {
-        return Err("Prism IPC health challenge verification failed".into());
-    }
-
     let body_bytes =
         serde_json::to_vec(payload).map_err(|e| format!("Failed serializing Prism message: {e}"))?;
     let auth_header = format!("Bearer {}", info.token);
@@ -1247,7 +1335,43 @@ pub fn send_prism_ipc_message(
         ("Authorization", auth_header.as_str()),
         ("Content-Type", "application/json"),
     ];
-    let (status, resp) = if can_reuse {
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let mut last_err = String::from("Prism IPC health challenge verification failed");
+
+    for attempt in 0..2 {
+        let mut challenge_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut challenge_bytes);
+        let challenge = hex::encode(challenge_bytes);
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+            .map_err(|e| format!("Prism IPC connect failed: {e}"))?;
+        let (h_status, h_body, can_reuse) = loopback_http_json_on_stream(
+            &mut stream,
+            info.port,
+            "GET",
+            "/v1/health",
+            &[("X-Prism-Challenge", challenge.as_str())],
+            None,
+            true,
+            Duration::from_millis(1200),
+        )?;
+        let health_ok = h_status == 200
+            && h_body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+            && h_body.get("app").and_then(|v| v.as_str()).unwrap_or("") == "prism"
+            && h_body
+                .get("proof")
+                .and_then(|v| v.as_str())
+                .is_some_and(|proof| verify_health_proof(&info.token, &challenge, proof));
+        if !health_ok {
+            return Err("Prism IPC health challenge verification failed".into());
+        }
+        if !can_reuse {
+            return Err(
+                "Prism IPC server closed connection after health challenge; refusing unverified POST retry"
+                    .into(),
+            );
+        }
+
         match loopback_http_json_on_stream(
             &mut stream,
             info.port,
@@ -1258,31 +1382,21 @@ pub fn send_prism_ipc_message(
             false,
             read_timeout,
         ) {
-            Ok((st, json, _)) => (st, json),
-            Err(_) => loopback_http_json(
-                info.port,
-                "POST",
-                "/v1/message",
-                &headers,
-                Some(&body_bytes),
-                read_timeout,
-            )?,
+            Ok((status, resp, _)) => {
+                if status != 200 {
+                    return Err(format!("Prism IPC returned HTTP status {status}"));
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                last_err = err;
+                if attempt == 0 {
+                    continue;
+                }
+            }
         }
-    } else {
-        drop(stream);
-        loopback_http_json(
-            info.port,
-            "POST",
-            "/v1/message",
-            &headers,
-            Some(&body_bytes),
-            read_timeout,
-        )?
-    };
-    if status != 200 {
-        return Err(format!("Prism IPC returned HTTP status {status}"));
     }
-    Ok(resp)
+    Err(last_err)
 }
 
 fn spawn_prism_process(exe_path: &Path, background: bool) -> Result<(), String> {
@@ -1555,6 +1669,13 @@ fn winhttp_get_prism_https_bytes(
 
 #[cfg(target_os = "windows")]
 fn install_prism_from_github_blocking(roaming_root: &Path, force_update: bool) -> Result<PrismManagedMeta, String> {
+    let allow_unsigned_dev =
+        std::env::var("SINGULARITY_ALLOW_UNSIGNED_PRISM_DEV").as_deref() == Ok("1");
+    let signing_pubkey = resolve_mandatory_prism_signing_pubkey(
+        resolve_prism_signing_pubkey_hex(),
+        allow_unsigned_dev,
+    )?;
+
     update_tracker(|t| {
         t.installing = true;
         t.progress_pct = 10;
@@ -1605,6 +1726,23 @@ fn install_prism_from_github_blocking(roaming_root: &Path, force_update: bool) -
         20_000,
         MAX_SHA256SUMS_BYTES,
     )?;
+    if let Some(ref pk_hex) = signing_pubkey {
+        let sig_url = assets.sha256sums_sig_url.as_deref().ok_or_else(|| {
+            "Prism release is missing mandatory SHA256SUMS.txt.sig Ed25519 signature.".to_string()
+        })?;
+        let sig_bytes = winhttp_get_prism_https_bytes(
+            sig_url,
+            &[],
+            10_000,
+            20_000,
+            MAX_SIG_BYTES,
+        )?;
+        let sig_str = std::str::from_utf8(&sig_bytes).map_err(|_| {
+            "Prism SHA256SUMS.txt.sig is not valid UTF-8.".to_string()
+        })?;
+        crate::updater::verify_sha256sums_ed25519(&sums_bytes, sig_str, pk_hex)?;
+    }
+
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| "Prism SHA256SUMS.txt is not valid UTF-8".to_string())?;
     let expected_sha256 = parse_sha256sums_for_asset(&sums_text, &assets.portable_asset_name)
@@ -1619,104 +1757,84 @@ fn install_prism_from_github_blocking(roaming_root: &Path, force_update: bool) -
         t.progress_pct = 45;
     });
 
-    let zip_tmp_path = managed_prism_dir(roaming_root).join(format!(
-        ".prism-download-{}.zip.tmp",
-        std::process::id()
+    let prism_dir = managed_prism_dir(roaming_root);
+    std::fs::create_dir_all(&prism_dir)
+        .map_err(|e| format!("Failed creating Prism directory: {e}"))?;
+    let mut tmp_rnd = [0u8; 16];
+    OsRng.fill_bytes(&mut tmp_rnd);
+    let zip_tmp_path = prism_dir.join(format!(
+        ".prism-download-{}-{}.zip.tmp",
+        std::process::id(),
+        hex::encode(tmp_rnd)
     ));
-    if let Some(parent) = zip_tmp_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let reserved = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&zip_tmp_path)
+        .map_err(|e| format!("Failed allocating exclusive Prism temp file: {e}"))?;
+    drop(reserved);
+
+    struct ZipTmpGuard(PathBuf);
+    impl Drop for ZipTmpGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
-    let _ = std::fs::remove_file(&zip_tmp_path);
+    let _zip_guard = ZipTmpGuard(zip_tmp_path.clone());
 
     let stream_res: Result<(), String> = (|| {
-        // Resolve GitHub release redirect hops under the strict HTTPS host allowlist first so
-        // the large ZIP payload is streamed straight to disk on the final CDN host without
-        // buffering 96 MiB in RAM.
+        // Stream every hop straight to disk while validating PRISM_ALLOWED_HOSTS on every redirect
+        // so even an HTTP 200 directly from github.com never buffers 96 MiB in RAM.
         let mut download_url = assets.portable_download_url.clone();
-        if !is_allowed_prism_https_url(&download_url) {
-            return Err("Prism download URL failed strict GitHub HTTPS host allowlist.".into());
-        }
-        let parsed_init = crate::winhttp_client::parse_http_url_parts(&download_url)?;
-        if parsed_init.host.eq_ignore_ascii_case("github.com") {
-            for hop in 0..=MAX_PRISM_REDIRECTS {
-                if !is_allowed_prism_https_url(&download_url) {
-                    return Err("Prism redirect URL failed strict GitHub HTTPS host allowlist.".into());
-                }
-                let resp = crate::winhttp_client::winhttp_get_no_redirect(
+        for hop in 0..=MAX_PRISM_REDIRECTS {
+            if !is_allowed_prism_https_url(&download_url) {
+                return Err("Prism redirect URL failed strict GitHub HTTPS host allowlist.".into());
+            }
+            let (status_code, location) =
+                crate::winhttp_client::winhttp_download_no_redirect_to_file_with_progress(
                     &download_url,
+                    &zip_tmp_path,
                     PRISM_USER_AGENT,
                     &[],
                     15_000,
-                    30_000,
+                    120_000,
                     MAX_PORTABLE_ZIP_BYTES,
+                    |downloaded, total| {
+                        if total > 0 {
+                            let frac = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+                            let pct = (45.0 + frac * 33.0).round() as u8;
+                            update_tracker(|t| t.progress_pct = pct);
+                        }
+                    },
                 )?;
-                if matches!(resp.status_code, 301 | 302 | 303 | 307 | 308) {
-                    if hop >= MAX_PRISM_REDIRECTS {
-                        return Err("Too many redirects while resolving Prism ZIP URL.".into());
-                    }
-                    let loc = resp
-                        .location
-                        .ok_or_else(|| "GitHub redirect missing Location header.".to_string())?;
-                    let resolved = crate::winhttp_client::resolve_http_redirect(&download_url, &loc)
-                        .ok_or_else(|| "Invalid GitHub redirect Location header.".to_string())?;
-                    if !is_allowed_prism_https_url(&resolved) {
-                        return Err(format!("Refused Prism redirect to disallowed host: {resolved}"));
-                    }
-                    download_url = resolved;
-                    let p = crate::winhttp_client::parse_http_url_parts(&download_url)?;
-                    if !p.host.eq_ignore_ascii_case("github.com") {
-                        break;
-                    }
-                    continue;
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                if hop >= MAX_PRISM_REDIRECTS {
+                    return Err("Too many redirects while resolving Prism ZIP URL.".into());
                 }
-                if (200..300).contains(&resp.status_code) {
-                    std::fs::write(&zip_tmp_path, &resp.body)
-                        .map_err(|e| format!("Failed writing Prism ZIP temp file: {e}"))?;
-                    return Ok(());
+                let loc = location
+                    .ok_or_else(|| "GitHub redirect missing Location header.".to_string())?;
+                let resolved = crate::winhttp_client::resolve_http_redirect(&download_url, &loc)
+                    .ok_or_else(|| "Invalid GitHub redirect Location header.".to_string())?;
+                if !is_allowed_prism_https_url(&resolved) {
+                    return Err(format!("Refused Prism redirect to disallowed host: {resolved}"));
                 }
-                return Err(format!(
-                    "GitHub returned HTTP {} while fetching Prism ZIP.",
-                    resp.status_code
-                ));
+                download_url = resolved;
+                continue;
             }
+            return Ok(());
         }
-        crate::winhttp_client::winhttp_download_https_to_file_with_progress(
-            &download_url,
-            &zip_tmp_path,
-            PRISM_USER_AGENT,
-            &[],
-            15_000,
-            120_000,
-            MAX_PORTABLE_ZIP_BYTES,
-            |downloaded, total| {
-                if total > 0 {
-                    let frac = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
-                    let pct = (45.0 + frac * 33.0).round() as u8;
-                    update_tracker(|t| t.progress_pct = pct);
-                }
-            },
-        )
+        Err("Too many redirects while downloading Prism ZIP.".into())
     })();
 
-    if let Err(err) = stream_res {
-        let _ = std::fs::remove_file(&zip_tmp_path);
-        return Err(err);
-    }
+    stream_res?;
 
     update_tracker(|t| {
         t.progress_pct = 78;
         t.stage = "verifying".to_string();
     });
 
-    let sha_ok = match verify_file_sha256(&zip_tmp_path, &expected_sha256) {
-        Ok(ok) => ok,
-        Err(err) => {
-            let _ = std::fs::remove_file(&zip_tmp_path);
-            return Err(err);
-        }
-    };
+    let sha_ok = verify_file_sha256(&zip_tmp_path, &expected_sha256)?;
     if !sha_ok {
-        let _ = std::fs::remove_file(&zip_tmp_path);
         return Err(
             "SHA-256 verification failed for Prism portable ZIP — installation aborted.".into(),
         );
@@ -1728,9 +1846,7 @@ fn install_prism_from_github_blocking(roaming_root: &Path, force_update: bool) -
     });
 
     let dest_dir = managed_prism_dir(roaming_root);
-    let extract_res = extract_prism_portable_zip_from_file(&zip_tmp_path, &dest_dir);
-    let _ = std::fs::remove_file(&zip_tmp_path);
-    let _exe = extract_res?;
+    let _exe = extract_prism_portable_zip_from_file(&zip_tmp_path, &dest_dir)?;
 
     let meta = PrismManagedMeta {
         version: assets.version,
@@ -2074,21 +2190,17 @@ mod tests {
         let seen_requests = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen_requests);
         let handle = std::thread::spawn(move || {
-            let max_conns = if impostor_proof { 1 } else { 2 };
-            for _ in 0..max_conns {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut raw = Vec::new();
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let max_reqs = if impostor_proof { 1 } else { 2 };
+            let mut leftover = Vec::new();
+            for _ in 0..max_reqs {
+                let mut raw = std::mem::take(&mut leftover);
                 let mut buf = [0u8; 4096];
                 let mut expected_total: Option<usize> = None;
                 loop {
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
                     if expected_total.is_none() {
                         if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                             let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
@@ -2107,9 +2219,18 @@ mod tests {
                     }
                     if let Some(tot) = expected_total {
                         if raw.len() >= tot {
+                            leftover = raw.split_off(tot);
                             break;
                         }
                     }
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                if raw.is_empty() {
+                    break;
                 }
                 let req = String::from_utf8_lossy(&raw).into_owned();
                 seen_clone.lock().unwrap().push(req.clone());
@@ -2135,8 +2256,9 @@ mod tests {
                         "proof": proof
                     })
                     .to_string();
+                    let conn_hdr = if impostor_proof { "close" } else { "keep-alive" };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{}",
                         body.len(),
                         body
                     );

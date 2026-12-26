@@ -12,7 +12,7 @@
 //! - Uses an explicit exact-filename allowlist for uninstallation (zero destructive wildcards).
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -50,6 +50,8 @@ pub const UNINSTALL_ALLOWED_EXACT_FILES: &[&str] = &[
     "libEGL.dll",
     "libGLESv2.dll",
     "d3dcompiler_47.dll",
+    "dxcompiler.dll",
+    "dxil.dll",
     "vk_swiftshader.dll",
     "vulkan-1.dll",
     "vk_swiftshader_icd.json",
@@ -79,11 +81,6 @@ pub const RELEASE_SIGNING_PUBKEY_HEX: &str =
 /// Signed release metadata header emitted in `SHA256SUMS.txt` before Ed25519 signing,
 /// cryptographically binding the manifest to its exact release version.
 pub const SHA256SUMS_RELEASE_HEADER_PREFIX: &str = "# Singularity-Release:";
-
-/// Releases strictly newer than this version MUST carry a signed `# Singularity-Release:` header
-/// in `SHA256SUMS.txt` when Ed25519 verification is active, blocking replay of legacy headerless
-/// manifests under a spoofed GitHub API `tag_name`.
-const SIGNED_RELEASE_HEADER_MIN_EXCLUSIVE_VERSION: &str = "3.0.3";
 
 /// Validates that `pubkey_hex` is a well-formed 64-hex-character Ed25519 verifying key.
 pub fn is_valid_ed25519_pubkey_hex(pubkey_hex: &str) -> bool {
@@ -1382,7 +1379,7 @@ pub fn verify_sha256sums_ed25519(
     let signature = Signature::from_bytes(&sig_arr);
 
     verifying_key
-        .verify(sums_bytes, &signature)
+        .verify_strict(sums_bytes, &signature)
         .map_err(|_| "Ed25519 signature verification failed for SHA256SUMS.txt.".to_string())
 }
 
@@ -2071,8 +2068,7 @@ fn download_and_run_verified_setup_installer(
         verify_sha256sums_ed25519(&sums_bytes, sig_str, pk_hex)?;
     }
 
-    let require_signed_header = signing_pubkey.is_some()
-        && is_newer_semver(&latest_tag_raw, SIGNED_RELEASE_HEADER_MIN_EXCLUSIVE_VERSION);
+    let require_signed_header = signing_pubkey.is_some();
     verify_sha256sums_release_binding(
         sums_content,
         &latest_tag_raw,
@@ -2381,8 +2377,7 @@ fn execute_self_update_inner() -> Result<String, String> {
             sig_file.remove_now();
         }
 
-        let require_signed_header = signing_pubkey.is_some()
-            && is_newer_semver(&latest_tag_raw, SIGNED_RELEASE_HEADER_MIN_EXCLUSIVE_VERSION);
+        let require_signed_header = signing_pubkey.is_some();
         verify_sha256sums_release_binding(
             &sums_content,
             &latest_tag_raw,
@@ -2516,6 +2511,8 @@ $allowedFiles = @(
     'libEGL.dll',
     'libGLESv2.dll',
     'd3dcompiler_47.dll',
+    'dxcompiler.dll',
+    'dxil.dll',
     'vk_swiftshader.dll',
     'vulkan-1.dll',
     'vk_swiftshader_icd.json',
@@ -3138,6 +3135,30 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Singularity-se
         assert!(PS_CLEANUP_SCRIPT.contains("$env:SINGULARITY_DEL_DIR"));
         assert!(PS_CLEANUP_SCRIPT.contains("singularity.exe"));
         assert!(PS_CLEANUP_SCRIPT.contains("ReparsePoint"));
+
+        // Keep Rust allowlist and embedded PowerShell cleanup array strictly synchronized (incl. DXC DLLs)
+        let (_, ps_rest) = PS_CLEANUP_SCRIPT
+            .split_once("$allowedFiles = @(")
+            .expect("PS_CLEANUP_SCRIPT must define $allowedFiles");
+        let (ps_body, _) = ps_rest
+            .split_once(')')
+            .expect("PS_CLEANUP_SCRIPT $allowedFiles array must close with ')'");
+        let ps_entries: Vec<&str> = ps_body
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .trim_end_matches(',')
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .collect();
+        assert_eq!(
+            ps_entries.as_slice(),
+            UNINSTALL_ALLOWED_EXACT_FILES,
+            "PS_CLEANUP_SCRIPT $allowedFiles must match UNINSTALL_ALLOWED_EXACT_FILES exactly"
+        );
+        assert!(UNINSTALL_ALLOWED_EXACT_FILES.contains(&"dxcompiler.dll"));
+        assert!(UNINSTALL_ALLOWED_EXACT_FILES.contains(&"dxil.dll"));
 
         // 2. Final interactive MessageBoxW MUST run BEFORE spawning powershell.exe with SINGULARITY_UNINSTALL_PID
         let src = std::fs::read_to_string(

@@ -255,33 +255,66 @@ pub(super) fn ingest_dropped_data_image(
     {
         return Err("Only base64 raster images are allowed".to_string());
     }
-    // Upper bound on base64 length for 50 MB raw image
+    // Upper bound on base64 length for 50 MB raw image.
+    // Stream-decode in 4 KiB stack chunks so whitespace-containing payloads never allocate a
+    // second ~66.7 MiB intermediate buffer, and reject invalid base64 / non-image headers early.
     const MAX_B64_LEN: usize = (MAX_LOCAL_IMAGE_BYTES / 3 + 2) * 4;
     use base64::Engine as _;
-    let bytes = if !b64_raw.bytes().any(|b| b.is_ascii_whitespace()) {
-        if b64_raw.is_empty() || b64_raw.len() > MAX_B64_LEN {
+    let mut bytes = Vec::with_capacity((b64_raw.len().min(MAX_B64_LEN) / 4).saturating_mul(3).min(64 * 1024));
+    let mut in_buf = [0u8; 4096];
+    let mut dec_buf = [0u8; 3072];
+    let mut in_len = 0usize;
+    let mut total_b64 = 0usize;
+    let mut saw_pad = false;
+    let mut checked_magic = false;
+
+    for b in b64_raw.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+        } else if saw_pad || !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+            return Err("Invalid base64 image payload".to_string());
+        }
+        total_b64 += 1;
+        if total_b64 > MAX_B64_LEN {
             return Err("Image data exceeds the 50 MB limit".to_string());
         }
-        base64::engine::general_purpose::STANDARD
-            .decode(b64_raw.as_bytes())
-            .map_err(|_| "Invalid base64 image payload".to_string())?
-    } else {
-        let mut clean_b64 = Vec::with_capacity(b64_raw.len().min(MAX_B64_LEN));
-        for b in b64_raw.bytes() {
-            if !b.is_ascii_whitespace() {
-                if clean_b64.len() >= MAX_B64_LEN {
-                    return Err("Image data exceeds the 50 MB limit".to_string());
-                }
-                clean_b64.push(b);
+        in_buf[in_len] = b;
+        in_len += 1;
+        if in_len == in_buf.len() {
+            let written = base64::engine::general_purpose::STANDARD
+                .decode_slice(&in_buf[..in_len], &mut dec_buf)
+                .map_err(|_| "Invalid base64 image payload".to_string())?;
+            if bytes.len().saturating_add(written) > MAX_LOCAL_IMAGE_BYTES {
+                return Err("Image data exceeds the 50 MB limit".to_string());
             }
+            bytes.extend_from_slice(&dec_buf[..written]);
+            if !checked_magic && bytes.len() >= 128 {
+                if detect_image_magic_mime(&bytes).is_none() {
+                    return Err("Dropped data URL is not a valid raster image".to_string());
+                }
+                checked_magic = true;
+            }
+            in_len = 0;
         }
-        if clean_b64.is_empty() {
+    }
+    if total_b64 == 0 {
+        return Err("Image data exceeds the 50 MB limit".to_string());
+    }
+    if in_len > 0 {
+        if in_len % 4 != 0 {
+            return Err("Invalid base64 image payload".to_string());
+        }
+        let written = base64::engine::general_purpose::STANDARD
+            .decode_slice(&in_buf[..in_len], &mut dec_buf)
+            .map_err(|_| "Invalid base64 image payload".to_string())?;
+        if bytes.len().saturating_add(written) > MAX_LOCAL_IMAGE_BYTES {
             return Err("Image data exceeds the 50 MB limit".to_string());
         }
-        base64::engine::general_purpose::STANDARD
-            .decode(&clean_b64)
-            .map_err(|_| "Invalid base64 image payload".to_string())?
-    };
+        bytes.extend_from_slice(&dec_buf[..written]);
+    }
     if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err("Image data exceeds the 50 MB limit".to_string());
     }
@@ -534,11 +567,14 @@ pub(super) fn is_safe_svg_css(raw_css: &str) -> bool {
     let mut rest = compact.as_str();
     while let Some(pos) = rest.find("url(") {
         let after = &rest[pos + 4..];
-        let trimmed = after.trim_start_matches(&['"', '\''][..]);
-        if !trimmed.starts_with('#') {
+        let Some(close_idx) = after.find(')') else {
+            return false;
+        };
+        let inner = after[..close_idx].trim_matches(&['"', '\''][..]);
+        if inner.is_empty() || !inner.starts_with('#') || !is_fragment_only_svg_ref(inner) {
             return false;
         }
-        rest = after;
+        rest = &after[close_idx + 1..];
     }
     true
 }
@@ -841,7 +877,30 @@ pub(super) fn is_safe_svg(svg: &str) -> bool {
             {
                 return false;
             }
-            if local_attr.eq_ignore_ascii_case("style") && !is_safe_svg_css(attr_val) {
+            let is_css_url_attr = local_attr.eq_ignore_ascii_case("style")
+                || local_attr.eq_ignore_ascii_case("fill")
+                || local_attr.eq_ignore_ascii_case("stroke")
+                || local_attr.eq_ignore_ascii_case("filter")
+                || local_attr.eq_ignore_ascii_case("mask")
+                || local_attr.eq_ignore_ascii_case("clip-path")
+                || local_attr.eq_ignore_ascii_case("marker")
+                || starts_with_icase(local_attr, b"marker-")
+                || local_attr.eq_ignore_ascii_case("cursor")
+                || local_attr.eq_ignore_ascii_case("mask-image")
+                || local_attr.eq_ignore_ascii_case("background")
+                || local_attr.eq_ignore_ascii_case("background-image")
+                || local_attr.eq_ignore_ascii_case("border-image")
+                || local_attr.eq_ignore_ascii_case("shape-outside")
+                || local_attr.eq_ignore_ascii_case("color-profile");
+            if is_css_url_attr
+                && attr_val.as_bytes().iter().any(|&b| {
+                    matches!(
+                        b,
+                        b'(' | b'&' | b'\\' | b'<' | b'/' | b':' | b'@' | b'*' | b'-'
+                    )
+                })
+                && !is_safe_svg_css(attr_val)
+            {
                 return false;
             }
         }

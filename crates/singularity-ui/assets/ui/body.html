@@ -71,6 +71,17 @@
               <polyline points="6 9 12 15 18 9"/>
             </svg>
           </button>
+          <div class="win-caption-controls" id="win-caption-controls" role="group" aria-label="Window controls" data-i18n-aria="win_controls">
+            <button type="button" class="win-caption-btn win-min" title="Minimize" data-i18n-title="win_min" aria-label="Minimize" data-i18n-aria="win_min" data-win-action="minimize">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+            </button>
+            <button type="button" class="win-caption-btn win-max" title="Maximize" data-i18n-title="win_max" aria-label="Maximize" data-i18n-aria="win_max" data-win-action="toggle_maximize">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="0.6"/></svg>
+            </button>
+            <button type="button" class="win-caption-btn win-close" title="Close" data-i18n-title="win_close" aria-label="Close" data-i18n-aria="win_close" data-win-action="close">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><line x1="2.4" y1="2.4" x2="9.6" y2="9.6"/><line x1="9.6" y1="2.4" x2="2.4" y2="9.6"/></svg>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -346,7 +357,7 @@
             <p class="split-picker-sub" data-i18n="split_picker_sub">Enter a URL, search the web, or pick an open tab or bookmark.</p>
           </div>
           <div class="split-picker-search-row">
-            <input id="split-picker-url" class="text-field" type="text" spellcheck="false" placeholder="Search or enter website address..." data-i18n-placeholder="omnibar_placeholder" />
+            <input id="split-picker-url" class="text-field" type="text" spellcheck="false" aria-label="URL or search query for right split pane" placeholder="Search or enter website address..." data-i18n-placeholder="omnibar_placeholder" />
             <button type="button" id="btn-split-picker-go" class="btn-gold" data-i18n="btn_open">Open</button>
           </div>
           <div class="split-picker-section">
@@ -376,13 +387,14 @@
       </div>
 
       <!-- STEP 1 (MANDATORY): LANGUAGE & COLOR THEME -->
+      <div class="tuto-body">
       <div class="tuto-pane active" id="tuto-step-0">
         <div class="tuto-hero-head">
           <img src="/api/logo.png" alt="Singularity Logo" class="welcome-logo" />
           <div>
             <div class="welcome-title" data-i18n="tuto0_title">Welcome to Singularity</div>
             <div class="welcome-sub" data-i18n="tuto0_sub">
-              Choose your display language and color theme to get started. Both selections are required before continuing.
+              Choose your display language, surface mode, and color theme to get started. Language and color theme are required before continuing.
             </div>
           </div>
         </div>
@@ -400,7 +412,7 @@
                 <div style="font-size:11px;color:var(--text-secondary);">Default interface language</div>
               </div>
             </div>
-            <span class="tuto-required-badge" data-lang-check="en"></span>
+            <span class="lang-check-ring" data-lang-check="en" aria-hidden="true"></span>
           </button>
           <button type="button" class="lang-choice-card" data-lang="fr">
             <div style="display:flex;align-items:center;gap:10px;">
@@ -410,12 +422,13 @@
                 <div style="font-size:11px;color:var(--text-secondary);">Interface en français</div>
               </div>
             </div>
-            <span class="tuto-required-badge" data-lang-check="fr"></span>
+            <span class="lang-check-ring" data-lang-check="fr" aria-hidden="true"></span>
           </button>
         </div>
 
         <div class="tuto-step-req-row" style="margin-top:2px;">
           <span class="card-label" data-i18n="tuto0_surface_label">2. Surface Mode</span>
+          <span class="tuto-required-badge optional-default" id="tuto-opt-surface" data-i18n="tuto_optional_default">Default · Optional</span>
         </div>
         <div class="surface-mode-grid" id="onboard-surface-grid">
           <button type="button" class="surface-choice-card selected" data-surface="trou_noir">
@@ -437,9 +450,6 @@
           <span class="tuto-required-badge" id="tuto-req-theme" data-i18n="tuto_required">Required</span>
         </div>
         <div class="theme-gallery-grid" id="tuto-theme-grid"></div>
-        <div id="tuto-mandatory-hint" style="font-size:11.5px;color:var(--gold-bright);text-align:center;" data-i18n="tuto0_hint">
-          Select both a language and a color theme to unlock Continue.
-        </div>
       </div>
 
       <!-- STEP 2 (OPTIONAL): IMPORT OPEN TABS & BOOKMARKS FROM INSTALLED BROWSERS -->
@@ -531,11 +541,18 @@
         </div>
       </div>
 
+      </div><!-- /.tuto-body -->
+
       <div class="tuto-footer">
-        <button type="button" class="btn-subtle" id="btn-tuto-prev" style="visibility:hidden;" data-i18n="btn_back">Back</button>
-        <div style="font-size:11.5px;color:var(--text-muted);" id="tuto-step-label">Step 1 / 3</div>
-        <div style="display:flex;gap:8px;">
-          <button type="button" class="btn-gold" id="btn-tuto-next" disabled>Continue &rarr;</button>
+        <div id="tuto-mandatory-hint" class="tuto-mandatory-hint" role="status" aria-live="polite" data-i18n="tuto0_hint">
+          Select both a language and a color theme to unlock Continue.
+        </div>
+        <div class="tuto-footer-row">
+          <button type="button" class="btn-subtle" id="btn-tuto-prev" style="visibility:hidden;" data-i18n="btn_back">Back</button>
+          <div style="font-size:11.5px;color:var(--text-muted);" id="tuto-step-label">Step 1 / 3</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn-gold" id="btn-tuto-next" disabled>Continue &rarr;</button>
+          </div>
         </div>
       </div>
     </div>
@@ -628,7 +645,9 @@
                 <line x1="20" y1="20" x2="16.35" y2="16.35"/>
               </svg>
               <input id="settings-search" class="sheet-search" type="search"
+                     aria-label="Search settings"
                      placeholder="Search settings"
+                     data-i18n-aria="settings_search_ph"
                      data-i18n-placeholder="settings_search_ph" />
               <button type="button" id="btn-settings-search-clear" class="sg-search-clear" aria-label="Clear search" style="display:none;">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -722,7 +741,7 @@
                   <div class="sg-row-desc" data-i18n="gen_lang_desc">Applies immediately across the browser shell and menus.</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <select id="gen-language-select" class="engine-pill-select">
+                  <select id="gen-language-select" class="engine-pill-select" aria-label="Display language" data-i18n-aria="gen_lang_row">
                     <option value="en">English</option>
                     <option value="fr">Français</option>
                   </select>
@@ -734,7 +753,7 @@
                   <div class="sg-row-desc" data-i18n="gen_engine_desc">Used in the address bar and New Tab search box.</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <select id="gen-engine-select" class="engine-pill-select">
+                  <select id="gen-engine-select" class="engine-pill-select" aria-label="Default search engine" data-i18n-aria="gen_engine_row">
                     <option value="ecosia">Ecosia</option>
                     <option value="google">Google</option>
                     <option value="brave">Brave Search</option>
@@ -754,7 +773,7 @@
                   <div class="sg-row-desc" data-i18n="gen_private_engine_desc">Used in Private Windows and ephemeral sessions.</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <select id="gen-private-engine-select" class="engine-pill-select">
+                  <select id="gen-private-engine-select" class="engine-pill-select" aria-label="Private browsing search engine" data-i18n-aria="gen_private_engine_row">
                     <option value="ddg">DuckDuckGo</option>
                     <option value="startpage">Startpage</option>
                     <option value="brave">Brave Search</option>
@@ -788,9 +807,9 @@
                 <div class="sg-row-desc" data-i18n="gen_custom_engines_desc">Type a keyword followed by a space in the address bar (e.g. mdn fetch) to search directly with any engine.</div>
                 <div id="sg-custom-engines-list" style="display:flex;flex-direction:column;gap:6px;"></div>
                 <div class="sg-inline-form" style="flex-wrap:wrap;gap:8px;margin-top:4px;">
-                  <input id="sg-se-name" class="text-field" style="flex:1;min-width:130px;" type="text" placeholder="Name (e.g. MDN)" data-i18n-placeholder="gen_se_name_ph" />
-                  <input id="sg-se-keyword" class="text-field" style="width:110px;" type="text" placeholder="Keyword (mdn)" data-i18n-placeholder="gen_se_kw_ph" />
-                  <input id="sg-se-url" class="text-field" style="flex:2;min-width:220px;" type="url" placeholder="https://example.com/search?q=%s" data-i18n-placeholder="gen_se_url_ph" />
+                  <input id="sg-se-name" class="text-field" style="flex:1;min-width:130px;" type="text" aria-label="Search engine name" placeholder="Name (e.g. MDN)" data-i18n-placeholder="gen_se_name_ph" />
+                  <input id="sg-se-keyword" class="text-field" style="width:110px;" type="text" aria-label="Search engine keyword" placeholder="Keyword (mdn)" data-i18n-placeholder="gen_se_kw_ph" />
+                  <input id="sg-se-url" class="text-field" style="flex:2;min-width:220px;" type="url" aria-label="Search engine URL template" placeholder="https://example.com/search?q=%s" data-i18n-placeholder="gen_se_url_ph" />
                   <button type="button" id="btn-se-add" class="btn-gold sg-btn-sm" data-i18n="btn_se_add">Add engine</button>
                 </div>
               </div>
@@ -827,8 +846,8 @@
                 </div>
                 <div id="ram-custom-row" class="sg-inline-form" style="display:none;">
                   <span class="sg-inline-label" data-i18n="ram_unload_after">Unload after:</span>
-                  <input id="ram-custom-val" class="text-field sg-mono-input" style="width:86px;text-align:right;" type="number" min="1" max="43200" value="15" />
-                  <select id="ram-custom-unit" class="engine-pill-select">
+                  <input id="ram-custom-val" class="text-field sg-mono-input" style="width:86px;text-align:right;" type="number" min="1" max="43200" value="15" aria-label="Custom tab unload delay" />
+                  <select id="ram-custom-unit" class="engine-pill-select" aria-label="Custom tab unload delay unit">
                     <option value="minutes" selected data-i18n="unit_minutes">minutes</option>
                     <option value="hours" data-i18n="unit_hours">hours</option>
                   </select>
@@ -891,7 +910,7 @@
                   <div class="sg-row-desc" data-i18n="gen_dl_auto_open_desc">Comma-separated safe extensions (e.g. pdf, png, txt — executables are always blocked).</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <input id="gen-dl-auto-open-input" class="text-field sg-mono-input" style="width:190px;" type="text" placeholder="pdf, png, txt" />
+                  <input id="gen-dl-auto-open-input" class="text-field sg-mono-input" style="width:190px;" type="text" aria-label="Auto-open safe file extensions" placeholder="pdf, png, txt" />
                   <button type="button" id="btn-dl-auto-open-save" class="btn-subtle" data-i18n="btn_save">Save</button>
                 </div>
               </div>
@@ -1042,7 +1061,7 @@
                   <div class="sg-row-desc" data-i18n="app_bm_bar_desc">Choose when your quick bookmarks strip is displayed.</div>
                 </div>
                 <div class="sg-row-ctrl">
-                  <select class="engine-pill-select" id="sg-bm-bar-mode" data-setting-key="bookmarks.bar.visibility_mode" data-setting-type="Text">
+                  <select class="engine-pill-select" id="sg-bm-bar-mode" aria-label="Show bookmarks bar" data-i18n-aria="app_bm_bar_title" data-setting-key="bookmarks.bar.visibility_mode" data-setting-type="Text">
                     <option value="new_tab_only" data-i18n="opt_bm_ntp_only">Only on New Tab page</option>
                     <option value="always" data-i18n="opt_bm_always">Always</option>
                     <option value="never" data-i18n="opt_bm_never">Never</option>

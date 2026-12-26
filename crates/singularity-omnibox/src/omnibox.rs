@@ -579,6 +579,7 @@ impl OmniboxScope {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OmniboxInputKind {
     InternalUrl { scheme: String, target: String },
+    LocalFileUrl { path: String },
     ViewSource { inner_url: String },
     DirectUrl { normalized_url: String },
     LocalHostOrIp { normalized_url: String },
@@ -650,31 +651,56 @@ fn classify_omnibox_input_with_fx(
         );
     }
 
-    // 1. view-source:
+    // 1. view-source: (only allow http:// and https:// inner targets; reject file:, javascript:, data:, internal schemes)
     if let Some(rest) = strip_ascii_prefix_ci(trimmed, "view-source:") {
         let inner = rest.trim();
-        let normalized_inner = if inner.contains("://") {
-            inner.to_string()
-        } else if !inner.is_empty() {
-            format!("https://{}", inner)
+        let has_opaque_scheme = inner.find(':').is_some_and(|colon| {
+            let prefix = &inner[..colon];
+            !prefix.is_empty()
+                && !prefix.contains(['/', '?', '#', '\\'])
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        });
+        let normalized_inner = if starts_with_ascii_ci(inner, "http://")
+            || starts_with_ascii_ci(inner, "https://")
+        {
+            Some(inner.to_string())
+        } else if !inner.is_empty() && !has_opaque_scheme && !inner.contains("://") {
+            Some(format!("https://{}", inner))
         } else {
-            String::new()
+            None
         };
+        if let Some(inner_url) = normalized_inner {
+            if !inner_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return (OmniboxInputKind::ViewSource { inner_url }, None);
+            }
+        }
         return (
-            OmniboxInputKind::ViewSource {
-                inner_url: normalized_inner,
+            OmniboxInputKind::SearchQuery {
+                query: trimmed.to_string(),
             },
             None,
         );
     }
 
-    // 2. Internal URLs
+    // 2a. Local file:// kept strictly separate from privileged browser internal URLs
+    if let Some(target) = strip_ascii_prefix_ci(trimmed, "file://") {
+        return (
+            OmniboxInputKind::LocalFileUrl {
+                path: target.to_string(),
+            },
+            None,
+        );
+    }
+
+    // 2b. Internal browser URLs
     for scheme in [
         "browser://",
         "singularity://",
         "about:",
         "chrome://",
-        "file://",
         "edge://",
     ] {
         if let Some(target) = strip_ascii_prefix_ci(trimmed, scheme) {
@@ -798,7 +824,7 @@ fn is_localhost_or_ip_host(host: &str) -> bool {
 }
 
 fn looks_like_localhost_or_ip(s: &str) -> bool {
-    let authority = s.split(['/', '?', '#']).next().unwrap_or(s);
+    let authority = s.split(['/', '?', '#', '\\']).next().unwrap_or(s);
     if authority.starts_with('[') {
         if let Some(end) = authority.find(']') {
             let host = &authority[1..end];
@@ -829,7 +855,7 @@ fn looks_like_domain_url(s: &str) -> bool {
         return false;
     }
     // Reject email addresses
-    let authority = s.split(['/', '?', '#']).next().unwrap_or(s);
+    let authority = s.split(['/', '?', '#', '\\']).next().unwrap_or(s);
     if authority.contains('@') {
         return false;
     }
@@ -910,7 +936,7 @@ pub fn segment_url_for_display(raw_url: &str) -> UrlDisplaySegments {
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
             && !maybe_scheme.contains('.')
             && trimmed[idx + 1..]
-                .split(['/', '?', '#'])
+                .split(['/', '?', '#', '\\'])
                 .next()
                 .and_then(|p| p.parse::<u16>().ok())
                 .is_none()
@@ -931,15 +957,21 @@ pub fn segment_url_for_display(raw_url: &str) -> UrlDisplaySegments {
         (String::new(), trimmed)
     };
 
-    // Split authority from path/query/hash
+    // Split authority from path/query/hash (include `\` per WHATWG special-scheme rules)
     let authority_end = after_scheme
-        .find(['/', '?', '#'])
+        .find(['/', '?', '#', '\\'])
         .unwrap_or(after_scheme.len());
     let authority_raw = &after_scheme[..authority_end];
     let remainder = &after_scheme[authority_end..];
 
     let qh_start = remainder.find(['?', '#']).unwrap_or(remainder.len());
-    let path = remainder[..qh_start].to_string();
+    let path_raw = &remainder[..qh_start];
+    let is_special_scheme = matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp");
+    let path = if is_special_scheme && path_raw.contains('\\') {
+        path_raw.replace('\\', "/")
+    } else {
+        path_raw.to_string()
+    };
     let query_and_hash = remainder[qh_start..].to_string();
 
     // Strip userinfo if present (user:pass@host)
@@ -1041,6 +1073,10 @@ enum CharScript {
     Latin,
     Cyrillic,
     Greek,
+    Armenian,
+    Cherokee,
+    Georgian,
+    Thai,
     Han,
     HiraganaKatakana,
     Hangul,
@@ -1059,6 +1095,10 @@ fn classify_char_script(c: char) -> CharScript {
         }
         0x0400..=0x052F => CharScript::Cyrillic,
         0x0370..=0x03FF | 0x1F00..=0x1FFF => CharScript::Greek,
+        0x0530..=0x058F => CharScript::Armenian,
+        0x13A0..=0x13FF | 0xAB70..=0xABBF => CharScript::Cherokee,
+        0x10A0..=0x10FF => CharScript::Georgian,
+        0x0E00..=0x0E7F => CharScript::Thai,
         0x4E00..=0x9FFF | 0x3400..=0x4DBF => CharScript::Han,
         0x3040..=0x30FF => CharScript::HiraganaKatakana,
         0xAC00..=0xD7AF | 0x1100..=0x11FF => CharScript::Hangul,
@@ -1088,17 +1128,31 @@ fn is_invisible_or_bidi(c: char) -> bool {
         )
 }
 
-/// Checks if a Cyrillic/Greek character is a high-risk Latin homoglyph (skeleton confusable).
+fn is_fullwidth_or_math_confusable(c: char) -> bool {
+    matches!(c as u32, 0xFF01..=0xFF5E | 0x1D400..=0x1D7FF)
+}
+
+/// Checks if a Cyrillic, Greek, Armenian, or Cherokee character is a high-risk Latin homoglyph.
 fn is_latin_confusable_cyrillic_or_greek(c: char) -> bool {
     matches!(
         c,
-        // Cyrillic lookalikes for a, c, e, i, j, o, p, s, x, y, h, k, m, t, v, w
-        'а' | 'с' | 'е' | 'і' | 'ј' | 'о' | 'р' | 'ѕ' | 'х' | 'у' | 'һ' | 'ӏ' | 'ԁ' | 'ɡ'
+        // Cyrillic lookalikes
+        'а' | 'с' | 'е' | 'і' | 'ї' | 'ј' | 'о' | 'р' | 'ѕ' | 'х' | 'у' | 'һ' | 'ӏ' | 'ԁ' | 'ɡ'
+            | 'ө' | 'ү' | 'ԝ' | 'ԛ' | 'ғ' | 'ҽ' | 'ӕ' | 'ҫ' | 'җ' | 'ҳ'
             | 'А' | 'В' | 'С' | 'Е' | 'Н' | 'І' | 'Ј' | 'К' | 'М' | 'О' | 'Р' | 'Ѕ' | 'Т' | 'Х'
             | 'Ү'
             // Greek lookalikes
-            | 'α' | 'ο' | 'ρ' | 'ν' | 'ι' | 'κ' | 'τ' | 'χ' | 'Α' | 'Β' | 'Ε' | 'Ζ' | 'Η' | 'Ι'
-            | 'Κ' | 'Μ' | 'Ν' | 'Ο' | 'Ρ' | 'Τ' | 'Υ' | 'Χ'
+            | 'α' | 'ο' | 'ρ' | 'ν' | 'ι' | 'κ' | 'τ' | 'χ' | 'ε' | 'η' | 'μ' | 'υ' | 'ω' | 'γ'
+            | 'ς' | 'ά' | 'έ' | 'ί' | 'ό' | 'ύ'
+            | 'Α' | 'Β' | 'Ε' | 'Ζ' | 'Η' | 'Ι' | 'Κ' | 'Μ' | 'Ν' | 'Ο' | 'Ρ' | 'Τ' | 'Υ' | 'Χ'
+            // Armenian lookalikes
+            | 'ա' | 'գ' | 'զ' | 'հ' | 'լ' | 'յ' | 'ո' | 'ռ' | 'ս' | 'ց' | 'օ' | 'ք' | 'ֆ'
+            | 'Ա' | 'Լ' | 'Հ' | 'Ս' | 'Ց' | 'Տ' | 'Օ'
+            // Cherokee lookalikes
+            | 'Ꭰ' | 'Ꭱ' | 'Ꭲ' | 'Ꭳ' | 'Ꭴ' | 'Ꭵ' | 'Ꭼ' | 'Ꮋ' | 'Ꭽ' | 'Ꮀ' | 'Ꮃ' | 'Ꮇ'
+            | 'Ꭾ' | 'Ꭿ' | 'Ꮆ' | 'Ꭹ' | 'Ꭺ' | 'Ꭻ' | 'Ꮯ' | 'Ꮲ' | 'Ꮐ' | 'Ꮒ' | 'Ꮓ' | 'Ꮟ'
+            | 'Ꮠ' | 'Ꮡ' | 'Ꮢ' | 'Ꮪ' | 'Ꮩ' | 'Ꮤ' | 'Ꮥ' | 'Ꮮ' | 'Ꮶ' | 'Ꮷ' | 'Ꮸ' | 'Ꮹ'
+            | 'Ꮺ' | 'Ꮻ' | 'Ꮼ' | 'Ꮽ' | 'Ꮾ' | 'Ꮿ' | 'Ᏸ' | 'Ᏹ' | 'Ᏺ' | 'Ᏻ' | 'Ᏼ'
     )
 }
 
@@ -1141,7 +1195,7 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
     let delim_pos = bytes.iter().rposition(|&b| b == b'-');
     let mut idx = if let Some(pos) = delim_pos {
         for &b in &bytes[..pos] {
-            if b >= 0x80 {
+            if !(b.is_ascii_alphanumeric() || b == b'-') {
                 return None;
             }
             output.push(b as char);
@@ -1195,7 +1249,16 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
         i += 1;
     }
 
-    if !decoded_non_ascii {
+    if !decoded_non_ascii || output.is_empty() || output.len() > 63 {
+        return None;
+    }
+    if output[0] == '-' || output[output.len() - 1] == '-' {
+        return None;
+    }
+    if output.iter().any(|&c| {
+        is_invisible_or_bidi(c)
+            || (c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))
+    }) {
         return None;
     }
 
@@ -1203,20 +1266,21 @@ pub fn decode_punycode_label(encoded: &str) -> Option<String> {
 }
 
 fn analyze_idn_host(raw_host: &str) -> (String, bool) {
-    if raw_host.is_empty() {
+    let trimmed_host = raw_host.trim_end_matches('.');
+    if trimmed_host.is_empty() {
         return (String::new(), false);
     }
 
     // Fast path for ordinary ASCII hostnames without punycode labels
-    if raw_host
+    if trimmed_host
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        && !contains_ascii_ci(raw_host, "xn--")
+        && !contains_ascii_ci(trimmed_host, "xn--")
     {
-        return (raw_host.to_ascii_lowercase(), false);
+        return (trimmed_host.to_ascii_lowercase(), false);
     }
 
-    let lower_ascii = raw_host.to_ascii_lowercase();
+    let lower_ascii = trimmed_host.to_ascii_lowercase();
     let mut decoded_host = String::with_capacity(lower_ascii.len());
     let mut suspicious = false;
 
@@ -1225,46 +1289,57 @@ fn analyze_idn_host(raw_host: &str) -> (String, bool) {
         | (1 << (CharScript::HiraganaKatakana as u8))
         | (1 << (CharScript::Hangul as u8));
 
-    for (idx, label) in lower_ascii.split('.').enumerate() {
+    let labels: Vec<&str> = lower_ascii.split('.').collect();
+    let last_idx = labels.len().saturating_sub(1);
+    let mut non_tld_scripts_mask = 0u16;
+
+    for (idx, label) in labels.iter().enumerate() {
         let decoded: Cow<'_, str> = if let Some(puny) = label.strip_prefix("xn--") {
             match decode_punycode_label(puny) {
                 Some(u) => Cow::Owned(u),
                 None => {
                     suspicious = true;
-                    Cow::Borrowed(label)
+                    Cow::Borrowed(*label)
                 }
             }
         } else {
-            Cow::Borrowed(label)
+            Cow::Borrowed(*label)
         };
 
         let mut scripts_mask = 0u16;
-        let mut cyr_or_greek_count = 0usize;
+        let mut confusable_script_count = 0usize;
         let mut confusable_count = 0usize;
 
         for ch in decoded.chars() {
-            if is_invisible_or_bidi(ch) {
+            if is_invisible_or_bidi(ch) || is_fullwidth_or_math_confusable(ch) {
                 suspicious = true;
             }
             let sc = classify_char_script(ch);
             if sc != CharScript::Common {
                 scripts_mask |= 1u16 << (sc as u8);
             }
-            if sc == CharScript::Cyrillic || sc == CharScript::Greek {
-                cyr_or_greek_count += 1;
+            if matches!(
+                sc,
+                CharScript::Cyrillic | CharScript::Greek | CharScript::Armenian | CharScript::Cherokee
+            ) {
+                confusable_script_count += 1;
                 if is_latin_confusable_cyrillic_or_greek(ch) {
                     confusable_count += 1;
                 }
             }
         }
 
-        // Mixed-script detection (allowing Japanese Han + Kana + Latin or Hangul + Latin)
+        // Mixed-script detection per label (allowing Japanese Han + Kana + Latin or Hangul + Latin)
         if scripts_mask.count_ones() > 1 && (scripts_mask & !BENIGN_CJK_LATIN_MASK) != 0 {
             suspicious = true;
         }
+        // Track cross-label script invariants across all non-TLD labels
+        if idx < last_idx || labels.len() == 1 {
+            non_tld_scripts_mask |= scripts_mask;
+        }
 
-        // Whole-script Cyrillic/Greek spoofing of Latin brand names (e.g. "аpple" or pure Cyrillic "аррӏе")
-        if cyr_or_greek_count > 0 && confusable_count == cyr_or_greek_count {
+        // Whole-script spoofing of Latin brand names (Cyrillic/Greek/Armenian/Cherokee)
+        if confusable_script_count > 0 && confusable_count == confusable_script_count {
             suspicious = true;
         }
 
@@ -1272,6 +1347,12 @@ fn analyze_idn_host(raw_host: &str) -> (String, bool) {
             decoded_host.push('.');
         }
         decoded_host.push_str(&decoded);
+    }
+
+    if non_tld_scripts_mask.count_ones() > 1
+        && (non_tld_scripts_mask & !BENIGN_CJK_LATIN_MASK) != 0
+    {
+        suspicious = true;
     }
 
     if suspicious {
@@ -1613,8 +1694,19 @@ impl SearchEngineEntry {
 
     pub fn build_suggest_url(&self, query: &str) -> Option<String> {
         let tmpl = self.suggest_url_template.as_deref()?;
+        if !is_safe_http_template(tmpl) {
+            return None;
+        }
         let encoded = percent_encode_query(query);
         Some(substitute_search_template(tmpl, &encoded))
+    }
+
+    /// Mode-aware variant that suppresses automatic suggest requests in private windows.
+    pub fn build_suggest_url_for_mode(&self, query: &str, is_private: bool) -> Option<String> {
+        if is_private {
+            return None;
+        }
+        self.build_suggest_url(query)
     }
 
     pub fn build_post_body(&self, query: &str) -> Vec<(String, String)> {
@@ -1639,7 +1731,32 @@ fn substitute_search_template(template: &str, encoded_query: &str) -> String {
     } else if template.contains("%s") {
         template.replace("%s", encoded_query)
     } else {
-        format!("{}{}", template, encoded_query)
+        let (base_raw, frag) = match template.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (template, None),
+        };
+        let needs_slash = base_raw
+            .find("://")
+            .is_some_and(|sep| !base_raw[sep + 3..].contains(['/', '?']));
+        let mut out = String::with_capacity(template.len() + encoded_query.len() + 4);
+        out.push_str(base_raw);
+        if needs_slash {
+            out.push('/');
+        }
+        if out.ends_with('?') || out.ends_with('&') || out.ends_with('=') {
+            out.push_str(encoded_query);
+        } else if out.contains('?') {
+            out.push_str("&q=");
+            out.push_str(encoded_query);
+        } else {
+            out.push_str("?q=");
+            out.push_str(encoded_query);
+        }
+        if let Some(f) = frag {
+            out.push('#');
+            out.push_str(f);
+        }
+        out
     }
 }
 
@@ -1735,6 +1852,7 @@ impl SearchEngineRegistry {
         if self.engines.iter().any(|e| e.id == entry.id) {
             return Err(OmniboxError::EngineAlreadyExists(entry.id));
         }
+        validate_search_engine_urls(&entry)?;
         if entry.host.is_none() {
             let seg = segment_url_for_display(&entry.search_url_template);
             if !seg.etld_plus_one.is_empty() {
@@ -1745,7 +1863,14 @@ impl SearchEngineRegistry {
         Ok(())
     }
 
-    pub fn update_engine(&mut self, updated: SearchEngineEntry) -> Result<(), OmniboxError> {
+    pub fn update_engine(&mut self, mut updated: SearchEngineEntry) -> Result<(), OmniboxError> {
+        validate_search_engine_urls(&updated)?;
+        if updated.host.is_none() {
+            let seg = segment_url_for_display(&updated.search_url_template);
+            if !seg.etld_plus_one.is_empty() {
+                updated.host = Some(seg.display_host);
+            }
+        }
         let slot = self
             .engines
             .iter_mut()
@@ -2006,9 +2131,196 @@ pub fn parse_opensearch_xml(xml: &str) -> Result<SearchEngineEntry, OmniboxError
     })
 }
 
+fn validate_search_engine_urls(entry: &SearchEngineEntry) -> Result<(), OmniboxError> {
+    if !is_safe_http_template(&entry.search_url_template) {
+        return Err(OmniboxError::InvalidOpenSearchXml(format!(
+            "invalid search_url_template '{}'",
+            entry.search_url_template
+        )));
+    }
+    if let Some(ref suggest) = entry.suggest_url_template {
+        if !is_safe_http_template(suggest) {
+            return Err(OmniboxError::InvalidOpenSearchXml(format!(
+                "invalid suggest_url_template '{}'",
+                suggest
+            )));
+        }
+    }
+    if let Some(ref favicon) = entry.favicon_url {
+        if !is_safe_http_template(favicon) {
+            return Err(OmniboxError::InvalidOpenSearchXml(format!(
+                "invalid favicon_url '{}'",
+                favicon
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_flexible_ipv4_omni(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut vals = [0u32; 4];
+    let mut len = 0usize;
+    for p in host.split('.') {
+        if len >= 4 || p.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.starts_with('0') && p.len() > 1 {
+            if !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u32::from_str_radix(p, 8).ok()?
+        } else {
+            p.parse::<u32>().ok()?
+        };
+        vals[len] = v;
+        len += 1;
+    }
+    let addr = match &vals[..len] {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+fn is_non_global_ipv4_omni(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || o[0] == 0
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        || o[0] >= 240
+}
+
+fn is_non_global_ipv6_omni(v6: std::net::Ipv6Addr) -> bool {
+    let s = v6.segments();
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return true;
+    }
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        return true;
+    }
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_non_global_ipv4_omni(v4);
+    }
+    if (s[0] & 0xFE00) == 0xFC00 || (s[0] & 0xFFC0) == 0xFE80 || (s[0] & 0xFFC0) == 0xFEC0 {
+        return true;
+    }
+    if s[0] == 0x0064
+        && s[1] == 0xFF9B
+        && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 0x0001)
+    {
+        return true;
+    }
+    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        return true;
+    }
+    if s[0] == 0x2001 && (s[1] == 0x0000 || s[1] == 0x0DB8) {
+        return true;
+    }
+    if s[0] == 0x2002 {
+        let embedded = std::net::Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            s[1] as u8,
+            (s[2] >> 8) as u8,
+            s[2] as u8,
+        );
+        return is_non_global_ipv4_omni(embedded);
+    }
+    false
+}
+
 fn is_safe_http_template(url: &str) -> bool {
-    let t = url.trim();
-    starts_with_ascii_ci(t, "https://") || starts_with_ascii_ci(t, "http://")
+    if url.is_empty()
+        || url.len() > 2048
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let rest = if let Some(r) = strip_ascii_prefix_ci(url, "https://") {
+        r
+    } else if let Some(r) = strip_ascii_prefix_ci(url, "http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let after = &authority[end + 1..];
+        if !after.is_empty() {
+            let Some(p_s) = after.strip_prefix(':') else {
+                return false;
+            };
+            if p_s.is_empty()
+                || !p_s.bytes().all(|b| b.is_ascii_digit())
+                || p_s.parse::<u16>().ok().is_none_or(|p| p == 0)
+            {
+                return false;
+            }
+        }
+        let Ok(v6) = authority[1..end].parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        return !is_non_global_ipv6_omni(v6);
+    } else if let Some((h, p_s)) = authority.rsplit_once(':') {
+        if h.contains(':')
+            || p_s.is_empty()
+            || !p_s.bytes().all(|b| b.is_ascii_digit())
+            || p_s.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    let bare = host.trim_end_matches('.');
+    if bare.is_empty()
+        || bare.eq_ignore_ascii_case("localhost")
+        || ends_with_ascii_ci(bare, ".localhost")
+        || ends_with_ascii_ci(bare, ".local")
+        || bare.eq_ignore_ascii_case("metadata.google.internal")
+    {
+        return false;
+    }
+    if let Some(v4) = parse_flexible_ipv4_omni(bare) {
+        return !is_non_global_ipv4_omni(v4);
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => !is_non_global_ipv4_omni(v4),
+            std::net::IpAddr::V6(v6) => !is_non_global_ipv6_omni(v6),
+        };
+    }
+    bare.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-')
+    })
 }
 
 fn find_xml_tag_end(s: &str) -> Option<usize> {
@@ -5256,6 +5568,21 @@ impl OmniboxEngine {
                     );
                     item.is_bookmark = is_bm;
                     push_owned(&mut candidates, item);
+                }
+                OmniboxInputKind::LocalFileUrl { path } => {
+                    let full = format!("file://{}", path);
+                    let canon_key = canonical_dedup_key_cow(&full).into_owned();
+                    seen_urls.insert(Cow::Owned(canon_key));
+                    push_owned(
+                        &mut candidates,
+                        OmniboxItem::simple(
+                            OmniboxItemKind::NavigateUrl,
+                            full.clone(),
+                            "Local file (restricted)".into(),
+                            Some(full),
+                            9_000.0,
+                        ),
+                    );
                 }
                 OmniboxInputKind::InternalUrl { scheme, target } => {
                     let full = if scheme == "about" {

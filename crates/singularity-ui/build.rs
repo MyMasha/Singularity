@@ -1,6 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Returns `true` for `release`, `dist`, `release-fast`, or any custom profile where
+/// `debug_assertions` is disabled (preventing custom release-inheriting profiles from
+/// bypassing release hardening checks).
+fn is_release_like_profile() -> bool {
+    if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+        return true;
+    }
+    matches!(
+        std::env::var("PROFILE").as_deref(),
+        Ok("release" | "dist" | "release-fast")
+    )
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX");
@@ -24,6 +37,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-env-changed=CEF_PATH");
         println!("cargo:rerun-if-env-changed=CEF_SANDBOX_LIB");
+        println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+        println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MAJOR");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MINOR");
@@ -49,7 +64,6 @@ fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<bool> {
 fn generate_release_ui_templates() {
     println!("cargo:rerun-if-changed=assets/ui/head.html");
     println!("cargo:rerun-if-changed=assets/ui/body.html");
-    println!("cargo:rerun-if-changed=assets/ui/tail.html");
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") else {
         panic!("CARGO_MANIFEST_DIR is unset; cannot generate release UI templates");
     };
@@ -175,9 +189,13 @@ fn find_windows_cef_sandbox_lib() -> Option<PathBuf> {
 
 fn configure_windows_cef_sandbox() {
     println!("cargo:rerun-if-env-changed=SINGULARITY_REQUIRE_CEF_SANDBOX_LIB");
-    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    println!("cargo:rerun-if-env-changed=SINGULARITY_WARN_MISSING_CEF_SANDBOX_LIB");
+    let is_release = is_release_like_profile();
     let is_cef_dox = std::env::var_os("CARGO_FEATURE_CEF_DOX").is_some();
     let require_sandbox_lib = std::env::var("SINGULARITY_REQUIRE_CEF_SANDBOX_LIB")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let warn_missing_sandbox = std::env::var("SINGULARITY_WARN_MISSING_CEF_SANDBOX_LIB")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
     let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
@@ -187,7 +205,9 @@ fn configure_windows_cef_sandbox() {
                 "SINGULARITY_REQUIRE_CEF_SANDBOX_LIB=1 requires MSVC toolchain and cef_sandbox.lib."
             );
         }
-        println!("cargo:warning=Windows CEF sandbox disabled (non-MSVC target).");
+        if require_sandbox_lib || warn_missing_sandbox {
+            println!("cargo:warning=Windows CEF sandbox disabled (non-MSVC target).");
+        }
         return;
     }
 
@@ -215,7 +235,8 @@ fn configure_windows_cef_sandbox() {
         panic!(
             "SINGULARITY_REQUIRE_CEF_SANDBOX_LIB=1 set, but cef_sandbox.lib not found (set CEF_SANDBOX_LIB or CEF_PATH)."
         );
-    } else {
+    } else if require_sandbox_lib || warn_missing_sandbox {
+        // CEF 150 uses CEF_USE_BOOTSTRAP instead of legacy static cef_sandbox.lib; only warn when opted in.
         println!(
             "cargo:warning=cef_sandbox.lib not shipped in this CEF 150 SDK (CEF_USE_BOOTSTRAP replaces static cef_sandbox.lib); building without legacy static cef_sandbox.lib."
         );
@@ -249,11 +270,18 @@ fn pkg_version_quad() -> (String, String) {
 }
 
 fn embed_windows_exe_resources() {
+    let is_release = is_release_like_profile();
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") else {
+        if is_release {
+            panic!("CARGO_MANIFEST_DIR is unset; refusing release/dist build without Windows exe resources.");
+        }
         println!("cargo:warning=CARGO_MANIFEST_DIR is unset; skipping Windows exe resource embedding.");
         return;
     };
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        if is_release {
+            panic!("OUT_DIR is unset; refusing release/dist build without Windows exe resources.");
+        }
         println!("cargo:warning=OUT_DIR is unset; skipping Windows exe resource embedding.");
         return;
     };
@@ -392,7 +420,61 @@ fn embed_windows_exe_resources() {
             println!("cargo:rustc-link-arg-bin=singularity={}", res_path.display());
             return;
         }
+
+        if !cfg!(target_os = "windows") {
+            println!("cargo:rerun-if-env-changed=SINGULARITY_CROSS_CHECK_SKIP_RC");
+        }
+        let allow_cross_check_skip = !cfg!(target_os = "windows")
+            && !is_release
+            && std::env::var("SINGULARITY_CROSS_CHECK_SKIP_RC").as_deref() == Ok("1");
+        if allow_cross_check_skip {
+            println!(
+                "cargo:warning=Skipping Windows .rc compilation during non-Windows debug cross-check (SINGULARITY_CROSS_CHECK_SKIP_RC=1)."
+            );
+            return;
+        }
+        if is_release {
+            panic!(
+                "Failed to compile Windows application manifest resource '{}' with rc.exe or llvm-rc. \
+                 Refusing to build singularity.exe release/dist without embedded asInvoker manifest, \
+                 PerMonitorV2 DPI awareness, icon, and VERSIONINFO.",
+                rc_path.display()
+            );
+        }
+        println!(
+            "cargo:warning=Could not compile Windows exe resources with rc.exe or llvm-rc (skipping windres fallback on MSVC to avoid linking a MinGW .o with lld-link); debug singularity.exe will lack embedded icon, manifest, and version metadata."
+        );
+        return;
     }
+
+    // Non-MSVC Windows targets (`gnullvm` / `gnu`): apply equivalent LLD/MinGW hardening where supported.
+    println!("cargo:rerun-if-env-changed=CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER");
+    println!("cargo:rerun-if-env-changed=CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER");
+    let (supports_dep_load, supports_stack) = probe_mingw_linker_flags();
+    if supports_dep_load {
+        println!("cargo:rustc-link-arg-bin=singularity=-Wl,--dependent-load-flag=0x800");
+    } else if is_release {
+        panic!(
+            "Refusing Windows non-MSVC release/dist build without PE loader /DEPENDENTLOADFLAG:0x800 \
+             anti-DLL-hijacking protection. Build with x86_64-pc-windows-msvc or a MinGW/LLD linker \
+             that supports --dependent-load-flag=0x800."
+        );
+    } else {
+        println!(
+            "cargo:warning=Non-MSVC Windows linker does not advertise --dependent-load-flag; \
+             release/dist builds will be rejected without PE loader DLL hijacking protection."
+        );
+    }
+    if supports_stack {
+        println!("cargo:rustc-link-arg-bin=singularity=-Wl,--stack,8388608");
+    } else if is_release {
+        println!(
+            "cargo:warning=Non-MSVC Windows linker does not advertise --stack; singularity.exe may use a 1 MiB default stack."
+        );
+    }
+    println!(
+        "cargo:warning=Non-MSVC Windows target does not configure /DELAYLOAD:libcef.dll; ensure libcef.dll is deployed alongside singularity.exe."
+    );
 
     let obj_output = out_path.join("singularity_res.o");
     let needs_obj = manifest_changed || rc_changed || !is_output_fresh(&obj_output, &inputs);
@@ -414,7 +496,7 @@ fn embed_windows_exe_resources() {
             .status()
             .is_ok_and(|s| s.success());
 
-        if (!compiled || !obj_output.is_file()) && !icon_line.is_empty() {
+        if (!compiled || !obj_output.is_file()) && !is_release && !icon_line.is_empty() {
             let icon_rc_path = out_path.join("singularity_icon_only.rc");
             if write_if_changed(&icon_rc_path, icon_line.as_bytes()).is_ok() {
                 let _ = std::fs::remove_file(&obj_output);
@@ -437,8 +519,16 @@ fn embed_windows_exe_resources() {
         }
     }
 
+    if is_release {
+        panic!(
+            "No Windows resource compiler (x86_64-w64-mingw32-windres / llvm-windres) compiled '{}'. \
+             Refusing to build singularity.exe release/dist without embedded asInvoker manifest, \
+             PerMonitorV2 DPI awareness, icon, and VERSIONINFO.",
+            rc_path.display()
+        );
+    }
     println!(
-        "cargo:warning=Could not compile Windows exe resources (rc.exe, llvm-rc, and windres unavailable or failed); singularity.exe will lack embedded icon, manifest, and version metadata."
+        "cargo:warning=Could not compile Windows exe resources (windres unavailable or failed); debug singularity.exe will lack embedded icon, manifest, and version metadata."
     );
 }
 
@@ -493,10 +583,18 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
             .map(|e| e.path())
             .filter(|p| p.is_dir())
             .collect();
-        versions.sort_by_key(|p| parse_sdk_version_key(p));
-        versions.reverse();
+        versions.sort_by(|a, b| {
+            parse_sdk_version_key(b)
+                .cmp(&parse_sdk_version_key(a))
+                .then_with(|| b.cmp(a))
+        });
         for ver in versions {
-            for arch in [arch_subdir, "x64"] {
+            let arches: &[&str] = if arch_subdir == "x64" {
+                &["x64"]
+            } else {
+                &[arch_subdir, "x64"]
+            };
+            for arch in arches {
                 let cand = ver.join(arch).join("rc.exe");
                 if cand.is_file() {
                     return Some(cand);
@@ -505,6 +603,54 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn probe_mingw_linker_flags() -> (bool, bool) {
+    let mut candidates: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    for env_var in [
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
+    ] {
+        if let Ok(linker) = std::env::var(env_var) {
+            let trimmed = linker.trim();
+            if !trimmed.is_empty() {
+                candidates.push((PathBuf::from(trimmed), vec!["-Wl,--help"]));
+                candidates.push((PathBuf::from(trimmed), vec!["--help"]));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let llvm_mingw_bin = Path::new(trimmed).join(".cache").join("llvm-mingw").join("bin");
+            candidates.push((
+                llvm_mingw_bin.join("x86_64-w64-mingw32-clang"),
+                vec!["-Wl,--help"],
+            ));
+            candidates.push((
+                llvm_mingw_bin.join("x86_64-w64-mingw32-gcc"),
+                vec!["-Wl,--help"],
+            ));
+        }
+    }
+    candidates.push((PathBuf::from("x86_64-w64-mingw32-clang"), vec!["-Wl,--help"]));
+    candidates.push((PathBuf::from("x86_64-w64-mingw32-gcc"), vec!["-Wl,--help"]));
+    candidates.push((PathBuf::from("x86_64-w64-mingw32-ld"), vec!["--help"]));
+    candidates.push((PathBuf::from("gcc"), vec!["-Wl,--help"]));
+
+    for (bin, args) in candidates {
+        if let Ok(out) = Command::new(&bin).args(&args).output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let dep_load =
+                stdout.contains("--dependent-load-flag") || stderr.contains("--dependent-load-flag");
+            let stack = stdout.contains("--stack") || stderr.contains("--stack");
+            if dep_load || stack || out.status.success() {
+                return (dep_load, stack);
+            }
+        }
+    }
+    (false, false)
 }
 
 fn find_windres_exe() -> Option<PathBuf> {

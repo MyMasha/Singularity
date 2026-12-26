@@ -71,16 +71,19 @@ fn test_app_js_syntax_css_braces_and_html_unique_ids() {
     assert!(assembled.contains("e.stopImmediatePropagation()"));
     assert!(SINGULARITY_UI_HTML.starts_with("<!DOCTYPE html>"));
 
-    // 4. Validate JS syntax using `node --check` if node is available
+    // 4. Validate JS syntax using `node --check` (required)
     let js_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/ui/app.js");
-    if let Ok(output) = Command::new("node").arg("--check").arg(&js_path).output() {
-        assert!(
-            output.status.success(),
-            "node --check failed on app.js:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = Command::new("node")
+        .arg("--check")
+        .arg(&js_path)
+        .output()
+        .expect("node must be installed to run app.js syntax check");
+    assert!(
+        output.status.success(),
+        "node --check failed on app.js:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -291,14 +294,14 @@ const syncViewportToActiveTab = () => {{}};
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for reopenLastClosedTab failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run reopenLastClosedTab behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for reopenLastClosedTab failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -471,8 +474,7 @@ fn test_v3_0_10_extension_shims_for_ublock_and_proton_pass() {
     );
     assert!(
         loop_src.contains("cef_runtime::register_ext_worker_sink_cef(")
-            && (loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef(")
-                || loop_src.contains("cef_runtime::sync_extension_workers_active_tab_cef(")),
+            && loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef("),
         "windows_loop.rs must register the worker sink and sync active tabs to extension workers"
     );
 }
@@ -562,8 +564,7 @@ fn test_v3_0_11_self_healing_ext_shims_cdp_auto_attach_and_zero_churn_tab_switch
         "cef_runtime.rs must pass explicit service_worker filter and handle Target.attachedToTarget + Runtime.runIfWaitingForDebugger"
     );
     assert!(
-        loop_src.contains("sync_extension_workers_active_tab_cef_urgent(")
-            || loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef("),
+        loop_src.contains("cef_runtime::sync_extension_workers_tabs_cef_wait("),
         "ToggleExtensionPopup must trigger urgent zero-debounce worker sync"
     );
 
@@ -724,14 +725,14 @@ const persistOpenTabsIfEnabled = (d) => {{ if (d === false) persistCalls++; }};
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for openUrlInSplitRight failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run openUrlInSplitRight behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for openUrlInSplitRight failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1439,14 +1440,14 @@ for (const [actual, expected] of cases) {{
 }}
 "#
     );
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-06 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-06 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-06 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1487,6 +1488,7 @@ let nextItems = [];
 
 const L = (en, _fr) => en;
 const apiFetch = async (_url) => ({{
+  ok: true,
   headers: {{ get: (k) => (k.toLowerCase() === "x-vault-locked" ? nextHeader : null) }},
   json: async () => nextItems
 }});
@@ -1500,6 +1502,7 @@ const document = {{
   createElement: (tag) => ({{ tag, style: {{}}, textContent: "" }})
 }};
 
+let vaultRefreshInFlight = false;
 {refresh_fn}
 
 (async () => {{
@@ -1529,14 +1532,14 @@ const document = {{
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-26 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-26 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-26 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1658,14 +1661,14 @@ const window = {{
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-01 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-01 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-01 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1802,14 +1805,14 @@ if (document.listenerCount("keydown", true) !== 0) throw new Error("Disconnected
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-05 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-05 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-05 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -1913,14 +1916,14 @@ if (els["v3-popover-panel"].classList.contains("open") || els["v3-overlay-scrim"
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-07 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-07 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-07 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -2021,14 +2024,14 @@ if (popEl.style.bottom !== "auto" || popEl.style.top !== "88px") {{
 }}
 "#
     );
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-11 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-11 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-11 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -2143,14 +2146,14 @@ if (barOpen !== false || editingGroupId !== null) {{
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-16 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-16 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-16 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -2363,14 +2366,14 @@ if (prevented2 || stopped2 || syncCalls.length !== 2) {{
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-02 custom select failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-02 custom select behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-02 custom select failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -2527,14 +2530,14 @@ if (reopened.length !== 1 || !reopened[0].payload.__patch_zoom_only || reopened[
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-14 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-14 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-14 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -2763,14 +2766,14 @@ if (!telemetryCleaned.includes(41)) throw new Error("removeDetachedTabFromList m
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-17 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-17 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-17 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -3088,14 +3091,14 @@ const apiJson = async (url) => {{
 "#
     );
 
-    if let Ok(output) = run_node_script(&probe) {
-        assert!(
-            output.status.success(),
-            "Node behavioral test for BUG-18 failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = run_node_script(&probe)
+        .expect("node must be installed to run BUG-18 behavioral test");
+    assert!(
+        output.status.success(),
+        "Node behavioral test for BUG-18 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -3451,6 +3454,7 @@ function closeOrReturnFromImageViewer() {{
   log.push("closeImageViewer");
 }}
 
+let activeInternalIframeSlug = "";
 {close_helpers}
 window.__v3 = {{ closeInternalPage, closeFindBar, closeAllV3Popups }};
 
@@ -3750,6 +3754,7 @@ const getActiveTab = () => null;
 const isInternalSettingsUrl = () => false;
 const closeTab = () => {{}};
 
+const stopVaultTotpTicker = () => {{}};
 {close_sheet_fn}
 
 {kb_block}
@@ -12066,9 +12071,9 @@ const makeStream = (tracks) => ({{
 }
 
 #[test]
-fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
-    let js = app_js().replace("\r\n", "\n");
-    let css = read_ui_asset("assets/ui/styles.css").replace("\r\n", "\n");
+fn test_v3054_ui_js_popups_white_screen_shutdown_perf_invariants() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
 
     // 1. IS_POPOVER_MODE guards cmd: "ui_ready" and global select upgrades/observers
     assert!(
@@ -12083,15 +12088,11 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
     for (needle, fetch_needle) in [
         ("if (kind === \"extensions\")", "await apiFetch(\"/api/extensions/list\")"),
         ("else if (kind === \"downloads\")", "await apiFetch(\"/api/downloads/list\")"),
-        ("else if (kind === \"media_hub\")", "await apiFetch(\"/api/media/sessions\")"),
-        ("else if (kind === \"qr_code\")", "await apiFetch(\"/api/omnibox/qr?data=\""),
-        ("else if (kind === \"cast\")", "await apiFetch(\"/api/cast/status\")"),
+        ("else if (kind === \"media\")", "await apiFetch(\"/api/media/sessions\")"),
+        ("else if (kind === \"qr\")", "await apiFetch(\"/api/omnibox/qr?data=\""),
+        ("else if (kind === \"cast_page\")", "await apiFetch(\"/api/cast/status\")"),
     ] {
-        let Some(pos) = js.find(fetch_needle) else {
-            panic!("missing async popover fetch `{fetch_needle}` (for {needle})");
-        };
-        let window_start = pos.saturating_sub(600);
-        let ctx = &js[window_start..pos];
+        let ctx = slice_between(&js, needle, fetch_needle);
         assert!(
             ctx.contains("mountLoadingShell("),
             "async popover fetch `{fetch_needle}` must call mountLoadingShell(...) synchronously before awaiting"
@@ -12164,9 +12165,9 @@ fn test_v3054_popups_white_screen_shutdown_perf_invariants() {
 }
 
 #[test]
-fn test_v3056_rapid_tab_switch_white_screen_and_perf_invariants() {
-    let js = app_js().replace("\r\n", "\n");
-    let css = read_ui_asset("assets/ui/styles.css").replace("\r\n", "\n");
+fn test_v3056_ui_js_rapid_tab_switch_white_screen_and_perf_invariants() {
+    let js = app_js();
+    let css = read_ui_asset("assets/ui/styles.css");
 
     // 1. sweepInactiveTabsForRam protects tabs with < 20000ms since lastActiveAt from Stage-3 unload thrash
     let sweep_fn = slice_between(

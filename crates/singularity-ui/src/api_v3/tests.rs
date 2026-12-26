@@ -1881,7 +1881,7 @@ mod bug21_sync_persistence_tests {
         );
         drop(after_join_restart);
 
-        // 6. Private browsing must NOT persist sync_chain.enc on create_chain or join_chain
+        // 6. Private browsing must fail-closed with 403 and NEVER persist sync_chain.enc
         let priv_dir = unique_dir("bug21-sync-private");
         let priv_shell = Arc::new(Mutex::new(
             SingularityBrowserShell::launch_at_dir(priv_dir.clone()).expect("launch private shell"),
@@ -1889,15 +1889,16 @@ mod bug21_sync_persistence_tests {
         priv_shell.lock().unwrap().private_browsing_active = true;
         let priv_create = try_handle_v3_route(&create_req, &HashMap::new(), &priv_shell)
             .expect("private create routed");
-        assert_eq!(priv_create.status, "200 OK");
-        assert!(priv_shell.lock().unwrap().sync_engine.is_some());
+        assert_eq!(priv_create.status, "403 Forbidden");
+        assert!(priv_shell.lock().unwrap().sync_engine.is_none());
         assert!(
             !priv_dir.join("sync_chain.enc").exists(),
             "private browsing create_chain must NOT write sync_chain.enc"
         );
         let priv_join = try_handle_v3_route(&join_req, &HashMap::new(), &priv_shell)
             .expect("private join routed");
-        assert_eq!(priv_join.status, "200 OK");
+        assert_eq!(priv_join.status, "403 Forbidden");
+        assert!(priv_shell.lock().unwrap().sync_engine.is_none());
         assert!(
             !priv_dir.join("sync_chain.enc").exists(),
             "private browsing join_chain must NOT write sync_chain.enc"
@@ -2311,10 +2312,33 @@ mod bug21_sync_persistence_tests {
                 is_builtin: false,
                 host: Some("example.com".into()),
             };
+            let add_err = sh.omnibox.search_engines.add_engine(ssrf_engine);
+            assert!(
+                add_err.is_err(),
+                "add_engine must reject loopback suggest_url_template, got: {:?}",
+                add_err
+            );
+            // Also verify remote_suggest returns disabled: true when a non-HTTPS/local engine template
+            // is absent or unreachable without issuing network requests.
+            let mut http_engine = SearchEngineEntry {
+                id: "ssrf_test".into(),
+                name: "SSRF Test".into(),
+                keyword: "st".into(),
+                search_url_template: "https://example.com/?q={searchTerms}".into(),
+                suggest_url_template: None,
+                method: Default::default(),
+                post_params: Vec::new(),
+                favicon_url: None,
+                show_in_one_off_bar: false,
+                enabled: true,
+                is_builtin: false,
+                host: Some("example.com".into()),
+            };
+            http_engine.suggest_url_template = None;
             sh.omnibox
                 .search_engines
-                .add_engine(ssrf_engine)
-                .expect("add test engine");
+                .add_engine(http_engine)
+                .expect("add test engine without suggest url");
             sh.omnibox
                 .search_engines
                 .set_default_engine("ssrf_test", false)

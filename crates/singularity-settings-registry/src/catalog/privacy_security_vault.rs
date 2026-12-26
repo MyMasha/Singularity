@@ -121,7 +121,7 @@ static MATRIX_01_SECCOMP_SYSCALLS: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "` is invoked (KILL_PROCESS, ERRNO_EPERM, TRAP).",
             default_value: StaticMatrixDefault::Static(V::Text("KILL_PROCESS")),
             constraint: C::AllowedValues(&["KILL_PROCESS", "ERRNO_EPERM", "TRAP_SIGSYS"]),
-            switch_prefix: Some("seccomp-policy-"),
+            switch_prefix: None,
             hot_reloadable: false,
         },
         StaticMatrixAxis {
@@ -158,7 +158,7 @@ static MATRIX_02_CSP_DIRECTIVES: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "` when omitted by origin server.",
             default_value: StaticMatrixDefault::Static(V::Bool(true)),
             constraint: C::Unconstrained,
-            switch_prefix: Some("csp-strict-"),
+            switch_prefix: None,
             hot_reloadable: true,
         },
         StaticMatrixAxis {
@@ -206,7 +206,7 @@ static MATRIX_03_V8_PASSES: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "` inside renderer isolates.",
             default_value: StaticMatrixDefault::Static(V::Bool(true)),
             constraint: C::Unconstrained,
-            switch_prefix: Some("v8-pass-"),
+            switch_prefix: None,
             hot_reloadable: true,
         },
         StaticMatrixAxis {
@@ -253,7 +253,7 @@ static MATRIX_04_CPU_MITIGATIONS: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "`.",
             default_value: StaticMatrixDefault::Static(V::Bool(true)),
             constraint: C::Unconstrained,
-            switch_prefix: Some("cpu-mitigate-"),
+            switch_prefix: None,
             hot_reloadable: false,
         },
         StaticMatrixAxis {
@@ -312,7 +312,7 @@ static MATRIX_05_TLS_AND_CORP_GATES: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "`.",
             default_value: StaticMatrixDefault::Static(V::Bool(true)),
             constraint: C::Unconstrained,
-            switch_prefix: Some("security-gate-"),
+            switch_prefix: None,
             hot_reloadable: true,
         },
         StaticMatrixAxis {
@@ -456,7 +456,7 @@ static MATRIX_06_WEB_APIS: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "` returns spoofed uniform values, deterministic noise, or is blocked.",
             default_value: StaticMatrixDefault::Static(V::Text("spoof_or_noise")),
             constraint: C::AllowedValues(&["allow_native", "spoof_or_noise", "prompt_user", "hard_block"]),
-            switch_prefix: Some("fp-policy-"),
+            switch_prefix: None,
             hot_reloadable: true,
         },
         StaticMatrixAxis {
@@ -506,7 +506,7 @@ static MATRIX_07_HTTP_HEADERS: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "` when crossing eTLD+1 boundaries.",
             default_value: StaticMatrixDefault::Static(V::Bool(true)),
             constraint: C::Unconstrained,
-            switch_prefix: Some("scrub-header-"),
+            switch_prefix: None,
             hot_reloadable: true,
         },
         StaticMatrixAxis {
@@ -600,7 +600,7 @@ static MATRIX_09_STORAGE_BACKENDS: StaticMatrixSpec = StaticMatrixSpec {
             desc_suffix: "` by `(top_frame_site, frame_site)` to eliminate cross-site tracking.",
             default_value: StaticMatrixDefault::Static(V::Bool(true)),
             constraint: C::Unconstrained,
-            switch_prefix: Some("partition-"),
+            switch_prefix: None,
             hot_reloadable: true,
         },
         StaticMatrixAxis {

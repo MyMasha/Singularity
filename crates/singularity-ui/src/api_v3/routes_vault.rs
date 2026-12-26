@@ -14,13 +14,45 @@ use singularity_vault::{
     PasswordGeneratorConfig, SendPayloadType, SingularitySendEnvelope, VaultFolder, VaultItem,
     WordCapitalization, WordlistLanguage,
 };
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const MAX_VAULT_SEND_TEXT_BYTES: usize = 256 * 1024;
 const MAX_VAULT_SEND_TTL_SECS: u64 = 30 * 86_400;
+const MAX_VAULT_IMPORT_BYTES: usize = 512 * 1024;
+const SEND_CREATE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_SEND_CREATE_PER_WINDOW: usize = 3;
+
+fn check_send_create_rate_limit() -> Result<(), HttpResponse> {
+    static WINDOW: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
+    let lock = WINDOW.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut times = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    while times
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) >= SEND_CREATE_WINDOW)
+    {
+        times.pop_front();
+    }
+    if times.len() >= MAX_SEND_CREATE_PER_WINDOW {
+        return Err(err_json(
+            "429 Too Many Requests",
+            "Too many vault send creation requests; please wait a moment",
+        ));
+    }
+    times.push_back(now);
+    Ok(())
+}
+
+fn lock_send_create_kdf() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 /// Validates that both `page_url` and `frame_url` belong to the exact same safe origin
 /// (`https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`).
@@ -42,15 +74,48 @@ fn validate_vault_login_origin(raw: &str) -> Result<String, HttpResponse> {
                 "Invalid credential origin URL: only http:// and https:// URLs are allowed.",
             ));
         }
-    } else if let Some((prefix, _)) = trimmed.split_once(':') {
-        let lower_pref = prefix.trim().to_ascii_lowercase();
-        if matches!(
-            lower_pref.as_str(),
-            "javascript" | "data" | "file" | "blob" | "vbscript" | "about"
-        ) {
+    } else {
+        // Strict allowlist for bare host[:port] values (rejects all URI schemes such as
+        // javascript:, data:, file:, ftp:, custom:, etc.).
+        if trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+        {
             return Err(err_json(
                 "400 Bad Request",
-                "Disallowed URI scheme in credential origin.",
+                "Invalid credential origin host.",
+            ));
+        }
+        let host_ok = if let Some(after_open) = trimmed.strip_prefix('[') {
+            if let Some((addr, tail)) = after_open.split_once(']') {
+                let port_ok = tail.is_empty()
+                    || tail
+                        .strip_prefix(':')
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .is_some_and(|p| p > 0);
+                addr.parse::<std::net::Ipv6Addr>().is_ok() && port_ok
+            } else {
+                false
+            }
+        } else {
+            let (host_part, port_ok) = match trimmed.split_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().is_ok_and(|port| port > 0)),
+                None => (trimmed, true),
+            };
+            !host_part.is_empty()
+                && host_part.len() <= 253
+                && !host_part.starts_with('.')
+                && !host_part.contains("..")
+                && !host_part.contains(':')
+                && port_ok
+                && host_part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        };
+        if !host_ok {
+            return Err(err_json(
+                "400 Bad Request",
+                "Disallowed URI scheme or invalid host in credential origin.",
             ));
         }
     }
@@ -364,13 +429,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                         .unwrap_or_default()
                 }
             };
+            let supplied_password = jstr(&body, "password");
+            let used_pending_password = supplied_password.is_empty() && pending_entry.is_some();
             let password = {
-                let supplied = jstr(&body, "password");
-                if !supplied.is_empty() {
-                    if supplied.len() > 4096 {
+                if !supplied_password.is_empty() {
+                    if supplied_password.len() > 4096 {
                         return Some(err_json("400 Bad Request", "Password exceeds maximum length."));
                     }
-                    Zeroizing::new(supplied.to_string())
+                    Zeroizing::new(supplied_password.to_string())
                 } else if let Some((_, _, _, ref stored_pw)) = pending_entry {
                     stored_pw.clone()
                 } else {
@@ -473,6 +539,23 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                             "400 Bad Request",
                             "Password is required to save credentials.",
                         ));
+                    }
+                    if used_pending_password {
+                        let Some(pending_dom) = pending_entry
+                            .as_ref()
+                            .and_then(|(d, _, _, _)| normalize_vault_domain(d))
+                        else {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Pending prompt is missing a valid domain binding.",
+                            ));
+                        };
+                        if !norm_domain.eq_ignore_ascii_case(&pending_dom) {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "prompt_id does not match the target domain.",
+                            ));
+                        }
                     }
                     let origin_url = {
                         let trimmed_url = raw_url.trim();
@@ -659,6 +742,7 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }))
         }
         "/api/vault/items" => {
+            try_resp!(ctx.require_post());
             let q = ctx.param("q");
             if q.len() > 512 || has_control_chars(q) {
                 return Some(err_json("400 Bad Request", "Invalid vault search query"));
@@ -686,10 +770,13 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 items: Vec<VaultItem>,
                 trashed_count: usize,
             }
-            ok_json(&VaultItemsResp {
-                items,
-                trashed_count: trashed,
-            })
+            HttpResponse::json_secret(
+                "200 OK",
+                &VaultItemsResp {
+                    items,
+                    trashed_count: trashed,
+                },
+            )
         }
         "/api/vault/items/upsert" => {
             let body = try_resp!(ctx.post_json());
@@ -699,18 +786,105 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 let item: VaultItem = try_resp!(deserialize_json(body, "Invalid VaultItem JSON"));
                 try_resp!(validate_nonempty_str(&item.id, "id", 128));
                 try_resp!(validate_bounded_str(&item.name, "name", 512, false));
-                if let singularity_vault::VaultItemKind::Login(ref login) = item.kind {
-                    try_resp!(validate_bounded_str(&login.username, "username", 512, false));
-                    if login.password.len() > 4096 {
-                        return Some(err_json(
-                            "400 Bad Request",
-                            "Password exceeds maximum length.",
-                        ));
+                match item.kind {
+                    singularity_vault::VaultItemKind::Login(ref login) => {
+                        try_resp!(validate_bounded_str(&login.username, "username", 512, false));
+                        if login.password.len() > 4096 {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Password exceeds maximum length.",
+                            ));
+                        }
+                        if login.uris.len() > 32 {
+                            return Some(err_json(
+                                "400 Bad Request",
+                                "Too many login URIs (max 32).",
+                            ));
+                        }
+                        if let Some(ref totp) = login.totp_secret_base32 {
+                            try_resp!(validate_bounded_str(totp, "totp_secret_base32", 256, false));
+                        }
+                        for uri_entry in &login.uris {
+                            let raw_u = uri_entry.uri.trim();
+                            if !raw_u.is_empty() {
+                                let _ = try_resp!(validate_vault_login_origin(raw_u));
+                            }
+                        }
                     }
-                    for uri_entry in &login.uris {
-                        let raw_u = uri_entry.uri.trim();
-                        if !raw_u.is_empty() {
-                            let _ = try_resp!(validate_vault_login_origin(raw_u));
+                    singularity_vault::VaultItemKind::Card(ref card) => {
+                        try_resp!(validate_bounded_str(&card.cardholder_name, "cardholder_name", 256, false));
+                        try_resp!(validate_bounded_str(&card.number, "number", 64, false));
+                        try_resp!(validate_bounded_str(&card.cvv, "cvv", 16, false));
+                        if let Some(ref pin) = card.pin {
+                            try_resp!(validate_bounded_str(pin, "pin", 32, false));
+                        }
+                        if let Some(ref addr) = card.billing_address {
+                            try_resp!(validate_bounded_str(addr, "billing_address", 1024, true));
+                        }
+                        if card.notes.len() > 16_384 {
+                            return Some(err_json("400 Bad Request", "Card notes exceed maximum length."));
+                        }
+                    }
+                    singularity_vault::VaultItemKind::Identity(ref ident) => {
+                        try_resp!(validate_bounded_str(&ident.title, "title", 64, false));
+                        try_resp!(validate_bounded_str(&ident.first_name, "first_name", 256, false));
+                        try_resp!(validate_bounded_str(&ident.middle_name, "middle_name", 256, false));
+                        try_resp!(validate_bounded_str(&ident.last_name, "last_name", 256, false));
+                        try_resp!(validate_bounded_str(&ident.email, "email", 512, false));
+                        try_resp!(validate_bounded_str(&ident.phone, "phone", 128, false));
+                        try_resp!(validate_bounded_str(&ident.company, "company", 256, false));
+                    }
+                    singularity_vault::VaultItemKind::SecureNote(ref note) => {
+                        if note.body.len() > 65_536 {
+                            return Some(err_json("400 Bad Request", "Secure note body exceeds maximum length."));
+                        }
+                    }
+                    singularity_vault::VaultItemKind::SshKey(ref key) => {
+                        if key.private_key_pem.len() > 16_384
+                            || key.public_key_openssh.len() > 8_192
+                            || key.fingerprint_sha256.len() > 256
+                            || key.key_type.len() > 64
+                            || key.notes.len() > 16_384
+                            || key.passphrase.as_deref().is_some_and(|p| p.len() > 1024)
+                        {
+                            return Some(err_json("400 Bad Request", "SSH key fields exceed maximum length."));
+                        }
+                    }
+                    singularity_vault::VaultItemKind::ApiSecret(ref api) => {
+                        try_resp!(validate_bounded_str(&api.service_name, "service_name", 256, false));
+                        if let Some(ref ep) = api.endpoint_url {
+                            if !ep.trim().is_empty() {
+                                let _ = try_resp!(validate_vault_login_origin(ep));
+                            }
+                        }
+                        if api.api_key.len() > 4096
+                            || api.api_secret.as_deref().is_some_and(|s| s.len() > 4096)
+                            || api.access_token.as_deref().is_some_and(|s| s.len() > 8192)
+                            || api.scopes.len() > 64
+                            || api.notes.len() > 16_384
+                        {
+                            return Some(err_json("400 Bad Request", "API secret fields exceed maximum length."));
+                        }
+                    }
+                    singularity_vault::VaultItemKind::License(ref lic) => {
+                        try_resp!(validate_bounded_str(&lic.product_name, "product_name", 256, false));
+                        if lic.license_key.len() > 1024
+                            || lic.licensed_to.len() > 256
+                            || lic.version.as_deref().is_some_and(|s| s.len() > 64)
+                            || lic.registered_email.as_deref().is_some_and(|s| s.len() > 512)
+                            || lic.purchase_date.as_deref().is_some_and(|s| s.len() > 64)
+                            || lic.notes.len() > 16_384
+                        {
+                            return Some(err_json("400 Bad Request", "License fields exceed maximum length."));
+                        }
+                    }
+                    singularity_vault::VaultItemKind::Wifi(ref wifi) => {
+                        try_resp!(validate_bounded_str(&wifi.ssid, "ssid", 128, false));
+                        if wifi.password.len() > 1024
+                            || wifi.security_protocol.len() > 64
+                            || wifi.notes.len() > 16_384
+                        {
+                            return Some(err_json("400 Bad Request", "WiFi fields exceed maximum length."));
                         }
                     }
                 }
@@ -1064,11 +1238,12 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             }
         }
         "/api/vault/generator_history" => {
+            try_resp!(ctx.require_post());
             let _vault_op = lock_vault_op(cfg);
             let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
             shell.touch_vault_activity();
             match shell.vault.generator_history() {
-                Ok(h) => ok_json(&serde_json::json!({ "history": h })),
+                Ok(h) => HttpResponse::json_secret("200 OK", &serde_json::json!({ "history": h })),
                 Err(e) => err_json("423 Locked", e),
             }
         }
@@ -1188,11 +1363,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 digits,
                 algorithm,
             ) {
-                Ok((current, next, remaining)) => ok_json(&serde_json::json!({
-                    "code": current,
-                    "next_code": next,
-                    "remaining_seconds": remaining,
-                })),
+                Ok((current, next, remaining)) => HttpResponse::json_secret(
+                    "200 OK",
+                    &serde_json::json!({
+                        "code": current,
+                        "next_code": next,
+                        "remaining_seconds": remaining,
+                    }),
+                ),
                 Err(e) => err_json("400 Bad Request", e.to_string()),
             }
         }
@@ -1200,21 +1378,63 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
             try_resp!(ctx.require_post());
             let now = unix_now();
             let _vault_op = lock_vault_op(cfg);
-            let has_cached_master = cfg.and_then(|c| c.cached_vault_master()).is_some();
-            let key_zero = {
-                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
-                if !has_cached_master && shell.verified_vault_master_bytes().is_none() {
+            let (needs_promotion, master_bytes) = {
+                let shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
+                let master = cfg
+                    .and_then(|c| c.cached_vault_master())
+                    .or_else(|| {
+                        shell
+                            .verified_vault_master_bytes()
+                            .map(|b| Zeroizing::new(b.to_vec()))
+                    });
+                let Some(master) = master else {
                     return Some(err_json(
                         "500 Internal Server Error",
                         "Vault master key is absent from the session",
                     ));
+                };
+                let has_active_master_slot = shell.vault.dek_slots().iter().any(|s| {
+                    matches!(s.kind, singularity_vault::DekSlotKind::MasterPassword { .. })
+                        && !s.is_destroyed()
+                });
+                (!has_active_master_slot, master)
+            };
+            if needs_promotion {
+                if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                    return Some(err_json(
+                        "500 Internal Server Error",
+                        format!("Failed to prepare vault envelope for recovery key: {}", e),
+                    ));
                 }
+            }
+            let (key_zero, prev_env, prev_kdf) = {
+                let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
+                let prev_kdf = crate::server::extract_vault_kdf_config(&shell);
+                let prev_env = match shell.vault.seal_v2_envelope(now) {
+                    Ok(env) => env,
+                    Err(e) => {
+                        return Some(err_json(
+                            "500 Internal Server Error",
+                            format!("Failed to snapshot vault DEK slots: {}", e),
+                        ));
+                    }
+                };
                 match shell.vault.generate_and_bind_recovery_key(now) {
-                    Ok(key_str) => Zeroizing::new(key_str),
+                    Ok(key_str) => (Zeroizing::new(key_str), prev_env, prev_kdf),
                     Err(e) => return Some(err_json("400 Bad Request", e.to_string())),
                 }
             };
             if let Err(e) = persist_unlocked_vault_off_lock(shell_mutex, cfg, now) {
+                let mut restored = singularity_vault::SingularityVault::new_locked(prev_kdf);
+                if restored
+                    .unlock_v2_envelope_with_master_password(&prev_env, master_bytes.as_slice())
+                    .is_ok()
+                {
+                    let mut shell = lock_shell(shell_mutex);
+                    if !shell.vault.is_locked() {
+                        shell.vault = restored;
+                    }
+                }
                 return Some(err_json(
                     "500 Internal Server Error",
                     format!("Failed to persist recovery key to disk: {}", e),
@@ -1235,10 +1455,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/vault/import_preview" => {
             let body = try_resp!(ctx.post_json());
-            let raw = Zeroizing::new(jstr(&body, "data").to_string());
-            if raw.trim().is_empty() {
-                return Some(err_json("400 Bad Request", "Missing vault import data"));
+            let raw_str = jstr(&body, "data");
+            if raw_str.trim().is_empty() || raw_str.len() > MAX_VAULT_IMPORT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing or oversized vault import data",
+                ));
             }
+            let raw = Zeroizing::new(raw_str.to_string());
             let _vault_op = lock_vault_op(cfg);
             let mut shell = try_resp!(lock_unlocked_vault(shell_mutex, cfg));
             shell.touch_vault_activity();
@@ -1249,10 +1473,14 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
         }
         "/api/vault/import_commit" => {
             let body = try_resp!(ctx.post_json());
-            let raw = Zeroizing::new(jstr(&body, "data").to_string());
-            if raw.trim().is_empty() {
-                return Some(err_json("400 Bad Request", "Missing vault import data"));
+            let raw_str = jstr(&body, "data");
+            if raw_str.trim().is_empty() || raw_str.len() > MAX_VAULT_IMPORT_BYTES {
+                return Some(err_json(
+                    "400 Bad Request",
+                    "Missing or oversized vault import data",
+                ));
             }
+            let raw = Zeroizing::new(raw_str.to_string());
             let strategy = match jstr_or(&body, "strategy", "skip") {
                 "skip" => ConflictResolution::Skip,
                 "overwrite" => ConflictResolution::Overwrite,
@@ -1397,6 +1625,9 @@ fn handle(ctx: &RouteContext<'_>) -> Option<HttpResponse> {
                 .clamp(60, MAX_VAULT_SEND_TTL_SECS);
             let max_views =
                 try_resp!(j_opt_u32(&body, "max_views", 1, "Invalid max_views")).max(1);
+            try_resp!(check_send_create_rate_limit());
+            let _kdf_guard = lock_send_create_kdf();
+            let _vault_op = lock_vault_op(cfg);
             let now = unix_now();
             match SingularitySendEnvelope::seal_with_password(
                 format!("send-{}", now),

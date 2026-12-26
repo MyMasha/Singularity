@@ -30,6 +30,9 @@ impl TomlSettingsSnapshot {
     pub fn from_entries(entries: &[SettingEntry], only_modified: bool) -> Self {
         let mut overrides = BTreeMap::new();
         for entry in entries {
+            if entry.is_sensitive() {
+                continue;
+            }
             if !only_modified || entry.is_modified() {
                 overrides.insert(entry.key.clone(), entry.current_value.clone());
             }
@@ -65,11 +68,13 @@ impl TomlSettingsSnapshot {
             return Self::from_toml_str(raw).map(|snap| (snap, Vec::new()));
         }
 
-        let version = table
-            .get("version")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("1.0.0")
-            .to_string();
+        let version = match table.get("version") {
+            Some(v) => match v.as_str() {
+                Some(s) => s.to_string(),
+                None => return Self::from_toml_str(raw).map(|snap| (snap, Vec::new())),
+            },
+            None => "1.0.0".to_string(),
+        };
 
         let mut overrides = BTreeMap::new();
         let mut corrupted_keys = Vec::new();
@@ -103,9 +108,21 @@ struct TomlSettingsSnapshotRef<'a> {
 fn serialize_toml_ref<'a>(
     entries: impl Iterator<Item = &'a SettingEntry>,
 ) -> Result<String, toml::ser::Error> {
-    let overrides: BTreeMap<&'a str, &'a SettingValue> = entries
-        .map(|entry| (entry.key.as_str(), &entry.current_value))
-        .collect();
+    let mut overrides: BTreeMap<&'a str, &'a SettingValue> = BTreeMap::new();
+    for entry in entries {
+        if entry.is_sensitive() {
+            continue;
+        }
+        if overrides
+            .insert(entry.key.as_str(), &entry.current_value)
+            .is_some()
+        {
+            return Err(<toml::ser::Error as serde::ser::Error>::custom(format!(
+                "duplicate setting key '{}' in TOML export",
+                entry.key
+            )));
+        }
+    }
     toml::to_string_pretty(&TomlSettingsSnapshotRef {
         version: "1.0.0",
         overrides,
@@ -150,18 +167,45 @@ fn push_escaped_sql_literal(out: &mut String, input: &str) {
     }
 }
 
-/// Generates a deterministic SQLite relational transaction script for persisting all settings.
-/// Indexes rows by their stable text `key` (`TEXT PRIMARY KEY`) instead of an unstable
-/// catalog-order numeric ID so catalog updates never corrupt unrelated settings on upsert.
+/// Generates a deterministic SQLite relational transaction script for persisting all settings,
+/// omitting sensitive/secret entries. Indexes rows by their stable text `key` (`TEXT PRIMARY KEY`).
 pub fn export_sqlite_transaction_sql(entries: &[SettingEntry], only_modified: bool) -> String {
     let mut selected: Vec<&SettingEntry> =
         Vec::with_capacity(if only_modified { 16 } else { entries.len() });
     for entry in entries {
+        if entry.is_sensitive() {
+            continue;
+        }
         if !only_modified || entry.is_modified() {
             selected.push(entry);
         }
     }
-    format_sqlite_transaction_sql(selected)
+    match format_sqlite_transaction_sql_checked(selected) {
+        Ok(sql) => sql,
+        Err(err) => {
+            eprintln!("[singularity-storage] ERROR: {}", err);
+            "BEGIN TRANSACTION;\nROLLBACK;\n".to_string()
+        }
+    }
+}
+
+/// Fallible SQLite export that propagates JSON/UTF-8 serialization errors instead of silently
+/// substituting empty strings.
+pub fn export_sqlite_transaction_sql_checked(
+    entries: &[SettingEntry],
+    only_modified: bool,
+) -> Result<String, String> {
+    let mut selected: Vec<&SettingEntry> =
+        Vec::with_capacity(if only_modified { 16 } else { entries.len() });
+    for entry in entries {
+        if entry.is_sensitive() {
+            continue;
+        }
+        if !only_modified || entry.is_modified() {
+            selected.push(entry);
+        }
+    }
+    format_sqlite_transaction_sql_checked(selected)
 }
 
 /// O(M) SQLite transaction export over a pre-indexed set of entry indices.
@@ -169,14 +213,29 @@ pub(crate) fn export_sqlite_transaction_sql_by_indices(
     entries: &[SettingEntry],
     indices: impl IntoIterator<Item = usize>,
 ) -> String {
+    match export_sqlite_transaction_sql_by_indices_checked(entries, indices) {
+        Ok(sql) => sql,
+        Err(err) => {
+            eprintln!("[singularity-storage] ERROR: {}", err);
+            "BEGIN TRANSACTION;\nROLLBACK;\n".to_string()
+        }
+    }
+}
+
+/// Fallible O(M) SQLite transaction export over a pre-indexed set of entry indices.
+pub(crate) fn export_sqlite_transaction_sql_by_indices_checked(
+    entries: &[SettingEntry],
+    indices: impl IntoIterator<Item = usize>,
+) -> Result<String, String> {
     let selected: Vec<&SettingEntry> = indices
         .into_iter()
         .filter_map(|idx| entries.get(idx))
+        .filter(|entry| !entry.is_sensitive())
         .collect();
-    format_sqlite_transaction_sql(selected)
+    format_sqlite_transaction_sql_checked(selected)
 }
 
-fn format_sqlite_transaction_sql(mut selected: Vec<&SettingEntry>) -> String {
+fn format_sqlite_transaction_sql_checked(mut selected: Vec<&SettingEntry>) -> Result<String, String> {
     selected.sort_unstable_by(|a, b| a.key.cmp(&b.key));
 
     let mut sql = String::with_capacity(selected.len() * 260 + 320);
@@ -203,11 +262,18 @@ fn format_sqlite_transaction_sql(mut selected: Vec<&SettingEntry>) -> String {
             },
             other => (other, entry.is_modified()),
         };
-        let raw_json = if serde_json::to_writer(&mut raw_json_buf, value_to_serialize).is_ok() {
-            std::str::from_utf8(&raw_json_buf).unwrap_or("\"\"")
-        } else {
-            "\"\""
-        };
+        serde_json::to_writer(&mut raw_json_buf, value_to_serialize).map_err(|e| {
+            format!(
+                "Failed to serialize SQLite JSON value for key '{}': {}",
+                entry.key, e
+            )
+        })?;
+        let raw_json = std::str::from_utf8(&raw_json_buf).map_err(|e| {
+            format!(
+                "Serialized SQLite JSON for key '{}' is not valid UTF-8: {}",
+                entry.key, e
+            )
+        })?;
         let modified_flag = if is_modified_val { '1' } else { '0' };
         sql.push_str(
             "INSERT INTO singularity_settings (key, category, subsystem, value_json, is_modified) VALUES ('",
@@ -227,7 +293,7 @@ fn format_sqlite_transaction_sql(mut selected: Vec<&SettingEntry>) -> String {
     }
 
     sql.push_str("COMMIT;\n");
-    sql
+    Ok(sql)
 }
 
 #[cfg(test)]
@@ -248,6 +314,8 @@ mod tests {
             constraint: ValueConstraint::Unconstrained,
             chromium_switch: None,
             hot_reloadable: true,
+            sensitive: false,
+            experimental: false,
         }
     }
 

@@ -15,9 +15,11 @@
 //! - Export to JSON (`export_json`) and RFC 4180 CSV (`export_csv`).
 
 use crate::common::{
+    atomic_write_json_purge_backup as common_atomic_write_json_purge_backup,
     atomic_write_with_backup as common_atomic_write_with_backup, backup_path_for,
-    domain_matches_ascii_ci, epoch_day_to_ymd, hex_nibble_from_ascii as hex_nibble, unix_now,
-    unix_u64_to_utc_components as unix_u64_to_utc_parts, AtomicJsonWriteError,
+    domain_matches_ascii_ci, epoch_day_to_ymd, hex_nibble_from_ascii as hex_nibble,
+    read_file_bounded, unix_now, unix_u64_to_utc_components as unix_u64_to_utc_parts,
+    AtomicJsonWriteError, SyncFlag,
 };
 #[cfg(test)]
 use crate::common::unix_to_utc_components as unix_to_utc_parts;
@@ -32,6 +34,10 @@ pub const HISTORY_WAL_FILENAME: &str = "history_store.wal.jsonl";
 pub const DEFAULT_MAX_VISITS: usize = 100_000;
 pub const JOURNEY_INACTIVITY_WINDOW_SECS: u64 = 45 * 60;
 const HISTORY_SCHEMA_VERSION: u32 = 1;
+const MAX_HISTORY_STORE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_WAL_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_WAL_LINE_BYTES: usize = 64 * 1024;
+const MAX_HISTORY_LOAD_VISITS: usize = 1_000_000;
 
 // ============================================================================
 // Errors
@@ -298,6 +304,8 @@ struct HistoryStoreDiskFormat {
     max_visits: usize,
     next_url_id: u64,
     next_visit_id: u64,
+    #[serde(default)]
+    wal_generation: u64,
     retention: HistoryRetentionPolicy,
     urls: Vec<HistoryUrlRecord>,
     visits: Vec<HistoryVisitRecord>,
@@ -309,6 +317,7 @@ struct HistoryStoreDiskFormatRef<'a> {
     max_visits: usize,
     next_url_id: u64,
     next_visit_id: u64,
+    wal_generation: u64,
     retention: &'a HistoryRetentionPolicy,
     urls: Vec<&'a HistoryUrlRecord>,
     visits: &'a [HistoryVisitRecord],
@@ -316,6 +325,10 @@ struct HistoryStoreDiskFormatRef<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HistoryWalEntry {
+    #[serde(default)]
+    visit_id: Option<u64>,
+    #[serde(default)]
+    generation: Option<u64>,
     url: String,
     title: String,
     #[serde(default)]
@@ -332,6 +345,8 @@ struct HistoryWalEntry {
 
 #[derive(Serialize)]
 struct HistoryWalEntryRef<'a> {
+    visit_id: u64,
+    generation: u64,
     url: &'a str,
     title: &'a str,
     visit_time_unix: u64,
@@ -350,6 +365,7 @@ pub struct HistoryStore {
     pub retention: HistoryRetentionPolicy,
     next_url_id: u64,
     next_visit_id: u64,
+    wal_generation: u64,
     urls: HashMap<u64, HistoryUrlRecord>,
     url_to_id: HashMap<String, u64>,
     visits: Vec<HistoryVisitRecord>,
@@ -358,6 +374,7 @@ pub struct HistoryStore {
     visits_sorted_by_time: bool,
     all_visits_have_urls: bool,
     any_visit_has_search_query: bool,
+    needs_bak_purge: SyncFlag,
 }
 
 impl Default for HistoryStore {
@@ -373,6 +390,7 @@ impl HistoryStore {
             retention: HistoryRetentionPolicy::default(),
             next_url_id: 1,
             next_visit_id: 1,
+            wal_generation: 0,
             urls: HashMap::new(),
             url_to_id: HashMap::new(),
             visits: Vec::new(),
@@ -381,6 +399,7 @@ impl HistoryStore {
             visits_sorted_by_time: true,
             all_visits_have_urls: true,
             any_visit_has_search_query: false,
+            needs_bak_purge: SyncFlag::default(),
         }
     }
 
@@ -420,14 +439,21 @@ impl HistoryStore {
     }
 
     fn read_single_file(path: &Path) -> Result<Self, HistoryStoreError> {
-        let raw = std::fs::read_to_string(path)?;
-        let disk: HistoryStoreDiskFormat = serde_json::from_str(&raw)?;
+        let raw = read_file_bounded(path, MAX_HISTORY_STORE_BYTES)?;
+        let disk: HistoryStoreDiskFormat = serde_json::from_slice(&raw)?;
         if disk.next_url_id == u64::MAX || disk.next_visit_id == u64::MAX {
             return Err(HistoryStoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "history record ID overflow",
             )));
         }
+        if disk.visits.len() > MAX_HISTORY_LOAD_VISITS {
+            return Err(HistoryStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "history visit count exceeds safety limit",
+            )));
+        }
+        let effective_max_visits = disk.max_visits.clamp(100, MAX_HISTORY_LOAD_VISITS);
         let mut urls = HashMap::with_capacity(disk.urls.len());
         let mut url_to_id = HashMap::with_capacity(disk.urls.len());
         let mut max_uid = disk.next_url_id.max(1);
@@ -479,11 +505,12 @@ impl HistoryStore {
             .windows(2)
             .all(|w| (w[0].visit_time_unix, w[0].id) < (w[1].visit_time_unix, w[1].id));
         let any_visit_has_search_query = disk.visits.iter().any(|v| v.search_query.is_some());
-        Ok(Self {
-            max_visits: disk.max_visits.max(100),
+        let mut store = Self {
+            max_visits: effective_max_visits,
             retention: disk.retention,
             next_url_id: max_uid,
             next_visit_id: max_vid,
+            wal_generation: disk.wal_generation,
             urls,
             url_to_id,
             visits: disk.visits,
@@ -492,7 +519,14 @@ impl HistoryStore {
             visits_sorted_by_time,
             all_visits_have_urls,
             any_visit_has_search_query,
-        })
+            needs_bak_purge: SyncFlag::default(),
+        };
+        if store.visit_count() > store.max_visits {
+            store.evict_excess_visits();
+            store.compact_visits();
+            store.reconcile_url_aggregates();
+        }
+        Ok(store)
     }
 
     /// Atomically persists `history_store.json` inside `dir`, rotating the previous version to `.bak`.
@@ -517,11 +551,17 @@ impl HistoryStore {
             max_visits: self.max_visits,
             next_url_id: self.next_url_id,
             next_visit_id: self.next_visit_id,
+            wal_generation: self.wal_generation,
             retention: &self.retention,
             urls: urls_sorted,
             visits: self.active_visits(),
         };
-        atomic_write_with_backup(path, &disk)?;
+        if self.needs_bak_purge.is_set() {
+            atomic_write_json_purge_backup(path, &disk)?;
+            self.needs_bak_purge.clear();
+        } else {
+            atomic_write_with_backup(path, &disk)?;
+        }
         Self::compact_wal(&Self::wal_path_for(path))?;
         Ok(())
     }
@@ -540,8 +580,8 @@ impl HistoryStore {
         store_path.with_extension("wal.jsonl")
     }
 
-    /// Appends a single recorded visit as one compact JSONL line (~120–180 B) to `wal_path`
-    /// instead of rewriting the full `history_store.json`.
+    /// Appends a single recorded visit as one compact JSONL line (~150–210 B) to `wal_path`
+    /// instead of rewriting the full `history_store.json`, syncing data to disk.
     pub fn append_visit_wal(&self, wal_path: &Path, visit_id: u64) -> Result<bool, HistoryStoreError> {
         use std::io::Write as _;
         let active = self.active_visits();
@@ -565,6 +605,8 @@ impl HistoryStore {
             }
         }
         let entry = HistoryWalEntryRef {
+            visit_id: visit.id,
+            generation: self.wal_generation,
             url: &url_rec.url,
             title: &url_rec.title,
             visit_time_unix: visit.visit_time_unix,
@@ -573,7 +615,7 @@ impl HistoryStore {
             favicon_url: url_rec.favicon_url.as_deref(),
             search_query: visit.search_query.as_deref(),
         };
-        let mut line = Vec::with_capacity(192);
+        let mut line = Vec::with_capacity(224);
         serde_json::to_writer(&mut line, &entry)?;
         line.push(b'\n');
         let mut file = std::fs::OpenOptions::new()
@@ -582,31 +624,87 @@ impl HistoryStore {
             .open(wal_path)?;
         file.write_all(&line)?;
         file.flush()?;
+        file.sync_data()?;
         Ok(true)
     }
 
-    /// Replays all valid JSONL delta entries from `wal_path` into `self` if the file exists.
-    /// Blank lines and corrupted/truncated trailing lines are skipped safely for crash resilience.
+    /// Replays valid, unpersisted JSONL delta entries from `wal_path` into `self`.
+    /// Entries from an older `wal_generation` or with `visit_id < self.next_visit_id`
+    /// are skipped so crash recovery after snapshot save or clear never duplicates or
+    /// resurrects visits. Reads are strictly bounded to prevent OOM.
     pub fn replay_wal_if_present(&mut self, wal_path: &Path) -> Result<usize, HistoryStoreError> {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Read};
         let file = match std::fs::File::open(wal_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(HistoryStoreError::Io(e)),
         };
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(MAX_WAL_BYTES));
+        let mut line_buf = Vec::with_capacity(512);
         let mut replayed = 0usize;
-        for line_res in reader.lines() {
-            let line = line_res?;
-            let trimmed = line.trim();
+
+        loop {
+            line_buf.clear();
+            let mut oversized = false;
+            loop {
+                let avail = reader.fill_buf()?;
+                if avail.is_empty() {
+                    break;
+                }
+                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                    if !oversized {
+                        if line_buf.len().saturating_add(nl) <= MAX_WAL_LINE_BYTES {
+                            line_buf.extend_from_slice(&avail[..nl]);
+                        } else {
+                            oversized = true;
+                        }
+                    }
+                    reader.consume(nl + 1);
+                    break;
+                }
+                let take_len = avail.len();
+                if !oversized {
+                    if line_buf.len().saturating_add(take_len) <= MAX_WAL_LINE_BYTES {
+                        line_buf.extend_from_slice(avail);
+                    } else {
+                        oversized = true;
+                    }
+                }
+                reader.consume(take_len);
+            }
+
+            if oversized {
+                continue;
+            }
+            if line_buf.is_empty() {
+                if reader.fill_buf()?.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                continue;
+            };
+            let trimmed = line_str.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let Ok(entry) = serde_json::from_str::<HistoryWalEntry>(trimmed) else {
                 continue;
             };
+            match entry.generation {
+                Some(g) if g != self.wal_generation => continue,
+                None if self.wal_generation > 0 => continue,
+                _ => {}
+            }
+            if let Some(vid) = entry.visit_id {
+                if vid < self.next_visit_id {
+                    continue;
+                }
+            }
             if self
-                .record_visit(
+                .record_visit_with_id(
+                    entry.visit_id,
                     &entry.url,
                     &entry.title,
                     entry.transition_type,
@@ -621,6 +719,12 @@ impl HistoryStore {
             }
         }
         Ok(replayed)
+    }
+
+    /// Clears all history and immediately removes the companion WAL file for `store_path`.
+    pub fn clear_all_and_compact_wal(&mut self, store_path: &Path) -> Result<(), HistoryStoreError> {
+        self.clear_all();
+        Self::compact_wal(&Self::wal_path_for(store_path))
     }
 
     /// Removes the WAL file after a full snapshot save or privacy wipe.
@@ -665,6 +769,30 @@ impl HistoryStore {
         search_query: Option<String>,
         visit_time_unix: u64,
     ) -> Option<u64> {
+        self.record_visit_with_id(
+            None,
+            url,
+            title,
+            transition_type,
+            referrer_visit_id,
+            favicon_url,
+            search_query,
+            visit_time_unix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_visit_with_id(
+        &mut self,
+        forced_visit_id: Option<u64>,
+        url: &str,
+        title: &str,
+        transition_type: VisitTransitionType,
+        referrer_visit_id: Option<u64>,
+        favicon_url: Option<String>,
+        search_query: Option<String>,
+        visit_time_unix: u64,
+    ) -> Option<u64> {
         let trimmed_url = url.trim();
         if trimmed_url.is_empty() || trimmed_url.len() > 8192 {
             return None;
@@ -688,8 +816,13 @@ impl HistoryStore {
             VisitTransitionType::Typed | VisitTransitionType::Keyword
         );
 
+        let visit_id = match forced_visit_id {
+            Some(fid) if fid >= self.next_visit_id => fid,
+            Some(_) => return None,
+            None => self.next_visit_id,
+        };
         let existing_url_id = self.url_to_id.get(trimmed_url).copied();
-        let next_visit_id_after = self.next_visit_id.checked_add(1)?;
+        let next_visit_id_after = visit_id.checked_add(1)?;
         let next_url_id_after = if existing_url_id.is_none() {
             Some(self.next_url_id.checked_add(1)?)
         } else {
@@ -733,7 +866,6 @@ impl HistoryStore {
             id
         };
 
-        let visit_id = self.next_visit_id;
         self.next_visit_id = next_visit_id_after;
         let inferred_search = search_query.or_else(|| infer_search_query_from_url(trimmed_url));
         if inferred_search.is_some() {
@@ -758,6 +890,16 @@ impl HistoryStore {
             search_query: inferred_search,
         });
 
+        self.evict_excess_visits();
+        let compact_threshold = (self.max_visits / 8).max(1024);
+        if self.visits_head >= compact_threshold {
+            self.compact_visits();
+        }
+
+        Some(visit_id)
+    }
+
+    fn evict_excess_visits(&mut self) {
         // Enforce configurable visit capacity with amortized O(1) eviction via `visits_head`
         while self.visits.len() - self.visits_head > self.max_visits {
             let evicted = &mut self.visits[self.visits_head];
@@ -781,7 +923,12 @@ impl HistoryStore {
                 }
                 rec.total_dwell_ms = rec.total_dwell_ms.saturating_sub(evicted_dwell);
                 if rec.visit_count == 0 {
-                    should_remove = true;
+                    // When counts may have saturated at u32::MAX or loaded inconsistently,
+                    // verify no surviving visit still references this url_id before removal.
+                    should_remove = self.all_visits_have_urls
+                        || !self.visits[self.visits_head..]
+                            .iter()
+                            .any(|v| v.url_id == evicted_url_id);
                 } else if rec.last_visit_unix == evicted_time && !self.visits_sorted_by_time {
                     // When `visits_sorted_by_time` is true, every surviving visit has
                     // `visit_time_unix >= evicted_time` and `<= last_visit_unix == evicted_time`,
@@ -811,12 +958,6 @@ impl HistoryStore {
                 }
             }
         }
-        let compact_threshold = (self.max_visits / 8).max(1024);
-        if self.visits_head >= compact_threshold {
-            self.compact_visits();
-        }
-
-        Some(visit_id)
     }
 
     /// Accumulates reading/dwell time (in ms) on a visit and its parent URL record.
@@ -1622,6 +1763,8 @@ impl HistoryStore {
         self.visits.retain(|v| !target.contains(&v.id));
         let removed = before - self.visits.len();
         if removed > 0 {
+            self.wal_generation = self.wal_generation.wrapping_add(1);
+            self.needs_bak_purge.set();
             self.reconcile_url_aggregates();
         }
         removed
@@ -1651,6 +1794,8 @@ impl HistoryStore {
         let before = self.visits.len();
         self.visits.retain(|v| !matching_url_ids.contains(&v.url_id));
         let removed = before - self.visits.len();
+        self.wal_generation = self.wal_generation.wrapping_add(1);
+        self.needs_bak_purge.set();
         self.reconcile_url_aggregates();
         removed
     }
@@ -1665,6 +1810,8 @@ impl HistoryStore {
             .retain(|v| v.visit_time_unix < lo || v.visit_time_unix > hi);
         let removed = before - self.visits.len();
         if removed > 0 {
+            self.wal_generation = self.wal_generation.wrapping_add(1);
+            self.needs_bak_purge.set();
             self.reconcile_url_aggregates();
         }
         removed
@@ -1678,6 +1825,8 @@ impl HistoryStore {
         self.visits.retain(|v| v.visit_time_unix < cutoff_unix);
         let removed = before - self.visits.len();
         if removed > 0 {
+            self.wal_generation = self.wal_generation.wrapping_add(1);
+            self.needs_bak_purge.set();
             self.reconcile_url_aggregates();
         }
         removed
@@ -1706,6 +1855,8 @@ impl HistoryStore {
         let before = self.visits.len();
         self.visits.retain(|v| !matching_url_ids.contains(&v.url_id));
         let removed = before - self.visits.len();
+        self.wal_generation = self.wal_generation.wrapping_add(1);
+        self.needs_bak_purge.set();
         self.reconcile_url_aggregates();
         removed
     }
@@ -1720,6 +1871,8 @@ impl HistoryStore {
         self.any_visit_has_search_query = false;
         self.urls.clear();
         self.url_to_id.clear();
+        self.wal_generation = self.wal_generation.wrapping_add(1);
+        self.needs_bak_purge.set();
     }
 
     /// Applies `retention` (`max_age_days` and `excluded_domains`), returning the count of removed visits.
@@ -1751,6 +1904,8 @@ impl HistoryStore {
         });
         let removed = before - self.visits.len();
         if removed > 0 || !excluded_url_ids.is_empty() {
+            self.wal_generation = self.wal_generation.wrapping_add(1);
+            self.needs_bak_purge.set();
             self.reconcile_url_aggregates();
         }
         removed
@@ -2512,6 +2667,16 @@ fn atomic_write_with_backup<T: Serialize>(
     value: &T,
 ) -> Result<(), HistoryStoreError> {
     common_atomic_write_with_backup(path, value, false).map_err(|e| match e {
+        AtomicJsonWriteError::Io(err) => HistoryStoreError::Io(err),
+        AtomicJsonWriteError::Json(err) => HistoryStoreError::Json(err),
+    })
+}
+
+fn atomic_write_json_purge_backup<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), HistoryStoreError> {
+    common_atomic_write_json_purge_backup(path, value, false).map_err(|e| match e {
         AtomicJsonWriteError::Io(err) => HistoryStoreError::Io(err),
         AtomicJsonWriteError::Json(err) => HistoryStoreError::Json(err),
     })

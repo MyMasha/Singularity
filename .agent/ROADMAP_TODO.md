@@ -1,6 +1,6 @@
-# Feuille de Route — Singularity Browser (`v3.0.30` → `v3.x`)
+# Feuille de Route — Singularity Browser (`v3.0.57` → `v3.x`)
 
-Le workspace **Singularity Browser v3.0.30** regroupe désormais **16 crates Rust** modulaires (`singularity-core`, `singularity-vault`, `singularity-sync`, `singularity-translate`, `singularity-media`, `singularity-cast`, `singularity-chromium-ffi`, `singularity-net-mullvad`, `singularity-settings-registry`, `singularity-browser-stores`, `singularity-omnibox`, `singularity-page-tools`, `singularity-browser-extras`, `singularity-browser-data`, `singularity-ui`, `singularity-installer`), avec CI automatisée (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `node --check`) et interface modulaire (`assets/ui/` + `src/server/`).
+Le workspace **Singularity Browser v3.0.57** regroupe **16 crates Rust** modulaires (`singularity-core`, `singularity-vault`, `singularity-sync`, `singularity-translate`, `singularity-media`, `singularity-cast`, `singularity-chromium-ffi`, `singularity-net-mullvad`, `singularity-settings-registry`, `singularity-browser-stores`, `singularity-omnibox`, `singularity-page-tools`, `singularity-browser-extras`, `singularity-browser-data`, `singularity-ui`, `singularity-installer`), avec CI automatisée (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `node --check`), 6 suites d'intégration (`tests/*`), 285 routes `"/api/`, 36 pages `browser://`, et interface modulaire (`assets/ui/` + `src/server/`).
 
 ---
 
@@ -16,16 +16,16 @@ Le workspace **Singularity Browser v3.0.30** regroupe désormais **16 crates Rus
   - `singularity-core` : `CREATE_NO_WINDOW` sur les sous-processus DoH Windows, bootstrap IP explicite / rejet fail-closed des endpoints DoH custom non bootstrappés, consultation de `DnsFallbackPolicy`, et garde explicite `u32::MAX` dans `compress_lossless`.
   - `singularity-chromium-ffi` : suppression de l'UB C-ABI `bool` (`u8` dans `CChromiumInitParams`), scan C-string borné dans `validate_c_str_bounded`, `build.rs` fail-closed sur `chromium/args.gn`, UA aligné `Chrome/150.0.0.0`.
   - `singularity-translate` / `singularity-media` / `singularity-cast` : écritures atomiques + framing préfixé en longueur anti-NUL, `HardwareDecodeBackend::VideoToolbox` macOS, nettoyage du fichier partiel dans `DirectStreamRecorder::start_recording`, filtre passe-bas anti-aliasing avant décimation 48k→16k, UA UPnP `Singularity/3.0`.
-- [x] **Finitions UX & Branchements CEF (`v3.0.5` → `v3.0.29`)** : indicateur audio/sourdine par onglet, onglets épinglés, Hover Cards, barre de favoris persistante, panneau Sécurité/SSL sur le cadenas Omnibar, enregistrement navigateur par défaut Windows 11 24H2 (`UserChoiceLatest`), sauvegarde `config.toml` dans `scripts/setup-fast-build.ps1`.
+- [x] **Finitions UX & Branchements CEF (`v3.0.5` → `v3.0.57`)** : indicateur audio/sourdine par onglet, onglets épinglés, Hover Cards, barre de favoris persistante, panneau Sécurité/SSL sur le cadenas Omnibar, enregistrement navigateur par défaut Windows 11 24H2 (`UserChoiceLatest`), sauvegarde `config.toml` dans `scripts/setup-fast-build.ps1`, 4 thèmes nature (`foret`, `ocean`, `riviere`, `montagnes`) + modes de surface `soleil_dark` / `soleil_light`, 3 suites `redteam_round1_*.rs`, et primitive backend CDP `cdp_capture_screenshot_for_url` (`Page.captureScreenshot`) dans `crates/singularity-ui/src/cef_runtime.rs:17300-17322`.
 
 ---
 
 ## Prochaines Étapes (`v3.1+`)
 
 ### P1 — Branchements Natifs CEF & Expérience Quotidienne
-- [ ] **Capture d'écran intégrée (Zone / Page entière)** : brancher `page_tools.rs` sur `Page.captureScreenshot` (DevTools Protocol CEF) avec sélection de zone, copie presse-papiers et export PNG/PDF/MHTML.
-- [ ] **Lecteur PDF natif enrichi** : barre PDF cohérente avec le thème OLED (zoom, recherche, table des matières, rotation, annotations légères).
-- [ ] **Relais WAN optionnel pour `singularity-sync`** : compléter la synchronisation LAN chiffrée et le dossier chiffré par un relais WebSocket/QUIC zero-knowledge auto-hébergeable entre réseaux distants.
+- [ ] **Capture d'écran intégrée — UI & Export** *(backend CDP déjà livré via `cdp_capture_screenshot_for_url` dans `crates/singularity-ui/src/cef_runtime.rs:17300-17322`)* : finaliser le câblage de `crates/singularity-page-tools/src/page_tools.rs` et de l'éditeur de sélection de zone, copie presse-papiers et export PNG/PDF/MHTML.
+- [ ] **Lecteur PDF natif enrichi** : barre PDF cohérente avec les 10 thèmes et le mode clair (zoom, recherche, table des matières, rotation, annotations légères).
+- [ ] **Relais WAN optionnel pour `singularity-sync`** : compléter la synchronisation LAN chiffrée et le dossier chiffré par un relais WebSocket/QUIC zero-knowledge auto-hébergeable entre réseaux distants (`self_hosted_relay_url` actuellement `None`).
 - [ ] **Téléchargements CEF → `singularity-core::downloader`** : unifier totalement la progression temps réel, pause/reprise et vérification SHA-256 entre le gestionnaire natif CEF et le popover Downloads (`Ctrl+J`).
 
 ### P2 — Multi-Plateforme & Distribution Production
@@ -34,4 +34,4 @@ Le workspace **Singularity Browser v3.0.30** regroupe désormais **16 crates Rus
 - [ ] **Signature Authenticode Windows** : signer `singularity.exe` et `Singularity-setup.exe` avec un certificat code-signing EV / Azure Trusted Signing (en plus d'Ed25519 interne) pour éliminer les alertes Windows Defender SmartScreen.
 
 ### P3 — Qualité & Tests Visuels Automatisés
-- [ ] **Tests E2E visuels automatisés** : harnais headless Chromium/Playwright optionnel en CI vérifiant les captures visuelles (1 onglet, 35 onglets, mode `bar-only`, Sidebar, Omnibox dropdown, Find Bar, 6 thèmes).
+- [ ] **Tests E2E visuels automatisés** : harnais headless Chromium/Playwright optionnel en CI vérifiant les captures visuelles (1 onglet, 35 onglets, mode `bar-only`, Sidebar, Omnibox dropdown, Find Bar, **10 thèmes + modes de surface dont `soleil_light`**).

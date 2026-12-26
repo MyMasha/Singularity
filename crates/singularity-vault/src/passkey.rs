@@ -472,6 +472,8 @@ mod p256_es256 {
     const N_R2: U256 = compute_r2(N);
 
     const B_MONT: U256 = fp_to_mont(B_STD);
+    const B3_MONT: U256 = fp_add(fp_double(B_MONT), B_MONT);
+    const A_MONT: U256 = fp_sub(ZERO, fp_add(fp_double(P_R), P_R)); // -3 mod P in Montgomery form
     const GX_MONT: U256 = fp_to_mont(GX_STD);
     const GY_MONT: U256 = fp_to_mont(GY_STD);
 
@@ -524,18 +526,13 @@ mod p256_es256 {
 
     const fn u256_sub(a: U256, b: U256) -> (U256, bool) {
         let mut out = [0u64; 4];
-        let mut borrow = 0u128;
+        let mut borrow = 0u64;
         let mut i = 0;
         while i < 4 {
-            let lhs = a[i] as u128;
-            let rhs = (b[i] as u128) + borrow;
-            if lhs >= rhs {
-                out[i] = (lhs - rhs) as u64;
-                borrow = 0;
-            } else {
-                out[i] = ((1u128 << 64) + lhs - rhs) as u64;
-                borrow = 1;
-            }
+            let (d1, b1) = a[i].overflowing_sub(b[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            out[i] = d2;
+            borrow = (b1 as u64) | (b2 as u64);
             i += 1;
         }
         (out, borrow != 0)
@@ -590,7 +587,7 @@ mod p256_es256 {
                 j += 1;
             }
             let mut k = i + 4;
-            while carry != 0 && k < 9 {
+            while k < 9 {
                 let acc = (t[k] as u128) + carry;
                 t[k] = acc as u64;
                 carry = acc >> 64;
@@ -714,15 +711,15 @@ mod p256_es256 {
         u256_select(!borrow, sub, a)
     }
 
-    /// Jacobian projective point with coordinates stored in Montgomery form mod P.
+    /// Homogeneous projective point `(X : Y : Z)` with `(x, y) = (X/Z, Y/Z)` in Montgomery form mod P.
     #[derive(Clone, Copy)]
-    struct JacPoint {
+    struct ProjPoint {
         x: U256,
         y: U256,
         z: U256,
     }
 
-    impl JacPoint {
+    impl ProjPoint {
         const INFINITY: Self = Self {
             x: ZERO,
             y: P_R,
@@ -740,6 +737,7 @@ mod p256_es256 {
             u256_is_zero(self.z)
         }
 
+        #[inline]
         fn select(cond: bool, a: Self, b: Self) -> Self {
             Self {
                 x: u256_select(cond, a.x, b.x),
@@ -747,99 +745,102 @@ mod p256_es256 {
                 z: u256_select(cond, a.z, b.z),
             }
         }
+
+        #[inline]
+        fn zeroize(&mut self) {
+            self.x.zeroize();
+            self.y.zeroize();
+            self.z.zeroize();
+        }
     }
 
-    /// Point doubling on P-256 (a = -3) in Jacobian coordinates (EFD dbl-2001-b).
-    fn point_double(p: JacPoint) -> JacPoint {
-        if p.is_infinity() || u256_is_zero(p.y) {
-            return JacPoint::INFINITY;
-        }
-        let delta = fp_sq(p.z);
-        let gamma = fp_sq(p.y);
-        let beta = fp_mul(p.x, gamma);
-        let t1 = fp_sub(p.x, delta);
-        let t2 = fp_add(p.x, delta);
-        let t3 = fp_mul(t1, t2);
-        let alpha = fp_add(fp_double(t3), t3); // 3 * (X - Z^2) * (X + Z^2)
+    /// Complete branchless projective point addition on prime-order P-256
+    /// (Renes-Costello-Batina 2016, ePrint 2015/1060, Algorithm 1 specialized to `a = -3`, `b3 = 3b`).
+    /// Valid for all pairs `(p1, p2)` including `p1 == O`, `p2 == O`, `p1 == p2`, and `p1 == -p2`
+    /// with zero secret-dependent branches.
+    fn point_add(p1: ProjPoint, p2: ProjPoint) -> ProjPoint {
+        let mut t0 = fp_mul(p1.x, p2.x);
+        let mut t1 = fp_mul(p1.y, p2.y);
+        let mut t2 = fp_mul(p1.z, p2.z);
+        let t3 = fp_sub(
+            fp_mul(fp_add(p1.x, p1.y), fp_add(p2.x, p2.y)),
+            fp_add(t0, t1),
+        ); // X1*Y2 + X2*Y1
+        let mut t4 = fp_sub(
+            fp_mul(fp_add(p1.x, p1.z), fp_add(p2.x, p2.z)),
+            fp_add(t0, t2),
+        ); // X1*Z2 + X2*Z1
+        let t5 = fp_sub(
+            fp_mul(fp_add(p1.y, p1.z), fp_add(p2.y, p2.z)),
+            fp_add(t1, t2),
+        ); // Y1*Z2 + Y2*Z1
 
-        let beta2 = fp_double(beta);
-        let beta4 = fp_double(beta2);
-        let beta8 = fp_double(beta4);
-        let x3 = fp_sub(fp_sq(alpha), beta8);
-        let z3 = fp_sub(fp_sub(fp_sq(fp_add(p.y, p.z)), gamma), delta);
-        let gamma2 = fp_sq(gamma);
-        let g8 = fp_double(fp_double(fp_double(gamma2)));
-        let y3 = fp_sub(fp_mul(alpha, fp_sub(beta4, x3)), g8);
-        JacPoint {
+        let mut z3 = fp_add(fp_mul(B3_MONT, t2), fp_mul(A_MONT, t4));
+        let mut x3 = fp_sub(t1, z3);
+        z3 = fp_add(t1, z3);
+        let mut y3 = fp_mul(x3, z3);
+
+        t1 = fp_add(fp_double(t0), t0); // 3 * X1 * X2
+        t2 = fp_mul(A_MONT, t2); // a * Z1 * Z2
+        t4 = fp_mul(B3_MONT, t4); // b3 * (X1*Z2 + X2*Z1)
+        t1 = fp_add(t1, t2); // 3*X1*X2 + a*Z1*Z2
+        t2 = fp_mul(A_MONT, fp_sub(t0, t2)); // a * (X1*X2 - a*Z1*Z2)
+        t4 = fp_add(t4, t2);
+        t0 = fp_mul(t1, t4);
+        y3 = fp_add(y3, t0);
+
+        t0 = fp_mul(t5, t4);
+        x3 = fp_sub(fp_mul(t3, x3), t0);
+        t0 = fp_mul(t3, t1);
+        z3 = fp_add(fp_mul(t5, z3), t0);
+
+        t0.zeroize();
+        t1.zeroize();
+        t2.zeroize();
+        t4.zeroize();
+
+        ProjPoint {
             x: x3,
             y: y3,
             z: z3,
         }
     }
 
-    /// General Jacobian point addition handling infinity and doubling safely.
-    fn point_add(p1: JacPoint, p2: JacPoint) -> JacPoint {
-        if p1.is_infinity() {
-            return p2;
-        }
-        if p2.is_infinity() {
-            return p1;
-        }
-        let z1z1 = fp_sq(p1.z);
-        let z2z2 = fp_sq(p2.z);
-        let u1 = fp_mul(p1.x, z2z2);
-        let u2 = fp_mul(p2.x, z1z1);
-        let s1 = fp_mul(p1.y, fp_mul(p2.z, z2z2));
-        let s2 = fp_mul(p2.y, fp_mul(p1.z, z1z1));
-        let h = fp_sub(u2, u1);
-        let r = fp_sub(s2, s1);
-        if u256_is_zero(h) {
-            if u256_is_zero(r) {
-                return point_double(p1);
-            }
-            return JacPoint::INFINITY;
-        }
-        let hh = fp_sq(h);
-        let hhh = fp_mul(h, hh);
-        let v = fp_mul(u1, hh);
-        let x3 = fp_sub(fp_sub(fp_sq(r), hhh), fp_double(v));
-        let y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_mul(s1, hhh));
-        let z3 = fp_mul(h, fp_mul(p1.z, p2.z));
-        JacPoint {
-            x: x3,
-            y: y3,
-            z: z3,
-        }
+    /// Straight-line complete projective point doubling on P-256 (`point_add(p, p)`).
+    #[inline]
+    fn point_double(p: ProjPoint) -> ProjPoint {
+        point_add(p, p)
     }
 
-    /// Constant-time-select double-and-add scalar multiplication `scalar * base`.
-    fn scalar_mul(scalar: U256, base: JacPoint) -> JacPoint {
-        let mut acc = JacPoint::INFINITY;
+    /// Constant-time double-and-add-always scalar multiplication `scalar * base` using
+    /// complete branchless Renes-Costello-Batina addition and masked selection.
+    fn scalar_mul(scalar: U256, base: ProjPoint) -> ProjPoint {
+        let mut acc = ProjPoint::INFINITY;
         for limb_idx in (0..4).rev() {
-            let limb = scalar[limb_idx];
+            let mut limb = scalar[limb_idx];
             for bit_idx in (0..64).rev() {
                 acc = point_double(acc);
-                let added = point_add(acc, base);
+                let mut added = point_add(acc, base);
                 let bit = ((limb >> bit_idx) & 1) == 1;
-                acc = JacPoint::select(bit, added, acc);
+                acc = ProjPoint::select(bit, added, acc);
+                added.zeroize();
             }
+            limb.zeroize();
         }
         acc
     }
 
-    fn to_affine(p: JacPoint) -> Option<(U256, U256)> {
+    fn to_affine(p: ProjPoint) -> Option<(U256, U256)> {
         if p.is_infinity() {
             return None;
         }
         let z_inv = fp_inv(p.z);
-        let z_inv2 = fp_sq(z_inv);
-        let z_inv3 = fp_mul(z_inv2, z_inv);
-        let x = fp_from_mont(fp_mul(p.x, z_inv2));
-        let y = fp_from_mont(fp_mul(p.y, z_inv3));
+        let x = fp_from_mont(fp_mul(p.x, z_inv));
+        let y = fp_from_mont(fp_mul(p.y, z_inv));
         Some((x, y))
     }
 
-    fn validate_affine_point(x: U256, y: U256) -> Result<JacPoint, String> {
+    fn validate_affine_point(x: U256, y: U256) -> Result<ProjPoint, String> {
         if u256_gte(x, P) || u256_gte(y, P) {
             return Err("P-256 public key coordinate exceeds field prime".into());
         }
@@ -853,7 +854,7 @@ mod p256_es256 {
         if !u256_eq(lhs, rhs) {
             return Err("P-256 public key point is not on secp256r1 curve".into());
         }
-        Ok(JacPoint {
+        Ok(ProjPoint {
             x: xm,
             y: ym,
             z: P_R,
@@ -874,12 +875,14 @@ mod p256_es256 {
 
     /// Derives the uncompressed SEC1 P-256 public key `0x04 || x || y` (65 bytes) from `d_bytes`.
     pub(super) fn derive_public_key_uncompressed(d_bytes: &[u8; 32]) -> Result<[u8; 65], String> {
-        let d = u256_from_be_bytes(d_bytes);
-        if u256_is_zero(d) || u256_gte(d, N) {
+        let d = Zeroizing::new(u256_from_be_bytes(d_bytes));
+        if u256_is_zero(*d) || u256_gte(*d, N) {
             return Err("Invalid P-256 private scalar (must satisfy 1 <= d < n)".into());
         }
-        let q = scalar_mul(d, JacPoint::GENERATOR);
-        let (x, y) = to_affine(q).ok_or_else(|| "Derived P-256 point at infinity".to_string())?;
+        let mut q = scalar_mul(*d, ProjPoint::GENERATOR);
+        let affine = to_affine(q);
+        q.zeroize();
+        let (x, y) = affine.ok_or_else(|| "Derived P-256 point at infinity".to_string())?;
         let mut out = [0u8; 65];
         out[0] = 0x04;
         out[1..33].copy_from_slice(&u256_to_be_bytes(x));
@@ -918,14 +921,14 @@ mod p256_es256 {
         d_bytes: &[u8; 32],
         message: &[u8],
     ) -> Result<([u8; 32], [u8; 32]), String> {
-        let d = u256_from_be_bytes(d_bytes);
-        if u256_is_zero(d) || u256_gte(d, N) {
+        let d = Zeroizing::new(u256_from_be_bytes(d_bytes));
+        if u256_is_zero(*d) || u256_gte(*d, N) {
             return Err("Invalid P-256 private scalar (must satisfy 1 <= d < n)".into());
         }
 
         let h1: [u8; 32] = Sha256::digest(message).into();
-        let z = reduce_mod_n(u256_from_be_bytes(&h1));
-        let bx_h1 = u256_to_be_bytes(z);
+        let z = Zeroizing::new(reduce_mod_n(u256_from_be_bytes(&h1)));
+        let bx_h1 = u256_to_be_bytes(*z);
 
         let mut v = Zeroizing::new([0x01u8; 32]);
         let mut k_hmac = Zeroizing::new([0x00u8; 32]);
@@ -937,16 +940,20 @@ mod p256_es256 {
 
         for _ in 0..1024 {
             *v = hmac_sha256(&k_hmac, &[v.as_slice()])?;
-            let k = u256_from_be_bytes(&v);
-            if !u256_is_zero(k) && !u256_gte(k, N) {
-                let r_point = scalar_mul(k, JacPoint::GENERATOR);
-                if let Some((rx, _)) = to_affine(r_point) {
+            let k = Zeroizing::new(u256_from_be_bytes(&v));
+            if !u256_is_zero(*k) && !u256_gte(*k, N) {
+                let mut r_point = scalar_mul(*k, ProjPoint::GENERATOR);
+                let affine = to_affine(r_point);
+                r_point.zeroize();
+                if let Some((mut rx, mut ry)) = affine {
                     let r = reduce_mod_n(rx);
+                    rx.zeroize();
+                    ry.zeroize();
                     if !u256_is_zero(r) {
-                        let k_inv = fn_inv(k);
-                        let rd = fn_mul(r, d);
-                        let z_plus_rd = fn_add(z, rd);
-                        let s = fn_mul(k_inv, z_plus_rd);
+                        let k_inv = Zeroizing::new(fn_inv(*k));
+                        let rd = Zeroizing::new(fn_mul(r, *d));
+                        let z_plus_rd = Zeroizing::new(fn_add(*z, *rd));
+                        let s = fn_mul(*k_inv, *z_plus_rd);
                         if !u256_is_zero(s) {
                             return Ok((u256_to_be_bytes(r), u256_to_be_bytes(s)));
                         }
@@ -1064,7 +1071,7 @@ mod p256_es256 {
         let w = fn_inv(s);
         let u1 = fn_mul(z, w);
         let u2 = fn_mul(r, w);
-        let p1 = scalar_mul(u1, JacPoint::GENERATOR);
+        let p1 = scalar_mul(u1, ProjPoint::GENERATOR);
         let p2 = scalar_mul(u2, q);
         let sum = point_add(p1, p2);
         let (x1, _) =
@@ -1086,6 +1093,14 @@ mod p256_es256 {
         let (r, s) = decode_ecdsa_der(der_sig)?;
         verify_raw(pub_sec1, message, &r, &s)
     }
+}
+
+/// Derives the lowercase hex-encoded 65-byte uncompressed SEC1 P-256 public key for CXF validation.
+pub(crate) fn derive_es256_public_key_uncompressed_hex(
+    d_bytes: &[u8; 32],
+) -> Result<String, String> {
+    let pub_sec1 = p256_es256::derive_public_key_uncompressed(d_bytes)?;
+    Ok(hex::encode(pub_sec1))
 }
 
 impl StoredPasskeyCredential {
@@ -1397,6 +1412,9 @@ impl StoredPasskeyCredential {
             ));
         }
 
+        // Defense-in-depth: validate clientDataJSON type, challenge, and origin coherence before signing.
+        validate_client_data_json(client_data_json, &normalized_self, true)?;
+
         let next_count = self
             .sign_count
             .checked_add(1)
@@ -1486,8 +1504,8 @@ impl StoredPasskeyCredential {
 
     /// Verifies an Ed25519 or ES256 (P-256) WebAuthn assertion using only the public key (Relying Party side),
     /// validating RP ID hash, `UP` flag, `authenticatorData` integrity, `clientDataJSON`
-    /// (`type == "webauthn.get"`, non-empty `challenge`, and `origin`/`rp_id` coherence when
-    /// present), and the cryptographic signature.
+    /// (`type == "webauthn.get"`, non-empty `challenge`, and required `origin`/`rp_id` coherence),
+    /// and the cryptographic signature.
     pub fn verify_webauthn_assertion(
         public_key_hex: &str,
         expected_rp_id: &str,
@@ -1501,7 +1519,7 @@ impl StoredPasskeyCredential {
             assertion,
             None,
             false,
-            false,
+            true,
         )
     }
 
@@ -1820,6 +1838,17 @@ fn validate_origin_matches_rp_id(origin: &str, expected_rp_id: &str) -> Result<(
         ));
     }
 
+    let is_loopback_ip = matches!(host.as_str(), "127.0.0.1" | "[::1]");
+    if is_loopback_ip {
+        if rp_lower != "localhost" && rp_lower != host {
+            return Err(format!(
+                "WebAuthn loopback origin host '{}' is not coherent with rp_id '{}'",
+                host, rp_lower
+            ));
+        }
+        return Ok(());
+    }
+
     // Validate host syntax before suffix matching (rejects ".github.com", "a..github.com", "a:b.github.com")
     let validated_host = validate_rp_id(&host).map_err(|_| {
         format!(
@@ -1921,13 +1950,39 @@ mod tests {
     #[test]
     fn test_client_data_json_origin_type_challenge_and_up_validation() {
         let mut pk = StoredPasskeyCredential::enroll_new("github.com", "bob").expect("enroll");
+        let cred_id_hex = pk.credential_id_hex.clone();
+        let pub_key_hex = pk.public_key_hex.clone();
+        let seed_bytes = hex::decode(&pk.secret_seed_hex).unwrap();
+        let signing_key = SigningKey::from_bytes(&seed_bytes.try_into().unwrap());
+        let rp_hash: [u8; 32] = Sha256::digest(b"github.com").into();
 
-        // Wrong type ("webauthn.create") must fail even with valid signature
+        let forge_assertion = |cd: &[u8], flags: u8, sign_count: u32| -> PasskeyAssertionResponse {
+            let mut auth_data = Vec::with_capacity(37);
+            auth_data.extend_from_slice(&rp_hash);
+            auth_data.push(flags);
+            auth_data.extend_from_slice(&sign_count.to_be_bytes());
+            let cd_hash: [u8; 32] = Sha256::digest(cd).into();
+            let mut msg = auth_data.clone();
+            msg.extend_from_slice(&cd_hash);
+            let sig = signing_key.sign(&msg);
+            PasskeyAssertionResponse {
+                credential_id_hex: cred_id_hex.clone(),
+                rp_id_hash_hex: hex::encode(rp_hash),
+                public_key_hex: pub_key_hex.clone(),
+                flags_byte: flags,
+                sign_count,
+                authenticator_data_hex: hex::encode(&auth_data),
+                signature_hex: hex::encode(sig.to_bytes()),
+            }
+        };
+
+        // Wrong type ("webauthn.create") must fail on both signing and verification
         let bad_type =
             br#"{"type":"webauthn.create","challenge":"abc","origin":"https://github.com"}"#;
-        let a_type = pk
+        assert!(pk
             .sign_webauthn_assertion_with_uv("github.com", bad_type, true)
-            .unwrap();
+            .is_err());
+        let a_type = forge_assertion(bad_type, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 1);
         assert!(StoredPasskeyCredential::verify_webauthn_assertion(
             &pk.public_key_hex,
             "github.com",
@@ -1936,12 +1991,13 @@ mod tests {
         )
         .is_err());
 
-        // Mismatched origin ("https://evilgithub.com") must fail
+        // Mismatched origin ("https://evilgithub.com") must fail on both signing and verification
         let bad_origin =
             br#"{"type":"webauthn.get","challenge":"abc","origin":"https://evilgithub.com"}"#;
-        let a_origin = pk
+        assert!(pk
             .sign_webauthn_assertion_with_uv("github.com", bad_origin, true)
-            .unwrap();
+            .is_err());
+        let a_origin = forge_assertion(bad_origin, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 2);
         assert!(StoredPasskeyCredential::verify_webauthn_assertion(
             &pk.public_key_hex,
             "github.com",
@@ -1950,12 +2006,27 @@ mod tests {
         )
         .is_err());
 
-        // Insecure http:// non-localhost origin must fail
+        // Missing origin must fail by default on both signing and verification
+        let no_origin = br#"{"type":"webauthn.get","challenge":"abc"}"#;
+        assert!(pk
+            .sign_webauthn_assertion_with_uv("github.com", no_origin, true)
+            .is_err());
+        let a_no_origin = forge_assertion(no_origin, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 3);
+        assert!(StoredPasskeyCredential::verify_webauthn_assertion(
+            &pk.public_key_hex,
+            "github.com",
+            no_origin,
+            &a_no_origin,
+        )
+        .is_err());
+
+        // Insecure http:// non-localhost origin must fail on both signing and verification
         let http_origin =
             br#"{"type":"webauthn.get","challenge":"abc","origin":"http://github.com"}"#;
-        let a_http = pk
+        assert!(pk
             .sign_webauthn_assertion_with_uv("github.com", http_origin, true)
-            .unwrap();
+            .is_err());
+        let a_http = forge_assertion(http_origin, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 4);
         assert!(StoredPasskeyCredential::verify_webauthn_assertion(
             &pk.public_key_hex,
             "github.com",
@@ -1964,29 +2035,16 @@ mod tests {
         )
         .is_err());
 
+        // Loopback IPv4/IPv6 origins on localhost must succeed (and fail for non-localhost rp_id)
+        assert!(validate_origin_matches_rp_id("http://127.0.0.1:8080", "localhost").is_ok());
+        assert!(validate_origin_matches_rp_id("http://[::1]:8080", "localhost").is_ok());
+        assert!(validate_origin_matches_rp_id("http://127.0.0.1:8080", "github.com").is_err());
+        assert!(validate_origin_matches_rp_id("http://[::1]:8080", "github.com").is_err());
+
         // Missing UP flag (0x00) must fail even if properly signed by authenticator key
-        let seed_bytes = hex::decode(&pk.secret_seed_hex).unwrap();
-        let signing_key = SigningKey::from_bytes(&seed_bytes.try_into().unwrap());
         let good_cd =
             br#"{"type":"webauthn.get","challenge":"abc","origin":"https://github.com"}"#;
-        let rp_hash: [u8; 32] = Sha256::digest(b"github.com").into();
-        let mut auth_data = Vec::with_capacity(37);
-        auth_data.extend_from_slice(&rp_hash);
-        auth_data.push(0x00); // UP=0!
-        auth_data.extend_from_slice(&0u32.to_be_bytes()); // sign_count = 0
-        let cd_hash: [u8; 32] = Sha256::digest(good_cd).into();
-        let mut msg = auth_data.clone();
-        msg.extend_from_slice(&cd_hash);
-        let sig = signing_key.sign(&msg);
-        let forged_no_up = PasskeyAssertionResponse {
-            credential_id_hex: pk.credential_id_hex.clone(),
-            rp_id_hash_hex: hex::encode(rp_hash),
-            public_key_hex: pk.public_key_hex.clone(),
-            flags_byte: 0x00,
-            sign_count: 0,
-            authenticator_data_hex: hex::encode(&auth_data),
-            signature_hex: hex::encode(sig.to_bytes()),
-        };
+        let forged_no_up = forge_assertion(good_cd, 0x00, 0);
         assert!(StoredPasskeyCredential::verify_webauthn_assertion_with_policy(
             &pk.public_key_hex,
             "github.com",
@@ -1999,19 +2057,7 @@ mod tests {
         .is_err());
 
         // Sign count 0 -> 0 with UP=1 IS accepted per WebAuthn spec
-        auth_data[32] = WEBAUTHN_FLAG_UP;
-        let mut msg0 = auth_data.clone();
-        msg0.extend_from_slice(&cd_hash);
-        let sig0 = signing_key.sign(&msg0);
-        let zero_counter_ok = PasskeyAssertionResponse {
-            credential_id_hex: pk.credential_id_hex.clone(),
-            rp_id_hash_hex: hex::encode(rp_hash),
-            public_key_hex: pk.public_key_hex.clone(),
-            flags_byte: WEBAUTHN_FLAG_UP,
-            sign_count: 0,
-            authenticator_data_hex: hex::encode(&auth_data),
-            signature_hex: hex::encode(sig0.to_bytes()),
-        };
+        let zero_counter_ok = forge_assertion(good_cd, WEBAUTHN_FLAG_UP, 0);
         assert!(StoredPasskeyCredential::verify_webauthn_assertion_with_policy(
             &pk.public_key_hex,
             "github.com",

@@ -1092,7 +1092,7 @@ pub(super) fn run_windows_frameless_browser(
     let (cef_profile_dir, extensions_dir, root_dir, primary_session_id, primary_session, pending_restore_ids, startup_pos, initial_power_saver) = {
         let mut shell = shared_shell.lock().unwrap_or_else(|e| e.into_inner());
         if launched_private {
-            shell.private_browsing_active = true;
+            server_cfg.set_private_browsing_active(&mut shell, true);
         }
         let detach_pos = if launched_private {
             None
@@ -3111,6 +3111,7 @@ pub(super) fn run_windows_frameless_browser(
                         &mut drm_web_context,
                         &proxy,
                         &shared_shell,
+                        &cfg_clone,
                         &download_resolver,
                     );
                 }
@@ -5371,9 +5372,9 @@ pub(super) fn run_windows_frameless_browser(
                                     b.set_audio_muted(muted);
                                     st.tab_audio_muted.insert(tab_id, muted);
                                     if let Ok(mut shell) = shared_shell.lock() {
-                                        if let Some(sess) = shell.media_sessions.get_mut(tab_id) {
+                                        shell.media_sessions.update_tab(tab_id, |sess| {
                                             sess.is_muted = muted;
-                                        }
+                                        });
                                     }
                                     emit_ui_sync(
                                         &st.ui_browser,
@@ -5399,10 +5400,9 @@ pub(super) fn run_windows_frameless_browser(
                                     b.set_audio_muted(muted);
                                     st.tab_audio_muted.insert(target_id, muted);
                                     if let Ok(mut shell) = shared_shell.lock() {
-                                        if let Some(sess) = shell.media_sessions.get_mut(target_id)
-                                        {
+                                        shell.media_sessions.update_tab(target_id, |sess| {
                                             sess.is_muted = muted;
-                                        }
+                                        });
                                     }
                                     emit_ui_sync(
                                         &st.ui_browser,
@@ -5489,15 +5489,17 @@ pub(super) fn run_windows_frameless_browser(
                                 .map(|b| b.is_drm())
                                 .unwrap_or(false);
                             if let Ok(mut shell) = shared_shell.lock() {
-                                if let Some(existing) = shell.media_sessions.get_mut(tab_id) {
-                                    existing.is_playing = audible;
-                                    existing.is_muted = is_muted;
-                                    if !tab_title.is_empty() {
-                                        existing.title = tab_title;
-                                    }
-                                    if !tab_url.is_empty() {
-                                        existing.origin = tab_url;
-                                    }
+                                if shell.media_sessions.get(tab_id).is_some() {
+                                    shell.media_sessions.update_tab(tab_id, |existing| {
+                                        existing.is_playing = audible;
+                                        existing.is_muted = is_muted;
+                                        if !tab_title.is_empty() {
+                                            existing.title = tab_title;
+                                        }
+                                        if !tab_url.is_empty() {
+                                            existing.origin = tab_url;
+                                        }
+                                    });
                                 } else if audible {
                                     let mut sess = singularity_media::TabMediaSession::new(
                                         tab_id,
@@ -5774,11 +5776,9 @@ pub(super) fn run_windows_frameless_browser(
                                         b.set_audio_muted(next_muted);
                                         st.tab_audio_muted.insert(active_tid, next_muted);
                                         if let Ok(mut shell) = shared_shell.lock() {
-                                            if let Some(sess) =
-                                                shell.media_sessions.get_mut(active_tid)
-                                            {
+                                            shell.media_sessions.update_tab(active_tid, |sess| {
                                                 sess.is_muted = next_muted;
-                                            }
+                                            });
                                         }
                                         emit_ui_sync(
                                             &st.ui_browser,
@@ -5922,19 +5922,15 @@ pub(super) fn run_windows_frameless_browser(
                                     b.evaluate_script(POWER_SAVER_TAB_ENABLE_JS);
                                 }
                             }
-                            let was_audible = shared_shell
-                                .lock()
-                                .ok()
-                                .map(|mut shell| {
-                                    if let Some(sess) = shell.media_sessions.get_mut(tab_id) {
-                                        if sess.is_playing {
-                                            sess.is_playing = false;
-                                            return true;
-                                        }
+                            let mut was_audible = false;
+                            if let Ok(mut shell) = shared_shell.lock() {
+                                shell.media_sessions.update_tab(tab_id, |sess| {
+                                    if sess.is_playing {
+                                        sess.is_playing = false;
+                                        was_audible = true;
                                     }
-                                    false
-                                })
-                                .unwrap_or(false);
+                                });
+                            }
                             if was_audible {
                                 emit_ui_sync(
                                     &st.ui_browser,
@@ -9019,23 +9015,25 @@ pub(super) fn run_windows_frameless_browser(
                                     let (ax, ay) = match (anchor_x, anchor_y) {
                                         (Some(x), Some(y)) => (x, y),
                                         _ => {
-                                            let scale = st.window.scale_factor().max(1.0);
-                                            let win_pos = st
-                                                .window
-                                                .outer_position()
-                                                .unwrap_or(TaoPhysicalPosition::new(0, 0));
+                                            let scale =
+                                                sanitize_scale_factor(st.window.scale_factor());
                                             let mut pt = WinPoint { x: 0, y: 0 };
-                                            unsafe {
-                                                let _ = GetCursorPos(&mut pt);
+                                            if unsafe { GetCursorPos(&mut pt) != 0 } {
+                                                let win_pos = st
+                                                    .window
+                                                    .inner_position()
+                                                    .unwrap_or(TaoPhysicalPosition::new(0, 0));
+                                                (
+                                                    (pt.x.saturating_sub(win_pos.x) as f64 / scale)
+                                                        .round()
+                                                        as i32,
+                                                    (pt.y.saturating_sub(win_pos.y) as f64 / scale)
+                                                        .round()
+                                                        as i32,
+                                                )
+                                            } else {
+                                                (0, 0)
                                             }
-                                            (
-                                                (pt.x.saturating_sub(win_pos.x) as f64 / scale)
-                                                    .round()
-                                                    as i32,
-                                                (pt.y.saturating_sub(win_pos.y) as f64 / scale)
-                                                    .round()
-                                                    as i32,
-                                            )
                                         }
                                     };
                                     emit_ui_sync(
@@ -9120,6 +9118,7 @@ pub(super) fn run_windows_frameless_browser(
                                     &mut drm_web_context,
                                     &proxy,
                                     &shared_shell,
+                                    &cfg_clone,
                                     &download_resolver,
                                 );
                             }
@@ -9633,23 +9632,25 @@ pub(super) fn run_windows_frameless_browser(
                                     let (ax, ay) = match (anchor_x, anchor_y) {
                                         (Some(x), Some(y)) => (x, y),
                                         _ => {
-                                            let scale = st.window.scale_factor().max(1.0);
-                                            let win_pos = st
-                                                .window
-                                                .outer_position()
-                                                .unwrap_or(TaoPhysicalPosition::new(0, 0));
+                                            let scale =
+                                                sanitize_scale_factor(st.window.scale_factor());
                                             let mut pt = WinPoint { x: 0, y: 0 };
-                                            unsafe {
-                                                let _ = GetCursorPos(&mut pt);
+                                            if unsafe { GetCursorPos(&mut pt) != 0 } {
+                                                let win_pos = st
+                                                    .window
+                                                    .inner_position()
+                                                    .unwrap_or(TaoPhysicalPosition::new(0, 0));
+                                                (
+                                                    (pt.x.saturating_sub(win_pos.x) as f64 / scale)
+                                                        .round()
+                                                        as i32,
+                                                    (pt.y.saturating_sub(win_pos.y) as f64 / scale)
+                                                        .round()
+                                                        as i32,
+                                                )
+                                            } else {
+                                                (0, 0)
                                             }
-                                            (
-                                                (pt.x.saturating_sub(win_pos.x) as f64 / scale)
-                                                    .round()
-                                                    as i32,
-                                                (pt.y.saturating_sub(win_pos.y) as f64 / scale)
-                                                    .round()
-                                                    as i32,
-                                            )
                                         }
                                     };
                                     let groups_json: Vec<serde_json::Value> = groups
@@ -9914,9 +9915,9 @@ pub(super) fn run_windows_frameless_browser(
                                         b.set_audio_muted(muted);
                                     }
                                     if let Ok(mut shell) = shared_shell.lock() {
-                                        if let Some(sess) = shell.media_sessions.get_mut(tid) {
+                                        shell.media_sessions.update_tab(tid, |sess| {
                                             sess.is_muted = muted;
-                                        }
+                                        });
                                     }
                                     emit_ui_sync(
                                         &st.ui_browser,
@@ -10540,11 +10541,9 @@ pub(super) fn run_windows_frameless_browser(
                                                 b.set_audio_muted(true);
                                                 st.tab_audio_muted.insert(tid, true);
                                                 if let Ok(mut shell) = shared_shell.lock() {
-                                                    if let Some(sess) =
-                                                        shell.media_sessions.get_mut(tid)
-                                                    {
+                                                    shell.media_sessions.update_tab(tid, |sess| {
                                                         sess.is_muted = true;
-                                                    }
+                                                    });
                                                 }
                                                 emit_ui_sync(
                                                     &st.ui_browser,
@@ -10560,11 +10559,9 @@ pub(super) fn run_windows_frameless_browser(
                                                 b.set_audio_muted(false);
                                                 st.tab_audio_muted.insert(tid, false);
                                                 if let Ok(mut shell) = shared_shell.lock() {
-                                                    if let Some(sess) =
-                                                        shell.media_sessions.get_mut(tid)
-                                                    {
+                                                    shell.media_sessions.update_tab(tid, |sess| {
                                                         sess.is_muted = false;
-                                                    }
+                                                    });
                                                 }
                                                 emit_ui_sync(
                                                     &st.ui_browser,
@@ -10581,11 +10578,9 @@ pub(super) fn run_windows_frameless_browser(
                                                 b.set_audio_muted(next);
                                                 st.tab_audio_muted.insert(tid, next);
                                                 if let Ok(mut shell) = shared_shell.lock() {
-                                                    if let Some(sess) =
-                                                        shell.media_sessions.get_mut(tid)
-                                                    {
+                                                    shell.media_sessions.update_tab(tid, |sess| {
                                                         sess.is_muted = next;
-                                                    }
+                                                    });
                                                 }
                                                 emit_ui_sync(
                                                     &st.ui_browser,
@@ -10660,19 +10655,41 @@ pub(super) fn run_windows_frameless_browser(
                                 }
                             }
                             UiIpcCmd::OpenPrivateWindow => {
-                                let spawned = std::env::current_exe().ok().is_some_and(|exe| {
-                                    use std::os::windows::process::CommandExt;
-                                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                                    Command::new(exe)
-                                        .arg("--private")
-                                        .arg("--new-window")
-                                        .creation_flags(CREATE_NO_WINDOW)
-                                        .spawn()
-                                        .is_ok()
-                                });
-                                if !spawned {
-                                    let _ = proxy.send_event(WinEvent::OpenNewWindowInProcess);
-                                    let _ = proxy.send_event(WinEvent::ApplyPrivateMode(true));
+                                let spawn_res: Result<(), String> = std::env::current_exe()
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|exe| {
+                                        use std::os::windows::process::CommandExt;
+                                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                                        Command::new(exe)
+                                            .arg("--private")
+                                            .arg("--new-window")
+                                            .creation_flags(CREATE_NO_WINDOW)
+                                            .spawn()
+                                            .map(|_| ())
+                                            .map_err(|e| e.to_string())
+                                    });
+                                if let Err(err) = spawn_res {
+                                    eprintln!(
+                                        "[singularity] Failed to spawn isolated private window: {}",
+                                        err
+                                    );
+                                    let (is_fr, surface_mode) = shared_shell
+                                        .lock()
+                                        .map(|s| {
+                                            (
+                                                s.roaming.profile.language == "fr",
+                                                s.roaming.profile.surface_mode.clone(),
+                                            )
+                                        })
+                                        .unwrap_or((false, "oled".to_string()));
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        let toast_msg = if is_fr {
+                                            "Impossible d'ouvrir une fenêtre privée isolée"
+                                        } else {
+                                            "Failed to open an isolated private window"
+                                        };
+                                        st.show_native_toast(toast_msg, 4500, &surface_mode, None);
+                                    }
                                 }
                             }
                             UiIpcCmd::VaultAutofillFill { tab_id, entry_id } => {
@@ -10791,8 +10808,9 @@ pub(super) fn run_windows_frameless_browser(
                                     if let Ok(scrubbed) =
                                         check_navigation_policy(trimmed, &shared_shell)
                                     {
-                                        let spawned =
-                                            std::env::current_exe().ok().is_some_and(|exe| {
+                                        let spawn_res: Result<(), String> = std::env::current_exe()
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|exe| {
                                                 use std::os::windows::process::CommandExt;
                                                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                                                 Command::new(exe)
@@ -10802,27 +10820,35 @@ pub(super) fn run_windows_frameless_browser(
                                                     .arg(&scrubbed)
                                                     .creation_flags(CREATE_NO_WINDOW)
                                                     .spawn()
-                                                    .is_ok()
+                                                    .map(|_| ())
+                                                    .map_err(|e| e.to_string())
                                             });
-                                        if !spawned {
-                                            let (sid, sess) =
-                                                build_single_tab_handoff_session(scrubbed);
-                                            if let Ok((nwid, nst)) = create_browser_window(
-                                                elwt,
-                                                bind_port,
-                                                &cfg_clone,
-                                                &shared_shell,
-                                                &proxy,
-                                                &download_resolver,
-                                                ui_shell_ctx.clone(),
-                                                sid,
-                                                sess,
-                                                None,
-                                            ) {
-                                                bring_win32_window_to_front(nst.window.hwnd());
-                                                windows.insert(nwid, nst);
-                                                let _ = proxy
-                                                    .send_event(WinEvent::ApplyPrivateMode(true));
+                                        if let Err(err) = spawn_res {
+                                            eprintln!(
+                                                "[singularity] Failed to spawn isolated private window for URL: {}",
+                                                err
+                                            );
+                                            let (is_fr, surface_mode) = shared_shell
+                                                .lock()
+                                                .map(|s| {
+                                                    (
+                                                        s.roaming.profile.language == "fr",
+                                                        s.roaming.profile.surface_mode.clone(),
+                                                    )
+                                                })
+                                                .unwrap_or((false, "oled".to_string()));
+                                            if let Some(st) = windows.get_mut(&wid) {
+                                                let toast_msg = if is_fr {
+                                                    "Impossible d'ouvrir l'URL dans une fenêtre privée isolée"
+                                                } else {
+                                                    "Failed to open URL in an isolated private window"
+                                                };
+                                                st.show_native_toast(
+                                                    toast_msg,
+                                                    4500,
+                                                    &surface_mode,
+                                                    None,
+                                                );
                                             }
                                         }
                                     }

@@ -770,21 +770,26 @@ pub fn generate_vault_health_report(
     // Map ephemeral HMAC-SHA256(password) -> Vec<(item_id, item_name)>
     let mut reuse_buckets: HashMap<[u8; 32], Vec<(&str, &str)>> = HashMap::new();
 
-    // Pre-index active passkey RP IDs and all dot-separated parent suffixes for O(1) lookup
-    let mut active_passkey_rp_domains: HashSet<String> = HashSet::new();
+    // Pre-index active passkey RP IDs keyed by eTLD+1 (never inserting bare public suffixes or parent domains)
+    let mut active_passkey_rps_by_etld: HashMap<String, Vec<String>> = HashMap::new();
     let mut active_passkey_ids: HashSet<String> = HashSet::new();
     for pk in passkeys {
         if pk.is_trashed() {
             continue;
         }
         active_passkey_ids.insert(pk.credential_id_hex.to_ascii_lowercase());
-        let rp_lower = pk.rp_id.to_ascii_lowercase();
-        for (idx, b) in rp_lower.bytes().enumerate() {
-            if b == b'.' && idx + 1 < rp_lower.len() {
-                active_passkey_rp_domains.insert(rp_lower[idx + 1..].to_string());
+        let rp_lower = pk.rp_id.trim().to_ascii_lowercase();
+        if rp_lower.is_empty() || crate::matcher::is_public_suffix(&rp_lower) {
+            continue;
+        }
+        if let Some(etld) = crate::matcher::extract_etld_plus_one(&rp_lower) {
+            if !crate::matcher::is_public_suffix(&etld) {
+                active_passkey_rps_by_etld
+                    .entry(etld)
+                    .or_default()
+                    .push(rp_lower);
             }
         }
-        active_passkey_rp_domains.insert(rp_lower);
     }
 
     for item in items {
@@ -911,7 +916,16 @@ pub fn generate_vault_health_report(
                     .passkey_ids
                     .iter()
                     .any(|id| active_passkey_ids.contains(&id.to_ascii_lowercase()))
-                    || active_passkey_rp_domains.contains(domain_str);
+                    || active_passkey_rps_by_etld
+                        .get(domain_str)
+                        .is_some_and(|rps| {
+                            rps.iter().any(|rp| {
+                                crate::util::host_is_or_subdomain_lower(
+                                    parsed_primary.host.as_ref(),
+                                    rp,
+                                )
+                            })
+                        });
                 if support.supports_passkey && !has_passkey {
                     missing_passkey_count += 1;
                     issues.push(VaultHealthIssue {
@@ -1341,13 +1355,31 @@ mod tests {
         ];
         let gh_item = VaultItem::new("gh", "GitHub", VaultItemKind::Login(gh), now);
 
-        // Subdomain RP ("AUTH.Sub.GitHub.COM") must satisfy passkey check for eTLD+1 "github.com",
+        // Sibling subdomain RP ("AUTH.Sub.GitHub.COM") must NOT satisfy "gist.github.com"
+        // (WebAuthn RP ID must be the origin host or a registrable parent domain suffix),
         // while secondary HTTP URI still triggers InsecureHttp.
         let sub_pk = make_pk("pk-sub", "AUTH.Sub.GitHub.COM", false);
-        let report_sub = generate_vault_health_report(std::slice::from_ref(&gh_item), &[sub_pk], &bloom, now);
-        assert_eq!(report_sub.missing_passkey_count, 0);
+        let report_sub = generate_vault_health_report(std::slice::from_ref(&gh_item), std::slice::from_ref(&sub_pk), &bloom, now);
+        assert_eq!(report_sub.missing_passkey_count, 1);
         assert_eq!(report_sub.missing_2fa_count, 0);
         assert_eq!(report_sub.insecure_http_count, 1);
+
+        // Exact/parent RP ("github.com") satisfies "gist.github.com", and "AUTH.Sub.GitHub.COM"
+        // satisfies a nested login host ("login.auth.sub.github.com").
+        let root_pk = make_pk("pk-root", "GitHub.COM", false);
+        let report_root = generate_vault_health_report(std::slice::from_ref(&gh_item), &[root_pk], &bloom, now);
+        assert_eq!(report_root.missing_passkey_count, 0);
+        assert_eq!(report_root.missing_2fa_count, 0);
+        assert_eq!(report_root.insecure_http_count, 1);
+
+        let mut nested_login = LoginPayload::default();
+        nested_login.username = "alice".into();
+        nested_login.password = "k9#Vx!mP4$qL8&nR2*wZ7^cB".into();
+        nested_login.totp_secret_base32 = Some("JBSWY3DPEHPK3PXP".into());
+        nested_login.uris = vec![VaultUriEntry::base_domain("https://login.auth.sub.github.com/")];
+        let nested_item = VaultItem::new("gh-nested", "GitHub Nested", VaultItemKind::Login(nested_login), now);
+        let report_nested = generate_vault_health_report(&[nested_item], &[sub_pk], &bloom, now);
+        assert_eq!(report_nested.missing_passkey_count, 0);
 
         // Lookalike RP without dot boundary ("evilgithub.com") and trashed subdomain RP must NOT match
         let evil_pk = make_pk("pk-evil", "evilgithub.com", false);

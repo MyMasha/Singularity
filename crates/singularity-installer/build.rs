@@ -1,6 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Returns `true` for `release`, `dist`, `release-fast`, or any custom profile where
+/// `debug_assertions` is disabled (preventing custom release-inheriting profiles from
+/// bypassing release hardening checks).
+fn is_release_like_profile() -> bool {
+    if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+        return true;
+    }
+    matches!(
+        std::env::var("PROFILE").as_deref(),
+        Ok("release" | "dist" | "release-fast")
+    )
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX");
@@ -54,6 +67,8 @@ fn main() {
     if target_is_windows {
         println!("cargo:rerun-if-changed=../../assets/singularity.ico");
         println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+        println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+        println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
         let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
         if is_msvc {
             if !cfg!(target_os = "windows") {
@@ -64,18 +79,19 @@ fn main() {
             println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
         } else {
             println!("cargo:rerun-if-env-changed=CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER");
+            println!("cargo:rerun-if-env-changed=CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER");
             if mingw_linker_supports_dependent_load_flag() {
                 println!("cargo:rustc-link-arg=-Wl,--dependent-load-flag=0x800");
-            } else if std::env::var("PROFILE").as_deref() == Ok("release") {
+            } else if is_release_like_profile() {
                 panic!(
-                    "Refusing Windows non-MSVC release build without PE loader /DEPENDENTLOADFLAG:0x800 \
+                    "Refusing Windows non-MSVC release/dist build without PE loader /DEPENDENTLOADFLAG:0x800 \
                      anti-DLL-hijacking protection. Build with the x86_64-pc-windows-msvc target or a \
                      MinGW/LLD linker that supports --dependent-load-flag=0x800."
                 );
             } else {
                 println!(
                     "cargo:warning=Non-MSVC Windows linker does not advertise --dependent-load-flag; \
-                     release builds will be rejected without PE loader DLL hijacking protection."
+                     release/dist builds will be rejected without PE loader DLL hijacking protection."
                 );
             }
         }
@@ -267,7 +283,7 @@ fn embed_windows_exe_resources(is_msvc: bool) {
                 .is_ok_and(|s| s.success());
         if !compiled_rc || !res_path.is_file() {
             let allow_cross_check_skip = !cfg!(target_os = "windows")
-                && std::env::var("PROFILE").as_deref() != Ok("release")
+                && !is_release_like_profile()
                 && std::env::var("SINGULARITY_CROSS_CHECK_SKIP_RC").as_deref() == Ok("1");
             if allow_cross_check_skip {
                 println!("cargo:warning=Skipping Windows .rc compilation during non-Windows debug cross-check (SINGULARITY_CROSS_CHECK_SKIP_RC=1).");
@@ -323,6 +339,17 @@ fn embed_windows_exe_resources(is_msvc: bool) {
     );
 }
 
+fn parse_sdk_version_key(path: &Path) -> Vec<u32> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| {
+            name.split('.')
+                .map(|part| part.parse::<u32>().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn find_msvc_rc_exe() -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
@@ -332,28 +359,59 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
             }
         }
     }
-    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    let version_key = |p: &Path| -> Vec<u64> {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| {
-                s.split('.')
-                    .map(|part| part.parse::<u64>().unwrap_or(0))
-                    .collect()
-            })
-            .unwrap_or_default()
+
+    let arch_subdir = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86") => "x86",
+        _ => "x64",
     };
-    versions.sort_by(|a, b| version_key(b).cmp(&version_key(a)).then_with(|| b.cmp(a)));
-    for ver in versions {
-        let cand = ver.join("x64").join("rc.exe");
-        if cand.is_file() {
-            return Some(cand);
+
+    let mut kit_bins = Vec::new();
+    if let Ok(sdk_dir) = std::env::var("WindowsSdkDir") {
+        let trimmed = sdk_dir.trim();
+        if !trimmed.is_empty() {
+            kit_bins.push(PathBuf::from(trimmed).join("bin"));
+        }
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        let trimmed = pf86.trim();
+        if !trimmed.is_empty() {
+            kit_bins.push(
+                PathBuf::from(trimmed)
+                    .join("Windows Kits")
+                    .join("10")
+                    .join("bin"),
+            );
+        }
+    }
+    kit_bins.push(PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin"));
+
+    for kits in kit_bins {
+        let Ok(read_dir) = std::fs::read_dir(&kits) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort_by(|a, b| {
+            parse_sdk_version_key(b)
+                .cmp(&parse_sdk_version_key(a))
+                .then_with(|| b.cmp(a))
+        });
+        for ver in versions {
+            let arches: &[&str] = if arch_subdir == "x64" {
+                &["x64"]
+            } else {
+                &[arch_subdir, "x64"]
+            };
+            for arch in arches {
+                let cand = ver.join(arch).join("rc.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
         }
     }
     None
@@ -361,11 +419,16 @@ fn find_msvc_rc_exe() -> Option<PathBuf> {
 
 fn mingw_linker_supports_dependent_load_flag() -> bool {
     let mut candidates: Vec<(PathBuf, Vec<&str>)> = Vec::new();
-    if let Ok(linker) = std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER") {
-        let trimmed = linker.trim();
-        if !trimmed.is_empty() {
-            candidates.push((PathBuf::from(trimmed), vec!["-Wl,--help"]));
-            candidates.push((PathBuf::from(trimmed), vec!["--help"]));
+    for env_var in [
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
+    ] {
+        if let Ok(linker) = std::env::var(env_var) {
+            let trimmed = linker.trim();
+            if !trimmed.is_empty() {
+                candidates.push((PathBuf::from(trimmed), vec!["-Wl,--help"]));
+                candidates.push((PathBuf::from(trimmed), vec!["--help"]));
+            }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
