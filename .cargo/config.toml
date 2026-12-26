@@ -27,7 +27,7 @@ CEF_PATH = { value = ".cef-sdk", relative = true }
 CEF_DOWNLOAD_URL = "http://127.0.0.1:1/forbidden-spotify-fallback"
 
 [alias]
-b-fast = "build --profile release-fast --bin singularity"
+b-fast = "build --profile release-fast -p singularity-app"
 b-rel = "build --release --workspace --locked"
 b-timings = "build --release --workspace --locked --timings"
 t-fast = "test --workspace --locked"

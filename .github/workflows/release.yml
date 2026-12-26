@@ -265,13 +265,11 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link --remap-path-prefix=${{ github.workspace }}=/src"
           SINGULARITY_RELEASE_SIGNING_PUBKEY_HEX: ${{ needs.prepare-signing-key.outputs.pubkey_hex }}
         run: |
-          cargo build --release --locked --bin singularity --bin Singularity-Setup
+          cargo build --release --locked -p singularity-app -p singularity-installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           python scripts/package-windows-cef.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Copy-Item target\release\singularity.exe dist\singularity.exe -Force
 
       - name: Run real Windows CEF end-to-end and delay-load smoke tests (unsigned build job)
         shell: pwsh
@@ -281,7 +279,7 @@ jobs:
           $smokeDir = Join-Path $env:RUNNER_TEMP "singularity-smoke-install"
           Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
           Expand-Archive -Path "dist\singularity-bundle.zip" -DestinationPath $smokeDir -Force
-          foreach ($f in @("singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
+          foreach ($f in @("singularity.exe", "singularity.dll", "chrome_elf.dll", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
             $p = Join-Path $smokeDir $f
             if (-not (Test-Path $p)) {
               Write-Error "Bundle smoke extract missing required file: $p"
@@ -328,7 +326,16 @@ jobs:
           $pLaunch = Start-Process -FilePath (Join-Path $smokeDir "singularity.exe") `
             -ArgumentList $smokeArgs `
             -WorkingDirectory $env:RUNNER_TEMP -PassThru
-          if (-not $pLaunch.WaitForExit(60000)) {
+          # Record every renderer while the browser runs: the release must never ship unsandboxed.
+          $renderers = @{}
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not $pLaunch.HasExited -and (Get-Date) -lt $deadline) {
+            Get-CimInstance Win32_Process -Filter "Name='singularity.exe'" |
+              Where-Object { $_.CommandLine -match '--type=renderer' } |
+              ForEach-Object { $renderers[[string]$_.ProcessId] = $_.CommandLine }
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not $pLaunch.WaitForExit(1000)) {
             Write-Host "=== CEF Smoke Test Timed Out After 60s — Killing Process ==="
             try { $pLaunch.Kill($true) } catch {}
             if (Test-Path $smokeLog) { Get-Content $smokeLog }
@@ -344,6 +351,15 @@ jobs:
             Write-Error "Real CEF UI launch smoke test FAILED with exit code $($pLaunch.ExitCode)"
             exit 1
           }
+          if ($renderers.Count -eq 0) {
+            Write-Error "Sandbox check FAILED: no renderer process was observed during the smoke test."
+            exit 1
+          }
+          if ($renderers.Values | Where-Object { $_ -match '--no-sandbox' }) {
+            Write-Error "Sandbox check FAILED: a renderer was started with --no-sandbox!"
+            exit 1
+          }
+          Write-Host "[OK] Chromium sandbox active on $($renderers.Count) observed renderer(s)"
           if (Test-Path (Join-Path $smokeProf "running.lock")) {
             Write-Error "Clean shutdown check FAILED: running.lock was left behind in $smokeProf!"
             exit 1
@@ -356,11 +372,13 @@ jobs:
           Remove-Item -Recurse -Force $smokeDir, $smokeProf -ErrorAction SilentlyContinue
           Remove-Item -Force $smokeLog, $smokeCefLog -ErrorAction SilentlyContinue
 
-          # Smoke-test /DELAYLOAD:libcef.dll: running singularity.exe ALONE (no libcef.dll!) must NOT fail with OS DLL error
+          # Smoke-test /DELAYLOAD:libcef.dll: the browser without libcef.dll must NOT fail with an OS DLL error
           $isoDir = Join-Path $env:RUNNER_TEMP "singularity-no-cef-test"
           Remove-Item -Recurse -Force $isoDir -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
-          Copy-Item target\release\singularity.exe (Join-Path $isoDir "singularity.exe") -Force
+          foreach ($f in @("singularity.exe", "singularity.dll", "chrome_elf.dll")) {
+            Copy-Item (Join-Path "dist\stage" $f) (Join-Path $isoDir $f) -Force
+          }
           $pIso = Start-Process -FilePath (Join-Path $isoDir "singularity.exe") -ArgumentList "--version" -Wait -PassThru
           if ($pIso.ExitCode -ne 0) {
             Write-Error "Isolated singularity.exe --version exited with code $($pIso.ExitCode) (delay-load libcef.dll broken!)"
@@ -372,7 +390,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path unsigned-artifacts | Out-Null
           Copy-Item target\release\Singularity-Setup.exe unsigned-artifacts\Singularity-Setup.exe -Force
           Copy-Item dist\singularity-bundle.zip unsigned-artifacts\singularity-bundle.zip -Force
-          Copy-Item target\release\singularity.exe unsigned-artifacts\singularity.exe -Force
 
       - name: Upload unsigned Windows build outputs for isolated signing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -436,7 +453,6 @@ jobs:
             Remove-Item -Force -ErrorAction SilentlyContinue $ephemKeyFile
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "dry-run-key")
           }
-          Copy-Item unsigned\singularity.exe release-artifacts\singularity.exe -Force
 
       - name: Verify signed SFX integrity and silent extraction (no signing key in env)
         shell: pwsh
@@ -479,7 +495,7 @@ jobs:
             Write-Error "Signed SFX silent install exited with code $($pInstall.ExitCode)"
             exit 1
           }
-          foreach ($f in @("singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
+          foreach ($f in @("singularity.exe", "singularity.dll", "chrome_elf.dll", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
             $p = Join-Path $smokeDir $f
             if (-not (Test-Path $p)) {
               Write-Error "Signed SFX silent install missing required file: $p"
@@ -558,7 +574,6 @@ jobs:
               Singularity-Ubuntu.deb \
               Singularity-Bazzite.rpm \
               Singularity-Mint.deb \
-              singularity.exe \
               singularity-linux-x86_64
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -604,7 +619,6 @@ jobs:
             "artifacts/Singularity-Ubuntu.deb#Singularity.(Ubuntu)"
             "artifacts/Singularity-Bazzite.rpm#Singularity.(Bazzite)"
             "artifacts/Singularity-Mint.deb#Singularity.(Mint)"
-            "artifacts/singularity.exe"
             "artifacts/singularity-linux-x86_64"
             "artifacts/SHA256SUMS.txt"
             "artifacts/SHA256SUMS.txt.sig"

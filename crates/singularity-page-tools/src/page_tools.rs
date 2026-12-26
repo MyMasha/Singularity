@@ -5037,7 +5037,7 @@ fn validate_and_estimate_base64_len(b64: &str) -> Option<usize> {
     if chars == 0 {
         return Some(0);
     }
-    if chars % 4 != 0 {
+    if !chars.is_multiple_of(4) {
         return None;
     }
     Some((chars / 4) * 3 - pad)

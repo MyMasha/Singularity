@@ -1077,7 +1077,17 @@ fn extract_chrome_extension_id(url: &str) -> Option<String> {
     }
 }
 
+/// Profile holding the throwaway extensions of `--smoke-test-cef`; never set in a normal session.
+static SMOKE_EXT_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
 fn extension_has_tab_capture_permission(roaming_root: &Path, ext_id: &str) -> bool {
+    extension_declares_tab_capture(roaming_root, ext_id)
+        || SMOKE_EXT_ROOT
+            .get()
+            .is_some_and(|root| extension_declares_tab_capture(root, ext_id))
+}
+
+fn extension_declares_tab_capture(roaming_root: &Path, ext_id: &str) -> bool {
     if !crate::extensions::is_chrome_store_id(ext_id) {
         return false;
     }
@@ -7907,9 +7917,26 @@ fn is_unsafe_no_sandbox_opt_out() -> bool {
     }
 }
 
-/// RAII wrapper for CEF's Windows `SandboxInfo` (`cef_sandbox_info_create`/`cef_sandbox_info_destroy`).
+/// `SandboxInfo` owned by CEF's `bootstrap.exe`, received through `RunWinMain` in `singularity-app`.
+static BOOTSTRAP_SANDBOX_INFO: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Registers the sandbox information object created by CEF's bootstrap executable. Must be called
+/// before `maybe_run_cef_subprocess` and `CefRuntimeGuard` initialization.
+pub fn set_bootstrap_sandbox_info(sandbox_info: *mut core::ffi::c_void) {
+    BOOTSTRAP_SANDBOX_INFO.store(sandbox_info, Ordering::Release);
+}
+
+fn is_cef_sandbox_available() -> bool {
+    cfg!(singularity_cef_sandbox) || !BOOTSTRAP_SANDBOX_INFO.load(Ordering::Acquire).is_null()
+}
+
+/// CEF's Windows `SandboxInfo`: borrowed from `bootstrap.exe` when hosted by it, otherwise owned
+/// (`cef_sandbox_info_create`/`cef_sandbox_info_destroy`) when `cef_sandbox.lib` is linked.
 struct ScopedCefSandboxInfo {
     ptr: *mut core::ffi::c_void,
+    #[cfg(singularity_cef_sandbox)]
+    owned: bool,
 }
 
 impl ScopedCefSandboxInfo {
@@ -7917,12 +7944,22 @@ impl ScopedCefSandboxInfo {
         if disable_sandbox {
             return Self {
                 ptr: std::ptr::null_mut(),
+                #[cfg(singularity_cef_sandbox)]
+                owned: false,
+            };
+        }
+        let hosted = BOOTSTRAP_SANDBOX_INFO.load(Ordering::Acquire);
+        if !hosted.is_null() {
+            return Self {
+                ptr: hosted,
+                #[cfg(singularity_cef_sandbox)]
+                owned: false,
             };
         }
         #[cfg(singularity_cef_sandbox)]
         {
             let ptr = unsafe { cef_sandbox_info_create() };
-            Self { ptr }
+            Self { ptr, owned: true }
         }
         #[cfg(not(singularity_cef_sandbox))]
         {
@@ -7944,7 +7981,7 @@ impl ScopedCefSandboxInfo {
 impl Drop for ScopedCefSandboxInfo {
     fn drop(&mut self) {
         #[cfg(singularity_cef_sandbox)]
-        if !self.ptr.is_null() {
+        if self.owned && !self.ptr.is_null() {
             unsafe {
                 cef_sandbox_info_destroy(self.ptr);
             }
@@ -8107,7 +8144,7 @@ impl CefRuntimeGuard {
         let sandbox_info = ScopedCefSandboxInfo::new(disable_sandbox);
         if should_reject_inactive_sandbox(
             disable_sandbox,
-            cfg!(singularity_cef_sandbox),
+            is_cef_sandbox_available(),
             sandbox_info.is_active(),
             cfg!(debug_assertions),
         ) {
@@ -8115,7 +8152,7 @@ impl CefRuntimeGuard {
             let reason = if cfg!(singularity_cef_sandbox) {
                 "cef_sandbox.lib is linked but cef_sandbox_info_create returned NULL"
             } else {
-                "cef_sandbox.lib is not linked into this release build (set compile-time SINGULARITY_ALLOW_UNSANDBOXED_RELEASE=1 only for controlled test builds)"
+                "singularity.exe is not CEF's sandbox bootstrap, package it with scripts/package-windows-cef.py (set compile-time SINGULARITY_ALLOW_UNSANDBOXED_RELEASE=1 only for controlled test builds)"
             };
             return Err(format!(
                 "Refusing to start Singularity release build unsandboxed: {reason}."
@@ -8129,7 +8166,7 @@ impl CefRuntimeGuard {
         } else {
             if !sandbox_info.is_active() {
                 eprintln!(
-                    "[singularity-cef] SECURITY WARNING: cef_sandbox.lib was not linked into this build; CEF 150 falls back to unsandboxed mode without cef_sandbox.lib or bootstrap.exe."
+                    "[singularity-cef] SECURITY WARNING: not started through CEF's bootstrap.exe; this debug build runs unsandboxed."
                 );
             }
             0
@@ -8159,7 +8196,9 @@ impl CefRuntimeGuard {
             },
             ..Default::default()
         };
-        if let Some(ref exe) = exe_path {
+        // CEF does not support `browser_subprocess_path` together with the sandbox: the broker and
+        // its targets must run the same executable, which is already CEF's default.
+        if let Some(exe) = exe_path.as_ref().filter(|_| !sandbox_info.is_active()) {
             settings.browser_subprocess_path = CefString::from(exe.to_string_lossy().as_ref());
         }
         if let Some(ref dir) = exe_dir {
@@ -12303,7 +12342,7 @@ thread_local! {
     /// callback (even after a prior `pause()` consumed an older callback handle or before the
     /// first progress tick) immediately invokes `callback.cancel()` and terminates the stream.
     static USER_CANCELED_DOWNLOADS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
-    static USER_CANCELED_DOWNLOADS_ORDER: RefCell<VecDeque<u32>> = RefCell::new(VecDeque::new());
+    static USER_CANCELED_DOWNLOADS_ORDER: RefCell<VecDeque<u32>> = const { RefCell::new(VecDeque::new()) };
     /// Recently user-canceled download URLs (15s cooldown) used to block runaway website scripts
     /// from infinitely re-triggering the exact same download without a fresh user gesture.
     static RECENT_CANCELED_DOWNLOAD_URLS: RefCell<HashMap<String, std::time::Instant>> =
@@ -18341,9 +18380,8 @@ fn handle_ext_worker_binding_payload(cdp_sid: &str, raw_payload: &str) {
             && is_valid_tab_capture_session_id(session_id)
             && register_cdp_tab_capture_session(cdp_sid, session_id)
         {
-            static PCM_CDP_TX: OnceLock<
-                std::sync::mpsc::SyncSender<(String, String, u32, u16, String, Arc<AtomicUsize>)>,
-            > = OnceLock::new();
+            type PcmCdpChunk = (String, String, u32, u16, String, Arc<AtomicUsize>);
+            static PCM_CDP_TX: OnceLock<std::sync::mpsc::SyncSender<PcmCdpChunk>> = OnceLock::new();
             let pcm_tx = PCM_CDP_TX.get_or_init(|| {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<(
                     String,
@@ -18749,8 +18787,11 @@ fn dispatch_cdp_frame(
     }
 }
 
+/// Request id and serialized CDP message.
+type CdpWriteSender = std::sync::mpsc::SyncSender<(u64, Vec<u8>)>;
+
 struct CdpPipeBridge {
-    write_tx: Mutex<Option<std::sync::mpsc::SyncSender<(u64, Vec<u8>)>>>,
+    write_tx: Mutex<Option<CdpWriteSender>>,
     chrome_io_arg: String,
     pending: Arc<Mutex<CdpPendingMap>>,
     auto_detach_on_reply: Arc<Mutex<AutoDetachLru>>,
@@ -23335,6 +23376,7 @@ pub fn run_cef_extension_smoke_checks(
     shared_shell: Arc<Mutex<SingularityBrowserShell>>,
     download_resolver: CefDownloadResolver,
 ) -> (Vec<String>, Vec<String>) {
+    let _ = SMOKE_EXT_ROOT.set(roaming_root.to_path_buf());
     let mut logs: Vec<String> = Vec::new();
     let mut fails: Vec<String> = Vec::new();
 

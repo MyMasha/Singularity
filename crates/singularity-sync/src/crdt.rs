@@ -591,7 +591,7 @@ fn is_safe_hlc_timestamp(ts: &LwwTimestamp) -> bool {
 
 #[inline]
 fn is_safe_op_seq(seq: u64) -> bool {
-    seq >= 1 && seq < u64::MAX
+    (1..u64::MAX).contains(&seq)
 }
 
 /// Maximum retained operations per [`CrdtDocument`] `op_log` to keep encrypted state snapshots

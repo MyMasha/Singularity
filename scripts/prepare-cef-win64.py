@@ -50,6 +50,7 @@ REQUIRED_STAGED_FILES = (
     "CMakeLists.txt",
     "libcef.dll",
     "chrome_elf.dll",
+    "bootstrap.exe",
     "libcef.lib",
     "icudtl.dat",
     "resources.pak",

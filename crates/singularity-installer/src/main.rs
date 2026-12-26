@@ -1494,7 +1494,14 @@ fn run_verify_only() -> Result<String, String> {
                 "SFX Pure Chromium CEF bundle looks truncated ({payload_len} bytes)."
             ));
         }
-        for required in ["singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak"] {
+        for required in [
+            "singularity.exe",
+            "singularity.dll",
+            "chrome_elf.dll",
+            "libcef.dll",
+            "icudtl.dat",
+            "resources.pak",
+        ] {
             if archive.by_name(required).is_err() {
                 return Err(format!("SFX bundle missing required file '{required}'."));
             }
@@ -1515,7 +1522,7 @@ fn run_verify_only() -> Result<String, String> {
     } else if EMBEDDED_SINGULARITY_EXE.starts_with(b"PK\x03\x04") {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(EMBEDDED_SINGULARITY_EXE))
             .map_err(|e| format!("Embedded ZIP bundle is corrupted: {e}"))?;
-        for required in ["singularity.exe", "libcef.dll"] {
+        for required in ["singularity.exe", "singularity.dll", "chrome_elf.dll", "libcef.dll"] {
             if archive.by_name(required).is_err() {
                 return Err(format!(
                     "Embedded ZIP bundle missing required file '{required}'."
@@ -1814,11 +1821,10 @@ fn validate_windows_install_dir_str(raw: &str, env_vars: &[(&str, &str)]) -> Res
     } else if slash_lower.starts_with(r"\\?\") {
         let after = &slash_norm[4..];
         after.get(3..).unwrap_or("")
-    } else if slash_lower.starts_with(r"\\") {
-        &slash_norm[2..]
-    } else if slash_norm.len() >= 2
-        && slash_norm.as_bytes()[0].is_ascii_alphabetic()
-        && slash_norm.as_bytes()[1] == b':'
+    } else if slash_lower.starts_with(r"\\")
+        || (slash_norm.len() >= 2
+            && slash_norm.as_bytes()[0].is_ascii_alphabetic()
+            && slash_norm.as_bytes()[1] == b':')
     {
         &slash_norm[2..]
     } else {

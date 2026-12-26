@@ -42,6 +42,8 @@ type PendingCefDeferPos = (
 #[allow(clippy::large_enum_variant)]
 pub(super) enum WinEvent {
     CefPump(i64),
+    /// No-op that wakes `tao` so it notices `ControlFlow::Exit` (see `loop_exiting`).
+    LoopExitWake,
     CefCallback(WindowId, CefCallbackEvent),
     OpenNewWindowInProcess,
     OpenExternalUrls(Vec<String>),

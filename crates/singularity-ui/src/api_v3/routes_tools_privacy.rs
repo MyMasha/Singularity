@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const MAX_NOTE_MARKDOWN_BYTES: usize = 256 * 1024;
 const MAX_PAGE_HTML_BYTES: usize = 512 * 1024;
 
+#[derive(Default)]
 struct FilterListUpdateJobState {
     in_flight: bool,
     pending_rerun: bool,
@@ -39,20 +40,6 @@ struct FilterListUpdateJobState {
     last_errors: Vec<serde_json::Value>,
 }
 
-impl Default for FilterListUpdateJobState {
-    fn default() -> Self {
-        Self {
-            in_flight: false,
-            pending_rerun: false,
-            pending_target_id: None,
-            job_id: 0,
-            last_started_unix: 0,
-            last_finished_unix: None,
-            last_updated: Vec::new(),
-            last_errors: Vec::new(),
-        }
-    }
-}
 
 /// Serializes all adblocker rebuilds and `custom_adblock_rules.txt` read-modify-writes.
 /// Lock hierarchy: `adblock_rebuild_lock -> shell_mutex`.

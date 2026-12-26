@@ -2794,6 +2794,7 @@ impl RoamingSingularityStore {
 
         // Determine key storage mode and prepare staged key bytes (if file-backed).
         #[cfg(target_os = "windows")]
+        #[allow(clippy::type_complexity)]
         let (key_file_name, old_key_bytes, staged_key_bytes, also_keyring): (
             Option<&'static str>,
             Option<Vec<u8>>,

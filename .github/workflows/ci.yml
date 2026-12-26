@@ -107,3 +107,8 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link"
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Windows workspace test suite
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link"
+        run: cargo test --workspace --locked

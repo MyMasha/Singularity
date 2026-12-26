@@ -2183,8 +2183,7 @@ fn read_child_pipes_with_timeout(
         };
 
         let stdout_res = stdout_handle.join().unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            Err(std::io::Error::other(
                 "stdout reader thread panicked",
             ))
         });

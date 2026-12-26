@@ -53,6 +53,7 @@ impl Drop for TempDirGuard {
 }
 
 /// Reads a file relative to `crates/singularity-ui/` (`CARGO_MANIFEST_DIR`) with LF line endings.
+#[allow(dead_code)]
 pub fn read_crate_file(rel: &str) -> String {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     std::fs::read_to_string(&full)

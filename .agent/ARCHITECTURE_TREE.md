@@ -1,6 +1,6 @@
-# Arborescence & Architecture Technique — Singularity Browser (`v3.0.57`)
+# Arborescence & Architecture Technique — Singularity Browser (`v3.0.58`)
 
-Total codebase sous `crates/` : **294 419 lignes** (`.rs`/`.js`/`.css`/`.html`, via `Measure-Object -Line`) réparties sur **154 fichiers** et **16 crates Cargo** + scripts de build/packaging/debug multi-OS.
+Total codebase sous `crates/` : **294 419 lignes** (`.rs`/`.js`/`.css`/`.html`, via `Measure-Object -Line`) réparties sur **154 fichiers** et **17 crates Cargo** + scripts de build/packaging/debug multi-OS.
 
 ---
 
@@ -11,7 +11,7 @@ Singularity/
 ├── .agent/                               # Contexte persistant & documentation de reprise (ce dossier)
 │   ├── README.md                         # Point d'entrée, commandes locales et règles projet
 │   ├── LOCAL_OFFLINE_DEBUG.md            # Guide debug/test 100 % hors-ligne et test lab loopback
-│   ├── ARCHITECTURE_TREE.md              # Arborescence détaillée des 16 crates (ce fichier)
+│   ├── ARCHITECTURE_TREE.md              # Arborescence détaillée des 17 crates (ce fichier)
 │   ├── ART_DIRECTION.md                  # Direction artistique (10 thèmes 3D + 3 surfaces dont mode clair)
 │   ├── CODE_DIRECTION.md                 # Standards de code, sécurité, invariants et workflow release
 │   ├── ROADMAP_TODO.md                   # Backlog priorisé (P1 → P3)
@@ -36,7 +36,7 @@ Singularity/
 │   ├── debug-offline.{ps1,sh}            # Boucle test/verify/stage/smoke/launch/lab hors-ligne
 │   ├── offline-test-server.py            # Serveur test lab loopback (127.0.0.1:4173)
 │   └── setup-fast-build.{ps1,sh}         # Accélération builds (sccache, jobs, exclusions Defender)
-├── Cargo.toml                            # Manifeste workspace (16 crates, version 3.0.57, [profile.release] opt-level=2 / lto="thin", [profile.dist] opt-level=3 / lto="fat")
+├── Cargo.toml                            # Manifeste workspace (17 crates, version 3.0.58, [profile.release] opt-level=2 / lto="thin", [profile.dist] opt-level=3 / lto="fat")
 ├── Cargo.lock                            # Verrouillage exact des dépendances (--locked obligatoire)
 ├── AGENT.md / README.md / SECURITY.md / THIRD_PARTY_NOTICES.md / LICENSE
 └── crates/
@@ -60,7 +60,10 @@ Singularity/
 
 ---
 
-## 2. Détail des 16 crates et modules clés
+## 2. Détail des 17 crates et modules clés
+
+### `crates/singularity-app/` — point d'entrée Windows sandboxé
+`cdylib` livré sous le nom `singularity.dll`. `singularity.exe` est le `bootstrap.exe` de CEF (icône/version/manifeste copiés par `scripts/package-windows-cef.py --stage-bootstrap`) : il crée la sandbox Chromium puis appelle `RunWinMain`, qui exécute `singularity-ui/src/main.rs`.
 
 ### `crates/singularity-ui/` — 162 079 lignes (56 fichiers, 51 `.rs`)
 
@@ -107,7 +110,7 @@ Singularity/
 | :--- | ---: | :--- |
 | `ui_app_js_fixes.rs` | 11 251 | Tests comportementaux JS/CSS/DOM exécutés via Node. |
 | `win32_invariants.rs` | 3 715 | Invariants Win32, DWM, popovers, CEF, cycle de vie fenêtres. |
-| `source_invariants.rs` | 3 313 | Invariants globaux de sécurité, sandbox, layout, version `3.0.57` et docs offline. |
+| `source_invariants.rs` | 3 313 | Invariants globaux de sécurité, sandbox, layout, version `3.0.58` et docs offline. |
 | `redteam_round1_frontend_ux.rs` | 1 475 | Audit red-team frontend/UX (XSS DOM, overlays, sandboxing). |
 | `redteam_round1_api_server.rs` | 1 190 | Audit red-team serveur loopback & routes API v3. |
 | `redteam_round1_scripts_installer.rs` | 536 | Audit red-team scripts `dist/`/`scripts/` et installeur SFX. |

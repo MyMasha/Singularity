@@ -3663,3 +3663,58 @@ fn test_v3_0_57_wave3_phase2_phase3_invariants() {
         "ExtensionStateSummary must omit icon_data_url while ChromeExtensionInfo keeps it"
     );
 }
+
+#[test]
+fn test_windows_release_ships_chromium_sandbox_bootstrap() {
+    let app = read_repo_file("../singularity-app/src/lib.rs");
+    assert!(app.contains("pub unsafe extern \"C\" fn RunWinMain("));
+    assert!(app.contains("set_bootstrap_sandbox_info(sandbox_info)"));
+    assert!(
+        app.contains("std::process::exit(code)"),
+        "returning to the bootstrap unloads the DLL under running threads and hangs shutdown"
+    );
+
+    // Renderers are denied win32k, so mapping the DLL must not pull these in.
+    let app_build = read_repo_file("../singularity-app/build.rs");
+    for dll in ["libcef.dll", "user32.dll", "gdi32.dll", "shell32.dll"] {
+        assert!(app_build.contains(&format!("\"{dll}\"")), "{dll} must be delay-loaded");
+    }
+
+    let packaging = read_workspace_file("../../scripts/package-windows-cef.py");
+    assert!(packaging.contains("cef_dir / \"bootstrap.exe\""));
+    assert!(
+        packaging.contains("if name in (\"locales\", \"singularity_app.dll\"):"),
+        "the browser DLL must not be bundled twice"
+    );
+
+    let release = release_yml_src();
+    assert!(release.contains("Sandbox check FAILED: a renderer was started with --no-sandbox!"));
+    assert!(!release.contains("SINGULARITY_ALLOW_UNSANDBOXED_RELEASE"));
+
+    let updater = read_repo_file("src/updater.rs");
+    assert_eq!(
+        updater.matches("singularity.dll").count(),
+        2,
+        "both uninstall allowlists must remove singularity.dll"
+    );
+}
+
+#[test]
+fn test_closing_last_window_always_wakes_tao_to_exit() {
+    let src = read_repo_file("src/server/windows_loop.rs").replace("\r\n", "\n");
+    let mut exits = 0;
+    for (pos, _) in src.match_indices("drop(cef_guard.take());\n") {
+        let after: Vec<&str> = src[pos..].lines().skip(1).take(3).map(str::trim).collect();
+        if after[0] != "*control_flow = ControlFlow::Exit;" {
+            continue;
+        }
+        exits += 1;
+        assert_eq!(
+            after[1..],
+            ["loop_exiting = true;", "let _ = proxy.send_event(WinEvent::LoopExitWake);"],
+            "without the wake-up the process can stay alive forever after its last window closes"
+        );
+    }
+    assert_eq!(exits, 4, "every path that closes the last window must be covered");
+    assert!(src.contains("if loop_exiting && !matches!(event, Event::LoopDestroyed) {"));
+}

@@ -1186,7 +1186,6 @@ impl SingularityBrowserShell {
             .adblocker
             .set_bounce_tracking_auto_purge(bounce_auto_purge);
         crate::adblock_cache::sync_from_engine(&self.core.adblocker);
-        crate::adblock_cache::sync_threat_guard_from_engine(&self.core.threat_guard);
         #[cfg(target_os = "windows")]
         crate::cef_runtime::invalidate_privacy_flags_cache();
 

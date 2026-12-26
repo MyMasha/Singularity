@@ -1807,7 +1807,16 @@ pub(super) fn run_windows_frameless_browser(
         windows.keys().next().copied()
     }
 
+    // Set once the last window is closed and CEF is shut down. `tao` only leaves its loop after one
+    // more `WM_PAINT` on its internal window, which the CEF pumping done while closing can swallow:
+    // `GetMessageW` then sleeps forever and the process never exits. Posting `LoopExitWake` after
+    // the last pump guarantees that paint.
+    let mut loop_exiting = false;
     event_loop.run(move |event, elwt, control_flow| {
+        if loop_exiting && !matches!(event, Event::LoopDestroyed) {
+            // CEF is already shut down: late pump or callback events must not reach it.
+            return;
+        }
         let now_tick = std::time::Instant::now();
         let skip_preamble = matches!(
             event,
@@ -2565,6 +2574,8 @@ pub(super) fn run_windows_frameless_browser(
                         drop(ui_shell_ctx.take());
                         drop(cef_guard.take());
                         *control_flow = ControlFlow::Exit;
+                        loop_exiting = true;
+                        let _ = proxy.send_event(WinEvent::LoopExitWake);
                     }
                 } else {
                     for st in windows.values_mut() {
@@ -3462,6 +3473,7 @@ pub(super) fn run_windows_frameless_browser(
                         std::process::exit(1);
                     }
                 }
+                WinEvent::LoopExitWake => {}
                 WinEvent::CookieHygieneDone {
                     win_id,
                     mode,
@@ -7411,6 +7423,8 @@ pub(super) fn run_windows_frameless_browser(
                                         drop(ui_shell_ctx.take());
                                         drop(cef_guard.take());
                                         *control_flow = ControlFlow::Exit;
+                                        loop_exiting = true;
+                                        let _ = proxy.send_event(WinEvent::LoopExitWake);
                                     }
                                 }
                             }
@@ -8655,6 +8669,8 @@ pub(super) fn run_windows_frameless_browser(
                                 drop(ui_shell_ctx.take());
                                 drop(cef_guard.take());
                                 *control_flow = ControlFlow::Exit;
+                                loop_exiting = true;
+                                let _ = proxy.send_event(WinEvent::LoopExitWake);
                             }
                             UiIpcCmd::ToggleExtensionPopup {
                                 ext_id,
@@ -9542,6 +9558,8 @@ pub(super) fn run_windows_frameless_browser(
                                             drop(ui_shell_ctx.take());
                                             drop(cef_guard.take());
                                             *control_flow = ControlFlow::Exit;
+                                            loop_exiting = true;
+                                            let _ = proxy.send_event(WinEvent::LoopExitWake);
                                         }
                                     } else if let Some(st) = windows.get_mut(&wid) {
                                         cef_runtime::cef_cancel_tab_permission_prompts(tab_id);

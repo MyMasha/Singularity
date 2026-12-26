@@ -354,14 +354,6 @@ fn split_url_parts(url: &str) -> Option<ParsedUrlParts<'_>> {
 }
 
 #[inline]
-fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
-    let Some(start) = s.len().checked_sub(suffix.len()) else {
-        return false;
-    };
-    s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)
-}
-
-#[inline]
 fn host_matches_wildcard_base(u_host: &str, base: &str) -> bool {
     if base.is_empty() {
         return false;
@@ -2125,18 +2117,6 @@ impl UserscriptManager {
             cache.insert(id, Arc::from(source));
         }
         self.rebuild_host_index();
-    }
-
-    /// Inserts or updates a parsed userscript in memory (preserving local enabled/KV/connect state on update)
-    /// without performing any disk I/O.
-    fn upsert_script_in_memory(&mut self, source: &str) -> Result<String, String> {
-        let meta = parse_userscript_metadata(source)?;
-        let id = meta.compute_id();
-        if !is_valid_userscript_id(&id) {
-            return Err(format!("Invalid userscript id '{}'", id));
-        }
-        self.upsert_parsed_in_memory(&id, meta, source);
-        Ok(id)
     }
 
     /// Installs or updates a userscript from source text, preserving existing KV storage on update.

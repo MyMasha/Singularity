@@ -89,7 +89,7 @@ Lors du passage en version `X.Y.Z`, suivre **exactement** cette checklist unique
    ```bash
    node --check crates/singularity-ui/assets/ui/app.js
    cargo test --workspace --locked
-   cargo build --release --locked --bin singularity
+   cargo build --release --locked -p singularity-app   # Windows (Linux : --bin singularity)
    ```
 4. Commiter le bump, créer le tag annoté et pousser `main` + le tag :
    ```bash

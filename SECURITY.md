@@ -6,7 +6,7 @@ Only the latest tagged release on the `main` branch receives security updates.
 
 | Version | Supported |
 | --- | --- |
-| `3.0.x` (latest: `v3.0.57`) | Yes |
+| `3.0.x` (latest: `v3.0.58`) | Yes |
 | `< 3.0.x` | No |
 
 ## Security Architecture Highlights
@@ -15,7 +15,7 @@ Only the latest tagged release on the `main` branch receives security updates.
 - **Encrypted local storage**:
   - Zero-knowledge password & 2FA vault (`Argon2id` + `XChaCha20-Poly1305` + `Zeroizing` buffers).
   - Session token store (`tokens.enc`) protected by `XChaCha20-Poly1305` AEAD with OS-backed master key storage: **Windows DPAPI** (`CryptProtectData` → `master.dpapi`), **Linux Secret Service** (`secret-tool`), or **macOS Keychain** (`security`), falling back to `0600` user-only `master.key` on headless environments without a keyring daemon.
-- **Process & installer hardening**: Standard web tabs and the UI shell run in **Pure Chromium (CEF 150 / OBS 7871)** using a single shared browser process with separate multi-process GPU, Network, Storage, and renderer isolation; VMP/PlayReady DRM tabs on Windows optionally run in an isolated **WebView2** child host (`src/drm_webview.rs`) with zero `window.ipc` exposure and strict navigation filtering. Additional defenses include sandboxed CSP headers on proxied favicons and extension icons, DLL search order hardening (`/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`), symlink/reparse-point refusal during extraction, and authenticated `SGX1` SFX ZIP overlay trailers (SHA-256 + Ed25519).
+- **Process & installer hardening**: Standard web tabs and the UI shell run in **Pure Chromium (CEF 150 / OBS 7871)** using a single shared browser process with separate multi-process GPU, Network, Storage, and renderer isolation, with the **Chromium sandbox** enabled on Windows through CEF's `bootstrap.exe` (shipped as `singularity.exe`, loading `singularity.dll`); VMP/PlayReady DRM tabs on Windows optionally run in an isolated **WebView2** child host (`src/drm_webview.rs`) with zero `window.ipc` exposure and strict navigation filtering. Additional defenses include sandboxed CSP headers on proxied favicons and extension icons, DLL search order hardening (`/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`), symlink/reparse-point refusal during extraction, and authenticated `SGX1` SFX ZIP overlay trailers (SHA-256 + Ed25519).
 - **Mandatory fail-closed self-updates (SHA-256 + Ed25519)**:
   - The self-updater and `dist/` helper scripts connect directly to public GitHub Releases (`https://github.com/MyMasha/Singularity`) over allowlisted HTTPS GitHub hosts with zero hardcoded tokens, staging downloads inside private per-user directories.
   - Every binary download is checked in constant time against `SHA256SUMS.txt` from the exact same release (with signed `# Singularity-Release:` header binding and SemVer anti-downgrade protection) before replacing any executable.

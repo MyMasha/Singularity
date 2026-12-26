@@ -439,6 +439,8 @@ with tempfile.TemporaryDirectory() as td:
     ads_zip = root / "ads_bundle.zip"
     with zipfile.ZipFile(ads_zip, "w") as zf:
         zf.writestr("singularity.exe", b"MZ")
+        zf.writestr("singularity.dll", b"MZ")
+        zf.writestr("chrome_elf.dll", b"MZ")
         zf.writestr("libcef.dll", b"MZ")
         zf.writestr("locales/en-US.pak:evil", b"ads")
     ads_rejected = False
@@ -455,6 +457,8 @@ with tempfile.TemporaryDirectory() as td:
     with zipfile.ZipFile(dup_zip, "w") as zf:
         zf.writestr("singularity.exe", b"LEGIT")
         zf.writestr("SINGULARITY.EXE", b"SHADOW_PAYLOAD")
+        zf.writestr("singularity.dll", b"MZ")
+        zf.writestr("chrome_elf.dll", b"MZ")
         zf.writestr("libcef.dll", b"MZ")
     dup_rejected = False
     try:
@@ -469,6 +473,8 @@ with tempfile.TemporaryDirectory() as td:
     valid_zip = root / "valid_bundle.zip"
     with zipfile.ZipFile(valid_zip, "w") as zf:
         zf.writestr("singularity.exe", b"MZ")
+        zf.writestr("singularity.dll", b"MZ")
+        zf.writestr("chrome_elf.dll", b"MZ")
         zf.writestr("libcef.dll", b"MZ")
     stub_exe = root / "Singularity-Setup.exe"
     stub_exe.write_bytes(b"MZ" + b"\x00" * 64)

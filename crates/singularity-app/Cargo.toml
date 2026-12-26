@@ -1,0 +1,18 @@
+[package]
+name = "singularity-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Windows client DLL (`singularity.dll`) hosted by CEF's sandbox-enabled bootstrap executable (`singularity.exe`)"
+
+[lib]
+name = "singularity_app"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+singularity-ui = { path = "../singularity-ui" }
+hex.workspace = true
+rand_core.workspace = true

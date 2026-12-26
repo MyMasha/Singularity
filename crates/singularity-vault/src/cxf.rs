@@ -1008,9 +1008,9 @@ pub fn import_cxf_to_vault_parts_checked(
                         };
                         if let Some(ref claimed_pub) = pk.public_key {
                             let claimed_trimmed = claimed_pub.trim();
-                            if !claimed_trimmed.is_empty() {
-                                if hex::decode(claimed_trimmed).is_err()
-                                    || !claimed_trimmed.eq_ignore_ascii_case(&derived_pub_hex)
+                            if !claimed_trimmed.is_empty()
+                                && (hex::decode(claimed_trimmed).is_err()
+                                    || !claimed_trimmed.eq_ignore_ascii_case(&derived_pub_hex))
                                 {
                                     warnings.push(format!(
                                         "Passkey '{}' skipped: public_key does not match private key",
@@ -1018,7 +1018,6 @@ pub fn import_cxf_to_vault_parts_checked(
                                     ));
                                     continue;
                                 }
-                            }
                         }
                         if !item_passkeys.iter().any(|existing| existing == cred_id) {
                             item_passkeys.push(cred_id.to_string());

@@ -1,10 +1,10 @@
-# Problèmes Connus, Pièges Techniques & Historique des Correctifs (`v3.0.57`)
+# Problèmes Connus, Pièges Techniques & Historique des Correctifs (`v3.0.58`)
 
-Ce document recense **les limites actuelles**, les **pièges subtils spécifiques à CEF 150 / Win32 / CSS** dans Singularity (`v3.0.57`), ainsi que les incidents majeurs résolus afin d'éviter toute régression.
+Ce document recense **les limites actuelles**, les **pièges subtils spécifiques à CEF 150 / Win32 / CSS** dans Singularity (`v3.0.58`), ainsi que les incidents majeurs résolus afin d'éviter toute régression.
 
 ---
 
-## 1. Limitations & Problèmes Ouverts Actuels (`v3.0.57`)
+## 1. Limitations & Problèmes Ouverts Actuels (`v3.0.58`)
 
 | Sévérité | Zone | Description | Piste de résolution |
 | :---: | :--- | :--- | :--- |
@@ -13,6 +13,7 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 | **Moyenne** | Passkeys RS256 | `singularity-vault` prend en charge nativement **Ed25519 (COSE -8)** et **ES256 / NIST P-256 + RFC 6979 (COSE -7)** ; les clés legacy **RS256 (COSE -257)** échouent volontairement en fail-closed (`crates/singularity-vault/src/passkey.rs:38,50,1225,1447`). | Ajouter la signature RS256 uniquement si une compatibilité Relying Party legacy l'exige. |
 | **Basse** | Relais WAN Sync | `singularity-sync` chiffre intégralement les trames TCP LAN via **X25519 + HKDF-SHA256 + XChaCha20-Poly1305** avec `accept()` non bloquant borné, en plus du backend dossier chiffré ; `self_hosted_relay_url` reste `None` par défaut (`crates/singularity-sync/src/transport.rs:99,111`) sans serveur relais WAN hébergé. | Ajouter un relais WebSocket/QUIC E2EE auto-hébergeable pour la synchronisation hors LAN. |
 | **Basse** | SmartScreen Windows | `Singularity-setup.exe` est vérifié en **Ed25519 strict (`ed25519-dalek`)** par l'installeur et l'auto-updater, mais sans certificat Authenticode payant Microsoft. | Signer via certificat EV / Azure Trusted Signing lors d'une diffusion grand public. |
+| **Haute** | Moteur Chromium en retard | Le moteur embarqué reste CEF 150 (build OBS 7871, H.264/AAC), en retard sur Chrome stable : les correctifs de sécurité Chromium plus récents manquent. | Migrer vers un SDK CEF plus récent avec codecs propriétaires et la version correspondante du crate `cef`. |
 
 ---
 
@@ -45,7 +46,7 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 
 ---
 
-## 3. Incidents & Éléments Résolus (Historique `v2.0.9` → `v3.0.57`)
+## 3. Incidents & Éléments Résolus (Historique `v2.0.9` → `v3.0.58`)
 
 | Version | Problème / Élément initial | Correctif appliqué |
 | :--- | :--- | :--- |
@@ -58,3 +59,4 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 | **v3.0.4–v3.0.29** | Monolithes `ui_app.rs` / `server.rs`, warning Linux `WINHTTP_OPTION_CONNECTION_INFO`, UX barre d'onglets, DOM Reader, Vault Autofill, Default Browser Win11 24H2 | Découpage modulaire complet (`assets/ui/{head.html,styles.css,body.html,app.js,tail.html}`, `src/server/*`, 16 crates workspace), suppression du warning Linux, onglets épinglés, indicateur audio/sourdine, barre de favoris persistante, Hover Cards, panneau SSL/Sécurité, Reader Mode sur DOM CEF réel, Autofill Vault, traduction de page, enregistrement Win11 24H2. |
 | **v3.0.30** | Crypto maison dans l'installeur, absence ES256 Passkeys, DoH custom non bootstrappé, trames LAN Sync en clair + `accept()` bloquant, CI PR absente, Node 20 Actions dépréciées, dry-run release cassé | Remplacement de `crypto_verify` maison par `sha2` + `ed25519-dalek::verify_strict`, implémentation pure-Rust **ES256 (P-256 + RFC 6979)** + Argon2id 64 MiB/3 iter, DoH bootstrap strict + `CREATE_NO_WINDOW` Windows, chiffrement LAN TCP **X25519 + HKDF-SHA256 + XChaCha20-Poly1305** + `accept()` borné, filtre anti-aliasing décimation audio, écritures atomiques packs Translate + framing préfixé en longueur, `CChromiumInitParams` C-ABI `u8` + `validate_c_str_bounded` borné + `build.rs` fail-closed, `release.yml` Node 24 + clé éphémère dry-run + `sparse-checkout`, ajout de `.github/workflows/ci.yml`, sauvegarde automatique `config.toml` dans `setup-fast-build.ps1`. |
 | **v3.0.31–v3.0.57** | Stabilisation CEF 150 / Win32, capture CDP, thèmes nature & mode clair, audits red-team, réconciliation docs | Ajout de 4 thèmes nature (`foret`, `ocean`, `riviere`, `montagnes`) + modes de surface `soleil_dark`/`soleil_light`, primitive `cdp_capture_screenshot_for_url` (`Page.captureScreenshot`) dans `cef_runtime.rs`, 3 suites d'intégration `redteam_round1_*.rs`, 285 routes `"/api/` et 36 pages `browser://`, réconciliation complète de la documentation (`v3.0.57`). |
+| **v3.0.58** | Tous les processus Chromium Windows tournaient avec `--no-sandbox` (depuis M138, la sandbox exige le `bootstrap.exe` de CEF) | Nouveau crate `singularity-app` (`singularity.dll`, export `RunWinMain`) lancé par le bootstrap CEF renommé `singularity.exe` ; la CI de release échoue si un renderer démarre avec `--no-sandbox` ; tests Windows ajoutés à la CI. |

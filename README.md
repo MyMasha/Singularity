@@ -64,7 +64,6 @@ Prebuilt binaries and cryptographic checksums are published exclusively through 
 | Release Asset | Description |
 | :--- | :--- |
 | **`Singularity-setup.exe`** | Self-contained native Win32 C-ABI GUI installer (`<10ms` launch, zero PowerShell dependency). Bundles `singularity.exe` + Pure Chromium (CEF 150 / OBS 7871) runtime (while optional Hybrid DRM tabs use the Windows WebView2 runtime when present), installs per-user into `%LOCALAPPDATA%\Programs\Singularity` (no UAC admin elevation required), initializes `%APPDATA%\.singularity`, creates Start Menu & Desktop shortcuts, and registers clean uninstallation (`singularity.exe --uninstall`). |
-| **`singularity.exe`** | Raw Windows x64 browser executable (requires the Pure Chromium CEF runtime DLLs installed by `Singularity-setup.exe`). |
 | **`SHA256SUMS.txt`** | Signed SHA-256 checksum manifest paired with mandatory detached Ed25519 signature **`SHA256SUMS.txt.sig`**. |
 
 Silent unattended installation on Windows:
@@ -162,7 +161,8 @@ Singularity/
 cargo test --workspace
 
 # Build the browser binary in release mode
-cargo build --release -p singularity-ui --bin singularity
+cargo build --release -p singularity-app                    # Windows
+cargo build --release -p singularity-ui --bin singularity  # Linux
 
 # Build the native Windows installer (after staging dist/singularity-bundle.zip)
 cargo build --release -p singularity-installer --bin Singularity-Setup

@@ -7,7 +7,7 @@ use singularity_ui::{
     SingularityBrowserShell,
 };
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     // 0. Pure Chromium (CEF) multi-process entry point: renderer, GPU, network, and utility

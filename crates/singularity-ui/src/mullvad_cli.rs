@@ -687,6 +687,37 @@ fn write_allowlist_file(root_dir: &Path, domains: &[String]) -> Result<PathBuf, 
     Ok(path)
 }
 
+/// Atomically copies `src` over `dst` unless `dst` already is an up-to-date copy.
+#[cfg(target_os = "windows")]
+fn copy_helper_file_if_changed(src: &Path, dst: &Path) -> Result<(), String> {
+    if let (Ok(src_m), Ok(dst_m)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+        if src_m.len() == dst_m.len()
+            && src_m.modified().is_ok()
+            && src_m.modified().ok() == dst_m.modified().ok()
+        {
+            return Ok(());
+        }
+    }
+    let tmp = unique_sibling_tmp_path(dst);
+    let copy = || -> std::io::Result<()> {
+        let mut src_file = std::fs::File::open(src)?;
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::copy(&mut src_file, &mut tmp_file)?;
+        // Preserved so the next launch recognizes an unchanged helper.
+        tmp_file.set_modified(src_file.metadata()?.modified()?)?;
+        tmp_file.sync_all()
+    };
+    copy()
+        .and_then(|()| crate::common::rename_with_windows_retry(&tmp, dst))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Failed to stage helper file {}: {e}", dst.display())
+        })
+}
+
 #[cfg(target_os = "windows")]
 fn ensure_distinct_helper_exe(root_dir: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
@@ -697,33 +728,17 @@ fn ensure_distinct_helper_exe(root_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dst_dir)
         .map_err(|e| format!("Failed creating helper directory: {e}"))?;
     let dst = dst_dir.join("mullvad-direct-proxy.exe");
-    let need_copy = match (std::fs::metadata(&cur), std::fs::metadata(&dst)) {
-        (Ok(src_m), Ok(dst_m)) => {
-            src_m.len() != dst_m.len()
-                || src_m.modified().ok() != dst_m.modified().ok()
-        }
-        _ => true,
-    };
-    if need_copy {
-        let tmp = unique_sibling_tmp_path(&dst);
-        let mut src_file = std::fs::File::open(&cur)
-            .map_err(|e| format!("Failed opening current executable: {e}"))?;
-        let mut tmp_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| format!("Failed creating temp helper exe: {e}"))?;
-        if let Err(e) = std::io::copy(&mut src_file, &mut tmp_file).and_then(|_| tmp_file.sync_all()) {
-            drop(tmp_file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("Failed to stage mullvad-direct-proxy.exe: {e}"));
-        }
-        drop(tmp_file);
-        if let Err(e) = crate::common::rename_with_windows_retry(&tmp, &dst) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("Failed to replace mullvad-direct-proxy.exe: {e}"));
-        }
+    // In packaged builds `cur` is CEF's bootstrap, which imports chrome_elf.dll and loads the DLL
+    // named after itself; a standalone debug binary has neither companion.
+    let app_dll = cur.with_extension("dll");
+    if app_dll.is_file() {
+        copy_helper_file_if_changed(&app_dll, &dst.with_extension("dll"))?;
+        copy_helper_file_if_changed(
+            &cur.with_file_name("chrome_elf.dll"),
+            &dst_dir.join("chrome_elf.dll"),
+        )?;
     }
+    copy_helper_file_if_changed(&cur, &dst)?;
     Ok(dst)
 }
 
@@ -1173,9 +1188,12 @@ fn is_hop_by_hop_header(name_lower: &str, connection_tokens: &[String]) -> bool 
     ) || connection_tokens.iter().any(|tok| tok == name_lower)
 }
 
+/// Forwardable headers, declared `Content-Length`, and whether the body is chunked.
+type SanitizedProxyHeaders = (Vec<(String, String)>, Option<u64>, bool);
+
 fn sanitize_http_proxy_headers(
     header_lines: &[&str],
-) -> Result<(Vec<(String, String)>, Option<u64>, bool), &'static str> {
+) -> Result<SanitizedProxyHeaders, &'static str> {
     let mut connection_tokens: Vec<String> = Vec::new();
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;

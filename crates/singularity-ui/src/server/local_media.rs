@@ -304,7 +304,7 @@ pub(super) fn ingest_dropped_data_image(
         return Err("Image data exceeds the 50 MB limit".to_string());
     }
     if in_len > 0 {
-        if in_len % 4 != 0 {
+        if !in_len.is_multiple_of(4) {
             return Err("Invalid base64 image payload".to_string());
         }
         let written = base64::engine::general_purpose::STANDARD

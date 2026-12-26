@@ -103,18 +103,18 @@ function Build-And-Stage {
     $env:CEF_DOWNLOAD_URL = "http://127.0.0.1:1/forbidden-spotify-fallback"
 
     if (-not $NoBuild) {
-        Write-Host "[build] cargo build --offline --locked --profile $Profile --bin singularity" -ForegroundColor Cyan
+        Write-Host "[build] cargo build --offline --locked --profile $Profile -p singularity-app" -ForegroundColor Cyan
         if ($Profile -eq "debug") {
-            cargo build --offline --locked --bin singularity
+            cargo build --offline --locked -p singularity-app
         } else {
-            cargo build --offline --locked --profile $Profile --bin singularity
+            cargo build --offline --locked --profile $Profile -p singularity-app
         }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
-    $exeSrc = Join-Path $RepoRoot "target\$Profile\singularity.exe"
-    if (-not (Test-Path -LiteralPath $exeSrc)) {
-        throw "Missing compiled binary '$exeSrc'. Re-run without -NoBuild."
+    $dllSrc = Join-Path $RepoRoot "target\$Profile\singularity_app.dll"
+    if (-not (Test-Path -LiteralPath $dllSrc)) {
+        throw "Missing compiled binary '$dllSrc'. Re-run without -NoBuild."
     }
 
     Ensure-Dir $StageDir
@@ -122,7 +122,9 @@ function Build-And-Stage {
     Ensure-Dir $localesDst
 
     Write-Host "[stage] Staging binary and CEF runtime (regular copies, no symlinks) -> $StageDir" -ForegroundColor Cyan
-    Copy-FileIfChanged $exeSrc (Join-Path $StageDir "singularity.exe")
+    # singularity.exe is CEF's sandbox bootstrap; our code lives in singularity.dll.
+    & python (Join-Path $RepoRoot "scripts\package-windows-cef.py") --stage-bootstrap $ResolvedCefDir $dllSrc $StageDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed staging the sandbox bootstrap ($LASTEXITCODE)" }
 
     Get-ChildItem -LiteralPath $ResolvedCefDir -File | ForEach-Object {
         $ext = $_.Extension.ToLowerInvariant()
@@ -140,7 +142,7 @@ function Build-And-Stage {
         }
     }
 
-    foreach ($req in @("singularity.exe", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
+    foreach ($req in @("singularity.exe", "singularity.dll", "chrome_elf.dll", "libcef.dll", "icudtl.dat", "resources.pak", "locales\en-US.pak", "locales\fr.pak")) {
         $p = Join-Path $StageDir $req
         if (-not (Test-Path -LiteralPath $p)) {
             throw "Offline debug stage is missing required runtime file: $p"

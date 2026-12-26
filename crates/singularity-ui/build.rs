@@ -396,6 +396,7 @@ fn embed_windows_exe_resources() {
         if !needs_rc {
             // Both `rust-lld -flavor link` and MSVC `link.exe` link `.res` directly.
             println!("cargo:rustc-link-arg-bin=singularity={}", res_path.display());
+            println!("cargo:res_path={}", res_path.display());
             return;
         }
 
@@ -418,6 +419,7 @@ fn embed_windows_exe_resources() {
                 .is_ok_and(|s| s.success());
         if compiled_rc && res_path.is_file() {
             println!("cargo:rustc-link-arg-bin=singularity={}", res_path.display());
+            println!("cargo:res_path={}", res_path.display());
             return;
         }
 

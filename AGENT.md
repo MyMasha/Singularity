@@ -46,7 +46,7 @@ Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité val
 3. Vérifier localement :
    ```bash
    cargo test --workspace --locked
-   cargo build --release --locked --bin singularity
+   cargo build --release --locked -p singularity-app   # Windows (Linux : --bin singularity)
    ```
 4. Commiter le bump, créer le tag annoté et pousser `main` + le tag :
    ```bash
@@ -67,7 +67,7 @@ Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité val
 
 ## 2. Architecture Actuelle du Workspace
 
-Workspace 100 % Rust (Edition 2021, 16 crates sous `crates/`), Pure Chromium CEF 150 (Alloy) + Hybrid DRM WebView2 + UI OLED embarquée :
+Workspace 100 % Rust (Edition 2021, 17 crates sous `crates/`), Pure Chromium CEF 150 (Alloy) + Hybrid DRM WebView2 + UI OLED embarquée :
 
 | Zone | Fichiers clés |
 | :--- | :--- |

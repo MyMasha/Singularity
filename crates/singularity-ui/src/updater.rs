@@ -44,6 +44,7 @@ pub const ALLOWED_UPDATE_HOSTS: &[&str] = &[
 /// Explicit exact-filename allowlist for Windows uninstallation (zero wildcards).
 pub const UNINSTALL_ALLOWED_EXACT_FILES: &[&str] = &[
     "singularity.exe",
+    "singularity.dll",
     "singularity.ico",
     "libcef.dll",
     "chrome_elf.dll",
@@ -2505,6 +2506,7 @@ if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { exit 0 }
 $hasCef = (Test-Path -LiteralPath (Join-Path $dir 'libcef.dll') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $dir 'resources.pak') -PathType Leaf)
 $allowedFiles = @(
     'singularity.exe',
+    'singularity.dll',
     'singularity.ico',
     'libcef.dll',
     'chrome_elf.dll',

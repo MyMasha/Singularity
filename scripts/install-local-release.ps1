@@ -19,7 +19,7 @@ Push-Location $repoRoot
 try {
     if ($Build -or -not (Test-Path $bundleZip)) {
         Write-Host "[Singularity] Building local release binaries..."
-        & cargo build --release --locked --bin singularity --bin Singularity-Setup
+        & cargo build --release --locked -p singularity-app -p singularity-installer
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
 
         if ([string]::IsNullOrWhiteSpace($env:CEF_PATH)) {
@@ -48,7 +48,7 @@ try {
     try {
         Write-Host "[Singularity] Extraction et vérification dans $stageExtractDir ..."
         Expand-Archive -Path $bundleZip -DestinationPath $stageExtractDir -Force
-        foreach ($req in @("singularity.exe", "libcef.dll")) {
+        foreach ($req in @("singularity.exe", "singularity.dll", "chrome_elf.dll", "libcef.dll")) {
             if (-not (Test-Path -LiteralPath (Join-Path $stageExtractDir $req))) {
                 throw "Bundle missing required file: $req"
             }

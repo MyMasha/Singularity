@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stages release singularity.exe + Pure Chromium (CEF) runtime files (EN/FR locales only),
+"""Stages release singularity.exe (CEF sandbox bootstrap) + singularity.dll + Pure Chromium (CEF) runtime files (EN/FR locales only),
 compresses them into dist/singularity-bundle.zip, and attaches the ZIP as an authenticated
 SGX1 self-extracting PE overlay onto Singularity-Setup.exe (SHA-256 + optional Ed25519)."""
 
@@ -270,7 +270,8 @@ def validate_bundle_zip(bundle_zip: str) -> None:
     except zipfile.BadZipFile as exc:
         raise ValueError(f"Corrupt or invalid ZIP archive: {exc}") from exc
 
-    for required in ("singularity.exe", "libcef.dll"):
+    # chrome_elf.dll is a static import of the bootstrap executable.
+    for required in ("singularity.exe", "singularity.dll", "chrome_elf.dll", "libcef.dll"):
         if required not in entries:
             raise ValueError(f"CEF bundle ZIP is missing required entry '{required}'")
 
@@ -422,6 +423,121 @@ def attach_sfx(
     return 0
 
 
+_PE_STACK_RESERVE = 0x800000
+# RT_ICON, RT_GROUP_ICON, RT_VERSION, RT_MANIFEST
+_BRANDING_RESOURCE_TYPES = (3, 14, 16, 24)
+
+
+def _patch_pe_stack_reserve(exe: Path, reserve: int) -> None:
+    """Sets SizeOfStackReserve: the main thread of every process is created from this header, and
+    renderers overflow the 1 MiB default on deep DOM/V8 recursion (Chrome also reserves 8 MiB)."""
+    with open(exe, "r+b") as fh:
+        head = fh.read(4096)
+        if head[:2] != b"MZ":
+            raise RuntimeError(f"Not a PE executable: {exe}")
+        opt = struct.unpack_from("<I", head, 0x3C)[0] + 24
+        if head[opt - 24 : opt - 20] != b"PE\x00\x00" or struct.unpack_from("<H", head, opt)[0] != 0x20B:
+            raise RuntimeError(f"Not a PE32+ executable: {exe}")
+        fh.seek(opt + 72)
+        fh.write(struct.pack("<Q", reserve))
+
+
+def _copy_branding_resources(src_dll: Path, dst_exe: Path) -> None:
+    """Replaces the resources of `dst_exe` with the icon, version and manifest of `src_dll`."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ptr = ctypes.c_void_p
+    enum_name = ctypes.WINFUNCTYPE(wintypes.BOOL, ptr, ptr, ptr, ptr)
+    enum_lang = ctypes.WINFUNCTYPE(wintypes.BOOL, ptr, ptr, ptr, wintypes.WORD, ptr)
+    for name, restype, argtypes in (
+        ("LoadLibraryExW", ptr, (wintypes.LPCWSTR, ptr, wintypes.DWORD)),
+        ("FreeLibrary", wintypes.BOOL, (ptr,)),
+        ("EnumResourceNamesW", wintypes.BOOL, (ptr, ptr, enum_name, ptr)),
+        ("EnumResourceLanguagesW", wintypes.BOOL, (ptr, ptr, ptr, enum_lang, ptr)),
+        ("FindResourceExW", ptr, (ptr, ptr, ptr, wintypes.WORD)),
+        ("SizeofResource", wintypes.DWORD, (ptr, ptr)),
+        ("LoadResource", ptr, (ptr, ptr)),
+        ("LockResource", ptr, (ptr,)),
+        ("BeginUpdateResourceW", ptr, (wintypes.LPCWSTR, wintypes.BOOL)),
+        ("UpdateResourceW", wintypes.BOOL, (ptr, ptr, ptr, wintypes.WORD, ptr, wintypes.DWORD)),
+        ("EndUpdateResourceW", wintypes.BOOL, (ptr, wintypes.BOOL)),
+    ):
+        fn = getattr(k32, name)
+        fn.restype = restype
+        fn.argtypes = argtypes
+
+    def fail(what: str) -> RuntimeError:
+        return RuntimeError(f"{what} failed: {ctypes.WinError(ctypes.get_last_error())}")
+
+    # LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE: never executes the DLL.
+    module = k32.LoadLibraryExW(str(src_dll.resolve()), None, 0x22)
+    if not module:
+        raise fail(f"Loading resources of {src_dll}")
+    found: list[tuple[int, int, int, bytes]] = []
+    try:
+        for rtype in _BRANDING_RESOURCE_TYPES:
+            keys: list[tuple[int, int]] = []
+
+            def on_lang(_mod, _type, name, lang, _param):
+                keys.append((name, lang))
+                return True
+
+            on_lang_cb = enum_lang(on_lang)
+
+            def on_name(_mod, _type, name, _param):
+                # Integer resource IDs only (all of ours); string names are pointers.
+                if name and name <= 0xFFFF:
+                    k32.EnumResourceLanguagesW(module, rtype, name, on_lang_cb, None)
+                return True
+
+            k32.EnumResourceNamesW(module, rtype, enum_name(on_name), None)
+            if not keys:
+                raise RuntimeError(f"{src_dll} has no resource of type {rtype}")
+            for name, lang in keys:
+                info = k32.FindResourceExW(module, rtype, name, lang)
+                size = k32.SizeofResource(module, info) if info else 0
+                data = k32.LockResource(k32.LoadResource(module, info)) if info else None
+                if not data or not size:
+                    raise fail(f"Reading resource {rtype}/{name}")
+                found.append((rtype, name, lang, ctypes.string_at(data, size)))
+    finally:
+        k32.FreeLibrary(module)
+
+    update = k32.BeginUpdateResourceW(str(dst_exe.resolve()), True)
+    if not update:
+        raise fail(f"Opening {dst_exe} for resource update")
+    for rtype, name, lang, blob in found:
+        if not k32.UpdateResourceW(update, rtype, name, lang, blob, len(blob)):
+            err = fail(f"Updating resource {rtype}/{name}")
+            k32.EndUpdateResourceW(update, True)
+            raise err
+    if not k32.EndUpdateResourceW(update, False):
+        raise fail(f"Writing resources of {dst_exe}")
+
+
+def stage_sandbox_bootstrap(cef_dir: Path, app_dll: Path, out_dir: Path) -> None:
+    """Writes `singularity.exe` (CEF's bootstrap.exe, which owns the Chromium sandbox) and
+    `singularity.dll` (the browser) into `out_dir`. The names must match: the bootstrap loads the
+    DLL named after itself."""
+    bootstrap = cef_dir / "bootstrap.exe"
+    for src in (bootstrap, app_dll):
+        if src.is_symlink() or not src.is_file():
+            raise RuntimeError(f"Missing required file '{src}'")
+    exe = out_dir / "singularity.exe"
+    # Patch under a temporary name so a failure never leaves an unbranded executable behind.
+    tmp = out_dir / "singularity.exe.tmp"
+    shutil.copyfile(bootstrap, tmp)
+    try:
+        _copy_branding_resources(app_dll, tmp)
+        _patch_pe_stack_reserve(tmp, _PE_STACK_RESERVE)
+        os.replace(tmp, exe)
+    finally:
+        tmp.unlink(missing_ok=True)
+    shutil.copyfile(app_dll, out_dir / "singularity.dll")
+
+
 def _stage_and_bundle(compress_level: int) -> int:
     release_dir = Path("target") / "release"
     dist_dir = Path("dist")
@@ -437,15 +553,14 @@ def _stage_and_bundle(compress_level: int) -> int:
         bundle_zip.unlink()
     locales_dst.mkdir(parents=True, exist_ok=True)
 
-    exe_src = release_dir / "singularity.exe"
-    if exe_src.is_symlink() or not exe_src.is_file():
+    app_dll = release_dir / "singularity_app.dll"
+    if app_dll.is_symlink() or not app_dll.is_file():
         print(
-            f"ERROR: Missing required release binary '{exe_src}'. "
-            "Silent fallback to target/debug is disabled; build with `cargo build --release --bin singularity`.",
+            f"ERROR: Missing required release binary '{app_dll}'. "
+            "Silent fallback to target/debug is disabled; build with `cargo build --release -p singularity-app`.",
             file=sys.stderr,
         )
         return 1
-    shutil.copy2(exe_src, stage_dir / "singularity.exe")
 
     cef_dir = find_cef_runtime_dir()
     if not cef_dir:
@@ -457,12 +572,18 @@ def _stage_and_bundle(compress_level: int) -> int:
         return 1
     cef_path = Path(cef_dir)
     print(f"[INFO] Staging Pure Chromium (CEF) runtime from: {cef_path}")
+    try:
+        stage_sandbox_bootstrap(cef_path, app_dll, stage_dir)
+    except (OSError, RuntimeError) as exc:
+        print(f"ERROR: Failed to stage the sandbox bootstrap: {exc}", file=sys.stderr)
+        return 1
 
     staged_names: set[str] = set()
     skipped: list[str] = []
     for entry in sorted(cef_path.iterdir(), key=lambda p: p.name):
         name = entry.name
-        if name == "locales":
+        # `singularity_app.dll` is our own DLL, already staged as `singularity.dll`.
+        if name in ("locales", "singularity_app.dll"):
             continue
         if (
             not entry.is_symlink()
@@ -498,6 +619,8 @@ def _stage_and_bundle(compress_level: int) -> int:
 
     for required in (
         "singularity.exe",
+        "singularity.dll",
+        "chrome_elf.dll",
         "libcef.dll",
         "icudtl.dat",
         "resources.pak",
@@ -574,6 +697,20 @@ def main() -> int:
             )
             return 2
         return attach_sfx(sys.argv[2], sys.argv[3], sys.argv[4], signing_key_file)
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "--stage-bootstrap":
+        if len(sys.argv) != 5:
+            print(
+                "Usage: package-windows-cef.py --stage-bootstrap <cef_dir> <singularity_app.dll> <out_dir>",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            stage_sandbox_bootstrap(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]))
+        except (OSError, RuntimeError) as exc:
+            print(f"ERROR: Failed to stage the sandbox bootstrap: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     compress_level = 9
     args = sys.argv[1:]

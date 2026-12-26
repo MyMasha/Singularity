@@ -16,6 +16,7 @@ members = [
     "crates/singularity-browser-extras",
     "crates/singularity-browser-data",
     "crates/singularity-ui",
+    "crates/singularity-app",
     "crates/singularity-installer",
 ]
 

@@ -155,11 +155,10 @@ fn validate_absolute_local_path(
             "refusing parent-directory traversal ('..') in {label} '{trimmed}'"
         ));
     }
-    if require_file_name {
-        if trimmed.ends_with('/') || trimmed.ends_with('\\') || path.file_name().is_none() {
+    if require_file_name
+        && (trimmed.ends_with('/') || trimmed.ends_with('\\') || path.file_name().is_none()) {
             return Err(format!("{label} must include a file name, got '{trimmed}'"));
         }
-    }
     Ok(path.to_path_buf())
 }
 
