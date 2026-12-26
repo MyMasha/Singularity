@@ -11922,7 +11922,13 @@ const makeStream = (tracks) => ({{
     }}
     const recordedTimers = [];
     let captureTimers = false;
+    // Holds the 800ms readiness fallback so a stalled CI machine cannot fire it mid-test.
+    let heldFallbacks = null;
     const wrappedSetTimeout = (fn, ms) => {{
+      if (heldFallbacks && ms === 800) {{
+        heldFallbacks.push(fn);
+        return {{}};
+      }}
       if (captureTimers) recordedTimers.push({{ fn, ms }});
       return setTimeout(fn, ms);
     }};
@@ -12019,6 +12025,7 @@ const makeStream = (tracks) => ({{
     // Readiness barrier: createDocument callback MUST wait for matching offscreen.html ready ACK (ignoring popup.html)
     {{
       let cbFired = false;
+      heldFallbacks = [];
       const offReadySender = new FakeBroadcastChannel("__sg_ext_offscreen_ready_v1");
       g.chrome.offscreen.createDocument(
         {{ url: "offscreen.html", reasons: ["USER_MEDIA"], justification: "DSP" }},
@@ -12033,6 +12040,21 @@ const makeStream = (tracks) => ({{
       await new Promise((r) => setTimeout(r, 15));
       assert.strictEqual(cbFired, true, kind + ": createDocument must resolve once matching offscreen.html ready ACK arrives");
       offReadySender.close();
+
+      // Without any ready ACK, the 800ms fallback must still resolve createDocument
+      let fallbackFired = false;
+      heldFallbacks = [];
+      g.chrome.offscreen.createDocument(
+        {{ url: "offscreen.html", reasons: ["USER_MEDIA"], justification: "DSP" }},
+        () => {{ fallbackFired = true; }}
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(fallbackFired, false, kind + ": createDocument must wait for ACK or fallback");
+      assert.strictEqual(heldFallbacks.length, 1, kind + ": one 800ms readiness fallback must be scheduled");
+      heldFallbacks[0]();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.strictEqual(fallbackFired, true, kind + ": 800ms fallback must resolve createDocument");
+      heldFallbacks = null;
     }}
 
     // Worker async tabCapture.getMediaStreamId
