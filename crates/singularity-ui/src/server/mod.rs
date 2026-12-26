@@ -1179,6 +1179,7 @@ pub(crate) fn check_navigation_policy_lockfree(
 
 /// Server-side fail-closed navigation gate enforcing URL syntax, Mullvad Kill-Switch,
 /// Emergency Lockdown, and Singularity Shield ad/tracker filtering. Returns the scrubbed URL.
+#[cfg(target_os = "windows")]
 fn check_navigation_policy(
     raw_url: &str,
     shell_mutex: &Arc<Mutex<SingularityBrowserShell>>,
