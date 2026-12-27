@@ -1,4 +1,4 @@
-# Arborescence & Architecture Technique — Singularity Browser (`v3.0.66`)
+# Arborescence & Architecture Technique — Singularity Browser (`v3.0.67`)
 
 Total codebase sous `crates/` : **294 419 lignes** (`.rs`/`.js`/`.css`/`.html`, via `Measure-Object -Line`) réparties sur **154 fichiers** et **17 crates Cargo** + scripts de build/packaging/debug multi-OS.
 
@@ -37,7 +37,7 @@ Singularity/
 │   ├── debug-offline.{ps1,sh}            # Boucle test/verify/stage/smoke/launch/lab hors-ligne
 │   ├── offline-test-server.py            # Serveur test lab loopback (127.0.0.1:4173)
 │   └── setup-fast-build.{ps1,sh}         # Accélération builds (sccache, jobs, exclusions Defender)
-├── Cargo.toml                            # Manifeste workspace (17 crates, version 3.0.66, [profile.release] opt-level=2 / lto="thin", [profile.dist] opt-level=3 / lto="fat")
+├── Cargo.toml                            # Manifeste workspace (17 crates, version 3.0.67, [profile.release] opt-level=2 / lto="thin", [profile.dist] opt-level=3 / lto="fat")
 ├── Cargo.lock                            # Verrouillage exact des dépendances (--locked obligatoire)
 ├── AGENT.md / README.md / SECURITY.md / THIRD_PARTY_NOTICES.md / LICENSE
 └── crates/
@@ -81,6 +81,7 @@ Singularity/
 | `crash_guard.rs` | 1 766 | Détection crash réel, `Win32ShutdownSentinel` (`WM_QUERYENDSESSION`/`WM_ENDSESSION`), rapport copiable avec fin de `cef.log`. |
 | `default_browser.rs` | 1 606 | Détection & enregistrement navigateur par défaut (incl. Windows 11 24H2 `UserChoiceLatest`). |
 | `wasapi_loopback.rs` | 1 377 | Capture audio loopback WASAPI Windows (support onglets / tabCapture). |
+| `device_chooser.rs` | 470 | Choix d’appareil WebHID : liste native, demandes en cours, autorisations par site (session seulement). |
 | `adblock_cache.rs` | 1 275 | Cache et compilation persistante des listes de blocage réseau/cosmétiques. |
 | `mullvad_cli.rs` | 1 695 | Intégration CLI / diagnostics Mullvad locaux. |
 | `common.rs` | 1 437 | Helpers partagés cross-modules côté `singularity-ui`. |
@@ -111,7 +112,7 @@ Singularity/
 | :--- | ---: | :--- |
 | `ui_app_js_fixes.rs` | 11 341 | Tests comportementaux JS/CSS/DOM exécutés via Node. |
 | `win32_invariants.rs` | 3 719 | Invariants Win32, DWM, popovers, CEF, cycle de vie fenêtres. |
-| `source_invariants.rs` | 3 390 | Invariants globaux de sécurité, sandbox, layout, version `3.0.66` et docs offline. |
+| `source_invariants.rs` | 3 390 | Invariants globaux de sécurité, sandbox, layout, version `3.0.67` et docs offline. |
 | `redteam_round1_frontend_ux.rs` | 1 475 | Audit red-team frontend/UX (XSS DOM, overlays, sandboxing). |
 | `redteam_round1_api_server.rs` | 1 329 | Audit red-team serveur loopback & routes API v3. |
 | `redteam_round1_scripts_installer.rs` | 843 | Audit red-team scripts `dist/`/`scripts/` et installeur SFX. |

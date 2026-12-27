@@ -20,6 +20,8 @@ pub mod updater;
 pub(crate) mod wasapi_loopback;
 #[cfg(target_os = "windows")]
 pub mod cef_runtime;
+#[cfg(target_os = "windows")]
+pub mod device_chooser;
 pub mod winhttp_client;
 
 // Re-export extracted pure browser-data modules for 100% API backwards compatibility.

@@ -4892,6 +4892,55 @@ pub(super) fn run_windows_frameless_browser(
                             );
                         }
                     }
+                    CefCallbackEvent::HidChooserRequested {
+                        tab_id,
+                        origin,
+                        req_id,
+                        devices,
+                    } => {
+                        let Some(st) = windows.get(&wid) else {
+                            return;
+                        };
+                        let Some(TabBrowser::Cef(browser)) = st.tab_browsers.get(&tab_id) else {
+                            return;
+                        };
+                        let shown = st.web_visible
+                            && st.active_tab_id == tab_id
+                            && browser.main_frame_origin() == origin;
+                        if !shown {
+                            browser.send_hid_reply(&origin, &serde_json::json!({ "req_id": req_id }));
+                            return;
+                        }
+                        let listed: Vec<serde_json::Value> = devices
+                            .iter()
+                            .map(|d| {
+                                serde_json::json!({
+                                    "name": d.name,
+                                    "id": format!("{:04X}:{:04X}", d.vendor_id, d.product_id),
+                                })
+                            })
+                            .collect();
+                        let prompt_id = cef_runtime::next_permission_prompt_id();
+                        crate::device_chooser::register_request(
+                            prompt_id,
+                            tab_id,
+                            origin.clone(),
+                            req_id,
+                            devices,
+                        );
+                        emit_ui_sync(
+                            &st.ui_browser,
+                            &serde_json::json!({
+                                "permission_prompt": {
+                                    "tab_id": tab_id,
+                                    "prompt_id": prompt_id,
+                                    "origin": origin,
+                                    "kinds": ["web_hid"],
+                                    "devices": listed,
+                                }
+                            }),
+                        );
+                    }
                     CefCallbackEvent::ExternalProtocolRequested {
                         tab_id,
                         url,
@@ -10977,7 +11026,39 @@ pub(super) fn run_windows_frameless_browser(
                                 kinds,
                                 decision,
                                 remember,
+                                device,
                             } => {
+                                if let Some(answer) = crate::device_chooser::take_answer(
+                                    prompt_id,
+                                    device.filter(|_| decision == "allow"),
+                                ) {
+                                    if let Some(st) = windows.get_mut(&wid) {
+                                        if let Some(TabBrowser::Cef(browser)) =
+                                            st.tab_browsers.get(&answer.tab_id)
+                                        {
+                                            if let Some(picked) = answer.device.as_ref().filter(|_| {
+                                                browser.main_frame_origin() == answer.origin
+                                            }) {
+                                                cef_runtime::set_hid_grants_pref(
+                                                    &crate::device_chooser::grant(
+                                                        &answer.origin,
+                                                        picked,
+                                                    ),
+                                                );
+                                            }
+                                            browser.send_hid_reply(
+                                                &answer.origin,
+                                                &answer.to_page_json(),
+                                            );
+                                        }
+                                        if st.floating_popover.as_ref().is_some_and(|fp| {
+                                            fp.current_kind == "permission_prompt"
+                                        }) {
+                                            st.hide_floating_popover();
+                                        }
+                                    }
+                                    return;
+                                }
                                 let resolved_meta = cef_runtime::cef_resolve_permission_prompt(
                                     prompt_id, &decision,
                                 );

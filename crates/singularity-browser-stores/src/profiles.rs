@@ -1579,6 +1579,14 @@ impl SitePermissionsStore {
             .unwrap_or_else(|| kind.hardened_default())
     }
 
+    /// True when the user blocked `kind` for this very site (the general default is not looked at).
+    pub fn is_blocked_for_site(&self, origin: &str, kind: PermissionKind, now_unix: u64) -> bool {
+        self.grants
+            .get(Self::normalize_origin(origin).as_ref())
+            .is_some_and(|m| m.contains_key(&kind))
+            && self.get_effective_decision(origin, kind, now_unix) == PermissionDecision::Deny
+    }
+
     fn retain_grants(&mut self, keep: impl Fn(&SitePermissionGrant) -> bool) -> usize {
         let mut removed = 0usize;
         for per_origin in self.grants.values_mut() {

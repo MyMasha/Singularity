@@ -18703,13 +18703,17 @@
       if (!prompt || !prompt.origin) return;
       const anchor = byId("btn-site-info") || byId("omnibar-input");
       const kinds = Array.isArray(prompt.kinds) ? prompt.kinds : [];
-      const estHeight = Math.min(340, Math.max(220, 186 + kinds.length * 24));
+      const devices = Array.isArray(prompt.devices) ? prompt.devices : null;
+      const estHeight = devices
+        ? 190 + Math.min(5, Math.max(1, devices.length)) * 42
+        : Math.min(340, Math.max(220, 186 + kinds.length * 24));
       if (anchor) {
         openFloatingPopover(anchor, "permission_prompt", 364, estHeight, {
           tab_id: Number(prompt.tab_id || activeTabId || 0),
           prompt_id: Number(prompt.prompt_id || 0),
           origin: String(prompt.origin || ""),
-          kinds
+          kinds,
+          devices
         }, { alignLeft: true, autoDismiss: false, forceReopen: true });
       }
     };
@@ -21293,7 +21297,8 @@
         let resolved = false;
         let onInlineEsc = null;
 
-        const dispatchDecision = (decision, remember) => {
+        const devices = Array.isArray(p.devices) ? p.devices : null;
+        const dispatchDecision = (decision, remember, device) => {
           if (resolved) return;
           resolved = true;
           window.__sgCancelActivePermissionPrompt = null;
@@ -21302,6 +21307,7 @@
             onInlineEsc = null;
           }
           const outPayload = { prompt_id: promptId, origin: originStr, kinds: kindsArr, decision, remember: !!remember };
+          if (Number.isInteger(device)) outPayload.device = device;
           if (IS_POPOVER_MODE && hasNativeIpc()) {
             sendNativeIpc(Object.assign({ cmd: "permission_prompt_decision" }, outPayload));
             sendNativeIpc({ cmd: "close_floating_popover" });
@@ -21325,17 +21331,50 @@
         permCloseBtn.title = L("Dismiss", "Fermer");
 
         const titleWrap = el("div", "sg-pop-title");
-        titleWrap.appendChild(el("span", "", L("Permission request", "Demande d'autorisation")));
+        titleWrap.appendChild(el("span", "", devices ? L("Connect a device", "Connecter un appareil") : L("Permission request", "Demande d'autorisation")));
         header.appendChild(titleWrap);
         header.appendChild(permCloseBtn);
 
         const card = el("div", "sg-pop-card");
         card.style.cssText = "display:flex;flex-direction:column;gap:10px;";
-        const promptMsg = el("div", "sg-pop-sub", L(`${originStr} wants to use: ${kindsSummary}`, `${originStr} souhaite utiliser : ${kindsSummary}`));
+        const promptMsg = el("div", "sg-pop-sub", devices
+          ? L(`${originStr} wants to connect to a HID device. It will be able to use it until you close the browser.`, `${originStr} souhaite se connecter à un appareil HID. Il pourra l'utiliser jusqu'à la fermeture du navigateur.`)
+          : L(`${originStr} wants to use: ${kindsSummary}`, `${originStr} souhaite utiliser : ${kindsSummary}`));
         promptMsg.style.cssText = "font-size:12.5px;color:var(--text-primary);line-height:1.45;word-break:break-word;";
         card.appendChild(promptMsg);
 
-        if (labels.length) {
+        if (devices) {
+          let picked = -1;
+          const list = el("div", "sg-device-list");
+          list.setAttribute("role", "radiogroup");
+          list.setAttribute("aria-label", L("Devices", "Appareils"));
+          const connectBtn = mkPermBtn("btn-gold", L("Connect", "Se connecter"), "connect", () => {
+            if (picked >= 0) dispatchDecision("allow", false, picked);
+          });
+          connectBtn.disabled = true;
+          devices.forEach((d, idx) => {
+            const name = String((d && d.name) || "").trim() || L("Unnamed device", "Appareil sans nom");
+            const row = mkPermBtn("sg-device-row", "", "", () => {
+              picked = idx;
+              connectBtn.disabled = false;
+              list.querySelectorAll(".sg-device-row").forEach((r) => r.setAttribute("aria-checked", String(r === row)));
+            });
+            row.setAttribute("role", "radio");
+            row.setAttribute("aria-checked", "false");
+            row.dataset.deviceIndex = String(idx);
+            row.appendChild(el("span", "sg-device-name", name));
+            row.appendChild(el("span", "sg-device-id", String((d && d.id) || "")));
+            list.appendChild(row);
+          });
+          if (!devices.length) {
+            list.appendChild(el("div", "sg-pop-sub", L("No compatible device found. Plug it in, then try again on the site.", "Aucun appareil compatible trouvé. Branchez-le, puis réessayez sur le site.")));
+          }
+          card.appendChild(list);
+          const actions = el("div", "sg-device-actions");
+          actions.appendChild(mkPermBtn("btn-subtle", L("Cancel", "Annuler"), "cancel", cancelPermissionPrompt));
+          if (devices.length) actions.appendChild(connectBtn);
+          card.appendChild(actions);
+        } else if (labels.length) {
           const chipsWrap = el("div", "");
           chipsWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
           labels.forEach((lbl, idx) => {
@@ -21346,13 +21385,15 @@
           card.appendChild(chipsWrap);
         }
 
-        const btnCol = el("div", "");
-        btnCol.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-top:4px;";
-        const permBtnStyle = "width:100%;justify-content:center;height:31px;font-size:12px;";
-        btnCol.appendChild(mkPermBtn("btn-gold", L("Allow", "Autoriser"), "allow", () => dispatchDecision("allow", true), permBtnStyle));
-        btnCol.appendChild(mkPermBtn("btn-subtle", L("Allow this time", "Autoriser cette fois"), "allow_once", () => dispatchDecision("allow", false), permBtnStyle));
-        btnCol.appendChild(mkPermBtn("btn-subtle btn-danger", L("Block", "Bloquer"), "deny", () => dispatchDecision("deny", true), permBtnStyle));
-        card.appendChild(btnCol);
+        if (!devices) {
+          const btnCol = el("div", "");
+          btnCol.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-top:4px;";
+          const permBtnStyle = "width:100%;justify-content:center;height:31px;font-size:12px;";
+          btnCol.appendChild(mkPermBtn("btn-gold", L("Allow", "Autoriser"), "allow", () => dispatchDecision("allow", true), permBtnStyle));
+          btnCol.appendChild(mkPermBtn("btn-subtle", L("Allow this time", "Autoriser cette fois"), "allow_once", () => dispatchDecision("allow", false), permBtnStyle));
+          btnCol.appendChild(mkPermBtn("btn-subtle btn-danger", L("Block", "Bloquer"), "deny", () => dispatchDecision("deny", true), permBtnStyle));
+          card.appendChild(btnCol);
+        }
         body.appendChild(card);
 
         if (!IS_POPOVER_MODE) {
@@ -21737,7 +21778,8 @@
               origin: String(p.origin || ""),
               kinds: Array.isArray(p.kinds) ? p.kinds : [],
               decision: String(p.decision || "dismiss"),
-              remember: !!p.remember
+              remember: !!p.remember,
+              device: Number.isInteger(p.device) ? p.device : null
             });
           } else if (p.remember && p.origin && Array.isArray(p.kinds) && (p.decision === "allow" || p.decision === "deny")) {
             Promise.all(p.kinds.map((k) => apiPost("/api/permissions/set", {

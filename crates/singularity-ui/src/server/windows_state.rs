@@ -460,6 +460,9 @@ pub(super) enum UiIpcCmd {
         decision: String,
         #[serde(default)]
         remember: bool,
+        /// Index of the picked device, for a device request.
+        #[serde(default)]
+        device: Option<usize>,
     },
     ExternalProtocolDecision {
         #[serde(default)]

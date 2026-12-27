@@ -6261,6 +6261,37 @@ body.popover-mode .sg-pop-shell {
   flex-wrap: wrap;
   gap: 6px;
 }
+.sg-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 204px;
+  overflow-y: auto;
+}
+.sg-device-row {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.sg-device-row:hover { background: var(--glass-hover); }
+.sg-device-row[aria-checked="true"] { border-color: var(--gold-bright, var(--gold-core)); background: var(--glass-hover); }
+.sg-device-row:focus-visible { outline: 2px solid var(--gold-bright, var(--gold-core)); outline-offset: -2px; }
+.sg-device-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg-device-id { flex: none; color: var(--text-muted); font-size: 11px; }
+.sg-device-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.sg-device-actions button { height: 31px; padding: 0 16px; font-size: 12px; }
+.sg-device-actions .btn-gold:disabled { opacity: 0.45; cursor: default; }
 .sg-domain-chip {
   display: inline-flex;
   align-items: center;

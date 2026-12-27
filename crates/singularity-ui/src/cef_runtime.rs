@@ -52,6 +52,8 @@ const PAGE_HTML_SNAPSHOT_MESSAGE_NAME: &str = "sg_page_html_snapshot";
 const PAGE_HTML_SNAPSHOT_REQUEST_MESSAGE_NAME: &str = "sg_req_page_html_snapshot";
 const CWS_BRIDGE_MESSAGE_NAME: &str = "sg_cws_bridge";
 const CWS_REPLY_MESSAGE_NAME: &str = "sg_cws_reply";
+const HID_BRIDGE_MESSAGE_NAME: &str = "sg_hid_bridge";
+const HID_REPLY_MESSAGE_NAME: &str = "sg_hid_reply";
 const TAB_CAPTURE_PCM_MESSAGE_NAME: &str = "sg_tab_capture_pcm";
 const MAX_PAGE_HTML_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// OLED Pure Black (`#000000`) base canvas strictly for Singularity's own UI chrome & DevTools.
@@ -698,6 +700,13 @@ pub enum CefCallbackEvent {
         origin: String,
         kinds: Vec<String>,
     },
+    /// A page asked for a HID device: `devices` are the ones the user may pick.
+    HidChooserRequested {
+        tab_id: u64,
+        origin: String,
+        req_id: String,
+        devices: Vec<crate::device_chooser::HidDevice>,
+    },
     ExternalProtocolRequested {
         tab_id: u64,
         url: String,
@@ -1056,6 +1065,17 @@ impl std::fmt::Debug for CefCallbackEvent {
                 .field("prompt_id", prompt_id)
                 .field("origin", origin)
                 .field("kinds", kinds)
+                .finish(),
+            Self::HidChooserRequested {
+                tab_id,
+                origin,
+                devices,
+                ..
+            } => f
+                .debug_struct("HidChooserRequested")
+                .field("tab_id", tab_id)
+                .field("origin", origin)
+                .field("devices", &devices.len())
                 .finish(),
             Self::ExternalProtocolRequested {
                 tab_id,
@@ -2675,6 +2695,72 @@ wrap_v8_handler! {
                             if authorized {
                                 if let Some(mut msg) = process_message_create(Some(
                                     &CefString::from(CWS_BRIDGE_MESSAGE_NAME),
+                                )) {
+                                    if let Some(args) = msg.argument_list() {
+                                        let _ = args.set_string(
+                                            0,
+                                            Some(&CefString::from(payload.as_str())),
+                                        );
+                                    }
+                                    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ret) = retval {
+                *ret = v8_value_create_undefined();
+            }
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    struct SingularityHidBridgeV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let fn_name = name.map(CefString::to_string).unwrap_or_default();
+            if fn_name != "__sg_hid_post" {
+                return 0;
+            }
+            let payload = arguments
+                .and_then(|args| args.first())
+                .and_then(|v| v.as_ref())
+                .filter(|v| v.is_string() != 0)
+                .map(|v| cef_str_userfree(v.string_value()))
+                .unwrap_or_default();
+            if !payload.is_empty() && payload.len() <= 16_384 {
+                if let Some(ctx) = v8_context_get_current_context() {
+                    if let Some(frame) = ctx.frame() {
+                        if frame.is_valid() != 0 && frame.is_main() != 0 {
+                            let frame_url = cef_str_userfree(frame.url());
+                            let authorized = is_webhid_page_url(&frame_url)
+                                && frame
+                                    .browser()
+                                    .map(|b| {
+                                        let bid = b.identifier();
+                                        RENDERER_CONFIGS.with(|cell| {
+                                            cell.try_borrow().ok().is_some_and(|map| {
+                                                map.get(&bid).is_some_and(|cfg| {
+                                                    !cfg.is_ui && !cfg.is_ext_popup
+                                                })
+                                            })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                            if authorized {
+                                if let Some(mut msg) = process_message_create(Some(
+                                    &CefString::from(HID_BRIDGE_MESSAGE_NAME),
                                 )) {
                                     if let Some(args) = msg.argument_list() {
                                         let _ = args.set_string(
@@ -4461,6 +4547,78 @@ const CHROME_WEB_STORE_BRIDGE_JS: &str = r#"(function(){
     startObserver();
   }
   window.addEventListener('load', scheduleFallbackSync, { once: true });
+})();"#;
+
+/// Main-frame HTTP(S) pages that may use WebHID (secure contexts only).
+fn is_webhid_page_url(url: &str) -> bool {
+    let origin = crate::api_v3::normalize_permission_origin(url);
+    !origin.is_empty()
+        && !is_blocked_local_ipc_url(url, 0)
+        && crate::device_chooser::is_secure_origin(&origin)
+}
+
+/// Gives `navigator.hid.requestDevice()` Singularity's own chooser. The native call runs first: it
+/// checks the arguments, the user gesture and the permissions policy, then finds no chooser in CEF
+/// Alloy and returns an empty list. Once the user picked a device, Chromium itself lists it.
+const WEB_HID_CHOOSER_JS: &str = r#"(function(){
+  'use strict';
+  const post = globalThis.__sg_hid_post;
+  try { delete globalThis.__sg_hid_post; } catch (_) {}
+  if (typeof post !== 'function' || !globalThis.isSecureContext) return;
+  let seq = 0;
+  let pending = null;
+  const settle = (answer) => {
+    if (!pending) return;
+    const done = pending;
+    pending = null;
+    clearTimeout(done.timer);
+    done.resolve(answer);
+  };
+  Object.defineProperty(globalThis, '__sgHidOnReply', { value(raw) {
+    try {
+      const answer = JSON.parse(raw);
+      if (pending && answer.req_id === pending.id) settle(answer);
+    } catch (_) {}
+  } });
+  const filterList = (list) => Array.from(list || [], (f) => ({
+    vendorId: f.vendorId, productId: f.productId, usagePage: f.usagePage, usage: f.usage
+  }));
+  const choose = (options) => new Promise((resolve) => {
+    settle(null);
+    const id = 'hid_' + (++seq);
+    pending = { id, resolve, timer: setTimeout(() => settle(null), 125000) };
+    post(JSON.stringify({
+      req_id: id,
+      filters: filterList(options && options.filters),
+      exclusionFilters: filterList(options && options.exclusionFilters)
+    }));
+  });
+  const install = () => {
+    const proto = globalThis.HID && globalThis.HID.prototype;
+    if (!proto) return false;
+    const nativeRequest = proto.requestDevice;
+    const nativeList = proto.getDevices;
+    if (typeof nativeRequest !== 'function' || typeof nativeList !== 'function') return true;
+    const requestDevice = { async requestDevice(options) {
+      const found = await nativeRequest.apply(this, arguments);
+      if (found.length) return found;
+      const chosen = await choose(options);
+      if (!chosen || !chosen.vendorId) return [];
+      for (let i = 0; i < 40; i++) {
+        const devices = (await nativeList.call(this)).filter((d) =>
+          d.vendorId === chosen.vendorId && d.productId === chosen.productId);
+        if (devices.length) return devices;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return [];
+    } }.requestDevice;
+    Object.defineProperty(proto, 'requestDevice', {
+      value: requestDevice, configurable: true, enumerable: true, writable: true
+    });
+    return true;
+  };
+  // Blink adds the secure-context interfaces right after this script runs.
+  if (!install()) setTimeout(install, 0);
 })();"#;
 
 /// Shared non-anchored utility snippets prepended to both extension popup and worker shims.
@@ -7335,6 +7493,29 @@ wrap_render_process_handler! {
                                 CefString::from("singularity://init/power_saver_media.js");
                             frame.execute_java_script(Some(&ps_code), Some(&ps_src_url), 0);
 
+                            if is_webhid_page_url(&frame_url) {
+                                let mut hid_handler = SingularityHidBridgeV8Handler::new();
+                                let hid_fn_name = CefString::from("__sg_hid_post");
+                                if let Some(mut hid_fn) = v8_value_create_function(
+                                    Some(&hid_fn_name),
+                                    Some(&mut hid_handler),
+                                ) {
+                                    let _ = global.set_value_bykey(
+                                        Some(&hid_fn_name),
+                                        Some(&mut hid_fn),
+                                        V8Propertyattribute::default(),
+                                    );
+                                    let hid_code = CefString::from(WEB_HID_CHOOSER_JS);
+                                    let hid_src_url =
+                                        CefString::from("singularity://init/web_hid_chooser.js");
+                                    frame.execute_java_script(
+                                        Some(&hid_code),
+                                        Some(&hid_src_url),
+                                        0,
+                                    );
+                                }
+                            }
+
                             // Native 1-Click Chrome Web Store bridge strictly on official Store main frames.
                             if crate::common::is_chrome_web_store_url(&frame_url) {
                                 let mut cws_handler = SingularityCwsBridgeV8Handler::new();
@@ -7399,6 +7580,33 @@ wrap_render_process_handler! {
                         );
                         let code = CefString::from(js.as_str());
                         let src_url = CefString::from("singularity://internal/cws_reply.js");
+                        f.execute_java_script(Some(&code), Some(&src_url), 0);
+                    }
+                }
+                return 1;
+            }
+
+            if msg_name == HID_REPLY_MESSAGE_NAME {
+                if f.is_valid() == 0 || f.is_main() == 0 {
+                    return 1;
+                }
+                let frame_url = cef_str_userfree(f.url());
+                if !is_webhid_page_url(&frame_url) {
+                    return 1;
+                }
+                let payload = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if !payload.is_empty() && payload.len() <= 4_096 {
+                    if let Ok(json_lit) = serde_json::to_string(&payload) {
+                        let js = format!(
+                            "if (typeof globalThis.__sgHidOnReply === 'function') globalThis.__sgHidOnReply({});",
+                            json_lit
+                        );
+                        let code = CefString::from(js.as_str());
+                        let src_url = CefString::from("singularity://internal/hid_reply.js");
                         f.execute_java_script(Some(&code), Some(&src_url), 0);
                     }
                 }
@@ -7588,6 +7796,42 @@ wrap_load_handler! {
     }
 }
 
+fn send_hid_reply(browser: &Browser, payload: &serde_json::Value) {
+    let Some(frame) = browser.main_frame().filter(|f| f.is_valid() != 0) else {
+        return;
+    };
+    if let Some(mut msg) = process_message_create(Some(&CefString::from(HID_REPLY_MESSAGE_NAME))) {
+        if let Some(args) = msg.argument_list() {
+            let _ = args.set_string(0, Some(&CefString::from(payload.to_string().as_str())));
+        }
+        frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+    }
+}
+
+/// Replaces the WebHID grants Chromium enforces. Must run on the CEF UI thread.
+pub fn set_hid_grants_pref(grants: &serde_json::Value) -> bool {
+    let Some(prefs) = preference_manager_get_global() else {
+        return false;
+    };
+    let json = CefString::from(grants.to_string().as_str());
+    let Some(mut value) = parse_json(Some(&json), JsonParserOptions::default()) else {
+        return false;
+    };
+    let name = CefString::from(crate::device_chooser::HID_GRANTS_PREF);
+    // `CefString::default()` reaches CEF as a null pointer, and CEF then refuses the whole call.
+    let mut err = CefString::from("");
+    if prefs.set_preference(Some(&name), Some(&mut value), Some(&mut err)) == 0 {
+        eprintln!("[singularity-cef] WebHID grants not applied: {err}");
+        return false;
+    }
+    true
+}
+
+/// Reserves an id shared with the CEF permission prompts, so the two never collide.
+pub fn next_permission_prompt_id() -> u64 {
+    NEXT_PERMISSION_PROMPT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Enables `extensions.ui.developer_mode = true` through Chromium's live `PrefService` via CEF's
 /// global `RequestContext` so MV3 extensions using `chrome.userScripts` work without ever editing
 /// `Default/Preferences` on disk (which trips Chromium 144+/150 `PrefHashFilter` HMAC protection).
@@ -7626,6 +7870,8 @@ wrap_browser_process_handler! {
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
             enable_cef_extension_developer_mode_pref();
+            // Device grants last one session: drop those Chromium saved from the previous one.
+            set_hid_grants_pref(&serde_json::json!([]));
             apply_global_doh_config("automatic", "");
             self.context_initialized.store(true, Ordering::Release);
             if let Ok(mut ready) = self.context_init_signal.0.lock() {
@@ -15000,6 +15246,84 @@ wrap_client! {
                 return 1;
             }
 
+            // 1c. WebHID chooser (`sg_hid_bridge`): secure main frames of normal web tabs only. The
+            //     origin comes from the browser-side frame URL, never from the page's message.
+            if msg_name == HID_BRIDGE_MESSAGE_NAME {
+                if self.cfg.is_ui
+                    || self.cfg.is_ext_popup
+                    || self.cfg.is_standalone_popup
+                    || self.cfg.tab_id() == 0
+                    || source_process != ProcessId::RENDERER
+                {
+                    return 1;
+                }
+                let Some(frame) = frame.filter(|f| f.is_valid() != 0 && f.is_main() != 0) else {
+                    return 1;
+                };
+                let frame_url = cef_str_userfree(frame.url());
+                if !is_webhid_page_url(&frame_url)
+                    || is_blocked_local_ipc_url(&frame_url, self.cfg.bind_port)
+                {
+                    return 1;
+                }
+                let body = msg
+                    .argument_list()
+                    .filter(|a| a.size() > 0)
+                    .map(|a| cef_str_userfree(a.string(0)))
+                    .unwrap_or_default();
+                if body.len() > 16_384 {
+                    return 1;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    return 1;
+                };
+                let req_id = val.get("req_id").and_then(|v| v.as_str()).unwrap_or("");
+                if req_id.is_empty()
+                    || req_id.len() > 64
+                    || !req_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return 1;
+                }
+                let origin = crate::api_v3::normalize_permission_origin(&frame_url);
+                let blocked = {
+                    let shell = self
+                        .cfg
+                        .shared_shell
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    shell.permissions.is_blocked_for_site(
+                        &origin,
+                        singularity_browser_data::PermissionKind::WebHid,
+                        unix_now(),
+                    )
+                };
+                let filters = crate::device_chooser::parse_filters(val.get("filters"));
+                let exclusions = crate::device_chooser::parse_filters(val.get("exclusionFilters"));
+                let (Some(filters), Some(exclusions), false) = (filters, exclusions, blocked) else {
+                    if let Some(b) = browser {
+                        send_hid_reply(b, &serde_json::json!({ "req_id": req_id }));
+                    }
+                    return 1;
+                };
+                let sink = Arc::clone(&self.cfg.sink);
+                let tab_id = self.cfg.tab_id();
+                let req_id = req_id.to_string();
+                std::thread::spawn(move || {
+                    let devices = crate::device_chooser::eligible_devices(
+                        crate::device_chooser::list_hid_devices(),
+                        &filters,
+                        &exclusions,
+                    );
+                    (sink)(CefCallbackEvent::HidChooserRequested {
+                        tab_id,
+                        origin,
+                        req_id,
+                        devices,
+                    });
+                });
+                return 1;
+            }
+
             // 2. Passive Password/Registration Form Submit Observer (`sg_pw_form_submit`):
             //    STRICTLY limited to normal web tabs (`!is_ui && !is_ext_popup`), never logged!
             if msg_name == PW_FORM_MESSAGE_NAME {
@@ -15753,6 +16077,22 @@ impl CefBrowserHandle {
                 }
             }
         }
+    }
+
+    /// Answers a `navigator.hid.requestDevice()` call, unless the tab moved to another site.
+    pub fn send_hid_reply(&self, origin: &str, payload: &serde_json::Value) {
+        if self.main_frame_origin() == origin {
+            send_hid_reply(&self.browser, payload);
+        }
+    }
+
+    /// Origin of the page currently shown, empty when it is not an HTTP(S) page.
+    pub fn main_frame_origin(&self) -> String {
+        self.browser
+            .main_frame()
+            .filter(|f| f.is_valid() != 0)
+            .map(|f| crate::api_v3::normalize_permission_origin(&cef_str_userfree(f.url())))
+            .unwrap_or_default()
     }
 
     /// Delivers a real-time WASAPI loopback PCM chunk JSON payload to a `chrome-extension://` main frame.

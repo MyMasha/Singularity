@@ -1,10 +1,10 @@
-# Problèmes Connus, Pièges Techniques & Historique des Correctifs (`v3.0.66`)
+# Problèmes Connus, Pièges Techniques & Historique des Correctifs (`v3.0.67`)
 
-Ce document recense **les limites actuelles**, les **pièges subtils spécifiques à CEF 150 / Win32 / CSS** dans Singularity (`v3.0.66`), ainsi que les incidents majeurs résolus afin d'éviter toute régression.
+Ce document recense **les limites actuelles**, les **pièges subtils spécifiques à CEF 150 / Win32 / CSS** dans Singularity (`v3.0.67`), ainsi que les incidents majeurs résolus afin d'éviter toute régression.
 
 ---
 
-## 1. Limitations & Problèmes Ouverts Actuels (`v3.0.66`)
+## 1. Limitations & Problèmes Ouverts Actuels (`v3.0.67`)
 
 | Sévérité | Zone | Description | Piste de résolution |
 | :---: | :--- | :--- | :--- |
@@ -16,6 +16,8 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 | **Haute** | Alerte antivirus sur l'installeur | Defender (signatures 1.467.197.0, 27/12/2026) classe `Singularity-setup.exe` v3.0.65 en `Trojan:Script/Wacatac.H!ml` et bloque la mise à jour. SHA-256 conforme à la release, stub et 19 fichiers du paquet sains séparément, v3.0.64 non signalée : probable faux positif, non confirmé par Microsoft. | Signature Authenticode ; déclaration à Microsoft (Security Intelligence, « software developer ») ; analyser chaque installeur publié (`AGENT.md` §1.3). Ne jamais demander à l'utilisateur de désactiver Defender. |
 | **Moyenne** | TikTok | Certaines vidéos affichent « Nous éprouvons des difficultés à lancer cette vidéo ». Cause non trouvée. | Comparer les requêtes et codecs avec Chrome. |
 | **Haute** | Moteur Chromium en retard | Le moteur embarqué reste CEF 150 (build OBS 7871, H.264/AAC), en retard sur Chrome stable : les correctifs de sécurité Chromium plus récents manquent. | Migrer vers un SDK CEF plus récent avec codecs propriétaires et la version correspondante du crate `cef`. |
+| **Haute** | Réglages Chromium refusés en silence | `set_preference` reçoit `CefString::default()` comme texte d’erreur, soit un pointeur nul : CEF rend 0 sans rien appliquer. Constaté sur `extensions.ui.developer_mode` ; même appel, non vérifié, pour le proxy (Mullvad) et `dns_over_https.*`. | Passer `CefString::from("")`, comme `set_hid_grants_pref`, puis tester chaque réglage. |
+| **Faible** | WebUSB, Web Serial, Web Bluetooth | Comme pour WebHID, CEF Alloy n’a pas la fenêtre de choix. Seul WebHID a la nôtre (`device_chooser.rs`), et seulement dans la page principale, pas dans une iframe. | Étendre `device_chooser.rs`. |
 
 ---
 
@@ -53,7 +55,7 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 
 ---
 
-## 3. Incidents & Éléments Résolus (Historique `v2.0.9` → `v3.0.66`)
+## 3. Incidents & Éléments Résolus (Historique `v2.0.9` → `v3.0.67`)
 
 | Version | Problème / Élément initial | Correctif appliqué |
 | :--- | :--- | :--- |
@@ -67,6 +69,7 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 | **v3.0.30** | Crypto maison dans l'installeur, absence ES256 Passkeys, DoH custom non bootstrappé, trames LAN Sync en clair + `accept()` bloquant, CI PR absente, Node 20 Actions dépréciées, dry-run release cassé | Remplacement de `crypto_verify` maison par `sha2` + `ed25519-dalek::verify_strict`, implémentation pure-Rust **ES256 (P-256 + RFC 6979)** + Argon2id 64 MiB/3 iter, DoH bootstrap strict + `CREATE_NO_WINDOW` Windows, chiffrement LAN TCP **X25519 + HKDF-SHA256 + XChaCha20-Poly1305** + `accept()` borné, filtre anti-aliasing décimation audio, écritures atomiques packs Translate + framing préfixé en longueur, `CChromiumInitParams` C-ABI `u8` + `validate_c_str_bounded` borné + `build.rs` fail-closed, `release.yml` Node 24 + clé éphémère dry-run + `sparse-checkout`, ajout de `.github/workflows/ci.yml`, sauvegarde automatique `config.toml` dans `setup-fast-build.ps1`. |
 | **v3.0.31–v3.0.57** | Stabilisation CEF 150 / Win32, capture CDP, thèmes nature & mode clair, audits red-team, réconciliation docs | Ajout de 4 thèmes nature (`foret`, `ocean`, `riviere`, `montagnes`) + modes de surface `soleil_dark`/`soleil_light`, primitive `cdp_capture_screenshot_for_url` (`Page.captureScreenshot`) dans `cef_runtime.rs`, 3 suites d'intégration `redteam_round1_*.rs`, 285 routes `"/api/` et 36 pages `browser://`, réconciliation complète de la documentation (`v3.0.57`). |
 | **v3.0.66** | Après un arrêt brutal, le navigateur rouvrait vide alors que les onglets étaient intacts sur le disque ; mise à jour téléchargée à 200–900 Ko/s. | `is_process_alive` vérifiait seulement que le PID existe : Windows l'avait donné à un autre programme, donc l'ancienne fenêtre semblait encore ouverte. `common::is_browser_record_alive` compare aussi le nom de l'exécutable et l'heure de démarrage (sessions, descripteurs, verrous, `running.lock`). GitHub limite chaque connexion : `updater.rs` télécharge jusqu'à 64 morceaux sur 12 connexions, remplace les connexions lentes, et repasse à une seule en cas d'échec ; SHA-256 et Ed25519 inchangés. `ParallelDownloading` activé pour les téléchargements des pages. |
+| **v3.0.67** | Impossible de connecter un clavier ou un autre appareil HID (hub.f.gg, VIA) : rien ne s’affichait. | Fenêtre de choix pour les appareils HID (`navigator.hid.requestDevice`) : CEF Alloy n’en a pas et répondait « aucun appareil ». Le choix est transmis au moteur par `managed.web_hid_allow_devices_for_urls`, effacé à chaque démarrage. |
 | **v3.0.65** | Après une mise à jour, les fenêtres restaurées se volaient le premier plan en boucle (clignotement de plusieurs secondes) ; une fenêtre dont l’interface était rechargée au démarrage perdait `window.ipc` et tous ses onglets restaient noirs. | Une page ou un événement de focus périmé ne ramène plus une fenêtre arrière devant (`is_sibling_window_active`, `QuietBrowserCreation`) ; réglages du renderer conservés tant qu’une vue du navigateur existe (`RendererViewCounts`) ; le chien de garde de l’interface compte depuis le démarrage de la boucle. |
 | **v3.0.64** | Les extensions épinglées avaient disparu de la barre d'outils (depuis la v3.0.57) ; menus peu lisibles : lettres tassées, barre de défilement inutile, cartes encadrées. | `/api/state` lisait un cache d'extensions rempli sans la liste des épinglées : `with_pinned_flags` l'applique à chaque réponse ; la barre montre jusqu'à 10 icônes entières ; menus en `text-rendering: geometricPrecision` et Segoe UI Variable Text ; lignes d'extensions sans cadre et hauteur selon leur nombre. |
 | **v3.0.63** | Avec une extension active, « Se connecter avec Google » ouvrait une fenêtre blanche et figeait la page d'origine, même après un rechargement. | `Target.setAutoAttach` sur le navigateur fait démarrer en pause toute fenêtre ouverte par `window.open`, quel que soit le filtre (`ShouldThrottlePopups`), et rien ne la relançait. Les service workers d'extensions sont surveillés par `Target.autoAttachRelated` sur la cible navigateur, qui n'a pas cet effet ; test `extension_worker_watch_never_pauses_windows_opened_by_pages`. |

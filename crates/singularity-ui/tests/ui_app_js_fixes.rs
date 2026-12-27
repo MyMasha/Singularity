@@ -12333,3 +12333,69 @@ fn test_typing_in_address_bar_keeps_keyboard_focus() {
     let web = handler.rfind("b.focus();").expect("web focus branch");
     assert!(keep < web, "keep_focus must take priority over focusing the web page");
 }
+
+/// CEF Alloy has no device chooser: `requestDevice()` always answered "no device" (hub.f.gg, VIA…).
+#[test]
+fn test_web_hid_request_goes_through_our_chooser() {
+    let cef_src = common::read_crate_file("src/cef_runtime.rs").replace("\r\n", "\n");
+    let shim = slice_between(&cef_src, "const WEB_HID_CHOOSER_JS: &str = r#\"", "\"#;");
+    let shim = shim
+        .strip_prefix("const WEB_HID_CHOOSER_JS: &str = r#\"")
+        .expect("shim prefix");
+    let probe = format!(
+        r#"
+const assert = require("assert"), vm = require("vm");
+const shim = {shim};
+const tick = () => new Promise((r) => setTimeout(r, 5));
+async function open(secure) {{
+  const posts = [], state = {{ gesture: true, granted: [] }};
+  const g = {{ isSecureContext: secure, setTimeout, clearTimeout, JSON, Promise, Object, Array }};
+  g.globalThis = g;
+  g.__sg_hid_post = (raw) => posts.push(JSON.parse(raw));
+  vm.createContext(g);
+  vm.runInContext(shim, g);
+  // Blink exposes HID only after the shim ran.
+  g.HID = class {{
+    async requestDevice() {{ if (!state.gesture) throw new Error("SecurityError"); return []; }}
+    async getDevices() {{ return state.granted; }}
+  }};
+  await tick();
+  return {{ g, posts, state, hid: new g.HID(), reply: (o) => g.__sgHidOnReply(JSON.stringify(o)) }};
+}}
+(async () => {{
+  const p = await open(true);
+  assert.strictEqual(p.g.__sg_hid_post, undefined, "the bridge must not stay reachable by the page");
+
+  p.state.gesture = false;
+  await assert.rejects(p.hid.requestDevice({{ filters: [] }}), /SecurityError/);
+  assert.strictEqual(p.posts.length, 0, "no chooser without a user gesture");
+  p.state.gesture = true;
+
+  const mad = {{ vendorId: 14139, productId: 4180 }}, other = {{ vendorId: 1, productId: 2 }};
+  let r = p.hid.requestDevice({{ filters: [{{ usagePage: 0xFF60, usage: 0x61 }}] }});
+  await tick();
+  assert.deepStrictEqual(p.posts[0].filters, [{{ usagePage: 0xFF60, usage: 0x61 }}]);
+  p.reply({{ req_id: "hid_999", ...mad }}); // someone else's answer
+  p.state.granted = [other, mad];
+  p.reply({{ req_id: p.posts[0].req_id, ...mad }});
+  assert.deepStrictEqual(Array.from(await r), [mad]);
+
+  r = p.hid.requestDevice({{ filters: [] }});
+  await tick();
+  p.reply({{ req_id: p.posts[1].req_id }});
+  assert.strictEqual((await r).length, 0, "cancelling gives an empty list");
+
+  const insecure = await open(false);
+  await insecure.hid.requestDevice({{ filters: [] }});
+  assert.strictEqual(insecure.posts.length, 0);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+        shim = serde_json::to_string(shim).expect("json")
+    );
+    let out = common::run_node_script(&probe).expect("node");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
