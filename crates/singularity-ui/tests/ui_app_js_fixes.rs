@@ -545,17 +545,17 @@ fn test_v3_0_11_self_healing_ext_shims_cdp_auto_attach_and_zero_churn_tab_switch
         "cef_runtime.rs must re-patch extension popup chrome.tabs via non-premature microtask, MutationObserver, setTimeout, and on_load_start"
     );
 
-    // 2. CDP Service Worker bridge passes explicit service_worker filter and arms Target.setAutoAttach
+    // 2. CDP Service Worker bridge passes explicit service_worker filter and arms Target.autoAttachRelated
     //    with waitForDebuggerOnStart: true BEFORE Extensions.loadUnpacked
     let auto_attach_pos = cef_src
-        .find("\"Target.setAutoAttach\"")
-        .expect("Target.setAutoAttach missing");
+        .find("\"Target.autoAttachRelated\"")
+        .expect("Target.autoAttachRelated missing");
     let load_unpacked_pos = cef_src
         .find("\"Extensions.loadUnpacked\"")
         .expect("Extensions.loadUnpacked missing");
     assert!(
         auto_attach_pos < load_unpacked_pos,
-        "Target.setAutoAttach must be armed BEFORE Extensions.loadUnpacked so Proton Pass / uBOL SWs are shimmed before line 1"
+        "Target.autoAttachRelated must be armed BEFORE Extensions.loadUnpacked so Proton Pass / uBOL SWs are shimmed before line 1"
     );
     assert!(
         cef_src.contains("cdp_extension_target_filter()")

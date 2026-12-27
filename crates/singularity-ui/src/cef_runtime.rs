@@ -20371,19 +20371,40 @@ fn extension_dir_has_background_worker(ext_dir: &Path) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Pauses extension workers at start so the API shim can be injected first.
+///
+/// Uses `Target.autoAttachRelated` aimed at the browser target, never the plain auto-attach command:
+/// that one makes Chromium start every window opened with `window.open` paused, whatever the filter
+/// says (`TargetHandler::ShouldThrottlePopups`). Nobody resumes those windows, so sign-in windows
+/// stayed white and froze the page that opened them.
 fn arm_sw_auto_attach_if_needed(pump_ui: bool) {
     if CDP_AUTO_ATTACH_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    let timeout = std::time::Duration::from_millis(1500);
+    // Without a `targetId`, Chromium describes the target of the current session: the browser.
+    let Ok(browser_info) = cdp_call(
+        "Target.getTargetInfo",
+        serde_json::json!({}),
+        timeout,
+        pump_ui,
+    ) else {
+        return;
+    };
+    let Some(browser_target_id) = browser_info
+        .pointer("/targetInfo/targetId")
+        .and_then(|v| v.as_str())
+    else {
+        return;
+    };
     if cdp_call(
-        "Target.setAutoAttach",
+        "Target.autoAttachRelated",
         serde_json::json!({
-            "autoAttach": true,
+            "targetId": browser_target_id,
             "waitForDebuggerOnStart": true,
-            "flatten": true,
             "filter": cdp_auto_attach_worker_filter()
         }),
-        std::time::Duration::from_millis(1500),
+        timeout,
         pump_ui,
     )
     .is_ok()
@@ -20464,7 +20485,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
     }
 
     // Start the background CDP extension Service Worker sync thread and passive target discovery;
-    // only arm `Target.setAutoAttach(waitForDebuggerOnStart: true)` when at least one enabled
+    // only arm `Target.autoAttachRelated(waitForDebuggerOnStart: true)` when at least one enabled
     // extension declares a service worker / background script (and dynamically on `loadUnpacked`),
     // so zero-extension profiles never pause unrelated web Service Workers.
     let _ = ensure_ext_worker_sync_thread();
@@ -20489,7 +20510,7 @@ pub fn init_and_sync_dynamic_extensions_cef(roaming_root: &Path) -> bool {
     // extension host permissions. Re-running `Extensions.loadUnpacked` in-place runs Chromium's
     // `PermissionsUpdater::InitializePermissions` + `GrantActivePermissions` without uninstalling
     // or wiping `chrome.storage.local` (preserving Proton Pass & extension sessions), and restarts
-    // their Service Workers under `Target.setAutoAttach(waitForDebuggerOnStart: true)`.
+    // their Service Workers under `Target.autoAttachRelated(waitForDebuggerOnStart: true)`.
     let heal_marker = roaming_root.join("ext_prefs_healed_v3048.marker");
     let heal_marker_exists = std::fs::symlink_metadata(&heal_marker).is_ok();
     let needs_pref_heal = !loaded_by_norm.is_empty() && !heal_marker_exists;
@@ -23021,7 +23042,7 @@ fn ensure_ext_worker_sync_thread() -> &'static Arc<ExtWorkerSyncShared> {
                                 .elapsed()
                                 < std::time::Duration::from_secs(3)
                         {
-                            // Owned by `Target.setAutoAttach(waitForDebuggerOnStart: true)`: give
+                            // Owned by `Target.autoAttachRelated(waitForDebuggerOnStart: true)`: give
                             // brand-new Service Workers up to 3s to complete their auto-attach
                             // handshake without spawning a duplicate manual session, while still
                             // recovering any worker orphaned by a transient timeout afterwards.
@@ -24728,6 +24749,13 @@ mod tests {
         );
         // Second attempt must fail (already consumed)
         assert!(consume(&ok_decoded).is_none());
+    }
+
+    #[test]
+    fn extension_worker_watch_never_pauses_windows_opened_by_pages() {
+        // Browser-wide auto-attach freezes every `window.open` window (Google sign-in stayed white).
+        let forbidden = concat!("\"Target.set", "AutoAttach\"");
+        assert!(!include_str!("cef_runtime.rs").contains(forbidden));
     }
 
     #[test]
