@@ -287,7 +287,7 @@ fn default_install_dir() -> Result<PathBuf, String> {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let trimmed = local.trim();
             if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed).join("Programs").join("Singularity"));
+                return Ok(PathBuf::from(trimmed).join("Programs").join(singularity_channel::INSTALL_DIR_NAME));
             }
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -297,7 +297,7 @@ fn default_install_dir() -> Result<PathBuf, String> {
                     .join("AppData")
                     .join("Local")
                     .join("Programs")
-                    .join("Singularity"));
+                    .join(singularity_channel::INSTALL_DIR_NAME));
             }
         }
         Err(
@@ -310,7 +310,7 @@ fn default_install_dir() -> Result<PathBuf, String> {
         Ok(resolve_unix_home_dir()?
             .join(".local")
             .join("share")
-            .join("Singularity"))
+            .join(singularity_channel::INSTALL_DIR_NAME))
     }
 }
 
@@ -344,7 +344,7 @@ fn roaming_singularity_dir() -> Result<PathBuf, String> {
         if let Ok(appdata) = std::env::var("APPDATA") {
             let trimmed = appdata.trim();
             if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed).join(".singularity"));
+                return Ok(PathBuf::from(trimmed).join(singularity_channel::PROFILE_DIR_NAME));
             }
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -353,7 +353,7 @@ fn roaming_singularity_dir() -> Result<PathBuf, String> {
                 return Ok(PathBuf::from(trimmed)
                     .join("AppData")
                     .join("Roaming")
-                    .join(".singularity"));
+                    .join(singularity_channel::PROFILE_DIR_NAME));
             }
         }
         Err(
@@ -363,7 +363,7 @@ fn roaming_singularity_dir() -> Result<PathBuf, String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(resolve_unix_home_dir()?.join(".singularity"))
+        Ok(resolve_unix_home_dir()?.join(singularity_channel::PROFILE_DIR_NAME))
     }
 }
 
@@ -2127,6 +2127,25 @@ fn perform_installation<F: Fn()>(
     }
 }
 
+/// A BETA written over the stable program would replace it and take over its updates.
+fn refuse_other_channel_dir(target_dir: &Path) -> Result<(), String> {
+    let is_stable_dir = target_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(singularity_channel::STABLE_INSTALL_DIR_NAME)
+        });
+    if singularity_channel::IS_BETA && is_stable_dir {
+        return Err(format!(
+            "Refusing to install {} over the stable version in '{}'. Choose another folder.",
+            singularity_channel::PRODUCT_NAME,
+            target_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn perform_installation_inner<F: Fn()>(
     opts: &InstallOptions,
     progress: &Arc<Mutex<SharedProgress>>,
@@ -2146,6 +2165,7 @@ fn perform_installation_inner<F: Fn()>(
     }
     let target_dir = PathBuf::from(opts.install_dir.trim());
     validate_install_dir(&target_dir)?;
+    refuse_other_channel_dir(&target_dir)?;
 
     let exe_name = if cfg!(target_os = "windows") {
         "singularity.exe"
@@ -2703,7 +2723,7 @@ mod win32_ops {
     ) -> Result<(), String> {
         unsafe {
             let mut errors: Vec<String> = Vec::new();
-            let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Singularity");
+            let subkey = to_wide(singularity_channel::UNINSTALL_SUBKEY);
             let mut hkey = HKEY::default();
             let err = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -2748,7 +2768,7 @@ mod win32_ops {
             let quiet_uninst_cmd = format!("\"{}\" --uninstall --silent", exe_path.display());
             let icon_loc = format!("{},0", ico_path.display());
 
-            set_sz(&mut errors, "DisplayName", "Singularity");
+            set_sz(&mut errors, "DisplayName", singularity_channel::PRODUCT_NAME);
             set_sz(&mut errors, "DisplayVersion", APP_VERSION);
             set_sz(&mut errors, "Publisher", "Singularity");
             set_sz(&mut errors, "DisplayIcon", &icon_loc);
@@ -2764,7 +2784,10 @@ mod win32_ops {
             // Also register Singularity Browser in HKCU Default Programs so Windows Settings →
             // Default apps lists Singularity immediately after installation (no UAC needed).
             let write_key_sz = |errors: &mut Vec<String>, path: &str, name: Option<&str>, val: &str| {
-                let p_w = to_wide(path);
+                let Some(path) = singularity_channel::registry_key(path) else {
+                    return;
+                };
+                let p_w = to_wide(&path);
                 let mut kh = HKEY::default();
                 let crc = RegCreateKeyExW(
                     HKEY_CURRENT_USER,
@@ -2781,8 +2804,8 @@ mod win32_ops {
                     errors.push(format!("{path}: Win32 error {}", crc.0));
                     return;
                 }
-                let n_w = name.map(to_wide);
-                let v_w = to_wide(val);
+                let n_w = name.map(|n| to_wide(&singularity_channel::registry_text(n)));
+                let v_w = to_wide(&singularity_channel::registry_text(val));
                 let bytes = core::slice::from_raw_parts(
                     v_w.as_ptr() as *const u8,
                     v_w.len().saturating_mul(2),
@@ -2804,7 +2827,10 @@ mod win32_ops {
                 let _ = RegCloseKey(kh);
             };
             let write_key_dword = |errors: &mut Vec<String>, path: &str, name: &str, val: u32| {
-                let p_w = to_wide(path);
+                let Some(path) = singularity_channel::registry_key(path) else {
+                    return;
+                };
+                let p_w = to_wide(&path);
                 let mut kh = HKEY::default();
                 let crc = RegCreateKeyExW(
                     HKEY_CURRENT_USER,
@@ -2830,7 +2856,10 @@ mod win32_ops {
                 let _ = RegCloseKey(kh);
             };
             let delete_key_value = |path: &str, name: &str| {
-                let p_w = to_wide(path);
+                let Some(path) = singularity_channel::registry_key(path) else {
+                    return;
+                };
+                let p_w = to_wide(&path);
                 let mut kh = HKEY::default();
                 if RegOpenKeyExW(
                     HKEY_CURRENT_USER,
@@ -2841,7 +2870,7 @@ mod win32_ops {
                 )
                 .0 == 0
                 {
-                    let n_w = to_wide(name);
+                    let n_w = to_wide(&singularity_channel::registry_text(name));
                     let _ = RegDeleteValueW(kh, PCWSTR(n_w.as_ptr()));
                     let _ = RegCloseKey(kh);
                 }
@@ -2983,7 +3012,10 @@ mod win32_ops {
                 let exe_w = path_to_wide(exe_path);
                 let dir_w = path_to_wide(install_dir);
                 let ico_w = path_to_wide(ico_path);
-                let desc_w = to_wide("Singularity Browser — Privacy & High Performance");
+                let desc_w = to_wide(&format!(
+                    "{} — Privacy & High Performance",
+                    singularity_channel::BROWSER_NAME
+                ));
 
                 let _ = link.SetPath(PCWSTR(exe_w.as_ptr()));
                 let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
@@ -2998,12 +3030,12 @@ mod win32_ops {
 
             if desktop {
                 if let Some(desk) = known_folder(&FOLDERID_Desktop) {
-                    write_lnk(&desk.join("Singularity.lnk"));
+                    write_lnk(&desk.join(singularity_channel::SHORTCUT_FILE_NAME));
                 }
             }
             if start_menu {
                 if let Some(progs) = known_folder(&FOLDERID_Programs) {
-                    write_lnk(&progs.join("Singularity.lnk"));
+                    write_lnk(&progs.join(singularity_channel::SHORTCUT_FILE_NAME));
                 }
             }
 
@@ -3405,7 +3437,7 @@ mod win32_gui {
         };
         let initial_roaming = roaming_singularity_dir()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "%APPDATA%\\.singularity".to_string());
+            .unwrap_or_else(|_| format!("%APPDATA%\\{}", singularity_channel::PROFILE_DIR_NAME));
 
         unsafe {
             let _com_guard = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
@@ -3462,7 +3494,7 @@ mod win32_gui {
             }));
             let state_ptr = Box::into_raw(state);
 
-            let title = to_wide("Singularity Browser Setup");
+            let title = to_wide(&format!("{} Setup", singularity_channel::BROWSER_NAME));
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 PCWSTR(class_name.as_ptr()),
@@ -3858,11 +3890,11 @@ mod win32_gui {
                             let final_dir = if chosen
                                 .file_name()
                                 .and_then(|n| n.to_str())
-                                .is_some_and(|s| s.eq_ignore_ascii_case("Singularity"))
+                                .is_some_and(|s| s.eq_ignore_ascii_case(singularity_channel::INSTALL_DIR_NAME))
                             {
                                 chosen
                             } else {
-                                chosen.join("Singularity")
+                                chosen.join(singularity_channel::INSTALL_DIR_NAME)
                             };
                             if let Ok(mut st) = cell.try_borrow_mut() {
                                 st.install_dir = final_dir.to_string_lossy().into_owned();
@@ -4484,7 +4516,7 @@ mod win32_gui {
         let hx0 = lay.logo_rect.x1 + 18.0 * s;
         let h1_width_px = {
             let old_f = SelectObject(mem_dc, f_h1.into());
-            let mut h1_wide: Vec<u16> = "Singularity Browser".encode_utf16().collect();
+            let mut h1_wide: Vec<u16> = singularity_channel::BROWSER_NAME.encode_utf16().collect();
             let mut mrc = RECT::default();
             let _ = DrawTextW(
                 mem_dc,
@@ -4757,7 +4789,7 @@ mod win32_gui {
             mem_dc,
             f_h1,
             c_white,
-            "Singularity Browser",
+            singularity_channel::BROWSER_NAME,
             RectF {
                 x0: hx0,
                 y0: lay.logo_rect.y0 - 2.0 * s,
@@ -4859,7 +4891,7 @@ mod win32_gui {
         let chk_labels = [
             "Desktop shortcut",
             "Start Menu & Installed Apps",
-            "Initialize encrypted Roaming\\.singularity",
+            &format!("Initialize encrypted Roaming\\{}", singularity_channel::PROFILE_DIR_NAME),
             "Launch Singularity after setup",
         ];
         for (i, lbl) in chk_labels.iter().enumerate() {
@@ -4993,6 +5025,21 @@ mod win32_gui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_refuses_the_stable_install_folder() {
+        for stable in ["/apps/Singularity", "/apps/singularity", "/apps/Singularity."] {
+            assert_eq!(
+                refuse_other_channel_dir(Path::new(stable)).is_err(),
+                singularity_channel::IS_BETA,
+                "{stable}"
+            );
+        }
+        assert!(refuse_other_channel_dir(Path::new("/apps/Singularity-BETA")).is_ok());
+        let default_dir = default_install_dir().expect("default folder");
+        assert!(refuse_other_channel_dir(&default_dir).is_ok());
+        assert!(default_dir.ends_with(singularity_channel::INSTALL_DIR_NAME));
+    }
 
     fn hex_to_bytes(s: &str) -> Vec<u8> {
         let b = s.as_bytes();

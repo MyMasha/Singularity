@@ -721,7 +721,13 @@ jobs:
           if gh release view --repo "${GITHUB_REPOSITORY}" -- "${TARGET_TAG}" >/dev/null 2>&1; then
             RELEASE_EXISTS="true"
           else
-            gh release create --repo "${GITHUB_REPOSITORY}" --title "Singularity Browser ${TARGET_TAG}" --generate-notes -- "${TARGET_TAG}"
+            # A pre-release tag (v3.1.0-beta.1) is a BETA: it must never become "latest", which is
+            # what the stable version reads to update itself.
+            RELEASE_ARGS=(--title "Singularity Browser ${TARGET_TAG}")
+            if [[ "${TARGET_TAG}" == *-* ]]; then
+              RELEASE_ARGS=(--title "Singularity BETA ${TARGET_TAG}" --prerelease --latest=false)
+            fi
+            gh release create --repo "${GITHUB_REPOSITORY}" "${RELEASE_ARGS[@]}" --generate-notes -- "${TARGET_TAG}"
           fi
 
           ASSETS=(

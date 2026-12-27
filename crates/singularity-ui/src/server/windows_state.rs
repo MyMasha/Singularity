@@ -3444,7 +3444,7 @@ pub(super) fn create_browser_window(
 
     let win_icon = Icon::from_rgba(WINDOW_ICON_64_RGBA.to_vec(), 64, 64).ok();
     let mut win_builder = WindowBuilder::new()
-        .with_title("Singularity")
+        .with_title(singularity_channel::PRODUCT_NAME)
         .with_window_icon(win_icon)
         .with_visible(false)
         .with_decorations(false)

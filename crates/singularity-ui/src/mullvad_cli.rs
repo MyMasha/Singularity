@@ -723,7 +723,7 @@ fn ensure_distinct_helper_exe(root_dir: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let dst_dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|p| p.join("Singularity"))
+        .map(|p| p.join(singularity_channel::INSTALL_DIR_NAME))
         .unwrap_or_else(|| root_dir.to_path_buf());
     std::fs::create_dir_all(&dst_dir)
         .map_err(|e| format!("Failed creating helper directory: {e}"))?;

@@ -83,7 +83,7 @@ pub fn resolve_roaming_singularity_dir() -> PathBuf {
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                return PathBuf::from(appdata).join(".singularity");
+                return PathBuf::from(appdata).join(singularity_channel::PROFILE_DIR_NAME);
             }
         }
         if let Ok(userprofile) = std::env::var("USERPROFILE") {
@@ -91,14 +91,14 @@ pub fn resolve_roaming_singularity_dir() -> PathBuf {
                 return PathBuf::from(userprofile)
                     .join("AppData")
                     .join("Roaming")
-                    .join(".singularity");
+                    .join(singularity_channel::PROFILE_DIR_NAME);
             }
         }
     }
 
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".singularity");
+            return PathBuf::from(home).join(singularity_channel::PROFILE_DIR_NAME);
         }
     }
 

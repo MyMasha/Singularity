@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/singularity-channel",
     "crates/singularity-settings-registry",
     "crates/singularity-chromium-ffi",
     "crates/singularity-core",
@@ -21,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.66"
+version = "3.1.0-beta.1"
 edition = "2021"
 rust-version = "1.98.1"
 authors = ["Singularity Browser Architecture Team"]

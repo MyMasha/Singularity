@@ -192,7 +192,15 @@ fn compile_and_run_rust_probe(label: &str, rust_code: &str, envs: &[(&str, &str)
     let dir = temp_dir_guard(&format!("singularity_rt18_{label}"));
     let src_path = dir.join("probe.rs");
     let bin_path = dir.join(format!("probe_bin{}", std::env::consts::EXE_SUFFIX));
-    fs::write(&src_path, rust_code).expect("write rust probe source");
+    // The probe is compiled alone, so hand it the channel names the extracted functions refer to.
+    let channel = format!(
+        "\n#[allow(dead_code)] mod singularity_channel {{\n\
+         pub const PROFILE_DIR_NAME: &str = {:?};\n\
+         pub const INSTALL_DIR_NAME: &str = {:?};\n}}\n",
+        singularity_channel::PROFILE_DIR_NAME,
+        singularity_channel::INSTALL_DIR_NAME
+    );
+    fs::write(&src_path, format!("{rust_code}{channel}")).expect("write rust probe source");
 
     let compile = Command::new("rustc")
         .arg("--edition=2021")

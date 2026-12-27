@@ -16,6 +16,7 @@ Ce document recense **les limites actuelles**, les **pièges subtils spécifique
 | **Haute** | Alerte antivirus sur l'installeur | Defender (signatures 1.467.197.0, 27/12/2026) classe `Singularity-setup.exe` v3.0.65 en `Trojan:Script/Wacatac.H!ml` et bloque la mise à jour. SHA-256 conforme à la release, stub et 19 fichiers du paquet sains séparément, v3.0.64 non signalée : probable faux positif, non confirmé par Microsoft. | Signature Authenticode ; déclaration à Microsoft (Security Intelligence, « software developer ») ; analyser chaque installeur publié (`AGENT.md` §1.3). Ne jamais demander à l'utilisateur de désactiver Defender. |
 | **Moyenne** | TikTok | Certaines vidéos affichent « Nous éprouvons des difficultés à lancer cette vidéo ». Cause non trouvée. | Comparer les requêtes et codecs avec Chrome. |
 | **Haute** | Moteur Chromium en retard | Le moteur embarqué reste CEF 150 (build OBS 7871, H.264/AAC), en retard sur Chrome stable : les correctifs de sécurité Chromium plus récents manquent. | Migrer vers un SDK CEF plus récent avec codecs propriétaires et la version correspondante du crate `cef`. |
+| **Moyenne** | Flags `singularity-*` sans effet | Les 16 flags `singularity-*` d’origine de `browser://flags` sont enregistrés mais lus par aucun code. Plusieurs flags Chromium visent aussi un nom absent du moteur (`EncryptedClientHello`, `ZstdContentEncoding`, `UseMLKEM`, `PdfOcr`, `TabGroupsSaveV2`…). | Les brancher ou les retirer. La page BETA ne liste que des options vérifiées. |
 
 ---
 

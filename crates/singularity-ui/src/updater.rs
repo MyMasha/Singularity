@@ -24,7 +24,8 @@ use subtle::ConstantTimeEq;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_URL: &str = "https://github.com/MyMasha/Singularity";
-pub const RELEASES_API_URL: &str = "https://api.github.com/repos/MyMasha/Singularity/releases/latest";
+pub const RELEASES_API_URL: &str = singularity_channel::RELEASES_API_URL;
+const RELEASES_API_MAX_BYTES: usize = singularity_channel::RELEASES_API_MAX_BYTES;
 pub const PUBLIC_ASSET_URL_WINDOWS: &str =
     "https://github.com/MyMasha/Singularity/releases/latest/download/Singularity-setup.exe";
 pub const PUBLIC_ASSET_URL_LINUX: &str =
@@ -1601,6 +1602,32 @@ pub fn offline_update_check_info() -> UpdateCheckInfo {
     }
 }
 
+/// Picks the release this channel may install out of the GitHub answer. Stable receives a single
+/// release; the BETA receives a list and only considers its own pre-releases, so that it never
+/// turns itself into the stable version.
+fn select_channel_release(answer: serde_json::Value) -> Option<serde_json::Value> {
+    let serde_json::Value::Array(releases) = answer else {
+        return Some(answer);
+    };
+    let tag_of = |rel: &serde_json::Value| -> String {
+        rel.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").trim().to_string()
+    };
+    releases
+        .into_iter()
+        .filter(|rel| {
+            rel.get("draft").and_then(|d| d.as_bool()) != Some(true)
+                && singularity_channel::is_beta_tag(&tag_of(rel))
+                && is_allowed_update_semver(&tag_of(rel), "0.0.0", false)
+        })
+        .reduce(|best, rel| {
+            if is_newer_semver(&tag_of(&rel), &tag_of(&best)) {
+                rel
+            } else {
+                best
+            }
+        })
+}
+
 /// Checks public GitHub Releases (`https://github.com/MyMasha/Singularity`) for a newer version.
 pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
     if crate::offline_debug::is_offline_debug_mode() {
@@ -1627,7 +1654,7 @@ pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
                 &headers,
                 6_000,
                 10_000,
-                512 * 1024,
+                RELEASES_API_MAX_BYTES,
             )
         };
         match opt_token.as_deref() {
@@ -1644,7 +1671,7 @@ pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
     let raw_bytes = {
         let ua = format!("Singularity-Browser/{}", CURRENT_VERSION);
         let fetch_release_json = |tok: Option<&str>| -> Option<Vec<u8>> {
-            curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "8", 512 * 1024).ok()
+            curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "8", RELEASES_API_MAX_BYTES).ok()
         };
 
         let res = match opt_token.as_deref() {
@@ -1654,8 +1681,16 @@ pub fn check_for_updates() -> Result<UpdateCheckInfo, String> {
         res.ok_or_else(|| "Unable to reach GitHub Releases.".to_string())?
     };
 
-    let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+    let answer: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|_| "Invalid GitHub Releases API response.".to_string())?;
+    let Some(val) = select_channel_release(answer) else {
+        return Ok(UpdateCheckInfo {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: CURRENT_VERSION.to_string(),
+            update_available: false,
+            release_url: "https://github.com/MyMasha/Singularity/releases".to_string(),
+        });
+    };
     let raw_tag = val
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -2055,9 +2090,16 @@ pub fn show_missing_cef_error_dialog(err: &str) {
         "Singularity Browser v{} requires its Pure Chromium (CEF) runtime (libcef.dll), which was not found next to singularity.exe.\n\n\
          Automatic download failed: {}\n\n\
          Please download and run Singularity-setup.exe from:\n\
-         https://github.com/MyMasha/Singularity/releases/latest\n\n\
-         Your existing encrypted profile (%APPDATA%\\.singularity) will be preserved.",
-        CURRENT_VERSION, err
+         {}\n\n\
+         Your existing encrypted profile (%APPDATA%\\{}) will be preserved.",
+        CURRENT_VERSION,
+        err,
+        if singularity_channel::IS_BETA {
+            "https://github.com/MyMasha/Singularity/releases"
+        } else {
+            "https://github.com/MyMasha/Singularity/releases/latest"
+        },
+        singularity_channel::PROFILE_DIR_NAME
     );
     let text_w: Vec<u16> = std::ffi::OsStr::new(&body).encode_wide().chain(Some(0)).collect();
     let title_w: Vec<u16> = std::ffi::OsStr::new("Singularity Browser — Chromium Runtime Required")
@@ -2122,10 +2164,12 @@ fn download_and_run_verified_setup_installer(
             &headers,
             8_000,
             15_000,
-            512 * 1024,
+            RELEASES_API_MAX_BYTES,
         )?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| "Invalid GitHub Releases API response.".to_string())
+        let answer = serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid GitHub Releases API response.".to_string())?;
+        select_channel_release(answer)
+            .ok_or_else(|| "No release is published for this channel yet.".to_string())
     };
 
     let rel = match opt_token.as_deref() {
@@ -2501,9 +2545,9 @@ fn execute_self_update_inner() -> Result<String, String> {
         let ua = format!("Singularity-Updater/{}", CURRENT_VERSION);
         let fetch_api = |tok: Option<&str>| -> Option<serde_json::Value> {
             let bytes =
-                curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "10", 512 * 1024)
+                curl_get_allowed_https_bytes(RELEASES_API_URL, &ua, true, tok, "10", RELEASES_API_MAX_BYTES)
                     .ok()?;
-            serde_json::from_slice(&bytes).ok()
+            select_channel_release(serde_json::from_slice(&bytes).ok()?)
         };
 
         let rel: serde_json::Value = match opt_token.as_deref() {
@@ -2808,8 +2852,8 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
             let ans = unsafe {
                 MessageBoxW(
                     core::ptr::null_mut(),
-                    wide("Do you want to uninstall Singularity Browser from this computer?").as_ptr(),
-                    wide("Uninstall Singularity").as_ptr(),
+                    wide(&format!("Do you want to uninstall {} from this computer?", singularity_channel::BROWSER_NAME)).as_ptr(),
+                    wide(&format!("Uninstall {}", singularity_channel::PRODUCT_NAME)).as_ptr(),
                     MB_YESNO | MB_ICONQUESTION,
                 )
             };
@@ -2820,8 +2864,8 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
             let p = unsafe {
                 MessageBoxW(
                     core::ptr::null_mut(),
-                    wide("Also delete your encrypted Roaming\\.singularity profile (sessions, vault, bookmarks, and extensions)?").as_ptr(),
-                    wide("User Data (.singularity)").as_ptr(),
+                    wide(&format!("Also delete your encrypted Roaming\\{} profile (sessions, vault, bookmarks, and extensions)?", singularity_channel::PROFILE_DIR_NAME)).as_ptr(),
+                    wide(&format!("User Data ({})", singularity_channel::PROFILE_DIR_NAME)).as_ptr(),
                     MB_YESNO | MB_ICONWARNING,
                 )
             };
@@ -2829,7 +2873,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
         };
 
         if let Ok(profile) = std::env::var("USERPROFILE") {
-            let _ = std::fs::remove_file(Path::new(&profile).join("Desktop").join("Singularity.lnk"));
+            let _ = std::fs::remove_file(Path::new(&profile).join("Desktop").join(singularity_channel::SHORTCUT_FILE_NAME));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
             let _ = std::fs::remove_file(
@@ -2838,10 +2882,10 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
                     .join("Windows")
                     .join("Start Menu")
                     .join("Programs")
-                    .join("Singularity.lnk"),
+                    .join(singularity_channel::SHORTCUT_FILE_NAME),
             );
             if purge {
-                let roaming_dir = Path::new(&appdata).join(".singularity");
+                let roaming_dir = Path::new(&appdata).join(singularity_channel::PROFILE_DIR_NAME);
                 if let Ok(meta) = std::fs::symlink_metadata(&roaming_dir) {
                     if !is_symlink_or_reparse(&meta) && meta.is_dir() {
                         let _ = std::fs::remove_dir_all(&roaming_dir);
@@ -2851,7 +2895,7 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
         }
 
         unsafe {
-            let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Singularity");
+            let subkey = wide(singularity_channel::UNINSTALL_SUBKEY);
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr());
         }
         crate::default_browser::unregister_default_browser_capabilities();
@@ -2881,8 +2925,8 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
             unsafe {
                 MessageBoxW(
                     core::ptr::null_mut(),
-                    wide("Singularity has been uninstalled successfully.").as_ptr(),
-                    wide("Singularity").as_ptr(),
+                    wide(&format!("{} has been uninstalled successfully.", singularity_channel::PRODUCT_NAME)).as_ptr(),
+                    wide(singularity_channel::PRODUCT_NAME).as_ptr(),
                     MB_ICONINFORMATION,
                 );
             }
@@ -2921,6 +2965,25 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_updates_only_to_the_newest_beta_release() {
+        let list = serde_json::json!([
+            { "tag_name": "v9.0.0" },
+            { "tag_name": "v3.1.0-beta.2" },
+            { "tag_name": "v3.1.0-beta.10" },
+            { "tag_name": "v8.0.0-beta.1", "draft": true },
+            { "tag_name": "v3.1.0-beta.9" },
+            { "tag_name": "nightly-x" }
+        ]);
+        let picked = select_channel_release(list).expect("a beta is published");
+        assert_eq!(picked["tag_name"], "v3.1.0-beta.10");
+        let only_stable = serde_json::json!([{ "tag_name": "v9.0.0" }]);
+        assert!(select_channel_release(only_stable).is_none());
+        // Stable asks for one release and keeps exactly what GitHub answered.
+        let latest = serde_json::json!({ "tag_name": "v3.0.66" });
+        assert_eq!(select_channel_release(latest.clone()), Some(latest));
+    }
     use ed25519_dalek::SigningKey;
 
     #[cfg(target_os = "windows")]
@@ -3438,7 +3501,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Singularity-se
         let fn_body = &src[fn_start..fn_end];
 
         let msgbox_pos = fn_body
-            .find("Singularity has been uninstalled successfully.")
+            .find("{} has been uninstalled successfully.")
             .expect("final uninstall confirmation MessageBoxW");
         let ps_spawn_pos = fn_body
             .find("Command::new(system_powershell_path())")

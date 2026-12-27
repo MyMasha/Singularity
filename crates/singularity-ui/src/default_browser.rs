@@ -17,12 +17,11 @@ use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const WINDOWS_APP_REG_NAME: &str = "SingularityBrowser";
-pub const WINDOWS_PROG_ID_URL: &str = "SingularityURL";
-pub const WINDOWS_PROG_ID_HTML: &str = "SingularityHTML";
-pub const WINDOWS_PROG_ID_PDF: &str = "SingularityPDF";
-pub const WINDOWS_CAPABILITIES_SUBKEY: &str =
-    r"Software\Clients\StartMenuInternet\SingularityBrowser\Capabilities";
+pub const WINDOWS_APP_REG_NAME: &str = singularity_channel::APP_REG_NAME;
+pub const WINDOWS_PROG_ID_URL: &str = singularity_channel::PROG_ID_URL;
+pub const WINDOWS_PROG_ID_HTML: &str = singularity_channel::PROG_ID_HTML;
+pub const WINDOWS_PROG_ID_PDF: &str = singularity_channel::PROG_ID_PDF;
+pub const WINDOWS_CAPABILITIES_SUBKEY: &str = singularity_channel::CAPABILITIES_SUBKEY;
 
 pub const SUPPORTED_URL_PROTOCOLS: &[&str] = &[
     "http",
@@ -823,7 +822,10 @@ mod win_impl {
     }
 
     fn set_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
-        let sub_w = to_wide(subkey);
+        let Some(subkey) = singularity_channel::registry_key(subkey) else {
+            return true;
+        };
+        let sub_w = to_wide(&subkey);
         let mut hkey: Hkey = core::ptr::null_mut();
         let rc = unsafe {
             RegCreateKeyExW(
@@ -843,7 +845,7 @@ mod win_impl {
         }
         let guard = RegKeyGuard(hkey);
         let name_w = value_name.map(to_wide);
-        let data_w = to_wide(data);
+        let data_w = to_wide(&singularity_channel::registry_text(data));
         let Ok(byte_len) = u32::try_from(data_w.len().saturating_mul(2)) else {
             return false;
         };
@@ -863,7 +865,10 @@ mod win_impl {
     }
 
     fn set_reg_dword(subkey: &str, value_name: &str, value: u32) -> bool {
-        let sub_w = to_wide(subkey);
+        let Some(subkey) = singularity_channel::registry_key(subkey) else {
+            return true;
+        };
+        let sub_w = to_wide(&subkey);
         let mut hkey: Hkey = core::ptr::null_mut();
         let rc = unsafe {
             RegCreateKeyExW(
@@ -898,7 +903,10 @@ mod win_impl {
     }
 
     fn delete_reg_value(subkey: &str, value_name: &str) {
-        let sub_w = to_wide(subkey);
+        let Some(subkey) = singularity_channel::registry_key(subkey) else {
+            return;
+        };
+        let sub_w = to_wide(&subkey);
         let mut hkey: Hkey = core::ptr::null_mut();
         let rc = unsafe {
             RegOpenKeyExW(
@@ -1314,7 +1322,10 @@ mod win_impl {
                 r"Software\Classes\Applications\singularity.exe",
                 r"Software\Microsoft\Windows\CurrentVersion\App Paths\singularity.exe",
             ] {
-                let w = to_wide(tree);
+                let Some(tree) = singularity_channel::registry_key(tree) else {
+                    continue;
+                };
+                let w = to_wide(&tree);
                 let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
             }
             SHChangeNotify(

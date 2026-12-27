@@ -43,6 +43,7 @@
         <button type="button" class="brand-home-btn" id="btn-brand-home" title="Singularity Home" data-i18n-title="nav_home" aria-label="Singularity Home" data-i18n-aria="nav_home">
           <img src="/api/logo.png" alt="Singularity" />
         </button>
+        <span class="beta-badge" aria-hidden="true">BETA</span>
 
         <!-- Full-Width Overflow-Proof Multi-Tab Bar -->
         <div class="tabs-bar-wrap">
@@ -625,6 +626,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
             <span data-i18n="stab_internals">Diagnostics &amp; Keybinds</span>
           </button>
+          <button type="button" class="sheet-tab-btn" id="stab-beta" data-sheet-tab="beta">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6"/><path d="M10 3v6L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9V3"/><path d="M7.5 14h9"/></svg>
+            <span data-i18n="stab_beta">BETA Options</span>
+          </button>
           <button type="button" class="sheet-tab-btn" id="stab-settings" data-sheet-tab="settings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
             <span id="stab-settings-label" data-i18n="stab_engine">Advanced (2,580+)</span>
@@ -632,7 +637,7 @@
         </nav>
         <div class="settings-sidebar-footer" id="sg-sidebar-about-btn" role="button" tabindex="0">
           <div class="sg-footer-title" data-i18n="about_singularity">About Singularity</div>
-          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.66</div>
+          <div id="sidebar-ver-label" class="sg-footer-ver">v3.1.0-beta.1</div>
         </div>
       </aside>
 
@@ -2034,6 +2039,17 @@
         </div>
 
         <!-- TAB 13: EXPERIMENTAL FLAGS, KEYBINDS & browser:// INTERNAL PAGES -->
+        <div class="panel-grid" id="pane-beta" style="display:none;">
+          <section class="sg-group" data-search-keywords="beta test experimental options essais">
+            <h2 class="sg-section-title">
+              <span data-i18n="beta_title">Options being tested</span>
+              <button type="button" id="btn-beta-restart" class="btn-gold sg-btn-sm" data-i18n="btn_beta_restart" disabled>Restart to apply</button>
+            </h2>
+            <div class="sg-row-desc" data-i18n="beta_intro">These options can break a site or slow the browser down. Leave one on “Default” to undo it. Changes apply after a restart.</div>
+            <div class="sg-card" id="beta-options-list"></div>
+          </section>
+        </div>
+
         <div class="panel-grid" id="pane-internals" style="display:none;">
           <section class="sg-group" data-search-keywords="keybinds shortcuts vim arc vivaldi chrome edge preset raccourcis clavier">
             <h2 class="sg-section-title">

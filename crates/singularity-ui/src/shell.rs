@@ -197,6 +197,8 @@ impl SingularityBrowserShell {
                     let mut flags = FlagsStore::new();
                     if let Ok(raw_flags) = std::fs::read_to_string(root_ref.join("flags.toml")) {
                         let _ = flags.import_toml(&raw_flags);
+                        // The engine reads the same file while starting: these are already applied.
+                        flags.clear_pending_restart();
                     }
                     let translate_engine =
                         Arc::new(RwLock::new(OfflineTranslationEngine::new(translate_prefs)));

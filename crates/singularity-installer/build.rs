@@ -214,6 +214,11 @@ fn embed_windows_exe_resources(is_msvc: bool) {
 
     let (ver_comma, ver_dot) = pkg_version_quad();
     let rc_path = out_path.join("singularity_setup_res.rc");
+    // Same rule as `singularity-channel`: a pre-release version is a BETA build.
+    let product = match std::env::var("CARGO_PKG_VERSION_PRE") {
+        Ok(pre) if !pre.is_empty() => "Singularity BETA",
+        _ => "Singularity",
+    };
     let rc_content = format!(
         "#pragma code_page(65001)\r\n\
          {icon_line}\
@@ -232,11 +237,11 @@ fn embed_windows_exe_resources(is_msvc: bool) {
              BLOCK \"040904b0\"\r\n\
              BEGIN\r\n\
                VALUE \"CompanyName\", \"Singularity\\0\"\r\n\
-               VALUE \"FileDescription\", \"Singularity Setup\\0\"\r\n\
+               VALUE \"FileDescription\", \"{product} Setup\\0\"\r\n\
                VALUE \"FileVersion\", \"{ver_dot}\\0\"\r\n\
                VALUE \"InternalName\", \"Singularity-Setup\\0\"\r\n\
                VALUE \"OriginalFilename\", \"Singularity-Setup.exe\\0\"\r\n\
-               VALUE \"ProductName\", \"Singularity\\0\"\r\n\
+               VALUE \"ProductName\", \"{product}\\0\"\r\n\
                VALUE \"ProductVersion\", \"{ver_dot}\\0\"\r\n\
              END\r\n\
            END\r\n\

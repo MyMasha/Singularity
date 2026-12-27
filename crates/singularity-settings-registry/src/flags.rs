@@ -461,6 +461,13 @@ impl FlagsStore {
         })
     }
 
+    /// True when the user turned `id` on.
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|flag| {
+            starts_with_ignore_ascii_case(flag.current_option(), "enabled")
+        })
+    }
+
     /// Compiles modified flags into `(enable_features, disable_features, extra_switches)`
     /// suitable for constructing Chromium launch flags (`--enable-features=...`,
     /// `--disable-features=...`, plus individual switches).
@@ -555,6 +562,9 @@ impl FlagsStore {
         (enable_features, disable_features, extra_switches)
     }
 }
+
+/// Also records refused `fetch`/XHR requests, which is how most video players load their streams.
+pub const MEDIA_DIAGNOSTICS_FLAG: &str = "singularity-media-diagnostics";
 
 const ALL_DESKTOP: &[&str] = &["Windows", "Linux", "macOS"];
 const LINUX_WINDOWS: &[&str] = &["Linux", "Windows"];
@@ -1083,6 +1093,17 @@ static DEFAULT_FLAGS_SPECS: &[StaticFlagSpec] = &[
         None,
         None,
         Some("singularity-live-captions-offline"),
+    ),
+    StaticFlagSpec(
+        MEDIA_DIAGNOSTICS_FLAG,
+        "Detailed Video Error Log",
+        "Records the server name and status of refused video requests, never the address, and nothing in private windows.",
+        FlagOrigin::SingularityRust,
+        ALL_DESKTOP,
+        TRI_STATE,
+        None,
+        None,
+        None,
     ),
 ];
 

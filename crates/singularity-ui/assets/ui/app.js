@@ -423,6 +423,10 @@
     stab_ecosystem: "Médias, Traduction & PWA",
     stab_sync: "Synchronisation",
     stab_internals: "Diagnostics & Raccourcis",
+    stab_beta: "Options BETA",
+    beta_title: "Options en test",
+    btn_beta_restart: "Redémarrer pour appliquer",
+    beta_intro: "Ces options peuvent casser un site ou ralentir le navigateur. Remettez une option sur « Par défaut » pour l’annuler. Les changements s’appliquent après un redémarrage.",
     about_singularity: "À propos de Singularity",
     settings_search_ph: "Rechercher dans les paramètres",
     sg_open_engine_search: "Voir tous les 2 580+ réglages avancés",
@@ -1752,6 +1756,7 @@
     if (u.includes("performance") || u.includes("dns")) return "performance";
     if (u.includes("ecosystem") || u.includes("pwa") || u.includes("userscripts")) return "ecosystem";
     if (u.includes("sync")) return "sync";
+    if (/\/beta(?:$|[/?#])/.test(u) && isBetaChannel()) return "beta";
     if (u.includes("internals") || u.includes("flags") || u.includes("keybinds")) return "internals";
     return "general";
   }
@@ -1769,6 +1774,7 @@
     if (sec === "ecosystem") return "singularity://settings/ecosystem";
     if (sec === "sync") return "singularity://settings/sync";
     if (sec === "internals") return "singularity://settings/internals";
+    if (sec === "beta") return "singularity://settings/beta";
     return "singularity://settings";
   }
 
@@ -1785,6 +1791,7 @@
     if (sec === "ecosystem") return L("Userscripts & PWAs", "Userscripts & PWAs");
     if (sec === "sync") return L("Zero-Knowledge Sync", "Sync Zero-Knowledge");
     if (sec === "internals") return L("Flags & browser://", "Flags & browser://");
+    if (sec === "beta") return L("BETA Options", "Options BETA");
     return L("Settings", "Paramètres");
   }
 
@@ -6563,6 +6570,9 @@
     default_search_engine: "",
     private_search_engine: ""
   };
+  function isBetaChannel() {
+    return document.body.classList.contains("channel-beta");
+  }
   function syncSettingsHeaderFields(scope) {
     const root = scope || document;
     const find = (id) => (root && typeof root.querySelector === "function" ? root.querySelector("#" + id) : document.getElementById(id));
@@ -8754,7 +8764,8 @@
       performance: L("System & Performance", "Système & Performances"),
       ecosystem: L("Media, Translate & PWA", "Médias, Traduction & PWA"),
       sync: L("Sync", "Synchronisation"),
-      internals: L("Diagnostics & Keybinds", "Diagnostics & Raccourcis")
+      internals: L("Diagnostics & Keybinds", "Diagnostics & Raccourcis"),
+      beta: L("BETA Options", "Options BETA")
     };
     return map[sec] || L("Settings", "Paramètres");
   }
@@ -8948,7 +8959,7 @@
     if (settingsVisualSearchIndex && settingsVisualSearchIndexLang === currentLang) {
       return settingsVisualSearchIndex;
     }
-    const visualTabs = ["general", "appearance", "bookmarks", "extensions", "profiles", "mullvad", "vault", "tokens", "sync", "performance", "ecosystem", "internals"];
+    const visualTabs = ["general", "appearance", "bookmarks", "extensions", "profiles", "mullvad", "vault", "tokens", "sync", "performance", "ecosystem", "internals", ...(isBetaChannel() ? ["beta"] : [])];
     const idx = [];
     for (const tabKey of visualTabs) {
       const pane = document.getElementById("pane-" + tabKey);
@@ -9030,7 +9041,7 @@
     }
 
     // Hide active pane and show live search results pane
-    const allTabs = ["general", "appearance", "extensions", "tokens", "bookmarks", "vault", "mullvad", "settings", "profiles", "performance", "ecosystem", "sync", "internals"];
+    const allTabs = ["general", "appearance", "extensions", "tokens", "bookmarks", "vault", "mullvad", "settings", "profiles", "performance", "ecosystem", "sync", "internals", "beta"];
     allTabs.forEach(k => {
       const p = document.getElementById("pane-" + k);
       if (p) p.style.display = "none";
@@ -9142,7 +9153,7 @@
       if (clearBtn) clearBtn.style.display = "none";
     }
 
-    const allTabs = ["general", "appearance", "extensions", "tokens", "bookmarks", "vault", "mullvad", "settings", "profiles", "performance", "ecosystem", "sync", "internals"];
+    const allTabs = ["general", "appearance", "extensions", "tokens", "bookmarks", "vault", "mullvad", "settings", "profiles", "performance", "ecosystem", "sync", "internals", "beta"];
     allTabs.forEach(k => {
       const btn = document.getElementById("stab-" + k);
       const pane = document.getElementById("pane-" + k);
@@ -11882,6 +11893,7 @@
         currentLang = st.language === "fr" ? "fr" : "en";
       }
 
+      document.body.classList.toggle("channel-beta", st.channel === "beta");
       const ver = st.version || "";
       lastHeaderStateMeta.version = ver;
       lastHeaderStateMeta.roaming_dir = st.roaming_dir || "";
@@ -16769,6 +16781,65 @@
     }
 
     // --- 8. NEW SETTINGS PANES LOADER ---
+    // Only options that really change something: each one is a feature or switch known to the engine,
+    // or is read by Singularity itself. A Rust test checks this list against the flags catalogue.
+    const BETA_OPTIONS = [
+      ["singularity-media-diagnostics", "Detailed video error log", "Journal détaillé des erreurs vidéo", "Notes which server refuses a video (TikTok and others). Server name and error code only, nothing in private windows.", "Note quel serveur refuse une vidéo (TikTok ou autre). Nom du serveur et code d’erreur seulement, rien en navigation privée."],
+      ["enable-experimental-web-platform-features", "Upcoming web features", "Futures fonctions du web", "Turns on web features Chromium has not released yet.", "Active des fonctions web que Chromium n’a pas encore publiées."],
+      ["enable-unsafe-webgpu", "WebGPU on every graphics card", "WebGPU sur toutes les cartes graphiques", "Also allows 3D and compute on cards Chromium considers unreliable.", "Autorise aussi la 3D et le calcul sur les cartes que Chromium juge peu fiables."],
+      ["enable-skia-graphite", "New drawing engine (Graphite)", "Nouveau moteur de dessin (Graphite)", "Draws pages with Chromium's next graphics engine.", "Dessine les pages avec le prochain moteur graphique de Chromium."],
+      ["use-angle", "Graphics mode", "Mode graphique", "Try another mode if a page or a video stays black.", "Essayez un autre mode si une page ou une vidéo reste noire."],
+      ["enable-force-dark", "Dark mode on every site", "Mode sombre sur tous les sites", "Darkens sites that have no dark mode of their own.", "Assombrit les sites qui n’ont pas leur propre mode sombre."],
+      ["prerender2", "Preload the next page", "Préchargement de la page suivante", "On by default. Disable it to check whether it causes a bug.", "Activé par défaut. Désactivez-le pour vérifier s’il cause un bug."],
+      ["enable-parallel-downloading", "Downloads in several parts", "Téléchargements en plusieurs parties", "On by default. Disable it if a download fails.", "Activé par défaut. Désactivez-le si un téléchargement échoue."]
+    ];
+
+    function betaChoiceLabel(option) {
+      return String(option)
+        .replace(/^Default$/, L("Default", "Par défaut"))
+        .replace(/^Enabled/, L("Enabled", "Activé"))
+        .replace(/^Disabled/, L("Disabled", "Désactivé"));
+    }
+
+    function renderBetaOptions(list, state) {
+      const restart = byId("btn-beta-restart");
+      if (restart) restart.disabled = !state.pending_restart;
+      list.textContent = "";
+      BETA_OPTIONS.forEach(([id, titleEn, titleFr, descEn, descFr]) => {
+        const flag = (state.flags || []).find((f) => f.id === id);
+        if (!flag) return;
+        const row = mk("div", "sg-row");
+        const text = mk("div", "sg-row-text");
+        const title = L(titleEn, titleFr);
+        text.appendChild(mk("div", "sg-row-title", title));
+        text.appendChild(mk("div", "sg-row-desc", L(descEn, descFr)));
+        const ctrl = mk("div", "sg-row-ctrl");
+        const sel = mk("select", "v3-chip-btn");
+        sel.setAttribute("aria-label", title);
+        (flag.options || []).forEach((option, index) => {
+          const o = mk("option", "", betaChoiceLabel(option));
+          o.value = String(index);
+          if (index === flag.current_index) o.selected = true;
+          sel.appendChild(o);
+        });
+        sel.addEventListener("change", async () => {
+          const r = await apiJson("/api/flags/set", "POST", { id, option_index: Number(sel.value) }).catch(() => null);
+          if (!r || r.ok === false) {
+            showToast((r && r.error) || L("The option was not saved", "L’option n’a pas été enregistrée"));
+            loadSettingsPane("beta");
+            return;
+          }
+          if (restart) restart.disabled = !r.pending_restart;
+          showToast(L("Saved. Restart to apply.", "Enregistré. Redémarrez pour appliquer."));
+        });
+        ctrl.appendChild(sel);
+        row.appendChild(text);
+        row.appendChild(ctrl);
+        list.appendChild(row);
+      });
+      if (typeof window.__sgUpgradeSelects === "function") window.__sgUpgradeSelects(list);
+    }
+
     async function loadSettingsPane(sec) {
       if (sec === "profiles") {
         const [profs, conts] = await Promise.all([
@@ -16851,6 +16922,9 @@
         const st = await apiJson("/api/sync/status");
         const el = byId("v3-sync-status");
         if (el) el.textContent = st.linked ? ("Linked Chain: " + st.chain_id + " · Device: " + st.device_id + " · Peers: " + (st.devices || []).length) : "Not linked (Zero-Knowledge local only)";
+      } else if (sec === "beta") {
+        const list = byId("beta-options-list");
+        if (list) renderBetaOptions(list, await apiJson("/api/internal/flags"));
       } else if (sec === "internals") {
         const [urls, fl, kb] = await Promise.all([
           apiJson("/api/internal/urls"),
@@ -17339,6 +17413,11 @@
         }
         loadSettingsPane("sync");
         showToast(L("Left sync chain", "Chaîne de sync quittée"));
+      });
+      byId("btn-beta-restart")?.addEventListener("click", () => {
+        if (!sendNativeIpc({ cmd: "restart_browser" })) {
+          showToast(L("Close and reopen Singularity to apply", "Fermez puis rouvrez Singularity pour appliquer"));
+        }
       });
       byId("btn-v3-flags-reset")?.addEventListener("click", async () => {
         const r = await apiJson("/api/flags/reset_all", "POST", {}).catch(() => null);

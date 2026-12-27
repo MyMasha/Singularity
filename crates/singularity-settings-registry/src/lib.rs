@@ -98,7 +98,7 @@ pub(crate) mod ascii_util {
 }
 
 pub use catalog::{build_full_settings_catalog, is_wired_setting_key, BuiltinCatalogProvider};
-pub use flags::{ExperimentFlag, FlagOrigin, FlagsImportReport, FlagsStore};
+pub use flags::{ExperimentFlag, FlagOrigin, FlagsImportReport, FlagsStore, MEDIA_DIAGNOSTICS_FLAG};
 pub use policy::{ManagedPolicyEntry, PolicyEngine, PolicyEnforcement, PolicySource};
 pub use schema::{
     is_sensitive_setting_key, is_valid_setting_key, EndpointKind, FnCatalogProvider,

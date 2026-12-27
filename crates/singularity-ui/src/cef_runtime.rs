@@ -280,6 +280,8 @@ pub fn trim_process_working_set() {
 
 static LAST_FREEZE_WS_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 static ALL_WINDOWS_MINIMIZED_FOR_TRIM: AtomicBool = AtomicBool::new(false);
+/// Set at startup from the "detailed video error log" option.
+static MEDIA_DIAGNOSTICS: AtomicBool = AtomicBool::new(false);
 static CEF_ROOT_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static STATIC_ASSET_CACHE: OnceLock<ShardedStaticAssetCache> = OnceLock::new();
 const MAX_STATIC_ASSET_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -7870,6 +7872,10 @@ wrap_app! {
                 if let Ok(raw) = std::fs::read_to_string(&flags_toml) {
                     let mut store = singularity_settings_registry::FlagsStore::new();
                     if store.import_toml(&raw).is_ok() {
+                        MEDIA_DIAGNOSTICS.store(
+                            store.is_enabled(singularity_settings_registry::MEDIA_DIAGNOSTICS_FLAG),
+                            Ordering::Release,
+                        );
                         let (ef, df, sws) = store.compile_chromium_args();
                         static BFCACHE_WARNED: AtomicBool = AtomicBool::new(false);
                         let ef: Vec<String> = ef
@@ -11905,13 +11911,13 @@ wrap_resource_request_handler! {
                 }
                 // Refused streams only surface as a generic "cannot play this video" in the page.
                 // Keep the server name and status, never the signed URL, and nothing in private.
-                if status >= 400
-                    && !self.cfg.is_private
-                    && req.resource_type() == ResourceType::MEDIA
-                {
+                let is_media = req.resource_type() == ResourceType::MEDIA;
+                let is_script_request = req.resource_type() == ResourceType::XHR
+                    && MEDIA_DIAGNOSTICS.load(Ordering::Acquire);
+                if status >= 400 && !self.cfg.is_private && (is_media || is_script_request) {
                     if let Some((host, _)) = parse_http_host_port(&cef_str_userfree(req.url())) {
                         crate::crash_guard::record_runtime_diagnostic(
-                            "media_http_error",
+                            if is_media { "media_http_error" } else { "xhr_http_error" },
                             &format!("status={status} host={host}"),
                         );
                     }

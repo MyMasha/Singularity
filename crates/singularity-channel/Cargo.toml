@@ -1,0 +1,9 @@
+[package]
+name = "singularity-channel"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Release channel (stable or BETA) and the Windows names each channel owns"
+
+[dependencies]

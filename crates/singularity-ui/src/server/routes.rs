@@ -1882,6 +1882,7 @@ fn dispatch_state_and_profile_routes(
             struct OwnedStateResponseDto {
                 rev: u64,
                 version: &'static str,
+                channel: &'static str,
                 roaming_dir: String,
                 onboarding_completed: bool,
                 tutorial_v1_completed: bool,
@@ -2061,6 +2062,7 @@ fn dispatch_state_and_profile_routes(
                             let dto = Box::new(OwnedStateResponseDto {
                                 rev: cur_rev,
                                 version: env!("CARGO_PKG_VERSION"),
+                                channel: singularity_channel::CHANNEL,
                                 roaming_dir: ext_root.to_string_lossy().into_owned(),
                                 onboarding_completed: shell.roaming.profile.onboarding_completed,
                                 tutorial_v1_completed: shell.roaming.profile.tutorial_v1_completed,

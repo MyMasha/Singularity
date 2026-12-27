@@ -76,11 +76,19 @@ Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité val
    ```
    En cas d'alerte : prévenir l'utilisateur, comparer le SHA-256, ne jamais désactiver Defender ni ajouter d'exclusion.
 
+### 1.4 Singularity BETA (branche `BETA`)
+- La branche `BETA` porte le moteur Chromium le plus récent et les options en test. `main` reste la version stable.
+- **C'est le numéro de version qui décide** : `X.Y.Z-beta.N` = BETA, `X.Y.Z` = stable. Ne jamais mettre une version `-beta` sur `main`.
+- Les deux versions s'installent côte à côte : la BETA utilise `%APPDATA%\.singularity-beta`, `Programs\Singularity-BETA`, ses propres clés de registre et raccourcis. Tout nom visible par Windows vient de `singularity-channel`, jamais d'un texte en dur.
+- **Ne jamais ouvrir un profil stable avec la BETA** : un profil Chromium ouvert par un moteur plus récent ne se rouvre plus avec l'ancien.
+- Un tag `vX.Y.Z-beta.N` publie une « pre-release » GitHub : `releases/latest`, lu par la version stable, ne la propose pas. La BETA ne prend que des versions `-beta`.
+- Une option ajoutée à la page BETA (`BETA_OPTIONS` dans `app.js`) doit avoir un effet réel ; `tests/beta_channel.rs` le vérifie.
+
 ---
 
 ## 2. Architecture Actuelle du Workspace
 
-Workspace 100 % Rust (Edition 2021, 17 crates sous `crates/`), Pure Chromium CEF 150 (Alloy) + Hybrid DRM WebView2 + UI OLED embarquée :
+Workspace 100 % Rust (Edition 2021, 18 crates sous `crates/`), Pure Chromium CEF 150 (Alloy) + Hybrid DRM WebView2 + UI OLED embarquée :
 
 | Zone | Fichiers clés |
 | :--- | :--- |
@@ -91,6 +99,7 @@ Workspace 100 % Rust (Edition 2021, 17 crates sous `crates/`), Pure Chromium CEF
 | **Stockage chiffré & Persistance** | `crates/singularity-ui/src/roaming_store/{mod.rs,cookies.rs,crypto.rs,persist_worker.rs,tests.rs}` |
 | **Crash Guard, Updater Ed25519 & Utilitaires** | `crates/singularity-ui/src/{crash_guard.rs,updater.rs,winhttp_client.rs,default_browser.rs,offline_debug.rs,mullvad_cli.rs,prism.rs,tab_snapshot.rs,common.rs,shell.rs}` |
 | **Crates Domaine (14)** | `singularity-{core,vault,net-mullvad,media,settings-registry,chromium-ffi,sync,translate,cast,browser-stores,omnibox,page-tools,browser-extras,browser-data}` |
+| **Canal stable / BETA (noms Windows, profil, mises à jour)** | `crates/singularity-channel/src/lib.rs` |
 | **Installeur SFX Windows** | `crates/singularity-installer/src/main.rs` |
 | **Tests d'intégration, Red Team & Invariants (6 suites)** | `crates/singularity-ui/tests/{source_invariants.rs,ui_app_js_fixes.rs,win32_invariants.rs,redteam_round1_api_server.rs,redteam_round1_frontend_ux.rs,redteam_round1_scripts_installer.rs}` |
 
