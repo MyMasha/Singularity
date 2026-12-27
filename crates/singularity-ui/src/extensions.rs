@@ -1844,6 +1844,26 @@ pub fn list_extension_state_summaries_cached_shared_for_lang(
     summaries
 }
 
+/// Applies the profile's pinned list to cached summaries.
+///
+/// The cache is shared with callers that do not know the pinned list, so its `pinned` flags mean
+/// nothing: without this step the toolbar lost every pinned extension.
+pub fn with_pinned_flags(
+    summaries: Arc<[ExtensionStateSummary]>,
+    pinned_ids: &[String],
+) -> Arc<[ExtensionStateSummary]> {
+    let is_pinned = |e: &ExtensionStateSummary| pinned_ids.contains(&e.id);
+    if summaries.iter().all(|e| e.pinned == is_pinned(e)) {
+        return summaries;
+    }
+    let mut out = summaries.to_vec();
+    for e in &mut out {
+        e.pinned = is_pinned(e);
+    }
+    out.sort_by_cached_key(|e| (!e.enabled, !e.pinned, e.name.to_lowercase()));
+    out.into()
+}
+
 /// Returns installed extensions from RAM when unchanged (zero directory scans on `/api/state`).
 pub fn list_extensions_cached(
     roaming_root: &Path,
@@ -6094,6 +6114,29 @@ mod tests {
         assert_eq!(info2.version, "2.0.0");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cached_summaries_get_the_profile_pinned_list() {
+        let summary = |id: &str, name: &str| ExtensionStateSummary {
+            id: id.into(),
+            name: name.into(),
+            version: "1".into(),
+            enabled: true,
+            pinned: false,
+            has_icon: false,
+            popup_path: None,
+            options_path: None,
+            side_panel_path: None,
+        };
+        // What the shared cache holds when it was filled by a caller without the pinned list.
+        let cached: Arc<[ExtensionStateSummary]> = vec![summary("a", "A"), summary("b", "B")].into();
+        let shown = with_pinned_flags(Arc::clone(&cached), &["b".to_string()]);
+        let flags: Vec<_> = shown.iter().map(|e| (e.id.as_str(), e.pinned)).collect();
+        assert_eq!(flags, [("b", true), ("a", false)]);
+        // Unpinning is seen as well, and an unchanged list is not copied.
+        assert!(with_pinned_flags(shown, &[]).iter().all(|e| !e.pinned));
+        assert!(Arc::ptr_eq(&with_pinned_flags(Arc::clone(&cached), &[]), &cached));
     }
 
     #[test]

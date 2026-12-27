@@ -2102,7 +2102,10 @@ fn dispatch_state_and_profile_routes(
                                 tab_unload_effective_seconds: shell
                                     .roaming
                                     .effective_tab_unload_seconds(),
-                                extensions: installed_exts,
+                                extensions: extensions::with_pinned_flags(
+                                    installed_exts,
+                                    &shell.roaming.profile.pinned_extensions,
+                                ),
                                 boot_settings,
                                 saved_tabs,
                                 saved_tab_groups,

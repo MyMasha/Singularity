@@ -9160,10 +9160,16 @@ fn test_popover_flex_overflow_sweep_and_extensions_svg_controls() {
 
     // 2. Extensions popover row & left button prevent horizontal overflow and use crisp SVGs
     let ext_pop = slice_between(&js, "else if (kind === \"extensions\") {", "// --- POPOVER 6:");
+    let ext_row = slice_between(&css, ".sg-ext-row {", ".sg-ext-row:hover");
+    let ext_open = slice_between(&css, ".sg-ext-open {", ".sg-ext-ctrls {");
     assert!(
-        ext_pop.contains("min-width:0;overflow:hidden;")
-            && ext_pop.contains("width:auto;min-width:0;overflow:hidden;"),
-        "extensions popover row and left button must apply min-width:0 and overflow:hidden (with width:auto on left)"
+        ext_pop.contains("\"sg-ext-row\"")
+            && ext_pop.contains("\"sg-ext-open\"")
+            && [ext_row, ext_open]
+                .iter()
+                .all(|r| r.contains("min-width: 0;") && r.contains("overflow: hidden;"))
+            && ext_open.contains("flex: 1;"),
+        "extensions popover row and left button must apply min-width: 0 and overflow: hidden (left one fills the row)"
     );
     assert!(
         !ext_pop.contains("\"📌\"") && !ext_pop.contains("\"⋮\"") && ext_pop.contains("mkSvgPaths("),

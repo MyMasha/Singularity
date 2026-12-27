@@ -19177,7 +19177,7 @@
           byId("btn-main-menu"),
           "main_menu",
           368,
-          744,
+          760,
           Object.assign({}, nextPayload, { __patch_zoom_only: true }),
           { forceReopen: true }
         );
@@ -19881,6 +19881,7 @@
 
       // --- POPOVER 5: EXTENSIONS MENU (PUZZLE BRAVE/CHROME STYLE) ---
       else if (kind === "extensions") {
+        shell.classList.add("sg-ext-menu");
         header.append(el("div", "sg-pop-title", L("Extensions", "Extensions")), closeBtn);
         const seedList = Array.isArray(p.installed) ? p.installed : [];
         mountLoadingShell(
@@ -19897,16 +19898,14 @@
           body.appendChild(el("div", "sg-pop-sub", L("No extensions installed yet.", "Aucune extension installée.")));
         } else {
           list.forEach(ext => {
-            const row = el("div", "sg-pop-card");
-            row.style.cssText = "flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;min-width:0;overflow:hidden;";
-            const left = mkBtn("sg-pop-item", "", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true), { style: "padding:2px 4px;flex:1;width:auto;min-width:0;overflow:hidden;" });
+            const row = el("div", "sg-ext-row" + (ext.enabled === false ? " off" : ""));
+            const left = mkBtn("sg-ext-open", "", () => sendPopoverAction("open_extension_popup", { ext_id: ext.id }, true));
             const ic = el("span", "sg-pop-item-left");
             ic.appendChild(buildExtensionIconNode(ext, 18, "puzzle"));
             ic.appendChild(el("span", "sg-pop-item-label", ext.name || ext.id));
             left.appendChild(ic);
 
-            const ctrls = el("div", "");
-            ctrls.style.cssText = "display:inline-flex;align-items:center;gap:4px;flex-shrink:0;";
+            const ctrls = el("div", "sg-ext-ctrls");
             const subMenu = el("div", "sg-pop-submenu");
             if (ext.options_path) {
               subMenu.appendChild(mkBtn("sg-pop-item", L("Options", "Options"), () => sendPopoverAction("open_extension_options", { ext_id: ext.id }, true)));
@@ -19916,7 +19915,7 @@
               mkBtn("sg-pop-item", L("Reload extension", "Recharger l'extension"), () => sendPopoverAction("reload_extension", { ext_id: ext.id, name: ext.name }, true)),
               mkBtn("sg-pop-item danger", L("Remove from Singularity", "Supprimer de Singularity"), () => sendPopoverAction("remove_extension", { ext_id: ext.id }, true))
             );
-            const pinBtn = mkBtn("sg-dl-act" + (ext.pinned ? " active" : ""), "", async () => {
+            const pinBtn = mkBtn("sg-ext-btn" + (ext.pinned ? " active" : ""), "", async () => {
               const nextPinned = !ext.pinned;
               ext.pinned = nextPinned;
               await apiPost("/api/extensions/pin", { id: ext.id, pinned: nextPinned }).catch(() => {});
@@ -19924,7 +19923,7 @@
               if (mySeq === popoverRenderSeq) renderPopoverContent(root, "extensions", Object.assign({}, p, { installed: list }));
             }, { title: ext.pinned ? L("Unpin", "Désépingler") : L("Pin to toolbar", "Épingler à la barre"), ariaLabel: true });
             pinBtn.appendChild(mkSvgPaths(["M12 17v5", "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"], "1.8"));
-            const moreBtn = mkBtn("sg-dl-act", "", () => subMenu.classList.toggle("open"), { title: L("More actions", "Plus d'actions"), ariaLabel: true });
+            const moreBtn = mkBtn("sg-ext-btn", "", () => subMenu.classList.toggle("open"), { title: L("More actions", "Plus d'actions"), ariaLabel: true });
             moreBtn.appendChild(mkSvgPaths(["M12 5h.01", "M12 12h.01", "M12 19h.01"], "2.6"));
             ctrls.append(pinBtn, moreBtn);
             row.append(left, ctrls);
@@ -23680,7 +23679,9 @@
       });
 
       byId("btn-v3-extensions-menu")?.addEventListener("click", (e) => {
-        openFloatingPopover(e.currentTarget, "extensions", 350, 440, {});
+        // One 38px row per extension, plus header and footer; longer lists scroll.
+        const extMenuHeight = Math.max(260, Math.min(620, 112 + installedExtensions.length * 38));
+        openFloatingPopover(e.currentTarget, "extensions", 350, extMenuHeight, {});
       });
 
       byId("btn-v3-power-saver")?.addEventListener("click", togglePowerSaverMode);
@@ -23725,7 +23726,7 @@
           bookmarks_bar_visible: bmBarVisible
         };
         lastMainMenuPopoverPayload = menuPayload;
-        openFloatingPopover(e.currentTarget, "main_menu", 368, 744, menuPayload);
+        openFloatingPopover(e.currentTarget, "main_menu", 368, 760, menuPayload);
       });
 
       byId("btn-ntp-bm-overflow")?.addEventListener("click", (e) => {

@@ -4925,8 +4925,11 @@ body.vertical-tabs #v3-vertical-rail { display: flex; animation: sgSlideLeft 0.2
   border-right: 1px solid var(--border-hairline);
   margin-right: 1px;
   padding-right: 3px;
-  max-width: 156px;
+  /* Whole icons only: 28px each (26 + 2 gap). */
+  max-width: 282px;
 }
+@media (max-width: 1120px) { .ext-toolbar-pill .ext-toolbar-strip { max-width: 114px; } }
+@media (max-width: 860px) { .ext-toolbar-pill .ext-toolbar-strip { max-width: 58px; } }
 .ext-toolbar-pill .ext-toolbar-strip:empty {
   display: none;
   border-right: none;
@@ -5191,6 +5194,9 @@ body.bar-only #v3-split-bar {
 body.popover-mode {
   background: var(--page-bg) !important;
   overflow: hidden;
+  /* Places letters between pixels: rounded positions squeezed them together at 100 % scale. */
+  text-rendering: geometricPrecision;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 body.popover-mode #app-shell,
 body.popover-mode #singularity-canvas,
@@ -5531,6 +5537,57 @@ body.popover-mode .sg-pop-shell {
   padding: 2px 7px;
   font-size: 10.5px;
 }
+
+/* Extensions menu: flat rows, quiet buttons */
+.sg-ext-menu .sg-pop-body { gap: 2px; padding: 8px; }
+.sg-ext-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  flex-shrink: 0;
+  padding-right: 6px;
+  border-radius: 8px;
+  transition: background 0.1s ease;
+}
+.sg-ext-row:hover { background: var(--glass-hover); }
+.sg-ext-row.off .sg-ext-open { opacity: 0.55; }
+.sg-ext-open {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  min-height: 36px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+.sg-ext-ctrls { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.sg-ext-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.sg-ext-btn svg { width: 15px; height: 15px; display: block; }
+.sg-ext-btn:hover { background: var(--glass-hover); color: var(--text-primary); }
+.sg-ext-btn.active { color: var(--gold-bright); }
+.sg-ext-btn.active svg path { fill: currentColor; }
+.sg-ext-open:focus-visible,
+.sg-ext-btn:focus-visible { outline: 2px solid var(--gold-bright); outline-offset: -2px; }
 
 /* Brave-style Main Menu (`≡`) */
 .sg-brave-menu .sg-pop-body {
