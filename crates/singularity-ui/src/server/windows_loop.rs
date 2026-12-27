@@ -1414,6 +1414,7 @@ pub(super) fn run_windows_frameless_browser(
             &server_cfg.transfer_token,
         );
     }
+    cef_runtime::set_front_main_window(primary_state.window.hwnd() as *mut core::ffi::c_void);
     windows.insert(primary_win_id, primary_state);
     {
         let sw_proxy = proxy.clone();
@@ -1531,8 +1532,14 @@ pub(super) fn run_windows_frameless_browser(
                     sess,
                     None,
                 ) {
+                    let mut sst = sst;
+                    sst.startup_in_background = true;
                     windows.insert(swid, sst);
                 }
+            }
+            // Opening the other windows activated them in turn: put the main one back in front.
+            if let Some(st) = windows.get(&primary_win_id) {
+                bring_win32_window_to_front(st.window.hwnd());
             }
         }
     }
@@ -1826,6 +1833,7 @@ pub(super) fn run_windows_frameless_browser(
     // `GetMessageW` then sleeps forever and the process never exits. Posting `LoopExitWake` after
     // the last pump guarantees that paint.
     let mut loop_exiting = false;
+    let loop_started_at = std::time::Instant::now();
     event_loop.run(move |event, elwt, control_flow| {
         if loop_exiting && !matches!(event, Event::LoopDestroyed) {
             // CEF is already shut down: late pump or callback events must not reach it.
@@ -2630,8 +2638,16 @@ pub(super) fn run_windows_frameless_browser(
                 ..
             } => {
                 last_activity_at = std::time::Instant::now();
+                // Another window took over since this event was queued: reacting now would fight it
+                // for the focus.
+                if windows.get(&window_id).is_some_and(|st| {
+                    cef_runtime::is_sibling_window_active(st.window.hwnd() as *mut core::ffi::c_void)
+                }) {
+                    return;
+                }
                 if let Some(st) = windows.get_mut(&window_id) {
                     st.window_focused = true;
+                    cef_runtime::set_front_main_window(st.window.hwnd() as *mut core::ffi::c_void);
                     if st.is_occluded {
                         st.is_occluded = false;
                         st.sync_layout();
@@ -3153,6 +3169,16 @@ pub(super) fn run_windows_frameless_browser(
                 WinEvent::UiStartupWatchdog(wid) => {
                     if let Some(st) = windows.get_mut(&wid) {
                         if !st.ui_ready_received {
+                            // Nothing could load while this loop was not running yet (slow launch
+                            // after an update): give the page its full delay before reloading it.
+                            if st.ui_watchdog_reloads >= 3 {
+                                return;
+                            }
+                            arm_ui_startup_watchdog(&proxy, wid);
+                            if loop_started_at.elapsed() < UI_STARTUP_WATCHDOG {
+                                return;
+                            }
+                            st.ui_watchdog_reloads += 1;
                             if let Some(ref sm) = smoke_tracker {
                                 sm.log("UiStartupWatchdog fired (ui_ready not received yet) — reloading UI with fresh nonce");
                             }
@@ -10138,6 +10164,13 @@ pub(super) fn run_windows_frameless_browser(
                                 action_arg,
                             } => {
                                 if let Some(st) = windows.get_mut(&wid) {
+                                    // "Session restored" of a window that opens behind the main
+                                    // one would pop up over it, once per window.
+                                    if st.startup_in_background
+                                        && st.startup_reveal_deadline.is_some()
+                                    {
+                                        return;
+                                    }
                                     let sm = surface_mode
                                         .filter(|s| !s.trim().is_empty())
                                         .unwrap_or_else(|| {

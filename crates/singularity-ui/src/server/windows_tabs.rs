@@ -211,7 +211,7 @@ pub(super) fn spawn_content_tab(
         }
     }
 
-    if let Ok(browser_handle) = cef_runtime::spawn_cef_child_browser_with_restore(
+    let spawned = cef_runtime::spawn_cef_child_browser_with_restore(
         st.window.hwnd(),
         0,
         bar_h as i32,
@@ -229,7 +229,15 @@ pub(super) fn spawn_content_tab(
         sink,
         Arc::clone(shared_shell),
         Arc::clone(download_resolver),
-    ) {
+    );
+    if let Err(err) = &spawned {
+        // Otherwise the tab only looks black, with no trace of why.
+        crate::crash_guard::record_runtime_diagnostic(
+            "tab_create_failed",
+            &format!("tab={tab_id} err={err}"),
+        );
+    }
+    if let Ok(browser_handle) = spawned {
         st.tab_browsers.insert(tab_id, TabBrowser::Cef(browser_handle));
         if tab_id != 9999 {
             if drm_fallback {

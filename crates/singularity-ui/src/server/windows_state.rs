@@ -1579,7 +1579,10 @@ pub(super) struct BrowserWindowState {
     pub(super) ui_ready_received: bool,
     /// Set while the main window is still cloaked at startup.
     pub(super) startup_reveal_deadline: Option<std::time::Instant>,
+    /// Restored next to the main window at launch: appears behind it, without taking the focus.
+    pub(super) startup_in_background: bool,
     pub(super) ui_recovery_attempts: u8,
+    pub(super) ui_watchdog_reloads: u8,
     pub(super) was_minimized: bool,
     pub(super) last_ext_popup_closed: Option<(String, std::time::Instant)>,
     pub(super) ext_popup_size_cache: HashMap<String, (u32, u32)>,
@@ -2372,9 +2375,20 @@ impl BrowserWindowState {
     /// Shows the main window once its first real frame is ready (see `create_browser_window`).
     pub(super) fn reveal_startup_window(&mut self) {
         if self.startup_reveal_deadline.take().is_some() {
+            if self.startup_in_background {
+                cef_runtime::place_behind_front_window(
+                    self.window.hwnd() as *mut core::ffi::c_void
+                );
+            }
             set_win32_window_cloaked(self.window.hwnd() as *mut core::ffi::c_void, false);
+            if self.startup_in_background {
+                return;
+            }
             // Windows does not activate a cloaked window, so ask again now that it is visible.
             bring_win32_window_to_front(self.window.hwnd());
+            if !self.web_visible {
+                self.ui_browser.focus();
+            }
         }
     }
 
@@ -2675,6 +2689,20 @@ impl MissingPageWatch {
         self.requests += 1;
         true
     }
+}
+
+/// Time the UI has to answer before it is reloaded.
+pub(super) const UI_STARTUP_WATCHDOG: Duration = Duration::from_secs(4);
+
+pub(super) fn arm_ui_startup_watchdog(proxy: &EventLoopProxy<WinEvent>, win_id: WindowId) {
+    let proxy = proxy.clone();
+    let _ = std::thread::Builder::new()
+        .name("singularity-ui-watchdog".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            std::thread::sleep(UI_STARTUP_WATCHDOG);
+            let _ = proxy.send_event(WinEvent::UiStartupWatchdog(win_id));
+        });
 }
 
 #[derive(Serialize)]
@@ -3501,6 +3529,7 @@ pub(super) fn create_browser_window(
     // Stay DWM-cloaked until the UI has painted (`StartupPainted`) or the deadline passes: showing
     // the empty window flashed black, then gray, then the UI on every launch.
     set_win32_window_cloaked(window.hwnd() as *mut core::ffi::c_void, true);
+    cef_runtime::mark_main_window(window.hwnd() as *mut core::ffi::c_void);
     window.set_visible(true);
     if override_pos.is_none() && saved_geom.maximized {
         window.set_maximized(true);
@@ -3512,15 +3541,8 @@ pub(super) fn create_browser_window(
     let _ = ui_browser.set_visible(true);
     ui_browser.focus();
 
-    // One-shot startup watchdog per window
-    let wd_proxy = proxy.clone();
-    let _ = std::thread::Builder::new()
-        .name("singularity-ui-watchdog".into())
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(4));
-            let _ = wd_proxy.send_event(WinEvent::UiStartupWatchdog(win_id));
-        });
+    // Reloads the UI if it never answers.
+    arm_ui_startup_watchdog(proxy, win_id);
 
     let mut st = BrowserWindowState {
         session_id,
@@ -3560,7 +3582,9 @@ pub(super) fn create_browser_window(
         last_maximized: None,
         ui_ready_received: false,
         startup_reveal_deadline: Some(std::time::Instant::now() + STARTUP_REVEAL_TIMEOUT),
+        startup_in_background: false,
         ui_recovery_attempts: 0,
+        ui_watchdog_reloads: 0,
         was_minimized: false,
         ext_popup: None,
         floating_popover: None,

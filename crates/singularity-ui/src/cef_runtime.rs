@@ -104,6 +104,22 @@ extern "system" {
     ) -> i32;
     fn GetFocus() -> *mut core::ffi::c_void;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetActiveWindow() -> *mut core::ffi::c_void;
+    fn GetAncestor(hwnd: *mut core::ffi::c_void, ga_flags: u32) -> *mut core::ffi::c_void;
+    fn SetPropW(
+        hwnd: *mut core::ffi::c_void,
+        name: *const u16,
+        value: *mut core::ffi::c_void,
+    ) -> i32;
+    fn GetPropW(hwnd: *mut core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+    fn SetWindowsHookExW(
+        id_hook: i32,
+        hook: unsafe extern "system" fn(i32, usize, isize) -> isize,
+        module: *mut core::ffi::c_void,
+        thread_id: u32,
+    ) -> *mut core::ffi::c_void;
+    fn UnhookWindowsHookEx(hook: *mut core::ffi::c_void) -> i32;
+    fn CallNextHookEx(hook: *mut core::ffi::c_void, code: i32, w: usize, l: isize) -> isize;
     fn GetAsyncKeyState(vkey: i32) -> i16;
     fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
     fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
@@ -114,9 +130,119 @@ extern "system" {
     ) -> u32;
 }
 
+/// `"SgMainWindow"`: window property marking the browser's main windows (not popups or menus).
+const MAIN_WINDOW_PROP: [u16; 13] = {
+    let name = b"SgMainWindow";
+    let mut wide = [0u16; 13];
+    let mut i = 0;
+    while i < name.len() {
+        wide[i] = name[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
+/// Marks a top-level browser window. Windows drops the mark together with the window.
+pub(crate) fn mark_main_window(hwnd: *mut core::ffi::c_void) {
+    if !hwnd.is_null() {
+        unsafe {
+            let _ = SetPropW(hwnd, MAIN_WINDOW_PROP.as_ptr(), hwnd);
+        }
+    }
+}
+
+/// True when focusing a page in `target` would pull its window over the main window `active`.
+fn is_focus_theft(target: isize, active: isize, is_main: impl Fn(isize) -> bool) -> bool {
+    target != 0 && active != 0 && target != active && is_main(target) && is_main(active)
+}
+
+/// Main window used last. Windows reports no active window while another application is in front.
+static FRONT_MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub(crate) fn set_front_main_window(hwnd: *mut core::ffi::c_void) {
+    FRONT_MAIN_WINDOW.store(hwnd as isize, Ordering::Release);
+}
+
+/// True when another main window than `hwnd` is the active one right now.
+///
+/// Focus events are handled after the fact: with several windows opening at once, each one reacted
+/// to an outdated event by taking the focus back, so they flickered over each other for seconds.
+pub(crate) fn is_sibling_window_active(hwnd: *mut core::ffi::c_void) -> bool {
+    unsafe {
+        let mut active = GetActiveWindow() as isize;
+        if active == 0 {
+            active = FRONT_MAIN_WINDOW.load(Ordering::Acquire);
+        }
+        is_focus_theft(hwnd as isize, active, |h| {
+            !GetPropW(h as *mut core::ffi::c_void, MAIN_WINDOW_PROP.as_ptr()).is_null()
+        })
+    }
+}
+
+/// Puts `hwnd` right behind the main window in use, without activating it.
+pub(crate) fn place_behind_front_window(hwnd: *mut core::ffi::c_void) {
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    let front = FRONT_MAIN_WINDOW.load(Ordering::Acquire) as *mut core::ffi::c_void;
+    if hwnd.is_null() || front.is_null() || front == hwnd {
+        return;
+    }
+    unsafe {
+        if IsWindow(front) != 0 {
+            let _ = SetWindowPos(hwnd, front, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// While alive, creating a browser cannot activate another main window than the one in use: CEF
+/// always focuses the browser it creates, without asking the focus handler, which raised every
+/// window restored in the background over the one in front.
+struct QuietBrowserCreation(*mut core::ffi::c_void);
+
+impl QuietBrowserCreation {
+    fn begin() -> Self {
+        const WH_CBT: i32 = 5;
+        Self(unsafe {
+            SetWindowsHookExW(
+                WH_CBT,
+                refuse_sibling_activation,
+                core::ptr::null_mut(),
+                GetCurrentThreadId(),
+            )
+        })
+    }
+}
+
+impl Drop for QuietBrowserCreation {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.0);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn refuse_sibling_activation(code: i32, w: usize, l: isize) -> isize {
+    const HCBT_ACTIVATE: i32 = 5;
+    if code == HCBT_ACTIVATE && is_sibling_window_active(w as *mut core::ffi::c_void) {
+        return 1;
+    }
+    unsafe { CallNextHookEx(core::ptr::null_mut(), code, w, l) }
+}
+
+/// Focusing a child window also activates its top-level window. Pages load at any time in windows
+/// that are behind, and must not bring them over the one in use.
+fn focus_would_steal_from_sibling(child: *mut core::ffi::c_void) -> bool {
+    const GA_ROOT: u32 = 2;
+    !child.is_null() && is_sibling_window_active(unsafe { GetAncestor(child, GA_ROOT) })
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn GetCurrentThreadId() -> u32;
     fn K32EmptyWorkingSet(hprocess: *mut core::ffi::c_void) -> i32;
     fn CancelIoEx(
         h_file: *mut core::ffi::c_void,
@@ -1031,6 +1157,35 @@ struct RendererBrowserConfig {
 thread_local! {
     static RENDERER_CONFIGS: RefCell<HashMap<i32, Arc<RendererBrowserConfig>>> =
         RefCell::new(HashMap::new());
+    static RENDERER_VIEWS: RefCell<RendererViewCounts> = RefCell::new(RendererViewCounts::default());
+}
+
+/// How many live page views each browser id has in this renderer.
+///
+/// A reload can create the new view before the old one is destroyed. Forgetting the browser on that
+/// late destruction left the reloaded UI without `window.ipc`: the window looked normal but every
+/// tab stayed black.
+#[derive(Default)]
+struct RendererViewCounts(HashMap<i32, u32>);
+
+impl RendererViewCounts {
+    fn created(&mut self, bid: i32) {
+        *self.0.entry(bid).or_insert(0) += 1;
+    }
+
+    /// Returns `true` when the last view is gone, so the browser can be forgotten.
+    fn destroyed(&mut self, bid: i32) -> bool {
+        match self.0.get_mut(&bid) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                self.0.remove(&bid);
+                true
+            }
+        }
+    }
 }
 
 /// Returns `true` for Singularity's own loopback UI session cookie (`singularity_sid` on
@@ -6940,6 +7095,7 @@ wrap_render_process_handler! {
                     cfg.resume_script = cef_str_userfree(info.string(Some(&k_resume)));
                 }
             }
+            RENDERER_VIEWS.with(|cell| cell.borrow_mut().created(bid));
             let replaced = RENDERER_CONFIGS.with(|cell| {
                 cell.try_borrow_mut()
                     .ok()
@@ -6951,6 +7107,9 @@ wrap_render_process_handler! {
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 let bid = browser.identifier();
+                if !RENDERER_VIEWS.with(|cell| cell.borrow_mut().destroyed(bid)) {
+                    return;
+                }
                 let removed = RENDERER_CONFIGS.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
@@ -9952,6 +10111,24 @@ wrap_client! {
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(SingularityDevToolsLifeSpanHandler::new())
+        }
+    }
+}
+
+wrap_focus_handler! {
+    struct SingularityFocusHandler {}
+
+    impl FocusHandler {
+        // Chromium asks for the focus by itself when a page loads or autofocuses a field.
+        fn on_set_focus(
+            &self,
+            browser: Option<&mut Browser>,
+            _source: FocusSource,
+        ) -> ::std::os::raw::c_int {
+            let hwnd = browser
+                .and_then(|b| b.host())
+                .map_or(core::ptr::null_mut(), |h| h.window_handle().0 as *mut core::ffi::c_void);
+            i32::from(focus_would_steal_from_sibling(hwnd))
         }
     }
 }
@@ -14563,6 +14740,10 @@ wrap_client! {
             Some(SingularityKeyboardHandler::new(self.cfg.clone()))
         }
 
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(SingularityFocusHandler::new())
+        }
+
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(SingularityLifeSpanHandler::new(self.cfg.clone()))
         }
@@ -15329,10 +15510,13 @@ impl CefBrowserHandle {
     }
 
     pub fn focus(&self) {
+        let hwnd = self.hwnd();
+        if focus_would_steal_from_sibling(hwnd) {
+            return;
+        }
         if let Some(host) = self.browser.host() {
             host.set_focus(1);
         }
-        let hwnd = self.hwnd();
         if !hwnd.is_null() {
             unsafe {
                 if GetFocus() != hwnd {
@@ -15890,6 +16074,7 @@ fn spawn_cef_child_browser_inner(
         }
     }
 
+    let quiet = QuietBrowserCreation::begin();
     let browser = browser_host_create_browser_sync(
         Some(&window_info),
         Some(&mut client),
@@ -15897,8 +16082,9 @@ fn spawn_cef_child_browser_inner(
         Some(&settings),
         extra.as_mut(),
         request_context.as_mut(),
-    )
-    .ok_or_else(|| {
+    );
+    drop(quiet);
+    let browser = browser.ok_or_else(|| {
         format!(
             "CEF browser_host_create_browser_sync returned None (is_ui={}, is_ext_popup={}, parent=0x{:x}, rect={}x{}, has_ctx={})",
             is_ui,
@@ -24749,6 +24935,30 @@ mod tests {
         );
         // Second attempt must fail (already consumed)
         assert!(consume(&ok_decoded).is_none());
+    }
+
+    #[test]
+    fn a_reloaded_view_keeps_its_browser_settings() {
+        let mut views = RendererViewCounts::default();
+        views.created(7);
+        views.created(7);
+        assert!(!views.destroyed(7), "the reloaded view is still there");
+        assert!(views.destroyed(7));
+        views.created(7);
+        assert!(views.destroyed(7), "counting restarts from zero");
+    }
+
+    #[test]
+    fn a_page_never_pulls_its_window_over_another_main_window() {
+        const A: isize = 1;
+        const B: isize = 2;
+        const MENU: isize = 3;
+        let is_main = |h| h == A || h == B;
+        assert!(is_focus_theft(B, A, is_main));
+        assert!(!is_focus_theft(A, A, is_main), "the window in use keeps its focus");
+        assert!(!is_focus_theft(A, MENU, is_main), "focus returns to the page after a menu");
+        assert!(!is_focus_theft(MENU, A, is_main), "a menu may take the focus");
+        assert!(!is_focus_theft(A, 0, is_main), "nothing of ours is active");
     }
 
     #[test]
