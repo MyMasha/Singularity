@@ -77,6 +77,8 @@ fn machine_wide_names_come_from_the_channel() {
 
 #[test]
 fn restart_is_only_asked_for_changes_made_since_startup() {
+    // CI runners have no OS keyring; the profile below is a throwaway.
+    std::env::set_var("SINGULARITY_ALLOW_LOCAL_KEYFILE_FALLBACK", "1");
     let dir = std::env::temp_dir().join(format!("sg_beta_flags_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let toml = format!("version = \"1.0.0\"\n\n[overrides]\n{MEDIA_DIAGNOSTICS_FLAG} = 1\n");
