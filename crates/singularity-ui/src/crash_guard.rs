@@ -674,7 +674,7 @@ pub fn install_crash_handlers(roaming_root: &Path) {
     install_windows_seh_filter(roaming_root);
 }
 
-use crate::common::is_process_alive as is_pid_alive;
+use crate::common::is_browser_record_alive;
 
 /// Checks whether the previous Singularity run crashed (either an unacknowledged `last_crash.json`
 /// or a stale `running.lock` from a dead PID) and writes a fresh `running.lock` for this process.
@@ -727,7 +727,7 @@ pub fn detect_previous_crash_and_mark_running_with_cef_log(
     let planned_restart = has_planned_restart_flag(roaming_root);
     if !planned_restart {
         if let Some(prev) = read_json_file::<RunningLockFile>(&lock_path) {
-            if prev.pid != my_pid && !is_pid_alive(prev.pid) && detected.is_none() {
+            if prev.pid != my_pid && !is_browser_record_alive(prev.pid, &lock_path) && detected.is_none() {
                 let summary = format!(
                     "Previous session (v{}, PID {}) terminated unexpectedly without clean shutdown.",
                     prev.version, prev.pid
@@ -809,7 +809,7 @@ pub fn has_unclean_crash_sentinel(roaming_root: &Path) -> bool {
     let lock_path = running_lock_path(roaming_root);
     let my_pid = std::process::id();
     read_json_file::<RunningLockFile>(&lock_path)
-        .is_some_and(|prev| prev.pid != my_pid && !is_pid_alive(prev.pid))
+        .is_some_and(|prev| prev.pid != my_pid && !is_browser_record_alive(prev.pid, &lock_path))
 }
 
 /// Copies UTF-8 text cleanly into the native Windows clipboard (`CF_UNICODETEXT`).

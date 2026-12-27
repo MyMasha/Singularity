@@ -1662,3 +1662,40 @@ fn restart_interrupted_during_startup_never_duplicates_or_loses_windows() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// After a crash, Windows gave the browser's old process id to another application. The dead windows
+/// then counted as still open and the next launch started empty.
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_come_back_when_another_application_took_the_old_process_id() {
+    let dir = std::env::temp_dir().join(format!(
+        "singularity-restore-pid-{}-{}",
+        std::process::id(),
+        generate_window_id()
+    ));
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut other = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(
+        sessions.join("win-1-aaaaaaaaaaaa.json"),
+        serde_json::json!({
+            "window_id": "win-1-aaaaaaaaaaaa", "pid": other.id(), "updated_unix": unix_now(),
+            "active_tab_index": 0, "tab_groups": [], "geometry": {},
+            "tabs": [{ "title": "a", "url": "https://a.example/" }],
+            "closed_while_other_live": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(is_process_alive(other.id()));
+    let store = RoamingSingularityStore::open_at(dir.clone()).expect("open");
+    let urls: Vec<&str> = store.profile.saved_tabs.iter().map(|t| t.url.as_str()).collect();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(urls, ["https://a.example/"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,4 +1,4 @@
-# Arborescence & Architecture Technique — Singularity Browser (`v3.0.65`)
+# Arborescence & Architecture Technique — Singularity Browser (`v3.0.66`)
 
 Total codebase sous `crates/` : **294 419 lignes** (`.rs`/`.js`/`.css`/`.html`, via `Measure-Object -Line`) réparties sur **154 fichiers** et **17 crates Cargo** + scripts de build/packaging/debug multi-OS.
 
@@ -15,8 +15,9 @@ Singularity/
 │   ├── ART_DIRECTION.md                  # Direction artistique (10 thèmes 3D + 3 surfaces dont mode clair)
 │   ├── CODE_DIRECTION.md                 # Standards de code, sécurité, invariants et workflow release
 │   ├── ROADMAP_TODO.md                   # Backlog priorisé (P1 → P3)
+│   ├── PROMPT_REPRISE.md                 # Prompt à donner au prochain agent
+│   ├── plugins/                          # Plugins Antigravity (orchestrateur & context-restart-meter)
 │   └── KNOWN_ISSUES.md                   # Problèmes connus, pièges CEF/Win32/CSS et historique
-├── .agents/plugins/                      # Plugins Antigravity (orchestrateur & context-restart-meter)
 ├── .cargo/config.toml                    # Configuration Cargo workspace
 ├── .github/workflows/
 │   ├── ci.yml                            # CI PR/push : tests workspace, clippy, node --check
@@ -36,7 +37,7 @@ Singularity/
 │   ├── debug-offline.{ps1,sh}            # Boucle test/verify/stage/smoke/launch/lab hors-ligne
 │   ├── offline-test-server.py            # Serveur test lab loopback (127.0.0.1:4173)
 │   └── setup-fast-build.{ps1,sh}         # Accélération builds (sccache, jobs, exclusions Defender)
-├── Cargo.toml                            # Manifeste workspace (17 crates, version 3.0.65, [profile.release] opt-level=2 / lto="thin", [profile.dist] opt-level=3 / lto="fat")
+├── Cargo.toml                            # Manifeste workspace (17 crates, version 3.0.66, [profile.release] opt-level=2 / lto="thin", [profile.dist] opt-level=3 / lto="fat")
 ├── Cargo.lock                            # Verrouillage exact des dépendances (--locked obligatoire)
 ├── AGENT.md / README.md / SECURITY.md / THIRD_PARTY_NOTICES.md / LICENSE
 └── crates/
@@ -70,24 +71,24 @@ Singularity/
 #### Modules Rust racine (`crates/singularity-ui/src/`)
 | Fichier | Lignes | Rôle exact |
 | :--- | ---: | :--- |
-| `cef_runtime.rs` | 23 307 | Intégration Pure Chromium CEF 150 (`RuntimeStyle::ALLOY`, un seul Browser Process partagé + processus GPU/Network/Storage/renderer séparés, `SingularityCefClient`, `Sec-GPC`, `cdp_capture_screenshot_for_url`, PiP). |
-| `extensions.rs` | 5 833 | Gestionnaire extensions Chrome (Web Store CRX3, dossiers locaux `manifest.json`, hot-reload, permissions par site, popups natifs). |
-| `updater.rs` | 2 957 | Auto-updater GitHub Releases fail-closed (SHA-256 + Ed25519 obligatoire en release ; opt-out debug `SINGULARITY_ALLOW_UNSIGNED_DEV_UPDATE=1`). |
-| `shell.rs` | 2 755 | État partagé `SingularityBrowserShell` & orchestration des sous-systèmes. |
-| `drm_webview.rs` | 2 560 | Moteur Hybrid DRM Windows (WebView2 via `wry 0.57` / `webview2-com 0.39` pour Widevine VMP / PlayReady, zéro `window.ipc`). |
-| `prism.rs` | 2 182 | Isolation/rendu spécialisé Prism & utilitaires navigateur. |
-| `winhttp_client.rs` | 1 909 | Client HTTPS natif WinHTTP (zéro terminal, protection DNS rebinding). |
-| `crash_guard.rs` | 1 698 | Détection crash réel, `Win32ShutdownSentinel` (`WM_QUERYENDSESSION`/`WM_ENDSESSION`), rapport copiable avec fin de `cef.log`. |
-| `default_browser.rs` | 1 609 | Détection & enregistrement navigateur par défaut (incl. Windows 11 24H2 `UserChoiceLatest`). |
+| `cef_runtime.rs` | 24 485 | Intégration Pure Chromium CEF 150 (`RuntimeStyle::ALLOY`, un seul Browser Process partagé + processus GPU/Network/Storage/renderer séparés, `SingularityCefClient`, `Sec-GPC`, `cdp_capture_screenshot_for_url`, PiP). |
+| `extensions.rs` | 5 956 | Gestionnaire extensions Chrome (Web Store CRX3, dossiers locaux `manifest.json`, hot-reload, permissions par site, popups natifs). |
+| `updater.rs` | 3 230 | Auto-updater GitHub Releases fail-closed (SHA-256 + Ed25519 obligatoire en release ; opt-out debug `SINGULARITY_ALLOW_UNSIGNED_DEV_UPDATE=1`). |
+| `shell.rs` | 2 782 | État partagé `SingularityBrowserShell` & orchestration des sous-systèmes. |
+| `drm_webview.rs` | 2 568 | Moteur Hybrid DRM Windows (WebView2 via `wry 0.57` / `webview2-com 0.39` pour Widevine VMP / PlayReady, zéro `window.ipc`). |
+| `prism.rs` | 2 295 | Isolation/rendu spécialisé Prism & utilitaires navigateur. |
+| `winhttp_client.rs` | 2 016 | Client HTTPS natif WinHTTP (zéro terminal, protection DNS rebinding). |
+| `crash_guard.rs` | 1 766 | Détection crash réel, `Win32ShutdownSentinel` (`WM_QUERYENDSESSION`/`WM_ENDSESSION`), rapport copiable avec fin de `cef.log`. |
+| `default_browser.rs` | 1 606 | Détection & enregistrement navigateur par défaut (incl. Windows 11 24H2 `UserChoiceLatest`). |
 | `wasapi_loopback.rs` | 1 377 | Capture audio loopback WASAPI Windows (support onglets / tabCapture). |
-| `adblock_cache.rs` | 1 359 | Cache et compilation persistante des listes de blocage réseau/cosmétiques. |
-| `mullvad_cli.rs` | 1 265 | Intégration CLI / diagnostics Mullvad locaux. |
-| `common.rs` | 1 166 | Helpers partagés cross-modules côté `singularity-ui`. |
-| `tab_snapshot.rs` | 778 | Captures/instantanés légers d'onglets & métadonnées de prévisualisation. |
-| `main.rs` | 696 | Point d'entrée CLI (`--debug-offline`, `--roaming-dir`, `--cef-log`, `--verify-only`, `--smoke-test-cef`, `--update`). |
+| `adblock_cache.rs` | 1 275 | Cache et compilation persistante des listes de blocage réseau/cosmétiques. |
+| `mullvad_cli.rs` | 1 695 | Intégration CLI / diagnostics Mullvad locaux. |
+| `common.rs` | 1 437 | Helpers partagés cross-modules côté `singularity-ui`. |
+| `tab_snapshot.rs` | 829 | Captures/instantanés légers d'onglets & métadonnées de prévisualisation. |
+| `main.rs` | 760 | Point d'entrée CLI (`--debug-offline`, `--roaming-dir`, `--cef-log`, `--verify-only`, `--smoke-test-cef`, `--update`). |
 | `lib.rs` | 683 | Exports crate + **9 tests `#[test]`** (les suites d'invariants et red-team sont dans `tests/`). |
-| `ui_app.rs` | 501 | Chargeur/embedder de `assets/ui/*` (`include_str!` en release, rechargement disque en debug). |
-| `offline_debug.rs` | 172 | Garde-fous et état du mode `--debug-offline` (isolation profil, blocage réseau updater/bootstrap). |
+| `ui_app.rs` | 497 | Chargeur/embedder de `assets/ui/*` (`include_str!` en release, rechargement disque en debug). |
+| `offline_debug.rs` | 287 | Garde-fous et état du mode `--debug-offline` (isolation profil, blocage réseau updater/bootstrap). |
 
 #### Sous-répertoires `crates/singularity-ui/src/`
 | Répertoire | Lignes | Fichiers | Rôle exact |
@@ -99,21 +100,21 @@ Singularity/
 #### Assets Frontend (`crates/singularity-ui/assets/ui/`)
 | Fichier | Lignes | Rôle exact |
 | :--- | ---: | :--- |
-| `app.js` | 22 296 | Logique UI, shaders WebGL2 3D (`hash33` L11988), 10 thèmes (`COSMIC_THEMES`), onboarding, i18n EN/FR, paramètres, onglets, sidebar, motion. |
-| `styles.css` | 6 599 | Design system 2 barres (`80px`), 10 thèmes (`:root[data-theme="..."]`) + 3 modes de surface (`soleil_dark`, `soleil_light`), animations GPU. |
-| `body.html` | 2 129 | DOM shell, header 2 barres, paramètres (`#sidebar-ver-label` L618), modales, onboarding, SVG inline. |
+| `app.js` | 22 746 | Logique UI, shaders WebGL2 3D (`hash33` L11988), 10 thèmes (`COSMIC_THEMES`), onboarding, i18n EN/FR, paramètres, onglets, sidebar, motion. |
+| `styles.css` | 6 772 | Design system 2 barres (`80px`), 10 thèmes (`:root[data-theme="..."]`) + 3 modes de surface (`soleil_dark`, `soleil_light`), animations GPU. |
+| `body.html` | 2 147 | DOM shell, header 2 barres, paramètres (`#sidebar-ver-label` L618), modales, onboarding, SVG inline. |
 | `head.html` | 9 | En-tête HTML et ouverture `<style>`. |
 | `tail.html` | 3 | Fermeture `</script></body></html>`. |
 
 #### Suites de tests d'intégration (`crates/singularity-ui/tests/`)
 | Fichier | Lignes | Rôle exact |
 | :--- | ---: | :--- |
-| `ui_app_js_fixes.rs` | 11 251 | Tests comportementaux JS/CSS/DOM exécutés via Node. |
-| `win32_invariants.rs` | 3 715 | Invariants Win32, DWM, popovers, CEF, cycle de vie fenêtres. |
-| `source_invariants.rs` | 3 313 | Invariants globaux de sécurité, sandbox, layout, version `3.0.65` et docs offline. |
+| `ui_app_js_fixes.rs` | 11 341 | Tests comportementaux JS/CSS/DOM exécutés via Node. |
+| `win32_invariants.rs` | 3 719 | Invariants Win32, DWM, popovers, CEF, cycle de vie fenêtres. |
+| `source_invariants.rs` | 3 390 | Invariants globaux de sécurité, sandbox, layout, version `3.0.66` et docs offline. |
 | `redteam_round1_frontend_ux.rs` | 1 475 | Audit red-team frontend/UX (XSS DOM, overlays, sandboxing). |
-| `redteam_round1_api_server.rs` | 1 190 | Audit red-team serveur loopback & routes API v3. |
-| `redteam_round1_scripts_installer.rs` | 536 | Audit red-team scripts `dist/`/`scripts/` et installeur SFX. |
+| `redteam_round1_api_server.rs` | 1 329 | Audit red-team serveur loopback & routes API v3. |
+| `redteam_round1_scripts_installer.rs` | 843 | Audit red-team scripts `dist/`/`scripts/` et installeur SFX. |
 
 ### Les 15 autres crates du workspace
 | Crate | Lignes | Fichiers `.rs` | Modules & rôle exact |

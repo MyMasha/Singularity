@@ -104,3 +104,4 @@ Lors du passage en version `X.Y.Z`, suivre **exactement** cette checklist unique
    gh run watch <run-id> -R MyMasha/Singularity --interval 15 --exit-status
    gh release view vX.Y.Z -R MyMasha/Singularity
    ```
+6. Analyser l'installeur publié avec Windows Defender : commandes dans [`../AGENT.md`](../AGENT.md) §1.3.

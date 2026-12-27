@@ -15,7 +15,7 @@
 
 ## Overview
 
-**Singularity Browser** is a 16-crate Rust workspace combining modular browser subsystems (`singularity-core`, `singularity-vault`, `singularity-settings-registry`, `singularity-media`, `singularity-net-mullvad`, `singularity-chromium-ffi`, `singularity-sync`, `singularity-translate`, `singularity-cast`, `singularity-browser-stores`, `singularity-omnibox`, `singularity-page-tools`, `singularity-browser-extras`, `singularity-browser-data`, `singularity-ui`, `singularity-installer`) with an embedded **Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC codecs)** engine for standard browsing tabs and Chrome extensions, an optional **Hybrid DRM WebView2** host (`wry 0.57` / `webview2-com 0.39` via `src/drm_webview.rs`) strictly for VMP/PlayReady streaming sites on Windows, and a pure-Rust local loopback UI shell on Linux (zero GTK/WebKitGTK build dependencies) — delivering a fast, low-RAM, frameless browsing experience with zero telemetry.
+**Singularity Browser** is a 17-crate Rust workspace combining modular browser subsystems (`singularity-app`, `singularity-core`, `singularity-vault`, `singularity-settings-registry`, `singularity-media`, `singularity-net-mullvad`, `singularity-chromium-ffi`, `singularity-sync`, `singularity-translate`, `singularity-cast`, `singularity-browser-stores`, `singularity-omnibox`, `singularity-page-tools`, `singularity-browser-extras`, `singularity-browser-data`, `singularity-ui`, `singularity-installer`) with an embedded **Pure Chromium (CEF 150 / OBS 7871 with proprietary H.264/AAC codecs)** engine for standard browsing tabs and Chrome extensions, an optional **Hybrid DRM WebView2** host (`wry 0.57` / `webview2-com 0.39` via `src/drm_webview.rs`) strictly for VMP/PlayReady streaming sites on Windows, and a pure-Rust local loopback UI shell on Linux (zero GTK/WebKitGTK build dependencies) — delivering a fast, low-RAM, frameless browsing experience with zero telemetry.
 
 ### Key Features
 
@@ -121,6 +121,7 @@ Singularity/
 │   └── singularity.ico                     # Multi-resolution Windows icon (16px -> 256px)
 ├── chromium/args.gn                        # Reference Chromium hardening GN flags (with codec licensing notice)
 ├── crates/
+│   ├── singularity-app/                    # Sandboxed Windows entry point (singularity.dll loaded by the CEF bootstrap)
 │   ├── singularity-ui/                     # Pure Chromium CEF 150 shell, Hybrid DRM WebView2, UI assets, IPC server, extensions, updater
 │   ├── singularity-installer/              # Native Win32 GUI installer (Singularity-setup.exe, SGX1 Ed25519 SFX)
 │   ├── singularity-core/                   # 0-RTT hover preconnect, Adblock-syntax filter engine, RAM cache, downloader, DoH/DoQ

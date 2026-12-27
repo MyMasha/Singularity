@@ -59,6 +59,106 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
+/// Returns `true` if `pid` is still the browser process that wrote `record`.
+///
+/// Windows reuses process ids quickly: after a crash another application can get the id stored in a
+/// session file. It then looked like a window still open, so none of the tabs were restored.
+pub(crate) fn is_browser_record_alive(pid: u32, record: &std::path::Path) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    if !is_process_alive(pid) {
+        return false;
+    }
+    let Some((exe_name, started)) = process_identity(pid) else {
+        return false;
+    };
+    let own_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
+    let written = std::fs::metadata(record).and_then(|m| m.modified()).ok();
+    is_same_browser_process(&exe_name, own_name.as_deref(), started, written)
+}
+
+/// The owner of a record runs our executable and started before writing it.
+fn is_same_browser_process(
+    exe_name: &str,
+    own_name: Option<&str>,
+    started: Option<std::time::SystemTime>,
+    written: Option<std::time::SystemTime>,
+) -> bool {
+    const CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+    if own_name.is_some_and(|own| own != exe_name) {
+        return false;
+    }
+    match (started, written) {
+        (Some(s), Some(w)) => s <= w + CLOCK_SLACK,
+        _ => true,
+    }
+}
+
+/// Lowercase executable name and start time of a running process.
+#[cfg(target_os = "windows")]
+fn process_identity(pid: u32) -> Option<(String, Option<std::time::SystemTime>)> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    /// 100 ns intervals between 1601 (Windows) and 1970 (Unix).
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn QueryFullProcessImageNameW(
+            handle: *mut core::ffi::c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn GetProcessTimes(
+            handle: *mut core::ffi::c_void,
+            creation: *mut u64,
+            exit: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 2048];
+        let mut len = buf.len() as u32;
+        let name_ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let (mut created, mut a, mut b, mut c) = (0u64, 0u64, 0u64, 0u64);
+        let time_ok = GetProcessTimes(h, &mut created, &mut a, &mut b, &mut c) != 0;
+        let _ = CloseHandle(h);
+        if !name_ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
+        let started = created.checked_sub(EPOCH_DIFF).filter(|_| time_ok).map(|t| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::new(t / 10_000_000, ((t % 10_000_000) * 100) as u32)
+        });
+        Some((name, started))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_identity(pid: u32) -> Option<(String, Option<std::time::SystemTime>)> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let name = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
+    // The link gets this suffix once an update replaced the running executable.
+    Some((name.trim_end_matches(" (deleted)").to_string(), None))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn process_identity(_pid: u32) -> Option<(String, Option<std::time::SystemTime>)> {
+    let own = std::env::current_exe().ok()?;
+    Some((own.file_name()?.to_string_lossy().to_ascii_lowercase(), None))
+}
+
 // ============================================================================
 // 2. ASCII / DOMAIN / PLATFORM ECOSYSTEM MATCHING
 // ============================================================================
@@ -1074,6 +1174,25 @@ mod tests {
         );
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(0));
+    }
+
+    #[test]
+    fn a_reused_process_id_is_not_the_browser() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(3600);
+        let own = Some("singularity.exe");
+        assert!(is_same_browser_process("singularity.exe", own, Some(old), Some(now)));
+        assert!(!is_same_browser_process("claude.exe", own, Some(old), Some(now)));
+        assert!(
+            !is_same_browser_process("singularity.exe", own, Some(now), Some(old)),
+            "a browser process started after the file was written did not write it"
+        );
+        let (_, started) = process_identity(std::process::id()).expect("own identity");
+        if let Some(started) = started {
+            assert!(started <= SystemTime::now());
+            assert!(started > SystemTime::now() - Duration::from_secs(86_400));
+        }
     }
 
     #[test]

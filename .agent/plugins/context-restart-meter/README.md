@@ -48,6 +48,8 @@ Cela copie le plugin dans `~/.gemini/config/plugins/context-restart-meter/`. Tu 
 .\install.ps1 -Workspace "C:\chemin\vers\ton\projet"
 ```
 
+> Dans Singularity, ce plugin est rangé dans `.agent/plugins/`. Antigravity charge automatiquement les plugins depuis `.agents/plugins/` : ici, utiliser l'installation globale (option 1).
+
 Commiter `.agents/plugins/context-restart-meter/` dans un dépôt Git permet également aux **Remote Agents (VM Cloud)** de charger automatiquement le module sur ce projet.
 
 ### Option 3 — Installation en Remote SSH (`Connect to SSH Host`)

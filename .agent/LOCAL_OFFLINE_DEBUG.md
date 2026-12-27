@@ -124,7 +124,14 @@ Le mode debug offline **n'affaiblit aucun garde-fou de production** :
 
 ---
 
-## 7. Checklist avant de pousser un patch
+## 7. Cohabiter avec le navigateur de l'utilisateur
+
+- Arrêter uniquement le PID exact lancé par le test. Jamais `taskkill /T`, `timeout`/`kill` de Git Bash, ni arrêt par nom : Windows réutilise les PID et un arrêt « par arbre » peut fermer un autre programme.
+- Donner à chaque essai son propre `--roaming-dir`, puis supprimer seulement ce dossier.
+
+---
+
+## 8. Checklist avant de pousser un patch
 
 1. Vérifier les tests ciblés puis la suite complète offline :
    `.\scripts\debug-offline.ps1 -Mode test` (ou `./scripts/debug-offline.sh test`)

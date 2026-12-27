@@ -285,16 +285,240 @@ fn winhttp_download_allowed_https_to_file_with_progress<F>(
     start_url: &str,
     dest_path: &Path,
     user_agent: &str,
-    connect_timeout_ms: i32,
     receive_timeout_ms: i32,
     max_bytes: usize,
+    expected_bytes: u64,
     mut on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(u64, u64),
 {
-    use core::ffi::c_void;
     use std::io::Write;
+
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let tmp_path = crate::common::unique_tmp_path_for(dest_path, ".dl.tmp")?;
+    let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
+    let mut out_file = crate::common::open_create_new_private(&tmp_path)
+        .map_err(|e| format!("Failed creating temp download {}: {}", tmp_path.display(), e))?;
+
+    let segments = singularity_core::plan_parallel_segments(
+        expected_bytes,
+        UPDATE_MAX_SEGMENTS,
+        UPDATE_MIN_SEGMENT_BYTES,
+        expected_bytes <= max_bytes as u64,
+    );
+    let ranges: Vec<(u64, u64)> = segments.iter().map(|s| (s.start_byte, s.end_byte)).collect();
+    // One byte first: follows the redirects once, and tells whether the server supports ranges.
+    let direct_url = if ranges.len() > 1 && out_file.set_len(expected_bytes).is_ok() {
+        winhttp_fetch_allowed_https(
+            start_url,
+            user_agent,
+            UPDATE_CONNECT_TIMEOUT_MS,
+            UPDATE_SEGMENT_TIMEOUT_MS,
+            max_bytes,
+            Some((0, 0)),
+            &mut |_, _| Ok(()),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let parallel_done = direct_url.is_some_and(|url| {
+        download_ranges_to_file(
+            &ranges,
+            UPDATE_CONNECTIONS,
+            &out_file,
+            |range, on_data| {
+                winhttp_fetch_allowed_https(
+                    &url,
+                    user_agent,
+                    UPDATE_CONNECT_TIMEOUT_MS,
+                    UPDATE_SEGMENT_TIMEOUT_MS,
+                    max_bytes,
+                    Some(range),
+                    on_data,
+                )
+                .map(|_| ())
+            },
+            |done| on_progress(done, expected_bytes),
+        )
+        .map_err(|e| eprintln!("[singularity-updater] Parallel download failed, using one connection: {e}"))
+        .is_ok()
+    });
+
+    if !parallel_done {
+        // Positioned writes also move the cursor on Windows.
+        out_file
+            .set_len(0)
+            .and_then(|()| std::io::Seek::rewind(&mut out_file))
+            .map_err(|e| format!("Failed resetting update download: {}", e))?;
+        let mut total_read: u64 = 0;
+        winhttp_fetch_allowed_https(
+            start_url,
+            user_agent,
+            UPDATE_CONNECT_TIMEOUT_MS,
+            receive_timeout_ms,
+            max_bytes,
+            None,
+            &mut |chunk, content_length| {
+                out_file
+                    .write_all(chunk)
+                    .map_err(|e| format!("Failed writing update download: {}", e))?;
+                total_read = total_read.saturating_add(chunk.len() as u64);
+                on_progress(total_read, content_length);
+                Ok(())
+            },
+        )?;
+    }
+
+    out_file
+        .flush()
+        .map_err(|e| format!("Failed flushing update download: {}", e))?;
+    out_file
+        .sync_all()
+        .map_err(|e| format!("Failed syncing update download: {}", e))?;
+    drop(out_file);
+
+    crate::common::rename_with_windows_retry(&tmp_path, dest_path)
+        .map_err(|e| format!("Failed committing update download {}: {}", dest_path.display(), e))?;
+    tmp_guard.0 = None;
+    Ok(())
+}
+
+/// GitHub's file servers limit each connection (0.6 to 0.9 MB/s measured on a 16 MB/s line), so the
+/// setup is fetched in small parts over several connections.
+#[cfg(target_os = "windows")]
+const UPDATE_CONNECTIONS: usize = 12;
+/// At most this many parts; small ones, so that a slow connection never holds back a large one.
+#[cfg(target_os = "windows")]
+const UPDATE_MAX_SEGMENTS: usize = 64;
+#[cfg(target_os = "windows")]
+const UPDATE_MIN_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(target_os = "windows")]
+const UPDATE_CONNECT_TIMEOUT_MS: i32 = 10_000;
+#[cfg(target_os = "windows")]
+const UPDATE_SEGMENT_TIMEOUT_MS: i32 = 30_000;
+
+#[cfg(target_os = "windows")]
+type FetchSink<'a> = dyn FnMut(&[u8], u64) -> Result<(), String> + 'a;
+
+/// Fetches the inclusive byte `ranges` over `connections` connections and writes each at its place in
+/// `file`. A connection that breaks, or is much slower than the others, is replaced and resumes where
+/// it stopped. The caller still verifies the whole file.
+#[cfg(target_os = "windows")]
+fn download_ranges_to_file(
+    ranges: &[(u64, u64)],
+    connections: usize,
+    file: &std::fs::File,
+    fetch: impl Fn((u64, u64), &mut FetchSink) -> Result<(), String> + Sync,
+    mut on_progress: impl FnMut(u64),
+) -> Result<(), String> {
+    use std::os::windows::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    const MAX_ATTEMPTS: u32 = 4;
+    const SLOW_CHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+    let connections = connections.clamp(1, ranges.len().max(1));
+    let started_at = std::time::Instant::now();
+    let next = AtomicUsize::new(0);
+    let done = AtomicU64::new(0);
+    let failed = AtomicBool::new(false);
+    let fetch_range = |start: u64, end: u64| -> Result<(), String> {
+        let mut pos = start;
+        let mut attempt = 0;
+        while pos <= end {
+            let before = pos;
+            let opened_at = std::time::Instant::now();
+            let res = fetch((pos, end), &mut |chunk, _| {
+                if failed.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                if chunk.len() as u64 > end + 1 - pos {
+                    return Err("Server sent more than the requested range.".into());
+                }
+                let mut rest = chunk;
+                while !rest.is_empty() {
+                    let n = file
+                        .seek_write(rest, pos)
+                        .map_err(|e| format!("Failed writing update download: {}", e))?;
+                    if n == 0 {
+                        return Err("Failed writing update download: disk full".into());
+                    }
+                    pos += n as u64;
+                    done.fetch_add(n as u64, Ordering::AcqRel);
+                    rest = &rest[n..];
+                }
+                let open_for = opened_at.elapsed();
+                let average = done.load(Ordering::Acquire) as f64
+                    / started_at.elapsed().as_secs_f64().max(0.001)
+                    / connections as f64;
+                let own = (pos - before) as f64 / open_for.as_secs_f64().max(0.001);
+                if pos <= end && open_for >= SLOW_CHECK_AFTER && own < average / 3.0 {
+                    return Err("Connection much slower than the others.".into());
+                }
+                Ok(())
+            });
+            if pos > end {
+                break;
+            }
+            // Give up only after several attempts in a row without receiving anything.
+            attempt = if pos > before { 0 } else { attempt + 1 };
+            if failed.load(Ordering::Acquire) || attempt >= MAX_ATTEMPTS {
+                return Err(res.err().unwrap_or_else(|| "Incomplete range.".into()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..connections)
+            .map(|_| {
+                let (fetch_range, failed, next) = (&fetch_range, &failed, &next);
+                scope.spawn(move || {
+                    while let Some(&(start, end)) = ranges.get(next.fetch_add(1, Ordering::AcqRel)) {
+                        if let Err(e) = fetch_range(start, end) {
+                            failed.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        while workers.iter().any(|w| !w.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            on_progress(done.load(Ordering::Acquire));
+        }
+        let mut errors: Vec<String> = workers
+            .into_iter()
+            .filter_map(|w| w.join().unwrap_or_else(|_| Err("Download thread stopped.".into())).err())
+            .collect();
+        errors.sort_by_key(|e| e == "cancelled");
+        errors.into_iter().next().map_or(Ok(()), Err)
+    })
+}
+
+/// Streams `start_url` (or one inclusive byte `range` of it) to `on_data`, checking the allowlist and
+/// the peer address on every redirect hop. Returns the final URL.
+#[cfg(target_os = "windows")]
+fn winhttp_fetch_allowed_https(
+    start_url: &str,
+    user_agent: &str,
+    connect_timeout_ms: i32,
+    receive_timeout_ms: i32,
+    max_bytes: usize,
+    range: Option<(u64, u64)>,
+    on_data: &mut FetchSink,
+) -> Result<String, String> {
+    use core::ffi::c_void;
     use std::net::ToSocketAddrs;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -521,15 +745,6 @@ where
         }
     }
 
-    struct TempFileGuard(Option<PathBuf>);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            if let Some(ref p) = self.0 {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-
     use crate::common::to_wide_null as to_wide;
 
     if !is_allowed_update_https_url(start_url) {
@@ -581,15 +796,20 @@ where
     if !tls_ok {
         return Err("WinHttpSetOption(SECURE_PROTOCOLS) failed".into());
     }
-    unsafe {
+    if range.is_none() {
         let decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
-        let _ = WinHttpSetOption(
-            h_session,
-            WINHTTP_OPTION_DECOMPRESSION,
-            &decomp as *const u32 as *const c_void,
-            4,
-        );
+        unsafe {
+            let _ = WinHttpSetOption(
+                h_session,
+                WINHTTP_OPTION_DECOMPRESSION,
+                &decomp as *const u32 as *const c_void,
+                4,
+            );
+        }
     }
+    let range_header_w: Vec<u16> = range
+        .map(|(a, b)| format!("Range: bytes={a}-{b}").encode_utf16().collect())
+        .unwrap_or_default();
 
     let verb_w = to_wide("GET");
     let mut buf = vec![0u8; 128 * 1024];
@@ -706,8 +926,12 @@ where
         let sent = unsafe {
             WinHttpSendRequest(
                 h_request,
-                core::ptr::null(),
-                0,
+                if range_header_w.is_empty() {
+                    core::ptr::null()
+                } else {
+                    range_header_w.as_ptr()
+                },
+                range_header_w.len() as u32,
                 core::ptr::null(),
                 0,
                 0,
@@ -776,17 +1000,15 @@ where
         if !(200..300).contains(&status_code) {
             return Err(format!("HTTP download error status {}", status_code));
         }
+        if range.is_some() && status_code != 206 {
+            return Err("Server ignored the requested byte range.".into());
+        }
 
         let content_length =
             crate::winhttp_client::query_winhttp_content_length_header(h_request).unwrap_or(0);
         if content_length > max_bytes as u64 {
             return Err("Update download exceeded maximum allowed size.".into());
         }
-
-        let tmp_path = crate::common::unique_tmp_path_for(dest_path, ".dl.tmp")?;
-        let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
-        let mut out_file = crate::common::open_create_new_private(&tmp_path)
-            .map_err(|e| format!("Failed creating temp download {}: {}", tmp_path.display(), e))?;
 
         let mut total_read: usize = 0;
         loop {
@@ -818,26 +1040,11 @@ where
             if total_read > max_bytes {
                 return Err("Update download exceeded maximum allowed size.".into());
             }
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Failed writing update download: {}", e))?;
-            on_progress(total_read as u64, content_length);
+            on_data(&buf[..n], content_length)?;
         }
 
-        out_file
-            .flush()
-            .map_err(|e| format!("Failed flushing update download: {}", e))?;
-        out_file
-            .sync_all()
-            .map_err(|e| format!("Failed syncing update download: {}", e))?;
-        drop(out_file);
-
-        crate::common::rename_with_windows_retry(&tmp_path, dest_path)
-            .map_err(|e| format!("Failed committing update download {}: {}", dest_path.display(), e))?;
-        tmp_guard.0 = None;
         Ok(None)
     })
-    .map(|_| ())
 }
 
 #[cfg(any(not(target_os = "windows"), test))]
@@ -2008,9 +2215,9 @@ fn download_and_run_verified_setup_installer(
         &setup_url,
         &setup_tmp,
         &ua,
-        10_000,
         240_000,
         350 * 1024 * 1024,
+        setup_api_size,
         |downloaded, http_total| {
             let total = if http_total > 0 {
                 http_total
@@ -2715,6 +2922,60 @@ pub fn execute_uninstall_with_mode(silent: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parallel_ranges_rebuild_the_file_and_resume_broken_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let data: Vec<u8> = (0..100_003u32).map(|i| (i % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("sg-ranges-{}.bin", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let ranges = [(0, 39_999), (40_000, 79_999), (80_000, 100_002)];
+        let calls = AtomicUsize::new(0);
+        let mut seen = 0;
+        download_ranges_to_file(
+            &ranges,
+            2,
+            &file,
+            |(a, b), sink| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                // Every connection drops after 30 000 bytes.
+                let part = &data[a as usize..=b as usize];
+                for chunk in part[..part.len().min(30_000)].chunks(7_000) {
+                    sink(chunk, 0)?;
+                }
+                Err("connection reset".into())
+            },
+            |done| seen = done,
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(seen, data.len() as u64);
+
+        let file = std::fs::File::create(&path).unwrap();
+        let err = download_ranges_to_file(&ranges, 2, &file, |_, _| Err("no range".into()), |_| {});
+        assert_eq!(err, Err("no range".to_string()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Real transfer, run by hand: `SG_DL_URL=… cargo test -- --ignored real_parallel_download`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "needs the network"]
+    fn real_parallel_download() {
+        let url = std::env::var("SG_DL_URL").expect("SG_DL_URL");
+        let size: u64 = std::env::var("SG_DL_SIZE").expect("SG_DL_SIZE").parse().unwrap();
+        let path = std::env::temp_dir().join(format!("sg-dl-{}.exe", std::process::id()));
+        let t = std::time::Instant::now();
+        winhttp_download_allowed_https_to_file_with_progress(
+            &url, &path, "Singularity-Updater/test", 240_000, 350 << 20, size, |_, _| {},
+        )
+        .unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        println!("{secs:.1}s {:.1} MB/s {} open={:?}", size as f64 / secs / 1e6, path.display(), std::fs::File::open(&path).map(|_| ()));
+    }
 
     #[test]
     fn test_ed25519_pubkey_fail_closed_policy() {

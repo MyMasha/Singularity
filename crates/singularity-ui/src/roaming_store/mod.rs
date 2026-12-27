@@ -1162,6 +1162,8 @@ pub fn default_bookmarks() -> Vec<BookmarkEntry> {
     ]
 }
 
+use crate::common::is_browser_record_alive;
+#[cfg(any(test, all(not(unix), not(target_os = "windows"))))]
 use crate::common::is_process_alive;
 
 fn generate_window_id() -> String {
@@ -1450,7 +1452,7 @@ impl RoamingSingularityStore {
                         continue;
                     }
                     if let Some(sess) = load_window_session_file(&p) {
-                        if sess.pid != current_pid && is_process_alive(sess.pid) {
+                        if sess.pid != current_pid && is_browser_record_alive(sess.pid, &p) {
                             live_other_windows += 1;
                         } else {
                             dead_sessions.push((p, sess));
@@ -1735,7 +1737,7 @@ impl RoamingSingularityStore {
             if desc.window_id == self.window_id || desc.pid == current_pid {
                 continue;
             }
-            if is_process_alive(desc.pid) {
+            if is_browser_record_alive(desc.pid, &p) {
                 live.push(desc);
             } else {
                 let _ = std::fs::remove_file(&p);
@@ -1979,7 +1981,7 @@ impl RoamingSingularityStore {
                     .unwrap_or(0);
                 let owner_win = lines.next().unwrap_or("").trim();
                 if owner_pid != 0
-                    && is_process_alive(owner_pid)
+                    && is_browser_record_alive(owner_pid, &lock_path)
                     && (owner_pid != current_pid || owner_win != self.window_id)
                 {
                     continue;
@@ -2145,7 +2147,7 @@ impl RoamingSingularityStore {
             if let Some(sess) = load_window_session_header(&p) {
                 if sess.window_id != own_window_id
                     && sess.pid != current_pid
-                    && is_process_alive(sess.pid)
+                    && is_browser_record_alive(sess.pid, &p)
                 {
                     return true;
                 }

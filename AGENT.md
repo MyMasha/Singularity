@@ -33,6 +33,11 @@ Avant de considérer un changement terminé, tester le plus près possible des c
   3. Valider le boot moteur isolé (`./scripts/debug-offline.sh verify`), le serveur test lab local (`python3 scripts/offline-test-server.py`), la syntaxe JS (`node --check crates/singularity-ui/assets/ui/app.js`) ainsi que le parsing Rust des fichiers Windows-only (`rustfmt --edition 2021 --emit stdout crates/singularity-ui/src/cef_runtime.rs crates/singularity-ui/src/server/windows_state.rs crates/singularity-ui/src/server/windows_loop.rs >/dev/null`).
   4. S'appuyer sur le job `build-windows` de GitHub Actions qui exécute de vrais smoke tests CEF Windows end-to-end.
 
+### 1.2 bis Ne jamais toucher au navigateur de l'utilisateur
+- Il tourne souvent pendant les tests. **Arrêter uniquement le PID exact lancé par le test** ; jamais `taskkill /T`, jamais `timeout`/`kill` de Git Bash autour d'un navigateur, jamais d'arrêt par nom.
+- `%APPDATA%\.singularity` et `%LOCALAPPDATA%\Programs\Singularity` sont en lecture seule : toujours `--roaming-dir` avec un profil isolé.
+- Reprise par un nouvel agent : [`.agent/PROMPT_REPRISE.md`](.agent/PROMPT_REPRISE.md).
+
 ### 1.3 Toujours Release après validation
 Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité validée, **toujours enchaîner jusqu'à la release GitHub complète** (sauf demande explicite contraire) :
 1. Commiter le correctif proprement (`fix(...)`, `feat(...)`, `perf(...)`) avec un test de non-régression dédié.
@@ -64,6 +69,12 @@ Après chaque correctif de bug, amélioration UI ou nouvelle fonctionnalité val
    gh release view vX.Y.Z -R MyMasha/Singularity
    ```
    Si un job échoue (ex. compilation MSVC Windows), corriger immédiatement avant de conclure.
+6. **Analyser l'installeur publié avec Windows Defender** (la v3.0.65 a été bloquée chez l'utilisateur), dans un dossier vide et sans le lancer :
+   ```powershell
+   gh release download vX.Y.Z -p Singularity-setup.exe -D <dossier-vide>
+   & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -DisableRemediation -File <dossier-vide>\Singularity-setup.exe
+   ```
+   En cas d'alerte : prévenir l'utilisateur, comparer le SHA-256, ne jamais désactiver Defender ni ajouter d'exclusion.
 
 ---
 
