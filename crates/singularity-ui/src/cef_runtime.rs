@@ -10249,8 +10249,10 @@ pub(crate) fn is_legitimate_oauth_popup_url(url: &str) -> bool {
 
 /// Checks whether a user-gesture-initiated popup URL is either an empty/`about:blank` placeholder
 /// (standard `const w = window.open("", ...); w.location = "https://accounts.google.com/..."`
-/// pattern) or a legitimate 1st-party HTTPS OAuth/SSO redirector path (`/auth/`, `/oauth`,
-/// `/login`, `/signin`, `/sso`, `/connect/google`) that requires preserving `window.opener`.
+/// pattern) or an HTTPS OAuth/SSO redirector path (exact segment or keyword delimited by `_`, `-`,
+/// or `.` such as `start_google_sso`, `google-login`, `oauth_start`, `login.php`, `sign-in`,
+/// `log-in`, plus `/connect/google` and OAuth query parameters) that requires preserving
+/// `window.opener` even when hosted on a separate domain.
 pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
@@ -10296,28 +10298,101 @@ pub(crate) fn is_user_gesture_oauth_popup_url(url: &str, bind_port: u16) -> bool
     {
         return true;
     }
-    path_lower.split('/').any(|seg| {
-        matches!(
-            seg,
-            "auth"
-                | "oauth"
-                | "oauth2"
-                | "login"
-                | "log-in"
-                | "signin"
-                | "sign-in"
-                | "signup"
-                | "sign-up"
-                | "sso"
-                | "authorize"
-                | "authenticate"
-                | "federated"
-                | "social-auth"
-                | "openid"
-                | "oidc"
-                | "saml"
-        )
-    })
+    path_lower.split('/').any(is_oauth_path_segment)
+}
+
+/// Returns `true` when a lowercased URL path segment contains an OAuth/SSO/login keyword
+/// delimited by segment boundaries or `_`, `-`, `.` (e.g. `start_google_sso`, `google-login`,
+/// `oauth_start`, `login.php`, `sign-in`, `log-in`), without free substring matching
+/// (`author`, `authority`, `blogin`, `ssoftware` stay rejected).
+fn is_oauth_path_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    let mut prev_tok: Option<&str> = None;
+    let mut prev_sep: u8 = 0;
+    let mut start = 0usize;
+    let bytes = seg.as_bytes();
+    for i in 0..=bytes.len() {
+        let sep = bytes.get(i).copied();
+        let is_sep = matches!(sep, Some(b'_' | b'-' | b'.'));
+        if sep.is_none() || is_sep {
+            let tok = &seg[start..i];
+            if matches!(
+                tok,
+                "auth"
+                    | "oauth"
+                    | "oauth2"
+                    | "login"
+                    | "signin"
+                    | "signup"
+                    | "sso"
+                    | "authorize"
+                    | "authenticate"
+                    | "federated"
+                    | "openid"
+                    | "oidc"
+                    | "saml"
+            ) {
+                return true;
+            }
+            if matches!(prev_sep, b'-' | b'_')
+                && matches!(
+                    (prev_tok, tok),
+                    (Some("log"), "in") | (Some("sign"), "in") | (Some("sign"), "up")
+                )
+            {
+                return true;
+            }
+            prev_tok = if tok.is_empty() { None } else { Some(tok) };
+            prev_sep = if is_sep { sep.unwrap_or(0) } else { 0 };
+            start = i + 1;
+        }
+    }
+    false
+}
+
+/// Checks whether a user-gesture-initiated popup window navigates over HTTPS to the same
+/// registrable site (eTLD+1 via `singularity_core::blocker::same_site_hosts`, respecting public
+/// suffixes like `co.uk` and `github.io`) as its HTTPS opener frame.
+///
+/// Rejects non-HTTPS URLs, local IPC targets, local/ambiguous/non-ASCII hosts, and malformed
+/// URLs so cross-site or untrusted popups cannot acquire a live `window.opener`.
+pub(crate) fn is_same_site_gesture_popup(
+    opener_url: &str,
+    target_url: &str,
+    bind_port: u16,
+) -> bool {
+    if opener_url.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || target_url.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return false;
+    }
+    let opener = opener_url.trim();
+    let target = target_url.trim();
+    if strip_prefix_ignore_ascii_case(opener, "https://").is_none()
+        || strip_prefix_ignore_ascii_case(target, "https://").is_none()
+    {
+        return false;
+    }
+    if is_blocked_local_ipc_url(opener, bind_port) || is_blocked_local_ipc_url(target, bind_port) {
+        return false;
+    }
+    let (Some((opener_host, _)), Some((target_host, _))) =
+        (parse_http_host_port(opener), parse_http_host_port(target))
+    else {
+        return false;
+    };
+    let is_valid_public_host = |host: &str| -> bool {
+        host.is_ascii()
+            && !host.starts_with('.')
+            && !host.contains("..")
+            && !is_local_or_ambiguous_host(host)
+    };
+    if !is_valid_public_host(&opener_host) || !is_valid_public_host(&target_host) {
+        return false;
+    }
+    singularity_core::blocker::same_site_hosts(&opener_host, &target_host)
 }
 
 wrap_life_span_handler! {
@@ -10611,11 +10686,13 @@ wrap_life_span_handler! {
             }
             let is_popup_window =
                 is_explicit_popup || target_disposition == WindowOpenDisposition::NEW_POPUP;
-            let frame_is_trusted_oauth = frame
+            let opener_url = frame
                 .as_deref()
                 .filter(|f| f.is_valid() != 0)
                 .map(|f| cef_str_userfree(f.url()))
-                .and_then(|u| parse_http_host_port(&u).map(|(h, _)| h))
+                .unwrap_or_default();
+            let frame_is_trusted_oauth = parse_http_host_port(&opener_url)
+                .map(|(h, _)| h)
                 .is_some_and(|h| crate::common::is_trusted_oauth_identity_host(&h));
             let allow_direct_idp_popup = is_legitimate_oauth_popup_url(url_trimmed)
                 && !is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
@@ -10626,11 +10703,17 @@ wrap_life_span_handler! {
                     || (!is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
                         && !self.cfg.is_blocked_by_kill_switch(url_trimmed)
                         && !self.cfg.is_blocked_main_frame_by_adblocker(url_trimmed)));
+            let allow_same_site_gesture_popup = user_gesture != 0
+                && is_same_site_gesture_popup(&opener_url, url_trimmed, self.cfg.bind_port)
+                && !is_blocked_local_ipc_url(url_trimmed, self.cfg.bind_port)
+                && !self.cfg.is_blocked_by_kill_switch(url_trimmed)
+                && !self.cfg.is_blocked_main_frame_by_adblocker(url_trimmed);
             let allow_oauth_iframe_blank_popup = frame_is_trusted_oauth
                 && (url_trimmed.is_empty() || url_trimmed.eq_ignore_ascii_case("about:blank"));
             let allow_oauth_window = (is_popup_window
                 && (allow_direct_idp_popup
                     || allow_user_gesture_oauth_popup
+                    || allow_same_site_gesture_popup
                     || allow_oauth_iframe_blank_popup))
                 || (allow_direct_idp_popup
                     && user_gesture != 0
@@ -25378,6 +25461,111 @@ mod tests {
     }
 
     #[test]
+    fn test_same_site_and_delimited_oauth_gesture_popups() {
+        let port = 54321u16;
+
+        // A. Same-site HTTPS user-gesture popups preserve `window.opener` (including Figma SSO)
+        for (opener, target) in [
+            ("https://www.figma.com/login", "https://www.figma.com/start_google_sso"),
+            ("https://www.figma.com/login", "https://accounts.figma.com/oauth_entry"),
+            ("https://figma.com/login", "https://id.figma.com/flow/step1"),
+            ("HTTPS://WWW.FIGMA.COM./login", "https://auth.figma.com/continue"),
+            ("https://www.shop.co.uk/account", "https://id.shop.co.uk/continue"),
+            ("https://alice.github.io/app", "https://docs.alice.github.io/widget"),
+        ] {
+            assert!(
+                is_same_site_gesture_popup(opener, target, port),
+                "Expected same-site HTTPS gesture popup to be allowed: {opener} -> {target}"
+            );
+        }
+
+        // A negatives: cross-site, public-suffix tenant isolation, HTTP, local IPC, local/ambiguous, invalid URLs
+        for (opener, target) in [
+            ("https://www.figma.com/login", "https://evil.example.com/popup"),
+            ("https://www.figma.com/login", "https://figma.com.evil.example/start_google_sso"),
+            ("https://www.figma.com/login", "https://evil-figma.com/popup"),
+            ("https://www.figma.com/login", "https://www.figma.com@evil.example/popup"),
+            ("https://alice.github.io/app", "https://bob.github.io/popup"),
+            ("https://shop.co.uk/login", "https://evil.co.uk/popup"),
+            ("https://co.uk/", "https://evil.co.uk/popup"),
+            ("https://app1.vercel.app/", "https://app2.vercel.app/popup"),
+            ("http://www.figma.com/login", "https://www.figma.com/start_google_sso"),
+            ("https://www.figma.com/login", "http://www.figma.com/start_google_sso"),
+            ("http://www.figma.com/login", "http://www.figma.com/start_google_sso"),
+            ("https://127.0.0.1:54321/", "https://127.0.0.1:54321/api/state"),
+            ("https://127.0.0.1/a", "https://127.0.0.1/b"),
+            ("https://localhost/a", "https://localhost/b"),
+            ("https://sub.localhost/a", "https://localhost/b"),
+            ("https://[::1]/a", "https://[::1]/b"),
+            ("https://0x7f000001/a", "https://0x7f000001/b"),
+            ("https://ｌｏｃａｌｈｏｓｔ/a", "https://ｌｏｃａｌｈｏｓｔ/b"),
+            ("https://www.figma.com/login", ""),
+            ("https://www.figma.com/login", "about:blank"),
+            ("https://www.figma.com/login", "javascript:alert(1)"),
+            ("https://www.figma.com/login", "file:///C:/Windows/win.ini"),
+            ("https://www.figma.com/login", "blob:https://www.figma.com/uuid"),
+            ("https://", "https://www.figma.com/start_google_sso"),
+            ("https://.figma.com/login", "https://figma.com/start_google_sso"),
+            ("https://figma..com/login", "https://figma.com/start_google_sso"),
+            ("https://figma.com:0/login", "https://figma.com/start_google_sso"),
+            ("https://www.figma.com/login\r\n", "https://www.figma.com/start_google_sso"),
+            ("not-a-url", "https://www.figma.com/start_google_sso"),
+        ] {
+            assert!(
+                !is_same_site_gesture_popup(opener, target, port),
+                "Expected unsafe/cross-site gesture popup to be rejected: {opener} -> {target}"
+            );
+        }
+
+        // B. Cross-domain OAuth starters with `_`, `-`, `.`-delimited keywords & compound sign-in/log-in
+        for ok in [
+            "https://www.figma.com/start_google_sso",
+            "https://auth-gateway.example.net/start_google_sso",
+            "https://idp.example.net/google-login",
+            "https://idp.example.net/oauth_start",
+            "https://idp.example.net/login.php",
+            "https://idp.example.net/v2/oauth2_callback",
+            "https://idp.example.net/enterprise.saml.start",
+            "https://idp.example.net/sign-in",
+            "https://idp.example.net/log-in",
+            "https://idp.example.net/sign-up",
+            "https://idp.example.net/google_sign_in",
+            "https://idp.example.net/user-log-in.php",
+            "https://idp.example.net/social-auth",
+            "https://idp.example.net\\start_google_sso",
+        ] {
+            assert!(
+                is_user_gesture_oauth_popup_url(ok, port),
+                "Expected delimited OAuth popup URL to be allowed: {ok}"
+            );
+        }
+
+        // B negatives: no free substring matching, no HTTP, no local IPC / local hosts
+        for bad in [
+            "https://site.example.com/author",
+            "https://site.example.com/author/profile",
+            "https://site.example.com/authority",
+            "https://site.example.com/my-authority.html",
+            "https://site.example.com/blogin",
+            "https://site.example.com/ssoftware",
+            "https://site.example.com/prelogin/page",
+            "https://site.example.com/oauthentication",
+            "https://site.example.com/sign",
+            "https://site.example.com/check-in",
+            "https://site.example.com/log-out",
+            "https://site.example.com/app.log.in",
+            "http://www.figma.com/start_google_sso",
+            "https://127.0.0.1:54321/start_google_sso",
+            "https://localhost/google-login",
+        ] {
+            assert!(
+                !is_user_gesture_oauth_popup_url(bad, port),
+                "Expected non-OAuth / substring / unsafe popup URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cookie_hydration_guards_same_site_and_no_transient_resurrection() {
         // 1. SameSite resolution: `__Host-3P*` and `__Secure-3P*` default to NO_RESTRICTION,
         //    while unspecified cookies preserve UNSPECIFIED instead of being coerced to LAX_MODE.
@@ -25775,6 +25963,12 @@ mod tests {
             "https://app.example.com/signin?provider=google",
             "https://corp.example.com/sso/google",
             "https://app.example.com/connect/google",
+            "https://www.figma.com/start_google_sso",
+            "https://app.example.com/google-login",
+            "https://app.example.com/oauth_start",
+            "https://app.example.com/login.php",
+            "https://app.example.com/sign-in",
+            "https://app.example.com/log-in",
         ] {
             assert!(
                 is_user_gesture_oauth_popup_url(ok, port),
@@ -25789,6 +25983,9 @@ mod tests {
             "javascript:alert(1)",
             "file:///C:/Windows/win.ini",
             "https://site.example.com/author/profile",
+            "https://site.example.com/authority",
+            "https://site.example.com/blogin",
+            "https://site.example.com/ssoftware",
             "https://site.example.com/popup",
         ] {
             assert!(
