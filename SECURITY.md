@@ -6,7 +6,7 @@ Only the latest tagged release on the `main` branch receives security updates.
 
 | Version | Supported |
 | --- | --- |
-| `3.0.x` (latest: `v3.0.68`) | Yes |
+| `3.0.x` (latest: `v3.0.69`) | Yes |
 | `< 3.0.x` | No |
 
 ## Security Architecture Highlights
