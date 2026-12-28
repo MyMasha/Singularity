@@ -632,7 +632,7 @@
         </nav>
         <div class="settings-sidebar-footer" id="sg-sidebar-about-btn" role="button" tabindex="0">
           <div class="sg-footer-title" data-i18n="about_singularity">About Singularity</div>
-          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.67</div>
+          <div id="sidebar-ver-label" class="sg-footer-ver">v3.0.68</div>
         </div>
       </aside>
 
@@ -1043,9 +1043,21 @@
             </div>
           </section>
 
-          <section class="sg-group" data-search-keywords="toolbar tabs vertical bookmarks bar compact favicons full url address bar">
+          <section class="sg-group" data-search-keywords="window buttons colored dots traffic lights boutons fenetre points couleur apple mac toolbar tabs vertical bookmarks bar compact favicons full url address bar">
             <h2 class="sg-section-title" data-i18n="app_toolbar_title">Toolbar &amp; Tabs</h2>
             <div class="sg-card">
+              <div class="sg-row">
+                <div class="sg-row-text">
+                  <div class="sg-row-title" data-i18n="app_win_controls_title">Window buttons</div>
+                  <div class="sg-row-desc" data-i18n="app_win_controls_desc">Windows buttons on the right, or three colored dots on the left.</div>
+                </div>
+                <div class="sg-row-ctrl">
+                  <select class="engine-pill-select" id="sg-win-controls-style" aria-label="Window buttons" data-i18n-aria="app_win_controls_title" data-setting-key="ui.window.controls_style" data-setting-type="Text">
+                    <option value="windows" data-i18n="opt_win_controls_windows">Windows buttons</option>
+                    <option value="dots" data-i18n="opt_win_controls_dots">Colored dots</option>
+                  </select>
+                </div>
+              </div>
               <div class="sg-row">
                 <div class="sg-row-text">
                   <div class="sg-row-title" data-i18n="app_vertical_tabs_title">Use vertical tabs</div>

@@ -1,6 +1,6 @@
 # Prompt de reprise — Singularity Browser
 
-> À copier tel quel au début d'une nouvelle conversation. État au 27/12/2026, version `v3.0.67`.
+> À copier tel quel au début d'une nouvelle conversation. État au 27/12/2026, version `v3.0.68`.
 
 ---
 
@@ -22,6 +22,7 @@ Tu reprends **Singularity Browser** (`MyMasha/Singularity`, branche `main`) : na
 | :--- | :--- |
 | `v3.0.66` | Onglets restaurés même si Windows a réattribué le PID ; mise à jour téléchargée en parallèle ; `.agents/` fusionné dans `.agent/`. |
 | `v3.0.67` | Fenêtre de choix pour les appareils HID (`navigator.hid.requestDevice`) : CEF Alloy n’en a pas et répondait « aucun appareil ». |
+| `v3.0.68` | Réglage `ui.window.controls_style` (Apparence) : boutons Windows par défaut, ou points de couleur à gauche. |
 | `v3.0.65` | Fin du clignotement au redémarrage et des onglets entièrement noirs. |
 | `v3.0.64` | Extensions épinglées de retour, menus nettoyés. |
 

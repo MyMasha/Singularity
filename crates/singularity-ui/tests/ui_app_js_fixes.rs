@@ -12399,3 +12399,32 @@ async function open(secure) {{
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// v3.0.58 hid the colored dots on Windows for good: they must stay reachable from the settings.
+#[test]
+fn test_window_button_style_can_be_chosen() {
+    let js = app_js();
+    let block = slice_between(&js, "function applyWindowControlsStyle(style) {", "applyWindowControlsStyle(\"windows\");");
+    let probe = format!(
+        r#"
+const assert = require("assert");
+const on = new Set();
+const document = {{ documentElement: {{ classList: {{ toggle: (c, v) => v ? on.add(c) : on.delete(c) }} }} }};
+let __sgIsMacPlatform = false;
+{block}
+applyWindowControlsStyle("windows"); assert(!on.has("window-dots"));
+applyWindowControlsStyle("dots"); assert(on.has("window-dots"));
+applyWindowControlsStyle("windows"); assert(!on.has("window-dots"));
+"#
+    );
+    let out = common::run_node_script(&probe).expect("node");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(js.contains("key === \"ui.window.controls_style\""));
+
+    let css = read_ui_asset("assets/ui/styles.css").replace("\r\n", "\n");
+    assert!(css.contains("html.window-dots .traffic-lights {\n    display: inline-flex;"));
+    assert!(css.contains("html.window-dots .win-caption-controls {\n    display: none;"));
+    let body = read_ui_asset("assets/ui/body.html");
+    let select = slice_between(&body, "id=\"sg-win-controls-style\"", "</select>");
+    assert!(select.contains("value=\"windows\"") && select.contains("value=\"dots\""));
+}

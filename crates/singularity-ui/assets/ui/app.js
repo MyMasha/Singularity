@@ -491,6 +491,10 @@
     app_ntp_recent_title: "Afficher les sites récemment visités sur Nouvel onglet",
     app_ntp_recent_desc: "Affiche vos raccourcis rapides sous la barre de recherche du Nouvel onglet.",
     app_toolbar_title: "Barre d'outils & Onglets",
+    app_win_controls_title: "Boutons de la fenêtre",
+    app_win_controls_desc: "Boutons Windows à droite, ou trois points de couleur à gauche.",
+    opt_win_controls_windows: "Boutons Windows",
+    opt_win_controls_dots: "Points de couleur",
     app_vertical_tabs_title: "Utiliser les onglets verticaux",
     app_vertical_tabs_desc: "Déplace vos onglets ouverts dans un rail latéral dédié sur le côté gauche.",
     app_bm_bar_title: "Afficher la barre de favoris",
@@ -1008,6 +1012,11 @@
   const __sgIsMacPlatform = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "");
   document.documentElement.classList.toggle("platform-mac", __sgIsMacPlatform);
   document.documentElement.classList.toggle("platform-win", !__sgIsMacPlatform);
+  // Colored dots on the left instead of the Windows buttons on the right.
+  function applyWindowControlsStyle(style) {
+    document.documentElement.classList.toggle("window-dots", __sgIsMacPlatform || style === "dots");
+  }
+  applyWindowControlsStyle("windows");
   const TITLEBAR_INTERACTIVE_SELECTOR =
     "button, input, select, a, .nav-toolbar-row, .tab-strip-right, .tab-pill, .tab-group-pill, #group-editor-bar, #tab-context-menu, .traffic-lights, .win-caption-controls, .safari-nav-group, .safari-omnibar, .toolbar-right";
   let lastTitlebarClick = { time: 0, x: 0, y: 0 };
@@ -8782,6 +8791,8 @@
       if (window.__v3 && typeof window.__v3.syncChromeInsets === "function") {
         window.__v3.syncChromeInsets();
       }
+    } else if (key === "ui.window.controls_style") {
+      applyWindowControlsStyle(val);
     } else if (key === "bookmarks.bar.show_favicons_only") {
       document.body.classList.toggle("bm-favicons-only", val === "true" || val === true);
     } else if (key === "ui.ntp.black_hole_gravitational_lensing_shader") {

@@ -728,7 +728,7 @@
     app-region: drag;
     -webkit-app-region: drag;
   }
-  html.platform-mac .tab-strip-row {
+  html.window-dots .tab-strip-row {
     padding: 0 10px 0 14px;
   }
   body.bar-only .tab-strip-row {
@@ -839,7 +839,7 @@
     margin-right: 4px;
     flex-shrink: 0;
   }
-  html.platform-mac .traffic-lights {
+  html.window-dots .traffic-lights {
     display: inline-flex;
   }
 
@@ -850,7 +850,7 @@
     margin-left: 2px;
     flex-shrink: 0;
   }
-  html.platform-mac .win-caption-controls {
+  html.window-dots .win-caption-controls {
     display: none;
   }
   .win-caption-btn {
@@ -3721,7 +3721,7 @@
   }
   @media (max-width: 860px) {
     .tab-strip-row { padding: 0 0 0 8px; gap: 6px; }
-    html.platform-mac .tab-strip-row { padding: 0 8px 0 10px; }
+    html.window-dots .tab-strip-row { padding: 0 8px 0 10px; }
     .nav-toolbar-row {
       padding: 0 8px;
       gap: 6px;
@@ -3745,7 +3745,7 @@
   }
   @media (max-width: 640px) {
     .tab-strip-row { padding: 0 0 0 6px; gap: 4px; }
-    html.platform-mac .tab-strip-row { padding: 0 6px 0 8px; }
+    html.window-dots .tab-strip-row { padding: 0 6px 0 8px; }
     .nav-toolbar-row {
       padding: 0 6px;
       gap: 4px;
